@@ -94,9 +94,7 @@ def test_integrated_preserves_the_startup_gate_and_one_host_replacement(
 
 
 @pytest.mark.parametrize("wsl", [True, False])
-def test_discrete_keeps_host_telemetry_and_uses_no_replacement(
-    monkeypatch, tmp_path, harness, wsl
-):
+def test_discrete_keeps_host_telemetry_and_uses_no_replacement(monkeypatch, tmp_path, harness, wsl):
     binary, target, events = stub_capture(monkeypatch, tmp_path, harness, False, wsl=wsl)
     record = harness.capture(binary, target)
     assert record == json.loads((target / "capture.json").read_text())
@@ -186,9 +184,7 @@ def test_discrete_rule_failure_is_still_judged_without_replacement(
     else:
         for samples in allocations:
             samples[:] = [2 * value for value in samples]
-    binary, target, events = stub_capture(
-        monkeypatch, tmp_path, harness, False, formal_raws=raws
-    )
+    binary, target, events = stub_capture(monkeypatch, tmp_path, harness, False, formal_raws=raws)
     record = harness.capture(binary, target)
     out = harness.judge(record, profile)
     assert events.count("formal") == 3
