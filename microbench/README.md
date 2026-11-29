@@ -136,3 +136,41 @@ seed (128 in the reference), checks feasible residency and allocates a
 sink for its two-CTA-per-SM maximum. It disables step-loop unrolling to
 make the barrier count explicit in SASS. The reference leaves step-loop
 unrolling to the compiler. Report the observed unrolling with the result.
+
+## Synchronous-load sharing measurements
+
+`sync-load-share` uses the synchronous register-staged loop from
+`sync-load-reuse`. The L2 arm has 20 points with 64 KiB regions. The DRAM
+arm adds four two-CTA points with 4 MiB regions and a read-only flush.
+Sharing is scoped to one SM. In the `a_only` arm, A uses the SM's region
+and B uses the CTA's region.
+
+See the [R1 registration](../docs/results/analysis/v0.3-l1-reuse-model-registration.md)
+and the [original capture plan](../docs/results/analysis/v0.3-sync-load-gemm-plan.md).
+On GB10, the two L2 points at two CTAs per SM with full sharing repeat
+the discovery geometry, and those two and the four DRAM points are
+descriptive. On the RTX 4070, keep the original 12 `sync-load-reuse`
+points and the 20 new L2 points as separate measurement sets under the
+approved quiet desktop window.
+
+Before an approved campaign, bind the assembler output for the exact
+measurement binary with
+`python -m microbench.sync_load_share check-binary BINARY SASS_CHECK.json --arch ARCH`.
+For the original point grid, add `--mode sync-load-reuse`. The check
+compares default and `.cg` loads, verifies both instances read the SM ID
+and have matching barrier, shared-memory and MMA instruction counts,
+and rejects stack, local memory and static shared memory use. It stores
+the SASS and compiler resource report alongside the receipt.
+
+For any `sync-load-share` pilot or capture JSON, run
+`python -m microbench.sync_load_share check-points RAW.json POINT_CHECK.json`.
+For the original grid, add `--mode sync-load-reuse`. Keep the raw SM
+IDs and the report, including any void point. Launch IDs are recorded
+in issue order, including warmups and earlier pilot trials. The checker
+validates the grid, region sizes, shared-memory requests, occupancy
+and CTA counts for every launch. Use `microbench.long_launch`
+to freeze and verify the launch schedule. On Spark 1, size and run the
+mode under the GPU lock using the registered three host-checked
+processes in one session, with at most one replacement for a failed
+host check. Freeze and commit the model predictions after the pilot
+and before the first capture process.
