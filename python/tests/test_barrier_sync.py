@@ -71,7 +71,9 @@ def test_sass_check_needs_b_barriers_and_no_local_memory_in_every_instance():
     assert check(sass_text(good), resources_text(ALL, local=8))[key]["status"] == "failed"
     assert check(sass_text(good), resources_text(ALL, stack=8))[key]["status"] == "failed"
     assert check(sass_text(good), resources_text(ALL[1:]))["B0_S4096_W4"]["status"] == "failed"
-    assert check(sass_text(good, outside=(4, 4096, 8)), resources_text(ALL))[key]["status"] == "failed"
+    assert (
+        check(sass_text(good, outside=(4, 4096, 8)), resources_text(ALL))[key]["status"] == "failed"
+    )
     no_copy = sass_text(good).replace("LDGSTS.E.BYPASS.128", "NOP")
     assert check(no_copy, resources_text(ALL))[key]["status"] == "failed"
 
