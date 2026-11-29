@@ -4,9 +4,9 @@
 //
 // The sync-loop hot-L2 step with cp.async stages (`sync_stage_loop_kernel`, cp.async path): the
 // stage is copied with cp.async and waited for, then the first `bar.sync`, then ldmatrix and the
-// MMA chain, then the other B - 1 `bar.sync`. B = 0 has no barrier and B = 2 is the sync-loop
-// kernel's own structure. The step loop is never unrolled, so the assembler output has exactly
-// B BAR.SYNC in all, all in the step loop (validation/barrier_sync.py checks it per instance).
+// four MMA chains, then the other B - 1 `bar.sync`. B = 2 follows the hot-L2 cp.async
+// step of sync_stage_loop_kernel. This kernel explicitly disables step-loop unrolling so
+// validation/barrier_sync.py can check B BAR.SYNC per step. The reference has no such pragma.
 
 template <int B, int STAGE_BYTES, int NUM_WARPS>
 __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __restrict__ sink,
@@ -26,6 +26,8 @@ __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __
   uint32_t live_acc = 0u;
   float c00 = 0.f, c01 = 0.f, c02 = 0.f, c03 = 0.f;
   float c10 = 0.f, c11 = 0.f, c12 = 0.f, c13 = 0.f;
+  float c20 = 0.f, c21 = 0.f, c22 = 0.f, c23 = 0.f;
+  float c30 = 0.f, c31 = 0.f, c32 = 0.f, c33 = 0.f;
 
   #pragma unroll 1
   for (int step = 0; step < steps; ++step) {
@@ -48,13 +50,18 @@ __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __
       asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                    : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr) : "memory");
       live_acc ^= (r0 ^ r1 ^ r2 ^ r3);
-      if (r == LD_N - 1) {
+      if constexpr (LD_N == 1) {
         a0 = r0; a1 = r1; a2 = r2; a3 = r3;
         b0 = r0; b1 = r1;
+      } else {
+        if (r == LD_N - 2) {
+          b0 = r0; b1 = r1;
+        } else if (r == LD_N - 1) {
+          a0 = r0; a1 = r1; a2 = r2; a3 = r3;
+        }
       }
     }
 
-    #pragma unroll 1
     for (int m = 0; m < mma_iters; ++m) {
       asm volatile(
           "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -66,6 +73,16 @@ __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __
           "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
           : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
           : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     }
 
     #pragma unroll
@@ -73,8 +90,11 @@ __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __
     base = (base + grid_stage_u4) & buf_mask;
   }
 
-  const float sum = c00 + c01 + c02 + c03 + c10 + c11 + c12 + c13 + static_cast<float>(live_acc & 1u);
-  if (sum == -999999.0f) sink[blockIdx.x * blockDim.x + tid] = sum;
+  const float sum = c00 + c01 + c02 + c03 + c10 + c11 + c12 + c13 +
+              c20 + c21 + c22 + c23 + c30 + c31 + c32 + c33 + static_cast<float>(live_acc & 1u);
+  if (sum == -999999.0f) {
+    sink[blockIdx.x * blockDim.x + tid] = sum;
+  }
 }
 
 template <int B, int NUM_WARPS>
@@ -131,7 +151,7 @@ static int run_barrier_pipeline(int device, int samples, int warmup, LaunchSched
             int fit = 0;
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit, kernel, warps * 32, stage_bytes));
             const int grid = sm_count * cps;
-            const int mma_iters = mma_chain_len / 2;  // two MMAs per iteration
+            const int mma_iters = mma_chain_len / 4;  // four independent MMAs per iteration
             std::printf("%s\n    {\"barriers_per_step\": %d, \"num_warps\": %d, \"stage_bytes\": %d, "
                         "\"mma_chain_len\": %d, \"ctas_per_sm\": %d, \"ctas_per_sm_fit\": %d, \"grid\": %d",
                         first ? "" : ",", barriers, warps, stage_bytes, mma_chain_len, cps, fit, grid);

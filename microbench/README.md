@@ -56,21 +56,35 @@ and [amendment](../docs/results/analysis/v0.3-barrier-sync-form-amendment.md).
 
 1. After measurement approval, acquire `/tmp/virtualgpu-gpu.lock` on Spark 1
    with blocking `flock` before transferring the source bundle. Hold the
-   lock through compilation, the assembler check, the pilot and transfer
-   of the pilot artifacts back to the local machine. Use the reviewed
-   measurement commit and the installed CUDA toolkit to rebuild
+   lock through compilation, the assembler check and transfer of its
+   evidence back to the local machine. Use the reviewed measurement
+   commit and the installed CUDA toolkit to rebuild
    `vgpu_bench` with `microbench/build.py --arch sm_121a --nvcc <path>`.
    Record the source commit, compiler version and new binary SHA-256.
    Keep the binary and its original pathname for capture.
 2. From the bundle root, with `BINARY` and `RUN_DIR` set to absolute paths,
-   dump and check the new binary before running the pilot.
+   dump and check the new binary.
 
    ```sh
    mkdir -p "$RUN_DIR"
-   cuobjdump -sass "$BINARY" > "$RUN_DIR/sass.txt"
-   cuobjdump -res-usage "$BINARY" > "$RUN_DIR/resources-raw.txt"
-   c++filt < "$RUN_DIR/resources-raw.txt" > "$RUN_DIR/resources.txt"
-   python -m validation.barrier_sync sass-check "$RUN_DIR/sass.txt" "$RUN_DIR/resources.txt" "$RUN_DIR/sass-check.json"
+   python -m validation.barrier_sync sass-check "$BINARY" "$RUN_DIR/sass-check.json"
+   ```
+
+   The check archives SASS and resource reports for the same binary.
+   It verifies all 24 barrier instances and compares B=2 with the
+   four reference cp.async kernels. It reports each emitted step's
+   ordered work, operand origins, accumulator groups, complete
+   instruction differences and the number of steps per back edge.
+   Identical instruction words and launch arguments establish that
+   the executed work also matches when the compiler unrolls MMA.
+   With different instruction words the comparison is unresolved,
+   and the report retains every decoded and encoded instruction change.
+   Report any failed or unresolved comparison, including spills, and
+   return the evidence for review. After the lead and reviewer 13 have
+   reviewed the SASS and cleared the pilot, reacquire the lock and use
+   the same binary.
+
+   ```sh
    python microbench/long_capture.py pilot "$BINARY" "$RUN_DIR" --modes barrier-pipeline
    ```
 
@@ -78,7 +92,8 @@ and [amendment](../docs/results/analysis/v0.3-barrier-sync-form-amendment.md).
    resource reports, pilot output, frozen schedule and manifest. Release
    the lock after transferring them.
 3. Locally, from the clean measurement checkout with its own formal core
-   build, run the freeze command below. Both columns use draw 0
+   build approved for this comparison, run the freeze command below.
+   Both columns use draw 0
    (`draws=0` in the mechanism recheck). With `draws>0`, adding
    `pipeline.barrier_step_ns` inserts a perturbation dimension and
    shifts the random sequence for later dimensions, including on
@@ -110,3 +125,14 @@ and [amendment](../docs/results/analysis/v0.3-barrier-sync-form-amendment.md).
    and score with `SHA256SUMS` and a README. Give reviewer 12 the
    immutable bundle in
    `~/kei-scratch/virtualgpu/audit/10-barrier-pipeline-<measurement-commit7>/`.
+
+The B=2 source follows the hot-L2 reference for the 4 MiB masked
+buffer, grid and address stride, copy/commit/wait order, the two
+barriers, matrix operand selection, four MMA accumulator groups and
+sink indexing. Both modes reduce CUDA event nanoseconds by the frozen
+step count. Their JSON timing precision differs (four decimals here,
+two in the reference). The dedicated mode uses a 256-step initial pilot
+seed (128 in the reference), checks feasible residency and allocates a
+sink for its two-CTA-per-SM maximum. It disables step-loop unrolling to
+make the barrier count explicit in SASS. The reference leaves step-loop
+unrolling to the compiler. Report the observed unrolling with the result.
