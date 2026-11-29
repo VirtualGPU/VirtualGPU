@@ -16,9 +16,11 @@ registered gate and pass rule to the merged raw.
 import argparse
 import hashlib
 import importlib.util
+import itertools
 import json
 import re
 import statistics
+import struct
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +31,7 @@ GATE = 0.10
 PASS_MAPE = 0.15
 PASS_MEDIAN = 0.10
 MIN_JUDGED = 8
+BASELINE = ROOT / "docs/results/analysis/v0.3-mechanism-recheck-baseline.json"
 
 
 def recheck():
@@ -42,20 +45,26 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def same_bits(left, right):
+    return struct.pack("!d", left) == struct.pack("!d", right)
+
+
 def sass_check(sass, resources):
     """Per instance (B, stage bytes, warps): BAR.SYNC count, stack and local bytes."""
     names = r"barrier_pipeline_kernelILi(\d+)ELi(\d+)ELi(\d+)E"
-    bars, current = {}, None
+    bodies, current = {}, None
     for line in sass.splitlines():
         m = re.match(r"\s*Function : (\S+)", line)
         if m:
             k = re.search(names, m.group(1))
             current = tuple(int(x) for x in k.groups()) if k else None
             if current:
-                bars[current] = 0
+                bodies[current] = []
             continue
-        if current and re.search(r"\bBAR\.SYNC", line):
-            bars[current] += 1
+        if current:
+            inst = re.match(r"\s*/\*([0-9a-f]+)\*/\s*([^;]+);", line, re.I)
+            if inst:
+                bodies[current].append((int(inst[1], 16), inst[2]))
     usage = {}
     for m in re.finditer(r"Function [^\n]*?barrier_pipeline_kernel<(\d+), (\d+), (\d+)>[^\n]*\n([^\n]*)", resources):
         usage[tuple(int(x) for x in m.groups()[:3])] = (
@@ -68,9 +77,22 @@ def sass_check(sass, resources):
             for warps in (4, 8):
                 key = (b, stage, warps)
                 stack, local = usage.get(key, (None, None))
-                ok = bars.get(key) == b and stack == 0 and local == 0
+                body = bodies.get(key, [])
+                bars = [pc for pc, op in body if re.search(r"\bBAR\.SYNC\b", op)]
+                copies = [pc for pc, op in body if re.search(r"\bLDGSTS\b", op)]
+                in_loop = False
+                for pc, op in body:
+                    branch = re.search(r"\bBRA(?:\.\w+)*\s+(0x[0-9a-f]+)\s*$", op, re.I)
+                    if branch:
+                        target = int(branch[1], 16)
+                        if (any(target <= copy < pc for copy in copies)
+                                and all(target <= bar < pc for bar in bars)):
+                            in_loop = True
+                            break
+                ok = in_loop and len(bars) == b and stack == 0 and local == 0
                 instances[f"B{b}_S{stage}_W{warps}"] = {
-                    "status": "passed" if ok else "failed", "bar_sync": bars.get(key),
+                    "status": "passed" if ok else "failed", "bar_sync": len(bars),
+                    "step_loop_found": in_loop,
                     "stack_bytes": stack, "local_bytes": local}
     status = "passed" if all(v["status"] == "passed" for v in instances.values()) else "failed"
     return {"status": status, "instances": instances}
@@ -83,10 +105,54 @@ def barrier_step_ns():
     out = []
     for warps in (4, 8):
         slopes = [p["slope"] for p in configs[f"W0_w{warps}_g48"]["processes"]]
-        out.append({"num_warps": warps, "per_barrier_ns": {
+        out.append({"num_warps": warps, "overhead_ns": {
             "value": statistics.median(slopes), "rel_uncertainty": 0.0, "unit": "ns",
             "method": "barrier_step_empty_step_slope", "source": "measured"}})
     return out
+
+
+def profile_pair(raw):
+    baseline = json.loads(raw)
+    pipeline = baseline["measured"]["pipeline"]
+    if "barrier_step_ns" in pipeline:
+        raise ValueError("The baseline already has a per-barrier charge.")
+    form = json.loads(raw)
+    form["measured"]["pipeline"]["barrier_step_ns"] = barrier_step_ns()
+    return raw.decode(), json.dumps(form)
+
+
+def regression_check(rm, profile, current_text, form_text):
+    """Replay the existing sync-loop IR and the one-barrier calibration loops."""
+    pipeline = profile["measured"]["pipeline"]
+    sms = profile["specs"]["sm_count"]
+    results = {}
+    for field in ("fixed_sync_ns", "stage_sync_overhead_ns", "sync_stage_loop"):
+        by_cache = {}
+        for row in pipeline[field]:
+            if field == "sync_stage_loop":
+                spec, cache = rm.sync_loop(profile, row)
+            else:
+                warps = row["num_warps"]
+                tokens = row["tokens"]
+                spec = dict(grid=sms, warps=warps, prefetch=max(tokens - 1, 0))
+                if field == "stage_sync_overhead_ns":
+                    size = warps * 32 * 16
+                    spec.update(load=rm.resident(size), asynchronous=tokens > 0,
+                                smem_bytes=size * tokens)
+                cache = "warm"
+            for steps in rm.LENGTHS:
+                ir = rm.kernel(steps=steps, **spec)
+                # The existing sync-loop builder has no loop barrier op (see amendment).
+                if field != "sync_stage_loop":
+                    ir["body"]["pipeline_loop"]["ops"].append(barrier_op(1))
+                by_cache.setdefault(cache, []).append(ir)
+        for cache, irs in by_cache.items():
+            current = rm.per_step(irs, current_text, cache)
+            form = rm.per_step(irs, form_text, cache)
+            if not all(same_bits(a, b) for a, b in zip(current, form, strict=True)):
+                raise RuntimeError(f"{field}: the form changes a registered regression point")
+        results[field] = len(pipeline[field])
+    return results
 
 
 def point_key(row):
@@ -99,6 +165,11 @@ def configuration(key):
     return (p["num_warps"], p["stage_bytes"], p["mma_chain_len"], p["ctas_per_sm"])
 
 
+def barrier_op(count):
+    return {"op_id": "bar", "kind": "barrier", "warp_group_id": 0, "stage_offset": 0,
+            "count": count}
+
+
 def per_step_ns(rm, row, profile_text, sm_count):
     q = {"active_ctas": sm_count * row["ctas_per_sm"], "stage_bytes": row["stage_bytes"],
          "num_warps": row["num_warps"], "transfer_mode": "cp_async_s1", "mem_level": "l2",
@@ -108,9 +179,7 @@ def per_step_ns(rm, row, profile_text, sm_count):
     for n in rm.LENGTHS:
         ir = rm.kernel(steps=n, **spec)
         if row["barriers_per_step"]:
-            ir["body"]["pipeline_loop"]["ops"].append(
-                {"op_id": "bar", "kind": "barrier", "warp_group_id": 0, "stage_offset": 0,
-                 "count": row["barriers_per_step"]})
+            ir["body"]["pipeline_loop"]["ops"].append(barrier_op(row["barriers_per_step"]))
         irs.append(ir)
     return rm.per_step(irs, profile_text, cache)[0]
 
@@ -119,31 +188,40 @@ def freeze(run_dir, sass_check_path, output):
     from virtualgpu import _core
 
     rm = recheck()
+    build = _core.build_info()
+    rm.check_core_revision(json.loads(BASELINE.read_text()), build)
     check = json.loads(sass_check_path.read_text())
     if check["status"] != "passed":
         raise SystemExit("the assembler check did not pass")
     raw = PROFILE.read_bytes()
     profile = json.loads(raw)
-    form = json.loads(raw)
-    form["measured"]["pipeline"]["barrier_step_ns"] = barrier_step_ns()
-    current_text, form_text = raw.decode(), json.dumps(form)
+    current_text, form_text = profile_pair(raw)
+    regressions = regression_check(rm, profile, current_text, form_text)
     pilot = json.loads((run_dir / "pilot-barrier-pipeline.json").read_bytes())
     sm_count = profile["specs"]["sm_count"]
+    rows = pilot["barrier_pipeline"]
+    expected = set(itertools.product(BARRIERS, (4, 8), (4096, 16384), (0, 16), (1, 2)))
+    geometry = {
+        (row["barriers_per_step"], *configuration(point_key(row))) for row in rows
+    }
+    if len(rows) != len(expected) or geometry != expected or pilot["sm_count"] != sm_count:
+        raise ValueError("The pilot does not contain the registered GB10 point grid.")
     points, excluded = {}, {}
-    for row in pilot["barrier_pipeline"]:
+    for row in rows:
         key = point_key(row)
         if row["ctas_per_sm_fit"] < row["ctas_per_sm"]:
             excluded[key] = f"fits {row['ctas_per_sm_fit']} CTAs per SM, not {row['ctas_per_sm']}"
         current = per_step_ns(rm, row, current_text, sm_count)
         predicted = per_step_ns(rm, row, form_text, sm_count)
-        if row["barriers_per_step"] <= 1 and predicted != current:
+        if row["barriers_per_step"] <= 1 and not same_bits(predicted, current):
             raise RuntimeError(f"{key}: the form changes a point with at most one barrier")
         points[key] = {"current_ns": current, "form_ns": predicted, "launch_length": row["steps"]}
     frozen = {
         "status": "frozen before the capture",
         "registration": "docs/results/analysis/v0.3-barrier-sync-form-registration.md",
-        "profile_sha256": sha256(raw), "core": _core.build_info(),
-        "barrier_step_ns": form["measured"]["pipeline"]["barrier_step_ns"],
+        "profile_sha256": sha256(raw), "core": build,
+        "barrier_step_ns": barrier_step_ns(),
+        "unchanged_regression_points": regressions,
         "barrier_step_judge_sha256": sha256(JUDGE.read_bytes()),
         "freeze_manifest_sha256": sha256((run_dir / "freeze-manifest.json").read_bytes()),
         "pilot_sha256": sha256((run_dir / "pilot-barrier-pipeline.json").read_bytes()),
@@ -175,7 +253,11 @@ def score(frozen, run_dir):
         by_config.setdefault(configuration(k), {})[json.loads(k)["barriers_per_step"]] = k
     judged = [c for c, ks in by_config.items() if 1 in ks and abs(current[ks[1]]) <= GATE]
     out.update({"configurations": len(by_config), "judged_configurations": len(judged),
-                "current_errors": current, "form_errors": form})
+                "points": {k: {"measured_ns": measured[k], **frozen["points"][k]} for k in measured},
+                "excluded": frozen["excluded"], "current_errors": current, "form_errors": form,
+                "first_barrier_ns_8_warps": {
+                    ks[1]: measured[ks[1]] - measured[ks[0]]
+                    for c, ks in by_config.items() if c[0] == 8 and 0 in ks and 1 in ks}})
     if len(judged) < MIN_JUDGED:
         return {**out, "verdict": "not judged (fewer than 8 configurations pass the gate)"}
     test = [k for c in judged for b, k in by_config[c].items() if b >= 2]
@@ -183,7 +265,7 @@ def score(frozen, run_dir):
              for b in BARRIERS if b >= 2}
     form_mape = statistics.mean(abs(form[k]) for k in test)
     current_mape = statistics.mean(abs(current[k]) for k in test)
-    unchanged = all(frozen["points"][k]["form_ns"] == frozen["points"][k]["current_ns"]
+    unchanged = all(same_bits(frozen["points"][k]["form_ns"], frozen["points"][k]["current_ns"])
                     for k in frozen["points"] if json.loads(k)["barriers_per_step"] <= 1)
     passed = (form_mape < PASS_MAPE and form_mape < current_mape
               and all(abs(v) <= PASS_MEDIAN for v in per_b.values()) and unchanged)
@@ -212,11 +294,17 @@ def main():
         result = sass_check(args.sass.read_text(), args.resources.read_text())
         args.output.write_text(json.dumps(result, indent=1) + "\n")
         print(result["status"])
+        if result["status"] != "passed":
+            raise SystemExit(1)
     elif args.command == "freeze":
         freeze(args.run_dir, args.sass_check, args.output)
     else:
         raw = args.frozen.read_bytes()
-        result = {"frozen_sha256": sha256(raw), **score(json.loads(raw), args.run_dir)}
+        frozen = json.loads(raw)
+        manifest = (args.run_dir / "freeze-manifest.json").read_bytes()
+        if sha256(manifest) != frozen["freeze_manifest_sha256"]:
+            raise ValueError("The capture manifest differs from the one used to freeze predictions.")
+        result = {"frozen_sha256": sha256(raw), **score(frozen, args.run_dir)}
         args.output.write_text(json.dumps(result, indent=1) + "\n")
         print(result["verdict"])
 

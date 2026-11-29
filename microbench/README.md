@@ -48,3 +48,59 @@ Run `capture` under the same lock, naming the receipts
 the freeze and capture directory to verify the step counts, durations
 and all three shared dispersion checks.
 See the [long-launch capture plan](../docs/results/analysis/v0.3-mlp-long-launch-plan.md).
+
+## GB10 barrier-pipeline measurement
+
+Follow the [registration](../docs/results/analysis/v0.3-barrier-sync-form-registration.md)
+and [amendment](../docs/results/analysis/v0.3-barrier-sync-form-amendment.md).
+
+1. After measurement approval, acquire `/tmp/virtualgpu-gpu.lock` on Spark 1
+   with blocking `flock` before transferring the source bundle. Hold the
+   lock through compilation, the assembler check, the pilot and transfer
+   of the pilot artifacts back to the local machine. Use the reviewed
+   measurement commit and the installed CUDA toolkit to rebuild
+   `vgpu_bench` with `microbench/build.py --arch sm_121a --nvcc <path>`.
+   Record the source commit, compiler version and new binary SHA-256.
+   Keep the binary and its original pathname for capture.
+2. From the bundle root, with `BINARY` and `RUN_DIR` set to absolute paths,
+   dump and check the new binary before running the pilot.
+
+   ```sh
+   mkdir -p "$RUN_DIR"
+   cuobjdump -sass "$BINARY" > "$RUN_DIR/sass.txt"
+   cuobjdump -res-usage "$BINARY" > "$RUN_DIR/resources-raw.txt"
+   c++filt < "$RUN_DIR/resources-raw.txt" > "$RUN_DIR/resources.txt"
+   python -m validation.barrier_sync sass-check "$RUN_DIR/sass.txt" "$RUN_DIR/resources.txt" "$RUN_DIR/sass-check.json"
+   python microbench/long_capture.py pilot "$BINARY" "$RUN_DIR" --modes barrier-pipeline
+   ```
+
+   Check each exit status before proceeding. Preserve the disassembly,
+   resource reports, pilot output, frozen schedule and manifest. Release
+   the lock after transferring them.
+3. Locally, from the clean measurement checkout with its own formal core
+   build, run the freeze command below. Commit the frozen predictions
+   with a pathspec before the first formal process starts. Have reviewer
+   12 verify the committed freeze, including the manifest, profile,
+   core build and SASS evidence. Wait for capture approval.
+
+   ```sh
+   python -m validation.barrier_sync freeze "$RUN_DIR" "$RUN_DIR/sass-check.json" "$FROZEN"
+   ```
+
+4. Reacquire the lock on Spark 1 and use the original binary and pilot
+   directory. Capture five valid independent rounds with at most two
+   extra rounds. Reduce once the rounds finish and preserve every
+   attempt and its verdict. Transfer the complete run evidence under
+   the lock and release it.
+
+   ```sh
+   python microbench/long_capture.py capture "$BINARY" "$RUN_DIR"
+   python microbench/long_capture.py reduce "$RUN_DIR"
+   ```
+
+5. Locally, run `python -m validation.barrier_sync score "$FROZEN" "$RUN_DIR" "$RESULT"`
+   with the committed predictions. Package the source and binary
+   provenance, pilot, predictions, raw rounds, gate receipts, reduction
+   and score with `SHA256SUMS` and a README. Give reviewer 12 the
+   immutable bundle in
+   `~/kei-scratch/virtualgpu/audit/10-barrier-pipeline-<measurement-commit7>/`.

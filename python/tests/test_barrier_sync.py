@@ -3,19 +3,26 @@
 
 import json
 
+import jsonschema
 import pytest
 
 from microbench import long_capture, long_launch
 from validation import barrier_sync as bs
 
 
-def sass_text(counts):
+def sass_text(counts, outside=None):
     lines = []
     for (b, stage, warps), bars in counts.items():
         lines.append(
             f"\t\tFunction : _Z23barrier_pipeline_kernelILi{b}ELi{stage}ELi{warps}EEvPK5uint4Pfmii"
         )
-        lines += ["        /*0010*/                   BAR.SYNC.DEFER_BLOCKING 0x0 ;"] * bars
+        lines.append("        /*0010*/                   LDGSTS.E.BYPASS.128 [R0], [R2.64] ;")
+        for i in range(bars):
+            pc = 0x20 + i * 0x10
+            if (b, stage, warps) == outside and i == 0:
+                pc = 0
+            lines.append(f"        /*{pc:04x}*/                   BAR.SYNC.DEFER_BLOCKING 0x0 ;")
+        lines.append("        /*0120*/                   @P0 BRA 0x10 ;")
     return "\n".join(lines) + "\n"
 
 
@@ -55,11 +62,39 @@ def test_sass_check_needs_b_barriers_and_no_local_memory_in_every_instance():
     assert out["status"] == "failed" and out["instances"]["B4_S4096_W8"]["bar_sync"] == 3
     assert bs.sass_check(sass_text(good), resources_text(ALL, local=8))["status"] == "failed"
     assert bs.sass_check(sass_text(good), resources_text(ALL[1:]))["status"] == "failed"
+    assert (
+        bs.sass_check(sass_text(good, outside=(4, 4096, 8)), resources_text(ALL))["status"]
+        == "failed"
+    )
 
 
 def test_the_form_constant_is_the_barrier_step_empty_step_slope():
-    m = {e["num_warps"]: e["per_barrier_ns"]["value"] for e in bs.barrier_step_ns()}
+    m = {e["num_warps"]: e["overhead_ns"]["value"] for e in bs.barrier_step_ns()}
     assert m[4] == pytest.approx(7.80, abs=0.01) and m[8] == pytest.approx(10.92, abs=0.01)
+
+
+def test_form_adds_only_the_schema_field():
+    baseline, form = map(json.loads, bs.profile_pair(bs.PROFILE.read_bytes()))
+    schema = json.loads((bs.ROOT / "schemas/gpu_profile.schema.json").read_text())
+    jsonschema.Draft202012Validator(schema).validate(form)
+    assert form["measured"]["pipeline"].pop("barrier_step_ns") == bs.barrier_step_ns()
+    assert form == baseline
+
+
+@pytest.mark.parametrize("warps", [4, 8])
+def test_form_reads_the_loop_barrier_count(warps):
+    rm = bs.recheck()
+    current, form = bs.profile_pair(bs.PROFILE.read_bytes())
+    slope = next(p["overhead_ns"]["value"] for p in bs.barrier_step_ns() if p["num_warps"] == warps)
+    row = dict(num_warps=warps, stage_bytes=4096, mma_chain_len=0, ctas_per_sm=1)
+    for count in bs.BARRIERS:
+        row["barriers_per_step"] = count
+        before = bs.per_step_ns(rm, row, current, 1)
+        after = bs.per_step_ns(rm, row, form, 1)
+        if count <= 1:
+            assert bs.same_bits(before, after)
+        else:
+            assert after - before == pytest.approx((count - 1) * slope, abs=1e-8)
 
 
 def frozen_and_run(tmp_path, base_error=0.05, form_error=0.05, valid=5):

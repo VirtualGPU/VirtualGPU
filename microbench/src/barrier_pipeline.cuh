@@ -6,7 +6,7 @@
 // stage is copied with cp.async and waited for, then the first `bar.sync`, then ldmatrix and the
 // MMA chain, then the other B - 1 `bar.sync`. B = 0 has no barrier and B = 2 is the sync-loop
 // kernel's own structure. The step loop is never unrolled, so the assembler output has exactly
-// B BAR.SYNC in all, all in the step loop (microbench/barrier_pipeline.py checks it per instance).
+// B BAR.SYNC in all, all in the step loop (validation/barrier_sync.py checks it per instance).
 
 template <int B, int STAGE_BYTES, int NUM_WARPS>
 __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __restrict__ sink,
