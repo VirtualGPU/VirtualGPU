@@ -146,3 +146,25 @@ def test_frozen_spill_eligibility_requires_a_passing_spill_mode(profile, tmp_pat
     assert spill_decision.eligible(profile, tmp_path / "unopened.json") == (
         "spill-latency did not pass the capture rules"
     )
+
+
+def test_f3_lists_unshared_points_without_single_wave_proof(profile):
+    class Core:
+        def predict_batch(self, irs, *args, **kwargs):
+            return [
+                {"status": "ok", "waves": 2 if i < 2 else 1, "time_ns": i}
+                for i, _ in enumerate(irs)
+            ]
+
+    mech = next(m for m in checks.rm.MECHANISMS if m["name"] == "miss_merging")
+    section, field = mech["path"]
+    points = profile["measured"][section][field]
+    profile["measured"][section][field] = [
+        p for p in points if p["sharing"] == 1 and p["stagger_stages"] == 0
+    ][:2]
+    rows = checks.mechanism_rows(mech, [("baseline", profile)], Core())
+    assert [row["status"] for row in rows] == [checks.NOT_DECIDED, checks.ADMITTED]
+    arms = {m["name"]: rows if m is mech else [] for m in checks.rm.MECHANISMS}
+    result = checks.f3_criteria(arms, arms, 1)["rows"]
+    assert result[f"unshared.{rows[0]['point']}"]["status"] == checks.NOT_DECIDED
+    assert result[f"unshared.{rows[1]['point']}"]["status"] == "passed"
