@@ -365,7 +365,7 @@ def test_untimed_coverage_checks_all_arms_geometry_and_return():
             checks.coverage(wrong)
 
 
-def test_static_resources_and_old_kernels():
+def test_static_resources_and_old_kernels(monkeypatch):
     from microbench import spill_l1_checks as checks
 
     lines = ["arch = sm_121"]
@@ -382,7 +382,64 @@ def test_static_resources_and_old_kernels():
     assert len(checks.resources(report)) == 13
     with pytest.raises(ValueError, match="STACK/LOCAL"):
         checks.resources(report.replace("STACK:4096", "STACK:4100", 1))
-    assert checks.legacy_checks()["s_kernel"] == "identical"
+
+    def unexpected_process(*args, **kwargs):
+        pytest.fail("Historical source checks must run without starting a process")
+
+    monkeypatch.setattr(checks.subprocess, "Popen", unexpected_process)
+    record = checks.legacy_checks()
+    assert record["s_kernel"] == "identical"
+    assert record["source_sha256"] == checks.LEGACY_SOURCE_SHA256
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "pin"),
+    [
+        ("microbench/src/m2_kernels.cuh", b"to 128 B/warp", b"to 129 B/warp", "lb_kernel"),
+        ("microbench/src/spill_l1_local.cuh", b"to 128 B/warp", b"to 129 B/warp", "lb_kernel"),
+        ("microbench/src/spill_l1_chase.cuh", b"smem_touch = 0u", b"smem_touch = 1u", "s_kernel"),
+        ("microbench/spill_l1_cliff.py", b"median(lats[:3])", b"median(lats[:4])", "cliff"),
+    ],
+)
+def test_static_source_pins_reject_one_changed_byte(
+    monkeypatch, tmp_path, path, before, after, pin
+):
+    from microbench import spill_l1_checks as checks
+
+    assert len(before) == len(after)
+    assert sum(a != b for a, b in zip(before, after, strict=True)) == 1
+    for source in (
+        "microbench/src/m2_kernels.cuh",
+        "microbench/src/spill_l1_local.cuh",
+        "microbench/src/spill_l1_chase.cuh",
+        "microbench/spill_l1_cliff.py",
+    ):
+        data = (checks.ROOT / source).read_bytes()
+        if source == path:
+            assert data.count(before) == 1
+            data = data.replace(before, after, 1)
+        target = tmp_path / source
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    monkeypatch.setattr(checks, "ROOT", tmp_path)
+    with pytest.raises(ValueError, match=rf"{path} differs from the registered {pin}"):
+        checks.legacy_checks()
+
+
+def test_static_source_checks_reject_a_duplicate_cliff(monkeypatch):
+    from microbench import spill_l1_checks as checks
+
+    source_text = checks.source_text
+
+    def duplicated(path):
+        text = source_text(path)
+        return (
+            text + "\nasync def cliff(points):\n    pass\n" if path.endswith("_cliff.py") else text
+        )
+
+    monkeypatch.setattr(checks, "source_text", duplicated)
+    with pytest.raises(ValueError, match="exactly one cliff function"):
+        checks.legacy_checks()
 
 
 def test_static_instruction_proof_is_bound_to_actual_back_edge():

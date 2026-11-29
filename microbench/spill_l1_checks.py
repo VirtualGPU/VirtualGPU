@@ -16,6 +16,15 @@ from microbench import barrier_step, spill_l1
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY = "dee7568d3161a956007bd6946f585648cd155618"
+# SHA-256 of the original UTF-8 text from dee7568, with no newline normalization.
+# The C++ segments include their trailing newline. The AST cliff segment does not.
+LEGACY_SOURCE_SHA256 = {
+    "lb_kernel": "32a86c76a0383dc5eb159dbcfcae9001ef58b761bb23f3bdd1c55a5dc4196314",
+    "s_kernel": "302b7df4cbe74fe84fdd7c528a724470384f2c5739df713f3e9e33898ee87801",
+    "cliff": "d200ec6745c317d6413a429ab9481d316ac5ffbb555c35f454a7c4b9cea8a740",
+}
+LB_REFERENCE = "microbench/src/m2_kernels.cuh"
+LB_INSTRUMENTED = "microbench/src/spill_l1_local.cuh"
 TIMED_FUNCTION = re.compile(
     r"spill_l1_(?P<space>local|global)_kernel(?:<(?P<words>32|128|1024),\s*(?P<serial>true|false)>|"
     r"IL(?:i|j)(?P<mangled_words>32|128|1024)ELb(?P<mangled_serial>[01])EE)"
@@ -32,48 +41,59 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def old_source(path):
-    return subprocess.check_output(["git", "show", f"{LEGACY}:{path}"], cwd=ROOT, text=True)
+def source_text(path):
+    return (ROOT / path).read_bytes().decode("utf-8")
+
+
+def unique_offset(text, marker):
+    if text.count(marker) != 1:
+        raise ValueError(f"Expected exactly one source boundary: {marker!r}")
+    return text.index(marker)
+
+
+def require_source_pin(text, pin, path):
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != LEGACY_SOURCE_SHA256[pin]:
+        raise ValueError(f"{path} differs from the registered {pin} source pin")
 
 
 def lb_source_pair():
-    old = old_source("microbench/src/m2_kernels.cuh")
-    start = old.index(
+    reference = source_text(LB_REFERENCE)
+    signature = (
         "template <int FRAME_U32, bool SERIAL_CHAIN>\n__global__ void spill_reload_latency_kernel"
     )
-    end = old.index("\ntemplate <bool SERIAL_CHAIN>", start)
-    current = (ROOT / "microbench/src/spill_l1_local.cuh").read_text()
-    return old[start:end], current[current.index("template <int FRAME_U32") :]
+    reference = reference[unique_offset(reference, signature) :]
+    reference = reference[: unique_offset(reference, "\ntemplate <bool SERIAL_CHAIN>")]
+    require_source_pin(reference, "lb_kernel", LB_REFERENCE)
 
-
-def legacy_checks():
-    old = old_source("microbench/src/carveout_probe.cuh")
-    chase = old[old.index("template <int Tag>") : old.index("\nstruct ProbeShape")]
-    current = (ROOT / "microbench/src/spill_l1_chase.cuh").read_text()
-    if current[current.index("template <int Tag>") :] != chase:
-        raise ValueError("S kernel differs byte for byte from the registered probe")
-    original, current = lb_source_pair()
+    current = source_text(LB_INSTRUMENTED)
+    current = current[unique_offset(current, "template <int FRAME_U32") :]
     canonical = current.replace("spill_l1_local_kernel", "spill_reload_latency_kernel", 1)
     canonical = canonical.replace("int steps, uint32_t* sm_ids)", "int steps)", 1)
     marker = "  if (tid == 0) sm_ids[blockIdx.x] = read_smid();\n"
-    if canonical.count(marker) != 1 or canonical.replace(marker, "", 1) != original:
-        raise ValueError("The local timing kernel differs beyond its diagnostic SM receipt")
-    current_reference = (ROOT / "microbench/src/m2_kernels.cuh").read_text()
-    if original not in current_reference:
-        raise ValueError("The uninstrumented comparison kernel differs from dee7568")
-    old = old_source("microbench/carveout_probe_eval.py")
-    new = (ROOT / "microbench/spill_l1_cliff.py").read_text()
+    unique_offset(canonical, marker)
+    require_source_pin(canonical.replace(marker, "", 1), "lb_kernel", LB_INSTRUMENTED)
+    return reference, current
 
-    def cliff_source(text):
-        (function,) = (
-            f for f in ast.parse(text).body if isinstance(f, ast.FunctionDef) and f.name == "cliff"
-        )
-        return ast.get_source_segment(text, function)
 
-    if cliff_source(old) != cliff_source(new):
-        raise ValueError("S's half-height calculation differs from the original")
+def legacy_checks():
+    lb_source_pair()
+    chase_path = "microbench/src/spill_l1_chase.cuh"
+    chase = source_text(chase_path)
+    require_source_pin(chase[unique_offset(chase, "template <int Tag>") :], "s_kernel", chase_path)
+
+    cliff_path = "microbench/spill_l1_cliff.py"
+    text = source_text(cliff_path)
+    functions = [
+        node
+        for node in ast.parse(text).body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "cliff"
+    ]
+    if len(functions) != 1:
+        raise ValueError("Expected exactly one cliff function")
+    require_source_pin(ast.get_source_segment(text, functions[0]), "cliff", cliff_path)
     return {
         "revision": LEGACY,
+        "source_sha256": dict(LEGACY_SOURCE_SHA256),
         "s_kernel": "identical",
         "local_kernel": "only the SM receipt and renamed entry",
         "s_cliff": "identical",
@@ -350,6 +370,11 @@ def static(binary, tool, output):
     for name, command in args.items():
         with (output / name).open("xb") as stream:
             subprocess.run([tool, *command], stdout=stream, check=True)
+    return static_receipt(binary, output)
+
+
+def static_receipt(binary, output):
+    """Apply the static checks to the binary's existing disassembly artifacts."""
     sass, ptx, usage = (
         (output / name).read_text() for name in ("sass.txt", "ptx.txt", "resources.txt")
     )
@@ -361,8 +386,8 @@ def static(binary, tool, output):
             difflib.unified_diff(
                 old.splitlines(keepends=True),
                 new.splitlines(keepends=True),
-                fromfile=f"{LEGACY}:microbench/src/m2_kernels.cuh",
-                tofile="microbench/src/spill_l1_local.cuh",
+                fromfile=LB_REFERENCE,
+                tofile=LB_INSTRUMENTED,
             )
         )
     return {
@@ -483,6 +508,8 @@ def require_preflight(path, binary):
     static_record = json.loads((evidence / "static.json").read_text())
     if static_record["binary_sha256"] != packet["binary_sha256"]:
         raise ValueError("Static check used a different measurement binary")
+    if static_record.get("legacy") != legacy_checks():
+        raise ValueError("Static check must record the current historical source pins")
     if not lb_matches(static_record["lb_comparison"]):
         raise ValueError(
             "The instrumented LB does not match the uninstrumented LB loop and resources"
