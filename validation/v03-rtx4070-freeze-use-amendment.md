@@ -5,6 +5,15 @@ calculated.** [Luke's request in issue #27](https://github.com/VirtualGPU/Virtua
 sets the requirement to register this use before any holdout
 prediction. The project owner approved the terms of this amendment.
 
+The first approved terms also required a formal RTX 4070 F3 pass.
+[LukeGus objected](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7250218833)
+that F3 checks the model form and not the profile. The project owner
+approved removing F3 as a profile gate on 2026-11-29, with the outcome
+of a failed or undecided F3 recheck fixed below.
+[LukeGus agreed with that rule](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7250248962).
+This removes one condition for using the profile. It was decided before
+any rule 3, profile or check result existed. No holdout criterion changed.
+
 ## Evidence already seen
 
 The [third campaign report](../docs/results/analysis/v0.3-rtx4070-profile-capture-attempts.md)
@@ -59,9 +68,11 @@ The GB10 outcome cannot qualify Plan A. [GB10 campaign](../docs/results/analysis
    Copy only the three registered launch values and the spill table
    from the pinned `0.21.0-posthoc` source. Preserve the provisional
    flags, original failures and receipt provenance.
-3. Require a formal RTX 4070 **pass** in both F3 and non-MMA. Apply
-   their registered criteria, including the Plan A eligibility and
-   perturbation checks. If any candidate condition fails, is
+3. Require a formal RTX 4070 non-MMA **pass**. Apply its registered
+   criteria, including the Plan A eligibility and perturbation checks.
+   Run and publish the F3 recheck before the freeze, as described
+   below. Its result is not a candidate condition. If any candidate
+   condition in items 1 to 3 fails, is
    rejected, remains not decided, is not run, or cannot be completed,
    there is no RTX 4070 candidate and the v0.3 freeze stays blocked.
    Do not substitute the old profile, repeat evaluation, select
@@ -72,7 +83,7 @@ The GB10 outcome cannot qualify Plan A. [GB10 campaign](../docs/results/analysis
 | Check | Required handling |
 | --- | --- |
 | Mechanism recheck | Complete and publish the full registered report. Apply the Plan A independence or cancellation proof and stability check to the applicable rows. List all errors and summaries available under the registration, and identify every row marked **not rechecked** or **not decided**. The recheck is descriptive, has no standalone pass, and does not separately determine candidate eligibility. |
-| RTX 4070 F3 | Apply the registered F0/F3 comparisons, thresholds and complete point inventory. An undecided required component leaves F3 **not decided**. A failing or undecided RTX 4070 recheck leaves no candidate and does not reopen the GB10 choice. [F3 registration](../docs/results/analysis/v0.3-port-floor-merge-registration.md) |
+| RTX 4070 F3 | Run the registered F0/F3 comparison with its thresholds, complete point inventory and the Plan A checks. Publish the full result, pass, fail or not decided, before the freeze. An undecided required component leaves F3 **not decided**. F3 tests a model form, so its result does not decide whether this profile is eligible. If F3 fails or is not decided, the core stays as it is and the full result is published as a known limit before the freeze. The result cannot be used to choose another form, revert F3 or change a criterion for v0.3. It does not reopen the GB10 choice for v0.3. [F3 registration](../docs/results/analysis/v0.3-port-floor-merge-registration.md) |
 | RTX 4070 same-device non-MMA | Require qualified same-campaign `mma` and `sfu-shfl`, and pass the Plan A eligibility and perturbation check before invoking the frozen scorer. Keep the two-sided 10% Reading B criterion. An ineligible or missing result is **not decided**. A rejection keeps the field provisional and leaves no candidate. [Non-MMA registration](../docs/results/analysis/v0.3-non-mma-same-device-check-registration.md) [Eligibility amendment](../docs/results/analysis/v0.3-non-mma-same-device-check-amendment.md) |
 | Registered spill decision and boundary recheck | The decision remains **not run** on the RTX 4070 and undecided overall. The `spill_l1_boundary` row remains **carried over, not rechecked**. Publish both as known limits without blocking this exception on either status. The carried table supplies no qualified, launch-corrected input to the frozen spill scorer. [Spill registration](../docs/results/analysis/v0.3-spill-decision-registration.md) |
 
@@ -169,9 +180,30 @@ over each baseline, mean top-five regret at most 1% and at most
 0.5 percentage points above either baseline, and the missing-core-
 shortlist rule. Pair judgments use the registered 5% band.
 
-This approval is limited to the specified prediction-freeze use.
-Separate approvals still govern opening, tagging `v0.3-final`,
-and release. Tuning, R1 or barrier predictions, and any other use
+## Authority for opening and tagging
+
+The [release procedure](v03-holdout-release-draft.md#freeze-scoring-and-opening)
+says that the project owner authorizes the final tag, formal release and
+label opening. On 2026-11-29 the project owner made two changes to that
+authority:
+
+- **Label opening.** The project owner delegated this approval to
+  LukeGus. LukeGus gives it publicly on issue #27 after the freeze
+  is published, and the approval must name that exact freeze. The existing
+  opening record, `validation/v03-label-release.json`, is still required
+  and binds the same freeze. No one may open the labels before both exist.
+- **`v0.3-final` tag.** The project owner authorized this tag for the
+  planned freeze. It may be created only after the preceding steps,
+  including the registered prerequisites and the scoring pull request,
+  are complete and merged.
+
+The formal release still needs separate approval from the project owner.
+All other steps and digest checks in the procedure are unchanged.
+
+## Scope
+
+This amendment approves the specified prediction-freeze use and records
+the authority above. Tuning, R1 or barrier predictions, and any other use
 are outside this approval. Keep the carried values provisional
 until qualified measurements replace them. Register the WSL
 launch-timing and launch-cost diagnosis separately before taking
