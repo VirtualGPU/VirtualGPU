@@ -168,6 +168,8 @@ def mechanism_rows(mech, variants, core):
         if not keep(point, points, profile):
             continue
         row = {"point": mech["label"](point)}
+        if mech["name"] == "miss_merging":
+            row["sharing"] = point["sharing"]
         if mech["name"] == "spill_l1_boundary":
             rows.append({**row, "status": CARRIED, "reason": "reads the carried spill table"})
             continue
@@ -209,8 +211,6 @@ def mechanism_rows(mech, variants, core):
                 measured=mech["measured"](point),
                 trial_values=values,
             )
-            if mech["name"] == "miss_merging":
-                row["sharing"] = point["sharing"]
     return rows
 
 
