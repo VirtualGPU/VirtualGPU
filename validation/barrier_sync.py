@@ -187,6 +187,8 @@ def per_step_ns(rm, row, profile_text, sm_count):
 def freeze(run_dir, sass_check_path, output):
     from virtualgpu import _core
 
+    if (run_dir / "capture-state.json").exists():
+        raise ValueError("Predictions must be frozen before formal capture.")
     rm = recheck()
     build = _core.build_info()
     rm.check_core_revision(json.loads(BASELINE.read_text()), build)
@@ -220,6 +222,7 @@ def freeze(run_dir, sass_check_path, output):
         "status": "frozen before the capture",
         "registration": "docs/results/analysis/v0.3-barrier-sync-form-registration.md",
         "profile_sha256": sha256(raw), "core": build,
+        "prediction_draws": 0,
         "barrier_step_ns": barrier_step_ns(),
         "unchanged_regression_points": regressions,
         "barrier_step_judge_sha256": sha256(JUDGE.read_bytes()),
@@ -228,7 +231,8 @@ def freeze(run_dir, sass_check_path, output):
         "sass_check_sha256": sha256(sass_check_path.read_bytes()),
         "points": points, "excluded": excluded,
     }
-    output.write_text(json.dumps(frozen, indent=1) + "\n")
+    with output.open("x") as stream:
+        stream.write(json.dumps(frozen, indent=1) + "\n")
 
 
 def errors(frozen, measured, keys, which):

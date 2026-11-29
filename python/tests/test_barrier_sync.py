@@ -97,6 +97,12 @@ def test_form_reads_the_loop_barrier_count(warps):
             assert after - before == pytest.approx((count - 1) * slope, abs=1e-8)
 
 
+def test_freeze_rejects_a_run_that_started_capture(tmp_path):
+    (tmp_path / "capture-state.json").write_text("{}")
+    with pytest.raises(ValueError, match="before formal capture"):
+        bs.freeze(tmp_path, tmp_path / "sass-check.json", tmp_path / "frozen.json")
+
+
 def frozen_and_run(tmp_path, base_error=0.05, form_error=0.05, valid=5):
     points, merged = {}, []
     for warps in (4, 8):

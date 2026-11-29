@@ -78,7 +78,13 @@ and [amendment](../docs/results/analysis/v0.3-barrier-sync-form-amendment.md).
    resource reports, pilot output, frozen schedule and manifest. Release
    the lock after transferring them.
 3. Locally, from the clean measurement checkout with its own formal core
-   build, run the freeze command below. Commit the frozen predictions
+   build, run the freeze command below. Both columns use draw 0
+   (`draws=0` in the mechanism recheck). With `draws>0`, adding
+   `pipeline.barrier_step_ns` inserts a perturbation dimension and
+   shifts the random sequence for later dimensions, including on
+   kernels with at most one barrier per step. Draw 0 uses the nominal
+   profile, so the registered comparison is unaffected by this shift.
+   Commit the frozen predictions
    with a pathspec before the first formal process starts. Have reviewer
    12 verify the committed freeze, including the manifest, profile,
    core build and SASS evidence. Wait for capture approval.
