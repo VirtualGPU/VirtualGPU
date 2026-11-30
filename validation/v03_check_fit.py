@@ -68,13 +68,20 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise CheckError(f"Duplicate JSON key: {k!r}")
+            raise CheckError("Duplicate JSON key rejected")
         out[k] = v
     return out
 
 
-def _reject_nonfinite_constant(token: str) -> Any:
-    raise CheckError(f"Non-standard JSON constant rejected: {token!r}")
+def _reject_nonfinite_constant(_token: str) -> Any:
+    raise CheckError("Non-standard JSON constant rejected")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise CheckError("Non-finite JSON float rejected")
+    return val
 
 
 def _open_regular_nofollow(path: Path) -> int:
@@ -162,11 +169,14 @@ def read_strict_json_file(
             text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_nonfinite_constant,
+            parse_float=_parse_finite_float,
         )
-    except CheckError:
-        raise
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise CheckError(f"{role}: invalid JSON ({exc.msg})") from exc
+    except CheckError as exc:
+        raise CheckError(f"{role}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise CheckError(f"{role}: invalid JSON syntax") from exc
+    except ValueError as exc:
+        raise CheckError(f"{role}: invalid JSON numeric value") from exc
 
     if require_canonical:
         try:

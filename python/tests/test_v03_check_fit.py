@@ -95,6 +95,54 @@ def test_strict_json_reader_canonical_duplicates_nan_sha_symlinks_and_no_path_le
         entry.read_strict_json_file(real_dir, role="matrix")
 
 
+@pytest.mark.parametrize("require_canonical", [True, False])
+def test_strict_json_rejects_overflow_floats_huge_ints_constants_and_duplicates_both_modes(
+    tmp_path: Path, require_canonical: bool
+):
+    bad_cases = [
+        ("pos_overflow", '{"secret_val":1e999}\n', "Non-finite JSON float", "1e999"),
+        ("neg_overflow", '{"secret_val":-1e999}\n', "Non-finite JSON float", "1e999"),
+        ("nested_pos_overflow", '{"a":[{"secret_val":1e999}]}\n', "Non-finite JSON float", "secret_val"),
+        ("nested_neg_overflow", '{"a":[{"secret_val":-1e999}]}\n', "Non-finite JSON float", "secret_val"),
+        ("nan_const", '{"secret_val":NaN}\n', "Non-standard JSON constant", "secret_val"),
+        ("pos_inf_const", '{"secret_val":Infinity}\n', "Non-standard JSON constant", "secret_val"),
+        ("neg_inf_const", '{"secret_val":-Infinity}\n', "Non-standard JSON constant", "secret_val"),
+        ("duplicate_key", '{"secret_key_token":1,"secret_key_token":2}\n', "Duplicate JSON key", "secret_key_token"),
+        ("huge_int_5000_digits", '{"secret_big":' + ("9" * 5000) + "}\n", "invalid JSON numeric value", "99999999"),
+    ]
+    for name, payload, pattern, secret_fragment in bad_cases:
+        p = tmp_path / f"{name}_{require_canonical}.json"
+        p.write_text(payload, encoding="utf-8")
+        with pytest.raises(entry.CheckError, match=pattern) as ei:
+            entry.read_strict_json_file(p, role="matrix", require_canonical=require_canonical)
+        msg = str(ei.value)
+        assert str(tmp_path) not in msg
+        assert secret_fragment not in msg
+
+    # Normal ints, floats, signed zero, and subnormals preserve exact bit patterns in both modes
+    normal_obj = {
+        "ints": [0, -42, 30, 2**62],
+        "floats": [0.0, -0.0, 3.141592653589793, -1e308, 1e308, 5e-324, -5e-324],
+    }
+    p_ok = tmp_path / f"normal_{require_canonical}.json"
+    if require_canonical:
+        sha_ok = _write_canonical(p_ok, normal_obj)
+    else:
+        raw_pretty = (json.dumps(normal_obj, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        p_ok.write_bytes(raw_pretty)
+        sha_ok = hashlib.sha256(raw_pretty).hexdigest()
+
+    loaded, actual_sha, _ = entry.read_strict_json_file(
+        p_ok, role="matrix", expected_sha256=sha_ok, require_canonical=require_canonical
+    )
+    assert actual_sha == sha_ok
+    assert loaded["ints"] == normal_obj["ints"]
+    assert [type(v) for v in loaded["ints"]] == [int, int, int, int]
+    assert [checker.float_bits(v) for v in loaded["floats"]] == [
+        checker.float_bits(v) for v in normal_obj["floats"]
+    ]
+
+
 def test_entry_validation_launch_ns_nonnegative_and_sample_count_30(tmp_path: Path):
     gemm_s1 = make_rows(24, "gemm", 611, with_target=False)
     attn_s1 = make_rows(24, "attention", 612, with_target=False)
