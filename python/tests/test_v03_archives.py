@@ -420,7 +420,7 @@ def produced_freeze(tmp_path, monkeypatch):
             (),
         )
 
-    bundle, coverage = assemble_forecast_bundle(
+    bundle, coverage, bodies = assemble_forecast_bundle(
         identity,
         inputs,
         read_aot,
@@ -506,6 +506,14 @@ def produced_freeze(tmp_path, monkeypatch):
         (tmp_path / "geometry.json").write_bytes(geometry)
         freeze["near_l2"] = {"path": "geometry.json", "sha256": sha256(geometry)}
 
+    indexed = {
+        binding["sha256"]
+        for cases in bundle["official"]["ir"].values()
+        for bindings in cases.values()
+        for binding in bindings.values()
+        if binding["status"] == "ok"
+    }
+    assert set(bodies) == indexed and all(sha256(raw) == key for key, raw in bodies.items())
     return inputs, release, freeze, bundle, write
 
 

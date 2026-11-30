@@ -187,7 +187,11 @@ def predict_registered_case(
 
 
 def assemble_forecast_bundle(identity, inputs, read_aot, predict_case, profiles, observe_toolchain):
-    """Build the role-separated forecast bundle without writing any archive."""
+    """Build the role-separated forecast bundle without writing any archive.
+
+    Returns the archives, their coverage receipt, and the canonical bytes of every
+    matched official IR keyed by the SHA-256 recorded in the official archive.
+    """
     from validation.holdout import sha256
     from validation.v02_inputs import DRAWS, SEED
     from validation.v03_coverage import freeze_coverage
@@ -206,6 +210,7 @@ def assemble_forecast_bundle(identity, inputs, read_aot, predict_case, profiles,
             "variants": {name: {"forecasts": {}, "ir": {}} for name in ("corrected", "legacy")},
         }
         variants = sensitivity_profiles(profiles["rtx4070"])
+        bodies = {}
         sensitivity = {
             **meta,
             "id": "sensitivity",
@@ -235,6 +240,7 @@ def assemble_forecast_bundle(identity, inputs, read_aot, predict_case, profiles,
                         active_variants,
                     )
                     _store_case(official, cohort, key, rows["forecasts"], rows["ir"]["official"])
+                    bodies.update(rows["ir_bodies"])
                     for arm_name, arm_rows in rows["controls"].items():
                         ir_role = "official" if arm_name == "corrected" else "legacy"
                         _store_case(
@@ -251,7 +257,7 @@ def assemble_forecast_bundle(identity, inputs, read_aot, predict_case, profiles,
                                 key
                             ] = rows_for_scenario
         archives = {"official": official, "sensitivity": sensitivity, "control/ldmatrix": control}
-        return archives, freeze_coverage(archives)
+        return archives, freeze_coverage(archives), bodies
 
     return prepare_forecast_run(observe_toolchain, generate)
 

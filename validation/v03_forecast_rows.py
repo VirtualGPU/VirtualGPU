@@ -123,8 +123,12 @@ def assemble_case_rows(family, case, captured, profile, variants, extract, predi
         raise ValueError("Released AOT configuration coverage differs from the registered case")
 
     results = {}
+    bodies = {}
     for key in case["config_ids"]:
         ir, status = prepare_configuration(captured[key], lambda key=key: extract(key), errors)
+        if ir is not None:
+            # The archived digest indexes these exact bytes for the geometry diagnostic.
+            bodies[status["sha256"]] = canonical_ir(ir)
         results[key] = forecast_configuration(
             family,
             ir,
@@ -150,6 +154,7 @@ def assemble_case_rows(family, case, captured, profile, variants, extract, predi
             variant: {key: row["ir"][variant] for key, row in results.items()}
             for variant in ("official", "legacy")
         },
+        "ir_bodies": bodies,
     }
 
 

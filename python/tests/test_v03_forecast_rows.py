@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 
+from validation.holdout import sha256
 from validation.v02_score import CACHES, METHODS
 from validation.v03_coverage import check_shared_failures, descriptive_coverage, freeze_coverage
 from validation.v03_forecast_rows import (
@@ -11,6 +12,7 @@ from validation.v03_forecast_rows import (
     prepare_configuration,
     prepare_forecast_run,
 )
+from validation.v03_ldmatrix import canonical_ir
 
 BUILD = {"commit": "1" * 40, "dirty": False, "result_class": "formal"}
 
@@ -254,6 +256,10 @@ def test_matched_case_keeps_all_rows_and_transforms_only_control_ir():
     assert official["unsupported"]["status"] == legacy["unsupported"]["status"] == "unsupported"
     varied = result["sensitivity"]["scenario"]["warm"]["core"]
     assert varied["matched"]["profile"] == b"variant"
+    official_ir = result["ir"]["official"]["matched"]["sha256"]
+    assert result["ir_bodies"] == {official_ir: canonical_ir(captured)}
+    assert sha256(result["ir_bodies"][official_ir]) == official_ir
+    assert result["ir"]["legacy"]["matched"]["sha256"] not in result["ir_bodies"]
     assert result["ir"]["legacy"]["matched"]["modified_ops"] == [
         {"op_id": "smem_load_AB", "before": 96, "after": 48}
     ]
@@ -340,7 +346,7 @@ def test_full_bundle_separates_roles_and_binds_sensitivity_profiles():
         "fits": {"path": "fit.json", "sha256": "6" * 64},
         "inputs": {"gemm": "7" * 64},
     }
-    bundle, coverage = assemble_forecast_bundle(
+    bundle, coverage, bodies = assemble_forecast_bundle(
         identity,
         inputs,
         aot,
@@ -361,3 +367,4 @@ def test_full_bundle_separates_roles_and_binds_sensitivity_profiles():
         assert set(variant["forecasts"]) == set(bundle["official"]["forecasts"])
         assert set(variant["forecasts"]["gb10-attention"]["only"]["cold"]) == {"core"}
     assert coverage["official"]["gb10-gemm"]["failed_rows_by_stage"] == {"capture_aot": 6}
+    assert bodies == {}
