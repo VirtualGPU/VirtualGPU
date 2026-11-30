@@ -13,10 +13,38 @@ from validation.v03_coverage import freeze_coverage
 from validation.v03_forecast_rows import SENSITIVITY_SCENARIOS
 from validation.v03_ldmatrix import transform_sha256
 from validation.v03_plan import DEVICES, FAMILIES
+from validation.v03_toolchain import PUBLIC_ENVIRONMENT, STARTUP_FLAGS, toolchain_receipt
 
 REVISION = "1" * 40
 CODE = "2" * 40
 DIGEST = "3" * 64
+EXPECTATION = json.dumps(
+    {
+        "status": "prediction_toolchain_expected",
+        "python": {"implementation": "cpython", "version": "3.12.3"},
+        "startup_flags": STARTUP_FLAGS,
+        "wheels": [{"distribution": "triton", "version": "3.9.0", "sha256": DIGEST}],
+        "assemblers": [
+            {
+                "target": target,
+                "basename": basename,
+                "sha256": DIGEST,
+                "version_output_sha256": DIGEST,
+            }
+            for target, basename in (("sm_121", "ptxas-blackwell"), ("sm_89", "ptxas"))
+        ],
+        "native_files": [{"role": "interpreter", "sha256": DIGEST}],
+        "environment": PUBLIC_ENVIRONMENT,
+    }
+).encode()
+
+
+def write_toolchain_receipt(root, freeze):
+    """Publish the receipt that the forecast process writes for a matching toolchain."""
+    receipt = toolchain_receipt(EXPECTATION, b"private binding", DIGEST, freeze, DIGEST)
+    (root / "toolchain.json").write_bytes(raw := json.dumps(receipt).encode())
+    freeze["toolchain"] = {"path": "toolchain.json", "sha256": sha256(raw)}
+    return receipt
 
 
 @pytest.fixture
@@ -25,6 +53,7 @@ def frozen_archives(tmp_path, monkeypatch):
 
     monkeypatch.setattr(v03_archives, "diagnostic_source_digests", lambda *args: {})
     monkeypatch.setattr(v03_archives, "verify_geometry_before_release", lambda *args: None)
+    monkeypatch.setattr(v03_archives, "git", lambda *args: EXPECTATION)
     cases = [{"case_id": "fixture", "config_ids": ["tile"]}]
     inputs = {
         family: {"devices": {device: {"cases": cases} for device in DEVICES}} for family in FAMILIES
@@ -121,6 +150,7 @@ def frozen_archives(tmp_path, monkeypatch):
             sensitivity=refs["sensitivity"],
             controls={"ldmatrix": refs["ldmatrix"]},
         )
+        write_toolchain_receipt(tmp_path, freeze)
 
     return inputs, release, freeze, archives, write
 
@@ -142,6 +172,10 @@ def frozen_archives(tmp_path, monkeypatch):
         "missing_official_copy",
         "coverage_receipt",
         "missing_geometry",
+        "missing_toolchain",
+        "toolchain_alias",
+        "toolchain_build",
+        "toolchain_expectation",
         "shared_copy",
         "sensitivity_shared_copy",
         "control",
@@ -194,6 +228,18 @@ def test_invalid_archives_stop_before_first_report_open(
     write()
     if change == "missing_geometry":
         del freeze["near_l2"]
+    if change == "missing_toolchain":
+        del freeze["toolchain"]
+    if change == "toolchain_alias":
+        freeze["toolchain"] = freeze["predictions"]
+    if change == "toolchain_build":
+        other = {**freeze, "build": {**freeze["build"], "dirty": True}}
+        write_toolchain_receipt(tmp_path, other)
+        freeze["toolchain"] = other["toolchain"]
+    if change == "toolchain_expectation":
+        from validation import v03_archives
+
+        monkeypatch.setattr(v03_archives, "git", lambda *args: EXPECTATION + b" ")
     if change == "coverage_receipt":
         freeze["forecast_coverage"]["unique_artifact_mismatches"] = [{"unexpected": True}]
     if change == "swap":
@@ -444,6 +490,8 @@ def produced_freeze(tmp_path, monkeypatch):
     freeze.update(forecast_coverage=coverage, seals={})
     sources = {path: b"source " + path.encode() for path in DIAGNOSTIC_SOURCES}
 
+    sources["validation/v03-prediction-toolchain.json"] = EXPECTATION
+
     def tagged_file(command, reference):
         revision, path = reference.split(":", 1)
         assert (command, revision) == ("show", REVISION)
@@ -487,7 +535,7 @@ def produced_freeze(tmp_path, monkeypatch):
                     "revision": REVISION,
                     "target": TARGETS["gb10"],
                     "diagnostic_sources_sha256": {
-                        path: sha256(raw) for path, raw in sources.items()
+                        path: sha256(sources[path]) for path in DIAGNOSTIC_SOURCES
                     },
                     "manifests": {family: release["inputs"][family] for family in FAMILIES},
                     "aot_sha256": release["inputs"]["aot"],
@@ -505,6 +553,7 @@ def produced_freeze(tmp_path, monkeypatch):
         )
         (tmp_path / "geometry.json").write_bytes(geometry)
         freeze["near_l2"] = {"path": "geometry.json", "sha256": sha256(geometry)}
+        write_toolchain_receipt(tmp_path, freeze)
 
     indexed = {
         binding["sha256"]

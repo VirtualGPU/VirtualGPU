@@ -185,3 +185,271 @@ def test_native_boundary_check_detects_change(wheel, tmp_path):
     native.write_bytes(b"modified")
     with pytest.raises(ValueError, match="Native toolchain file"):
         verify_toolchain((wheel,), modules, paths, paths, dict(frozen), frozen, (), pins)
+
+
+def _wheel(directory, distribution, version, module):
+    files = {f"{module}/__init__.py": b"value = 1\n"}
+    files[f"{distribution}-{version}.dist-info/METADATA"] = (
+        f"Name: {distribution}\nVersion: {version}\n".encode()
+    )
+    record = f"{distribution}-{version}.dist-info/RECORD"
+    rows = io.StringIO()
+    writer = csv.writer(rows)
+    writer.writerows(
+        (name, f"sha256={_encoded(hashlib.sha256(raw).digest())}", len(raw))
+        for name, raw in files.items()
+    )
+    writer.writerow((record, "", ""))
+    files[record] = rows.getvalue().encode()
+    root = directory / f"{distribution}-unpacked"
+    archive = directory / f"{distribution}.whl"
+    with ZipFile(archive, "w") as handle:
+        for name, raw in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            entry = ZipInfo(name)
+            entry.external_attr = (stat.S_IFREG | 0o644) << 16
+            handle.writestr(entry, raw)
+    return archive, root
+
+
+@pytest.fixture
+def bound_toolchain(tmp_path):
+    """A complete synthetic expectation, private binding and matching process state."""
+    import base64
+    import json
+
+    from validation.v03_toolchain import PUBLIC_ENVIRONMENT, STARTUP_FLAGS
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    wheels, modules, expected, local = {}, {}, [], []
+    for distribution, module in (("numpy", "numpy"), ("triton", "triton"), ("core", "virtualgpu")):
+        archive, root = _wheel(tmp_path, distribution, "1.0", module)
+        wheels[distribution] = archive, root
+        package = root / module
+        modules[module] = SimpleNamespace(
+            __file__=str(package / "__init__.py"), __path__=[str(package)]
+        )
+        row = {
+            "distribution": distribution,
+            "archive": str(archive),
+            "root": str(root),
+            "modules": [[module, f"{module}/__init__.py"]],
+        }
+        if distribution == "core":
+            core = {**row, "version": "1.0"}
+        else:
+            local.append(row)
+            expected.append(
+                {"distribution": distribution, "version": "1.0", "sha256": digest(archive)}
+            )
+    assemblers, selected, assembler_rows = [], {}, []
+    for target, basename in (("sm_121", "ptxas-blackwell"), ("sm_89", "ptxas")):
+        tool = tmp_path / target / basename
+        tool.parent.mkdir()
+        tool.write_bytes(f"#!/bin/sh\nprintf '{basename} 1.0'\n".encode())
+        tool.chmod(0o700)
+        output = f"{basename} 1.0".encode()
+        assemblers.append(
+            {
+                "target": target,
+                "basename": basename,
+                "sha256": digest(tool),
+                "version_output_sha256": hashlib.sha256(output).hexdigest(),
+            }
+        )
+        assembler_rows.append(
+            {
+                "target": target,
+                "path": str(tool),
+                "version_output": base64.b64encode(output).decode(),
+            }
+        )
+        selected[target] = (tool, tool)
+    interpreter = tmp_path / "python"
+    interpreter.write_bytes(b"interpreter")
+    private = {}
+    for key in ("HOME", "TMPDIR", "TRITON_CACHE_DIR"):
+        (tmp_path / key).mkdir(mode=0o700)
+        private[key] = str(tmp_path / key)
+    private["PATH"] = str(tmp_path / "sm_89")
+    expectation = {
+        "status": "prediction_toolchain_expected",
+        "python": {"implementation": "cpython", "version": "3.12.3"},
+        "startup_flags": STARTUP_FLAGS,
+        "wheels": expected,
+        "assemblers": assemblers,
+        "native_files": [{"role": "interpreter", "sha256": digest(interpreter)}],
+        "environment": PUBLIC_ENVIRONMENT,
+    }
+    paths = [str(root) for _, root in wheels.values()]
+    binding = {
+        "nonce": "ab" * 16,
+        "wheels": local,
+        "core": core,
+        "import_paths": paths,
+        "assemblers": assembler_rows,
+        "native_files": [{"role": "interpreter", "path": str(interpreter)}],
+        "environment": private,
+    }
+    runtime = SimpleNamespace(
+        flags=SimpleNamespace(isolated=1, no_site=1, dont_write_bytecode=1),
+        environment={**PUBLIC_ENVIRONMENT, **private},
+        import_paths=paths,
+        modules=modules,
+        implementation="cpython",
+        version="3.12.3",
+        executable=str(interpreter),
+        assemblers=selected,
+    )
+    return expectation, binding, runtime, (lambda record: json.dumps(record).encode())
+
+
+IDENTITY = {
+    "revision": "1" * 40,
+    "tag_object": "2" * 40,
+    "build": {"commit": "1" * 40, "dirty": False, "result_class": "formal"},
+}
+
+
+def test_matching_toolchain_produces_a_receipt_without_private_values(tmp_path, bound_toolchain):
+    from validation.v03_toolchain import (
+        load_expectation,
+        load_private_binding,
+        observe_boundary,
+        toolchain_receipt,
+        verify_receipt,
+    )
+
+    expectation, binding, runtime, encode = bound_toolchain
+    public_raw, private_raw = encode(expectation), encode(binding)
+    public = load_expectation(public_raw)
+    toolchain = load_private_binding(private_raw, public)
+    before, core = observe_boundary(public, toolchain, runtime)
+    after, core_after = observe_boundary(public, toolchain, runtime)
+    require_unchanged_toolchain((before, core), (after, core_after))
+    assert core == hashlib.sha256(Path(binding["core"]["archive"]).read_bytes()).hexdigest()
+    receipt = toolchain_receipt(public_raw, private_raw, "3" * 64, IDENTITY, core)
+    assert verify_receipt(receipt, public_raw, IDENTITY) == receipt
+    published = encode(receipt).decode()
+    assert str(tmp_path) not in published and binding["nonce"] not in published
+    assert receipt["private_binding_sha256"] == hashlib.sha256(private_raw).hexdigest()
+    for change in (
+        {"extra": "/private/path"},
+        {"observed": {**receipt["observed"], "wheels": []}},
+        {"build": {**IDENTITY["build"], "dirty": True}},
+        {"boundary_checks": {"before": "matched"}},
+        {"core_wheel_sha256": "unknown"},
+        {"expectation_sha256": "4" * 64},
+    ):
+        with pytest.raises(ValueError, match="Toolchain receipt"):
+            verify_receipt({**receipt, **change}, public_raw, IDENTITY)
+    with pytest.raises(ValueError, match="Toolchain receipt"):
+        verify_receipt(receipt, public_raw, {**IDENTITY, "tag_object": "5" * 40})
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "unknown-field",
+        "status",
+        "time-zone",
+        "startup",
+        "unsorted-wheels",
+        "duplicate-wheel",
+        "short-digest",
+        "missing-target",
+        "no-interpreter",
+        "path-field",
+    ),
+)
+def test_expectation_with_unreviewed_content_is_rejected(bound_toolchain, change):
+    from validation.v03_toolchain import load_expectation
+
+    expectation, _, _, encode = bound_toolchain
+    if change == "unknown-field":
+        expectation["hostname"] = "fixture"
+    if change == "status":
+        expectation["status"] = "fixture"
+    if change == "time-zone":
+        expectation["environment"] = {**expectation["environment"], "TZ": "Local/Zone"}
+    if change == "startup":
+        expectation["startup_flags"] = {**expectation["startup_flags"], "no_site": False}
+    if change == "unsorted-wheels":
+        expectation["wheels"].reverse()
+    if change == "duplicate-wheel":
+        expectation["wheels"].append(expectation["wheels"][-1])
+    if change == "short-digest":
+        expectation["wheels"][0]["sha256"] = "abc"
+    if change == "missing-target":
+        expectation["assemblers"].pop()
+    if change == "no-interpreter":
+        expectation["native_files"][0]["role"] = "loader"
+    if change == "path-field":
+        expectation["wheels"][0]["archive"] = "/private/wheel"
+    with pytest.raises(ValueError, match="expectation|Wheels|Assemblers|Native"):
+        load_expectation(encode(expectation))
+
+
+@pytest.mark.parametrize("raw", (b"", b"[]", b'{"status": 1, "status": 2}', b'{"status": NaN}'))
+def test_expectation_requires_strict_json(raw):
+    from validation.v03_toolchain import load_expectation
+
+    with pytest.raises(ValueError):
+        load_expectation(raw)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ("nonce", "extra-wheel", "role", "version-output", "environment", "modules", "core"),
+)
+def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, change):
+    from validation.v03_toolchain import load_expectation, load_private_binding
+
+    expectation, binding, _, encode = bound_toolchain
+    if change == "nonce":
+        binding["nonce"] = "ab"
+    if change == "extra-wheel":
+        binding["wheels"].append({**binding["wheels"][0], "distribution": "zzz"})
+    if change == "role":
+        binding["native_files"][0]["role"] = "loader"
+    if change == "version-output":
+        binding["assemblers"][0]["version_output"] = "b3RoZXI="
+    if change == "environment":
+        binding["environment"]["LD_PRELOAD"] = "/private/library.so"
+    if change == "modules":
+        binding["wheels"][0]["modules"] = [["numpy"]]
+    if change == "core":
+        del binding["core"]["version"]
+    with pytest.raises(ValueError, match="Private toolchain binding"):
+        load_private_binding(encode(binding), load_expectation(encode(expectation)))
+
+
+@pytest.mark.parametrize(
+    "change", ("flags", "version", "executable", "environment", "assembler", "wheel", "core")
+)
+def test_process_that_differs_from_the_expectation_is_rejected(tmp_path, bound_toolchain, change):
+    from validation.v03_toolchain import load_expectation, load_private_binding, observe_boundary
+
+    expectation, binding, runtime, encode = bound_toolchain
+    public = load_expectation(encode(expectation))
+    toolchain = load_private_binding(encode(binding), public)
+    if change == "flags":
+        runtime.flags.no_site = 0
+    if change == "version":
+        runtime.version = "3.12.9"
+    if change == "executable":
+        runtime.executable = str(tmp_path / "other-python")
+    if change == "environment":
+        runtime.environment["PTXAS_OPTIONS"] = "-g"
+    if change == "assembler":
+        runtime.assemblers["sm_89"] = (tmp_path / "elsewhere", tmp_path / "elsewhere")
+    if change == "wheel":
+        Path(binding["wheels"][0]["archive"]).write_bytes(b"replaced")
+    if change == "core":
+        (Path(binding["core"]["root"]) / "virtualgpu/extra.py").write_bytes(b"unreviewed")
+    with pytest.raises(ValueError):
+        observe_boundary(public, toolchain, runtime)

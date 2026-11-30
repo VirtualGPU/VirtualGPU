@@ -4,12 +4,17 @@ import base64
 import csv
 import hashlib
 import io
+import json
 import os
 import stat
 from dataclasses import dataclass
 from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
+
+from validation.v03_artifacts import unique_object
+from validation.v03_ptxas import TARGETS as PTXAS_TARGETS
+from validation.v03_ptxas import PtxasPin
 
 # Empty private directories, the in-wheel backend, and ordinary process settings.
 # An explicit freeze must still supply and match each value used by the runner.
@@ -272,3 +277,284 @@ def verify_toolchain(
 def require_unchanged_toolchain(before, after):
     if before != after:
         raise ValueError("Prediction toolchain file identities changed during the run")
+
+
+# Tagged public expectation, private local binding and published receipt.
+EXPECTATION = "validation/v03-prediction-toolchain.json"
+EXPECTATION_STATUS = "prediction_toolchain_expected"
+RECEIPT_STATUS = "prediction_toolchain_observed"
+STARTUP_FLAGS = {"isolated": True, "no_site": True, "dont_write_bytecode": True}
+# Fixed values keep the receipt free of locale, time zone and directory names.
+PUBLIC_ENVIRONMENT = {
+    "CUDA_VISIBLE_DEVICES": "",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "TRITON_BACKENDS_IN_TREE": "1",
+    "TZ": "UTC",
+}
+PRIVATE_ENVIRONMENT = ENVIRONMENT_KEYS - PUBLIC_ENVIRONMENT.keys()
+OBSERVED_FIELDS = ("python", "startup_flags", "wheels", "assemblers", "native_files", "environment")
+RECEIPT_SCOPE = "Public projection. Private paths were verified only by the forecast process."
+BOUNDARY_CHECKS = {"before": "matched", "after": "matched"}
+
+
+def _json_object(raw, keys, label):
+    try:
+        record = json.loads(raw, object_pairs_hook=unique_object, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{label}: invalid JSON") from error
+    if not isinstance(record, dict) or record.keys() != set(keys):
+        raise ValueError(f"{label}: unexpected fields")
+    return record
+
+
+def _reject_constant(name):
+    raise ValueError(f"Non-finite JSON value: {name}")
+
+
+def _digest(value):
+    return isinstance(value, str) and len(value) == 64 and not set(value) - set("0123456789abcdef")
+
+
+def _rows(rows, fields, key, label):
+    """Require a nonempty list of text records in ascending order of a unique key."""
+    if (
+        not isinstance(rows, list)
+        or not rows
+        or any(
+            not isinstance(row, dict)
+            or row.keys() != set(fields)
+            or any(not isinstance(value, str) or not value for value in row.values())
+            for row in rows
+        )
+    ):
+        raise ValueError(f"{label}: unexpected records")
+    names = [row[key] for row in rows]
+    if names != sorted(set(names)):
+        raise ValueError(f"{label}: records must be unique and sorted by {key}")
+    return rows
+
+
+def load_expectation(raw):
+    """Parse the tagged public expectation. It names no path, host or processor."""
+    fields = ("status", *OBSERVED_FIELDS)
+    record = _json_object(raw, fields, "Toolchain expectation")
+    python = record["python"]
+    if (
+        record["status"] != EXPECTATION_STATUS
+        or record["startup_flags"] != STARTUP_FLAGS
+        or record["environment"] != PUBLIC_ENVIRONMENT
+        or not isinstance(python, dict)
+        or python.keys() != {"implementation", "version"}
+        or any(not isinstance(value, str) or not value for value in python.values())
+    ):
+        raise ValueError("Toolchain expectation: unexpected status, interpreter or settings")
+    wheels = _rows(record["wheels"], ("distribution", "version", "sha256"), "distribution", "Wheels")
+    assemblers = _rows(
+        record["assemblers"],
+        ("target", "basename", "sha256", "version_output_sha256"),
+        "target",
+        "Assemblers",
+    )
+    natives = _rows(record["native_files"], ("role", "sha256"), "role", "Native files")
+    digests = [row["sha256"] for row in (*wheels, *assemblers, *natives)]
+    digests += [row["version_output_sha256"] for row in assemblers]
+    if not all(map(_digest, digests)):
+        raise ValueError("Toolchain expectation: expected SHA-256 digests")
+    if [(row["target"], row["basename"]) for row in assemblers] != sorted(
+        (target, basename) for target, (basename, _) in PTXAS_TARGETS.items()
+    ):
+        raise ValueError("Toolchain expectation: expected one assembler for each registered target")
+    if "interpreter" not in {row["role"] for row in natives}:
+        raise ValueError("Toolchain expectation: the interpreter is not bound")
+    return record
+
+
+@dataclass(frozen=True)
+class PrivateToolchain:
+    wheels: tuple
+    core: dict
+    import_paths: tuple
+    assemblers: tuple
+    native_files: tuple
+    interpreter: Path
+    environment: dict
+
+
+def _modules(rows):
+    if not isinstance(rows, list) or any(
+        not isinstance(row, list) or len(row) != 2 or not all(isinstance(v, str) for v in row)
+        for row in rows
+    ):
+        raise ValueError("Private toolchain binding: unexpected module files")
+    return tuple(map(tuple, rows))
+
+
+def load_private_binding(raw, expectation):
+    """Attach local paths to the public expectation. The binding itself is never published."""
+    fields = ("nonce", "wheels", "core", "import_paths", "assemblers", "native_files", "environment")
+    record = _json_object(raw, fields, "Private toolchain binding")
+    nonce, paths, environment = record["nonce"], record["import_paths"], record["environment"]
+    if not isinstance(nonce, str) or len(nonce) < 32 or set(nonce) - set("0123456789abcdef"):
+        raise ValueError("Private toolchain binding: expected a nonce of at least 128 bits")
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise ValueError("Private toolchain binding: unexpected import paths")
+    if (
+        not isinstance(environment, dict)
+        or environment.keys() != PRIVATE_ENVIRONMENT
+        or not all(isinstance(value, str) for value in environment.values())
+    ):
+        raise ValueError("Private toolchain binding: unexpected private environment")
+
+    def local(name, fields, key):
+        rows, public = record[name], expectation[name]
+        if (
+            not isinstance(rows, list)
+            or any(not isinstance(row, dict) or row.keys() != set(fields) for row in rows)
+            or [row[key] for row in rows] != [row[key] for row in public]
+            or any(not isinstance(row[f], str) for row in rows for f in fields if f != "modules")
+        ):
+            raise ValueError(f"Private toolchain binding: {name} differ from the expectation")
+        return zip(public, rows, strict=True)
+
+    wheels = tuple(
+        WheelPin(
+            Path(row["archive"]),
+            public["sha256"],
+            Path(row["root"]),
+            public["distribution"],
+            public["version"],
+            _modules(row["modules"]),
+        )
+        for public, row in local(
+            "wheels", ("distribution", "archive", "root", "modules"), "distribution"
+        )
+    )
+    assemblers = []
+    for public, row in local("assemblers", ("target", "path", "version_output"), "target"):
+        try:
+            output = base64.b64decode(row["version_output"], validate=True)
+        except ValueError as error:
+            raise ValueError("Private toolchain binding: invalid version output") from error
+        if hashlib.sha256(output).hexdigest() != public["version_output_sha256"]:
+            raise ValueError("Private toolchain binding: assembler version output differs")
+        assemblers.append(PtxasPin(Path(row["path"]), public["sha256"], output, public["target"]))
+    natives = {
+        public["role"]: NativePin(Path(row["path"]), public["sha256"])
+        for public, row in local("native_files", ("role", "path"), "role")
+    }
+    core = record["core"]
+    core_fields = {"distribution", "version", "archive", "root", "modules"}
+    if (
+        not isinstance(core, dict)
+        or core.keys() != core_fields
+        or any(not isinstance(core[f], str) for f in core_fields - {"modules"})
+    ):
+        raise ValueError("Private toolchain binding: unexpected core wheel record")
+    return PrivateToolchain(
+        wheels,
+        dict(core, modules=_modules(core["modules"])),
+        tuple(paths),
+        tuple(assemblers),
+        tuple(natives.values()),
+        natives["interpreter"].path,
+        {**PUBLIC_ENVIRONMENT, **environment},
+    )
+
+
+def observe_boundary(expectation, toolchain, runtime):
+    """Verify the running process against both records at one boundary of the forecast.
+
+    The runtime supplies flags, environment, import_paths, modules, implementation,
+    version, executable and the assembler paths selected for each target.
+    Returns the file identities to compare across the run and the core wheel SHA-256.
+    """
+    flags = {name: bool(getattr(runtime.flags, name)) for name in STARTUP_FLAGS}
+    python = {"implementation": runtime.implementation, "version": runtime.version}
+    if flags != expectation["startup_flags"] or python != expectation["python"]:
+        raise ValueError("The interpreter or its startup flags differ from the expectation")
+    if Path(runtime.executable) != toolchain.interpreter:
+        raise ValueError("The running interpreter is not the bound interpreter file")
+    core = toolchain.core
+    try:
+        with open(core["archive"], "rb") as source:
+            core_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+    except (OSError, TypeError) as error:
+        raise ValueError("The core wheel archive is unavailable") from error
+    core_pin = WheelPin(
+        Path(core["archive"]),
+        core_sha256,
+        Path(core["root"]),
+        core["distribution"],
+        core["version"],
+        core["modules"],
+    )
+    stamps = verify_toolchain(
+        (*toolchain.wheels, core_pin),
+        runtime.modules,
+        runtime.import_paths,
+        toolchain.import_paths,
+        runtime.environment,
+        toolchain.environment,
+        tuple((pin, *runtime.assemblers[pin.target]) for pin in toolchain.assemblers),
+        toolchain.native_files,
+    )
+    return stamps, core_sha256
+
+
+def toolchain_receipt(expectation_raw, binding_raw, authorization_sha256, identity, core_sha256):
+    """Describe a toolchain that matched its expectation before and after the forecast."""
+    expectation = load_expectation(expectation_raw)
+    return {
+        "status": RECEIPT_STATUS,
+        "scope": RECEIPT_SCOPE,
+        "revision": identity["revision"],
+        "tag_object": identity["tag_object"],
+        "build": identity["build"],
+        "authorization_sha256": authorization_sha256,
+        "expectation_sha256": hashlib.sha256(expectation_raw).hexdigest(),
+        "private_binding_sha256": hashlib.sha256(binding_raw).hexdigest(),
+        "core_wheel_sha256": core_sha256,
+        "observed": {field: expectation[field] for field in OBSERVED_FIELDS},
+        "boundary_checks": BOUNDARY_CHECKS,
+    }
+
+
+RECEIPT_FIELDS = frozenset(
+    {
+        "status",
+        "scope",
+        "revision",
+        "tag_object",
+        "build",
+        "authorization_sha256",
+        "expectation_sha256",
+        "private_binding_sha256",
+        "core_wheel_sha256",
+        "observed",
+        "boundary_checks",
+    }
+)
+
+
+def verify_receipt(receipt, expectation_raw, identity):
+    """Check the published projection. Readers cannot reverify the private paths."""
+    expectation = load_expectation(expectation_raw)
+    if not isinstance(receipt, dict) or receipt.keys() != RECEIPT_FIELDS:
+        raise ValueError("Toolchain receipt: unexpected fields")
+    expected = {
+        "status": RECEIPT_STATUS,
+        "scope": RECEIPT_SCOPE,
+        "revision": identity["revision"],
+        "tag_object": identity["tag_object"],
+        "build": identity["build"],
+        "expectation_sha256": hashlib.sha256(expectation_raw).hexdigest(),
+        "observed": {field: expectation[field] for field in OBSERVED_FIELDS},
+        "boundary_checks": BOUNDARY_CHECKS,
+    }
+    if any(receipt[key] != value for key, value in expected.items()):
+        raise ValueError("Toolchain receipt differs from the tagged expectation or the freeze")
+    for key in ("authorization_sha256", "private_binding_sha256", "core_wheel_sha256"):
+        if not _digest(receipt[key]):
+            raise ValueError(f"Toolchain receipt: expected a SHA-256 digest for {key}")
+    return receipt

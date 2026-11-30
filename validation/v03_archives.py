@@ -1,5 +1,7 @@
 """Verify all registered forecast archives before any report can be opened."""
 
+from subprocess import CalledProcessError
+
 from validation.provenance import require_formal_build
 from validation.v02_inputs import DRAWS, SEED
 from validation.v02_score import METHODS, check_predictions, require_digest
@@ -9,6 +11,7 @@ from validation.v03_forecast_rows import SENSITIVITY_SCENARIOS
 from validation.v03_geometry import diagnostic_source_digests, verify_geometry_before_release
 from validation.v03_ldmatrix import transform_sha256
 from validation.v03_plan import DEVICES, FAMILIES, git
+from validation.v03_toolchain import EXPECTATION, verify_receipt
 
 CACHES = ("warm", "cold")
 LDMATRIX_VARIANTS = {"corrected", "legacy"}
@@ -83,10 +86,22 @@ def verify_archives(root, freeze, inputs, manifest_inputs, control_ids):
     if set(freeze["controls"]) != control_ids:
         raise ValueError("The freeze must provide exactly the approved control archives")
     controls = {f"control/{name}": freeze["controls"][name] for name in sorted(control_ids)}
+    if "toolchain" not in freeze:
+        raise ValueError("The freeze has no prediction toolchain receipt")
     archives = load_archives(
         root,
-        {"official": freeze["predictions"], "sensitivity": freeze["sensitivity"], **controls},
+        {
+            "official": freeze["predictions"],
+            "sensitivity": freeze["sensitivity"],
+            **controls,
+            "toolchain": freeze["toolchain"],
+        },
     )
+    try:
+        expectation = git("show", f"{freeze['revision']}:{EXPECTATION}")
+    except CalledProcessError as error:
+        raise ValueError("The tag has no prediction toolchain expectation") from error
+    verify_receipt(archives.pop("toolchain"), expectation, freeze)
     for role, archive in archives.items():
         check_archive_identity(role, archive, freeze, manifest_inputs)
 
