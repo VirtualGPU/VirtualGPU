@@ -1,0 +1,1488 @@
+"""Exercise the shared authority layer with temporary repositories and a local file remote."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from validation import v03_approvals as approvals
+from validation.v03_artifacts import canonical_json
+
+GIT_ENVIRONMENT = {
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_AUTHOR_NAME": "Fixture",
+    "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+    "GIT_COMMITTER_NAME": "Fixture",
+    "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    "PATH": "/usr/bin:/bin",
+}
+STAMP = "2026-12-01T00:00:00.000000+00:00"
+SHA = "3" * 64
+PROFILE_PATHS = {"gb10": "profiles/gb10.json", "rtx4070": "profiles/rtx4070.json"}
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+class Repository:
+    """An upstream repository and an ordinary clone of it through a file URL."""
+
+    def __init__(self, base):
+        self.upstream = base / "upstream"
+        self.clone = base / "clone"
+        self.upstream.mkdir()
+        self.git("init", "--quiet", "-b", "main")
+        self.git("config", "receive.denyCurrentBranch", "ignore")
+
+    def git(self, *arguments, cwd=None):
+        return subprocess.check_output(
+            ["git", *arguments], cwd=cwd or self.upstream, env=GIT_ENVIRONMENT
+        ).decode()
+
+    def commit(self, message, files=None, remove=()):
+        for name, raw in (files or {}).items():
+            path = self.upstream / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        for name in remove:
+            (self.upstream / name).unlink()
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def make_clone(self):
+        url = f"file://{self.upstream}"
+        self.git("clone", "--quiet", url, str(self.clone), cwd=self.upstream.parent)
+        return approvals.GIT_CONFIG.replace(approvals.ORIGIN_URL.encode(), url.encode())
+
+    def refresh(self):
+        self.git("fetch", "--quiet", "origin", cwd=self.clone)
+
+
+@pytest.fixture
+def repository(tmp_path, monkeypatch):
+    repo = Repository(tmp_path)
+    repo.commit("Start", {"README.md": b"start\n"})
+    return repo
+
+
+@pytest.fixture
+def cloned(repository, monkeypatch):
+    repository.commit("Second", {"notes.txt": b"notes\n"})
+    monkeypatch.setattr(approvals, "GIT_CONFIG", repository.make_clone())
+    return repository
+
+
+def strict(repository):
+    return approvals.StrictGit(str(repository.clone), "/usr/bin")
+
+
+def history(repository):
+    git = strict(repository)
+    return git, approvals.History(git, git.reference(approvals.MAIN_REF))
+
+
+# Repository admission.
+
+
+def test_ordinary_clone_is_admitted(cloned):
+    approvals.admit_repository(str(cloned.clone))
+
+
+def test_formal_configuration_bytes_are_fixed():
+    assert approvals.ORIGIN_URL == "https://github.com/VirtualGPU/VirtualGPU.git"
+    assert approvals.GIT == "/usr/bin/git"
+    assert approvals.GIT_CONFIG == (
+        b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+        b"\tlogallrefupdates = true\n"
+        b'[remote "origin"]\n\turl = https://github.com/VirtualGPU/VirtualGPU.git\n'
+        b"\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+        b'[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n'
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "extra-section",
+        "extra-key",
+        "worktree-extension",
+        "precious-objects",
+        "other-url",
+        "crlf",
+        "spaces-for-tab",
+        "missing-final-newline",
+        "extra-final-newline",
+        "legacy-dotted-section",
+        "include",
+        "config-symlink",
+    ),
+)
+def test_edited_configuration_is_refused(cloned, change):
+    config = cloned.clone / ".git/config"
+    raw = config.read_bytes()
+    if change == "extra-section":
+        raw += b"[user]\n\tname = Fixture\n"
+    if change == "extra-key":
+        raw = raw.replace(b"\tbare = false\n", b"\tbare = false\n\tfsmonitor = true\n")
+    if change == "worktree-extension":
+        raw += b"[extensions]\n\tworktreeConfig = true\n"
+    if change == "precious-objects":
+        raw += b"[extensions]\n\tpreciousObjects = true\n"
+    if change == "other-url":
+        raw = raw.replace(b"upstream", b"elsewhere")
+    if change == "crlf":
+        raw = raw.replace(b"\n", b"\r\n")
+    if change == "spaces-for-tab":
+        raw = raw.replace(b"\tbare", b"        bare")
+    if change == "missing-final-newline":
+        raw = raw[:-1]
+    if change == "extra-final-newline":
+        raw += b"\n"
+    if change == "legacy-dotted-section":
+        raw = raw.replace(b'[branch "main"]', b"[branch.main]")
+    if change == "include":
+        raw += b"[include]\n\tpath = other\n"
+    if change == "config-symlink":
+        copy = cloned.clone / ".git/config.real"
+        copy.write_bytes(raw)
+        config.unlink()
+        config.symlink_to(copy)
+    else:
+        config.write_bytes(raw)
+    with pytest.raises(approvals.AuthorityError, match="configuration"):
+        approvals.admit_repository(str(cloned.clone))
+
+
+@pytest.mark.parametrize(
+    "feature",
+    (
+        "config.worktree",
+        "shallow",
+        "info/grafts",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+        "objects/pack/pack-fixture.promisor",
+        "refs/replace",
+        "packed-replace",
+        "git-file",
+        "git-symlink",
+        "refs-symlink",
+    ),
+)
+def test_disallowed_repository_features_are_refused(cloned, feature):
+    git = cloned.clone / ".git"
+    if feature == "refs/replace":
+        (git / "refs/replace").mkdir()
+    elif feature == "packed-replace":
+        with (git / "packed-refs").open("ab") as stream:
+            stream.write(b"1" * 40 + b" refs/replace/" + b"2" * 40 + b"\n")
+    elif feature == "git-file":
+        moved = cloned.clone.parent / "moved.git"
+        git.rename(moved)
+        git.write_text(f"gitdir: {moved}\n")
+    elif feature == "git-symlink":
+        moved = cloned.clone.parent / "moved.git"
+        git.rename(moved)
+        git.symlink_to(moved)
+    elif feature == "refs-symlink":
+        moved = cloned.clone.parent / "refs"
+        (git / "refs").rename(moved)
+        (git / "refs").symlink_to(moved)
+    else:
+        path = git / feature
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture\n")
+    with pytest.raises(approvals.AuthorityError):
+        approvals.admit_repository(str(cloned.clone))
+
+
+def test_checkout_path_must_be_canonical_and_real(cloned, tmp_path):
+    alias = tmp_path / "alias"
+    alias.symlink_to(cloned.clone)
+    for path in (str(alias), str(cloned.clone) + "/", str(cloned.clone) + "/./", "relative"):
+        with pytest.raises(approvals.AuthorityError):
+            approvals.admit_repository(path)
+
+
+# Git pin.
+
+
+def test_git_pin_checks_the_installed_executable_before_it_runs():
+    actual = digest(Path("/usr/bin/git").read_bytes())
+    expectation = {"git": {"executable": "/usr/bin/git", "sha256": actual}, "other": [1]}
+    assert approvals.verify_git_pin(canonical_json(expectation)) == actual
+    for change in (
+        {"git": {"executable": "/usr/bin/git", "sha256": SHA}},
+        {"git": {"executable": "/usr/local/bin/git", "sha256": actual}},
+        {"git": {"executable": "/usr/bin/git", "sha256": actual, "version": "2"}},
+        {"git": None},
+        {},
+    ):
+        with pytest.raises(approvals.AuthorityError):
+            approvals.verify_git_pin(canonical_json(change))
+    with pytest.raises(approvals.AuthorityError, match="canonical"):
+        approvals.verify_git_pin(json.dumps(expectation, indent=2).encode())
+
+
+# Strict commands.
+
+
+def test_strict_reader_uses_a_fixed_environment_and_fixed_references(cloned, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", "/nonexistent")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid")
+    git = strict(cloned)
+    git.is_complete()
+    main = git.reference(approvals.MAIN_REF)
+    assert main == git.head() == cloned.git("rev-parse", "HEAD").strip()
+    assert git.status() == b""
+    (cloned.clone / "untracked.txt").write_bytes(b"")
+    assert git.status() == b"?? untracked.txt\0"
+    assert git.first_parent(main)[0] == main
+    for name in ("HEAD", "refs/heads/main", "refs/tags/other", "main", "--help"):
+        with pytest.raises(approvals.AuthorityError, match="fixed references"):
+            git.reference(name)
+    with pytest.raises(approvals.AuthorityError):
+        git.reference(approvals.TAG_REF)
+    kind, payload = git.object(main)
+    assert kind == "commit" and payload.startswith(b"tree ")
+    for identifier in ("HEAD", main.upper(), main[:12], main + "\n" + main, "0" * 40):
+        with pytest.raises(approvals.AuthorityError):
+            git.object(identifier)
+    git.close()
+
+
+def test_strict_reader_requires_canonical_checkout_and_path(cloned):
+    for checkout, path in (
+        (str(cloned.clone) + "/", "/usr/bin"),
+        (str(cloned.clone), ""),
+        (str(cloned.clone), "/usr/bin:relative"),
+        (str(cloned.clone), "/usr/bin::/bin"),
+        ("relative", "/usr/bin"),
+    ):
+        with pytest.raises(approvals.AuthorityError):
+            approvals.StrictGit(checkout, path)
+
+
+def test_output_limits_stop_a_command(cloned, monkeypatch):
+    git = strict(cloned)
+    monkeypatch.setattr(approvals, "STDOUT_LIMIT", 8)
+    with pytest.raises(approvals.AuthorityError, match="output limit"):
+        git.first_parent(git.reference(approvals.MAIN_REF))
+    monkeypatch.setattr(approvals, "STDOUT_LIMIT", 600)
+    main = git.reference(approvals.MAIN_REF)
+    with pytest.raises(approvals.AuthorityError, match="output limit"):
+        for _ in range(8):
+            git.object(main)
+    git.close()
+
+
+def test_shallow_history_is_refused(repository, monkeypatch, tmp_path):
+    repository.commit("Second", {"a.txt": b"a\n"})
+    repository.commit("Third", {"b.txt": b"b\n"})
+    url = f"file://{repository.upstream}"
+    repository.git("clone", "--quiet", "--depth", "1", url, str(repository.clone), cwd=tmp_path)
+    monkeypatch.setattr(approvals, "GIT_CONFIG", (repository.clone / ".git/config").read_bytes())
+    with pytest.raises(approvals.AuthorityError, match="disallowed feature"):
+        approvals.admit_repository(str(repository.clone))
+    with pytest.raises(approvals.AuthorityError, match="disallowed feature"):
+        strict(repository)
+
+
+def test_history_asks_git_itself_whether_the_repository_is_complete(cloned, monkeypatch):
+    git = strict(cloned)
+    main = git.reference(approvals.MAIN_REF)
+    real = git._run
+
+    def shallow(*arguments):
+        if arguments == ("rev-parse", "--is-shallow-repository"):
+            return b"true\n"
+        return real(*arguments)
+
+    monkeypatch.setattr(git, "_run", shallow)
+    with pytest.raises(approvals.AuthorityError, match="shallow"):
+        approvals.History(git, main)
+    git.close()
+
+
+def test_no_git_command_runs_before_the_repository_is_admitted(cloned, monkeypatch):
+    with (cloned.clone / ".git/config").open("ab") as stream:
+        stream.write(b"[alias]\n\tstatus = !false\n")
+    launched = []
+    monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
+    with pytest.raises(approvals.AuthorityError, match="configuration"):
+        strict(cloned)
+    assert launched == []
+
+
+def test_checkout_files_are_read_by_fixed_path_without_links(cloned):
+    checkout = str(cloned.clone)
+    (cloned.clone / "validation").mkdir()
+    (cloned.clone / "validation/expectation.json").write_bytes(b"{}\n")
+    assert approvals.read_checkout_file(checkout, "validation/expectation.json") == b"{}\n"
+    assert approvals.read_checkout_file(checkout, "notes.txt") == b"notes\n"
+    (cloned.clone / "linked").symlink_to(cloned.clone / "validation")
+    (cloned.clone / "validation/link.json").symlink_to(cloned.clone / "notes.txt")
+    for relative in (
+        "linked/expectation.json",
+        "validation/link.json",
+        "validation/absent.json",
+        "absent/expectation.json",
+        "validation",
+        "../clone/notes.txt",
+        "/etc/hostname",
+        "validation//expectation.json",
+        "",
+        None,
+    ):
+        with pytest.raises(approvals.AuthorityError):
+            approvals.read_checkout_file(checkout, relative)
+
+
+# Published main.
+
+
+def test_published_main_matches_the_registered_check(cloned, monkeypatch):
+    from validation import v03_plan
+
+    monkeypatch.setattr(v03_plan, "REPO_ROOT", cloned.clone)
+    for name, value in GIT_ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
+    pin = strict(cloned).pin_published_main()
+    assert pin == v03_plan.published_main() == cloned.git("rev-parse", "HEAD").strip()
+
+    cloned.commit("Upstream moved", {"moved.txt": b"moved\n"})
+    with pytest.raises(ValueError, match="Fetch origin") as legacy:
+        v03_plan.published_main()
+    with pytest.raises(approvals.AuthorityError, match="Fetch origin") as current:
+        strict(cloned).pin_published_main()
+    assert str(legacy.value) == str(current.value)
+
+    cloned.refresh()
+    moved = cloned.git("rev-parse", "HEAD").strip()
+    assert strict(cloned).pin_published_main() == v03_plan.published_main() == moved
+
+
+def test_main_is_pinned_once_and_the_remote_must_exist(cloned):
+    git = strict(cloned)
+    git.pin_published_main()
+    with pytest.raises(approvals.AuthorityError, match="once"):
+        git.pin_published_main()
+    cloned.git("branch", "-m", "main", "renamed")
+    with pytest.raises(approvals.AuthorityError):
+        strict(cloned).pin_published_main()
+
+
+# History.
+
+
+def test_path_added_once_is_found_through_merges_and_squashes(repository, monkeypatch):
+    path = "validation/v03-approvals/prediction.json"
+    repository.git("checkout", "--quiet", "-b", "side")
+    repository.commit("Draft on a branch", {path: b"draft\n"})
+    side = repository.commit("Final on a branch", {path: b"final\n"})
+    repository.git("checkout", "--quiet", "main")
+    repository.commit("Main continues", {"main.txt": b"main\n"})
+    repository.git("merge", "--quiet", "--no-ff", "-m", "Merge approval", "side")
+    merge = repository.git("rev-parse", "HEAD").strip()
+    repository.commit("After", {"after.txt": b"after\n"})
+    monkeypatch.setattr(approvals, "GIT_CONFIG", repository.make_clone())
+    git, record = history(repository)
+    assert record.introduction(path) == merge != side
+    assert record.blob(record.pin, path) == b"final\n"
+    assert record.reaches(merge, side) and not record.reaches(side, merge)
+    assert record.entry(side, "validation/v03-approvals")[0] == b"40000"
+    git.close()
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "edited",
+        "edited-and-reverted",
+        "mode-only",
+        "removed",
+        "removed-and-restored",
+        "renamed-away",
+        "renamed-into-place",
+        "became-directory",
+        "symlink",
+        "never-added",
+        "in-root-commit",
+    ),
+)
+def test_path_that_was_not_added_exactly_once_is_refused(tmp_path, monkeypatch, change):
+    path = "validation/v03-approvals/prediction.json"
+    repo = Repository(tmp_path)
+    if change == "in-root-commit":
+        repo.commit("Root", {path: b"record\n"})
+        repo.commit("Later", {"later.txt": b"later\n"})
+    else:
+        repo.commit("Start", {"README.md": b"start\n"})
+    if change == "renamed-into-place":
+        repo.commit("Elsewhere", {"elsewhere.json": b"record\n"})
+        (repo.upstream / path).parent.mkdir(parents=True)
+        repo.git("mv", "elsewhere.json", path)
+        repo.commit("Move into place")
+    elif change == "symlink":
+        (repo.upstream / path).parent.mkdir(parents=True)
+        (repo.upstream / path).symlink_to("../../README.md")
+        repo.commit("Link")
+    elif change not in ("never-added", "in-root-commit"):
+        repo.commit("Add", {path: b"record\n"})
+    if change == "edited":
+        repo.commit("Edit", {path: b"record\n\n"})
+    if change == "edited-and-reverted":
+        repo.commit("Edit", {path: b"other\n"})
+        repo.commit("Revert", {path: b"record\n"})
+    if change == "mode-only":
+        (repo.upstream / path).chmod(0o755)
+        repo.commit("Mode")
+    if change == "removed":
+        repo.commit("Remove", remove=[path])
+    if change == "removed-and-restored":
+        repo.commit("Remove", remove=[path])
+        repo.commit("Restore", {path: b"record\n"})
+    if change == "renamed-away":
+        repo.git("mv", path, "moved.json")
+        repo.commit("Move away")
+    if change == "became-directory":
+        repo.commit("Remove", remove=[path])
+        repo.commit("Directory", {path + "/inner.json": b"record\n"})
+    monkeypatch.setattr(approvals, "GIT_CONFIG", repo.make_clone())
+    git, record = history(repo)
+    if change == "renamed-into-place":
+        # The exact path appears once. Its earlier life under another name is not this path.
+        assert record.introduction(path) == record.pin
+    elif change == "in-root-commit":
+        root = record.chain[-1]
+        assert record.introduction(path) == root
+        with pytest.raises(approvals.AuthorityError, match="Git order"):
+            record.require_before(root, root, "fixture")
+    else:
+        with pytest.raises(approvals.AuthorityError, match="added exactly once|absent from main"):
+            record.introduction(path)
+    git.close()
+
+
+def test_tag_on_a_merged_side_line_is_an_ancestor_but_not_on_the_first_parent_chain(
+    tmp_path, monkeypatch
+):
+    """A to M to F on main, with the tag T as the second parent of M."""
+    repo = Repository(tmp_path)
+    first = repo.commit("A", {"a.txt": b"a\n"})
+    repo.git("checkout", "--quiet", "-b", "release")
+    tagged = repo.commit("T", {"t.txt": b"t\n"})
+    repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    repo.git("checkout", "--quiet", "main")
+    repo.commit("Main work", {"b.txt": b"b\n"})
+    repo.git("merge", "--quiet", "--no-ff", "-m", "M", "release")
+    merge = repo.git("rev-parse", "HEAD").strip()
+    final = repo.commit("F", {"f.txt": b"f\n"})
+    monkeypatch.setattr(approvals, "GIT_CONFIG", repo.make_clone())
+    git, record = history(repo)
+    tag_object, revision = approvals.tagged_revision(git, record)
+    assert revision == tagged and tag_object != tagged
+    assert tagged not in record.chain and first in record.chain
+    record.require_before(revision, final, "fixture")
+    record.require_before(revision, merge, "fixture")
+    with pytest.raises(approvals.AuthorityError, match="Git order"):
+        record.require_before(revision, revision, "fixture")
+    with pytest.raises(approvals.AuthorityError, match="Git order"):
+        record.require_before(final, revision, "fixture")
+    with pytest.raises(approvals.AuthorityError, match="Git order"):
+        record.require_before(revision, first, "fixture")
+    git.close()
+
+
+def _loose(repo, identifier):
+    return repo.clone / ".git/objects" / identifier[:2] / identifier[2:]
+
+
+def _unpack(repo):
+    """Turn the clone's packs into loose objects so that one object can be damaged."""
+    packs = list((repo.clone / ".git/objects/pack").glob("*.pack"))
+    for pack in packs:
+        moved = repo.clone.parent / pack.name
+        pack.rename(moved)
+        pack.with_suffix(".idx").unlink()
+        for extra in (".rev", ".bitmap"):
+            pack.with_suffix(extra).unlink(missing_ok=True)
+        with moved.open("rb") as stream:
+            subprocess.run(
+                ["git", "unpack-objects", "-q"],
+                cwd=repo.clone,
+                env=GIT_ENVIRONMENT,
+                stdin=stream,
+                check=True,
+            )
+
+
+@pytest.mark.parametrize("target", ("second-parent", "first-parent", "tree", "tag-commit"))
+@pytest.mark.parametrize("damage", ("missing", "replaced"))
+def test_missing_or_replaced_objects_anywhere_in_history_are_refused(
+    tmp_path, monkeypatch, target, damage
+):
+    repo = Repository(tmp_path)
+    first = repo.commit("A", {"a.txt": b"a\n"})
+    repo.git("checkout", "--quiet", "-b", "side")
+    side = repo.commit("Side", {"validation/side.txt": b"side\n"})
+    repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    repo.git("checkout", "--quiet", "main")
+    repo.commit("Main", {"validation/main.txt": b"main\n"})
+    repo.git("merge", "--quiet", "--no-ff", "-m", "M", "side")
+    repo.commit("F", {"f.txt": b"f\n"})
+    monkeypatch.setattr(approvals, "GIT_CONFIG", repo.make_clone())
+    _unpack(repo)
+    tree = repo.git("rev-parse", f"{side}:validation").strip()
+    identifier = {"second-parent": side, "first-parent": first, "tree": tree, "tag-commit": side}[
+        target
+    ]
+    path = _loose(repo, identifier)
+    path.chmod(0o644)
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(_loose(repo, first if identifier != first else side).read_bytes())
+    git = strict(repo)
+    with pytest.raises(approvals.AuthorityError, match="Git (object|command)|not a commit"):
+        record = approvals.History(git, git.reference(approvals.MAIN_REF))
+        approvals.tagged_revision(git, record)
+        record.entry(side, "validation/side.txt")
+        record.blob(side, "validation/side.txt")
+    git.close()
+
+
+def test_first_parent_chain_must_match_the_commit_objects(cloned, monkeypatch):
+    git = strict(cloned)
+    main = git.reference(approvals.MAIN_REF)
+    chain = git.first_parent(main)
+    monkeypatch.setattr(git, "first_parent", lambda pin: [chain[0]])
+    with pytest.raises(approvals.AuthorityError, match="first-parent history"):
+        approvals.History(git, main)
+    monkeypatch.setattr(git, "first_parent", lambda pin: chain + [chain[-1]])
+    with pytest.raises(approvals.AuthorityError, match="first-parent history"):
+        approvals.History(git, main)
+    git.close()
+
+
+# Timestamps.
+
+
+@pytest.mark.parametrize(
+    "written",
+    (
+        "2026-12-01T00:00:00.000000Z",
+        "2026-12-01T00:00:00+00:00",
+        "2026-12-01T00:00:00.000+00:00",
+        "2026-12-01 00:00:00.000000+00:00",
+        "2026-12-01T08:00:00.000000+08:00",
+        "2026-12-01T00:00:00.000000-00:00",
+        "20261201T000000.000000+0000",
+        "2026-13-01T00:00:00.000000+00:00",
+        "2026-12-01T24:00:00.000000+00:00",
+        "2026-12-31T23:59:60.000000+00:00",
+        "2026-02-30T00:00:00.000000+00:00",
+        " 2026-12-01T00:00:00.000000+00:00",
+        1764547200,
+        None,
+    ),
+)
+def test_stage_timestamp_requires_the_exact_utc_form(written):
+    with pytest.raises(approvals.AuthorityError, match="UTC"):
+        approvals.require_stage_timestamp(written, "fixture")
+
+
+def test_stage_timestamp_is_a_format_check_only():
+    for written in (STAMP, "2026-12-01T12:34:56.000001+00:00", "1999-01-01T00:00:00.000000+00:00"):
+        approvals.require_stage_timestamp(written, "fixture")
+    approvals.require_stage_timestamp(approvals.utc_now(), "fixture")
+
+
+# Authorizations.
+
+
+class Chain:
+    """A repository with registrations, profiles, a tag and the three published approvals."""
+
+    def __init__(self, base, monkeypatch):
+        self.repo = repo = Repository(base)
+        self.monkeypatch = monkeypatch
+        repo.commit("Start", {"README.md": b"start\n"})
+        files = {name: f"profile {name}\n".encode() for name in PROFILE_PATHS.values()}
+        repo.commit("Profiles", files)
+        self.registrations = {}
+        for name, path in approvals.REGISTRATION_PATHS.items():
+            raw = f"registration {name}\n".encode()
+            commit = repo.commit(f"Register {name}", {path: raw})
+            self.registrations[name] = {"commit": commit, "path": path, "sha256": digest(raw)}
+        self.profiles = {
+            name: {"path": path, "sha256": digest(files[path])}
+            for name, path in PROFILE_PATHS.items()
+        }
+        monkeypatch.setattr(approvals, "REGISTRATIONS", self.registrations)
+        monkeypatch.setattr(approvals, "PROFILES", self.profiles)
+        self.revision = repo.commit("Release", {"release.txt": b"release\n"})
+        repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+        self.tag_object = repo.git("rev-parse", "refs/tags/v0.3-final").strip()
+        self.identity = {
+            "revision": self.revision,
+            "tag_object": self.tag_object,
+            "build": {
+                "commit": self.revision,
+                "dirty": False,
+                "result_class": "formal",
+                "wheel_sha256": SHA,
+            },
+            "profiles": self.profiles,
+            "registrations": self.registrations,
+        }
+        self.commits = {}
+
+    def record(self, name):
+        reference = {"path": "fixture.json", "sha256": SHA}
+        common = {"status": approvals.APPROVALS[name][1], "timestamp_utc": STAMP, **self.identity}
+        if name == "matrix":
+            return {
+                **common,
+                "output_names": approvals.output_names("matrix"),
+                "historical_inputs_sha256": SHA,
+                "fit_code_sha256": {"validation/fit.py": SHA},
+                "comparison_code_sha256": {"validation/check.py": SHA},
+                "environment_expectation": reference,
+                "build_receipt": reference,
+                "deployment_sha256": SHA,
+            }
+        if name == "fit":
+            return {
+                **common,
+                "output_names": approvals.output_names("fit"),
+                "matrix_run": reference,
+                "matrix": reference,
+                "row_inventory": reference,
+                "stage1_receipt": reference,
+                "deployment_sha256": SHA,
+            }
+        return {
+            **common,
+            "outputs": {stage: approvals.output_names(stage) for stage in ("forecast", "geometry")},
+            "release_sha256": SHA,
+            "score_approval_sha256": SHA,
+            "fit_run": reference,
+            "fits": reference,
+            "stage2_receipt": reference,
+            "toolchain_expectation_sha256": SHA,
+            "deployments": {"forecast": SHA, "geometry": "4" * 64},
+        }
+
+    def publish(self, name, record=None, raw=None):
+        raw = canonical_json(record or self.record(name)) if raw is None else raw
+        path = approvals.APPROVALS[name][0]
+        self.commits[name] = self.repo.commit(f"Approve {name}", {path: raw})
+        return raw
+
+    def open(self):
+        if not self.repo.clone.exists():
+            self.monkeypatch.setattr(approvals, "GIT_CONFIG", self.repo.make_clone())
+        else:
+            self.repo.refresh()
+        git = strict(self.repo)
+        record = approvals.History(git, git.reference(approvals.MAIN_REF))
+        tag_object, revision = approvals.tagged_revision(git, record)
+        return git, record, tag_object, revision
+
+    def read(self, through="prediction"):
+        git, record, tag_object, revision = self.open()
+        try:
+            return approvals.read_authorizations(record, tag_object, revision, through)
+        finally:
+            git.close()
+
+
+@pytest.fixture
+def chain(tmp_path, monkeypatch):
+    return Chain(tmp_path, monkeypatch)
+
+
+def test_three_authorizations_are_read_in_order_with_one_identity(chain):
+    raws = {name: chain.publish(name) for name in ("matrix", "fit", "prediction")}
+    result = chain.read()
+    assert list(result) == ["matrix", "fit", "prediction"]
+    for name, (record, reference) in result.items():
+        assert record == chain.record(name)
+        assert reference == {
+            "path": approvals.APPROVALS[name][0],
+            "commit": chain.commits[name],
+            "sha256": digest(raws[name]),
+        }
+    assert list(chain.read("matrix")) == ["matrix"]
+    assert approvals.stage_deployment_sha256("geometry", result["prediction"][0]) == "4" * 64
+    assert approvals.stage_deployment_sha256("fit", result["fit"][0]) == SHA
+
+
+@pytest.mark.parametrize(
+    "order",
+    (
+        ("fit", "matrix", "prediction"),
+        ("matrix", "prediction", "fit"),
+        ("prediction", "matrix", "fit"),
+        ("matrix", "fit"),
+        ("fit", "prediction"),
+        ("matrix+fit", "prediction"),
+        ("matrix", "fit+prediction"),
+    ),
+)
+def test_authorizations_out_of_order_or_missing_are_refused(chain, order):
+    for step in order:
+        names = step.split("+")
+        if len(names) == 1:
+            chain.publish(names[0])
+        else:
+            files = {
+                approvals.APPROVALS[name][0]: canonical_json(chain.record(name)) for name in names
+            }
+            chain.repo.commit("Approve together", files)
+    with pytest.raises(approvals.AuthorityError, match="Git order|absent from main"):
+        chain.read()
+
+
+def test_authorization_before_or_at_the_tag_is_refused(tmp_path, monkeypatch):
+    early = Chain(tmp_path, monkeypatch)
+    path = approvals.APPROVALS["matrix"][0]
+    # Move the tag forward to the commit that adds the approval.
+    early.publish("matrix")
+    early.repo.git("tag", "-d", "v0.3-final")
+    early.repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    git, record, tag_object, revision = early.open()
+    assert revision == record.introduction(path)
+    with pytest.raises(approvals.AuthorityError, match="Git order"):
+        approvals.read_authorizations(record, tag_object, revision, "matrix")
+    git.close()
+
+
+def test_authorization_on_a_line_that_does_not_contain_the_tag_is_refused(tmp_path, monkeypatch):
+    chain = Chain(tmp_path, monkeypatch)
+    chain.repo.git("checkout", "--quiet", "-b", "release")
+    chain.repo.commit("Later release", {"later.txt": b"later\n"})
+    chain.repo.git("tag", "-d", "v0.3-final")
+    chain.repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    chain.repo.git("checkout", "--quiet", "main")
+    chain.publish("matrix")
+    chain.repo.git("merge", "--quiet", "--no-ff", "-m", "Merge release", "release")
+    git, record, tag_object, revision = chain.open()
+    assert record.reaches(record.pin, revision)
+    with pytest.raises(approvals.AuthorityError, match="Git order"):
+        approvals.read_authorizations(record, tag_object, revision, "matrix")
+    git.close()
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "revision",
+        "tag-object",
+        "build-commit",
+        "build-dirty",
+        "build-dirty-zero",
+        "build-class",
+        "build-wheel",
+        "build-extra",
+        "build-three-fields",
+        "profile-digest",
+        "profile-path",
+        "profile-missing",
+        "registration-commit",
+        "registration-digest",
+        "registration-path",
+        "registration-missing",
+        "wrapped-identity",
+    ),
+)
+def test_identity_that_differs_from_the_tag_and_pins_is_refused(chain, change):
+    record = json.loads(json.dumps(chain.record("matrix")))
+    build, profiles, registrations = record["build"], record["profiles"], record["registrations"]
+    if change == "revision":
+        record["revision"] = build["commit"] = chain.registrations["scope"]["commit"]
+    if change == "tag-object":
+        record["tag_object"] = chain.revision
+    if change == "build-commit":
+        build["commit"] = chain.registrations["scope"]["commit"]
+    if change == "build-dirty":
+        build["dirty"] = True
+    if change == "build-dirty-zero":
+        build["dirty"] = 0
+    if change == "build-class":
+        build["result_class"] = "diagnostic"
+    if change == "build-wheel":
+        build["wheel_sha256"] = "unknown"
+    if change == "build-extra":
+        build["path"] = "/private/build"
+    if change == "build-three-fields":
+        del build["wheel_sha256"]
+    if change == "profile-digest":
+        profiles["gb10"]["sha256"] = SHA
+    if change == "profile-path":
+        profiles["gb10"]["path"] = "profiles/other.json"
+    if change == "profile-missing":
+        del profiles["rtx4070"]
+    if change == "registration-commit":
+        registrations["scope"]["commit"] = chain.revision
+    if change == "registration-digest":
+        registrations["execution"]["sha256"] = SHA
+    if change == "registration-path":
+        registrations["scope"]["path"] = "validation/other.md"
+    if change == "registration-missing":
+        del registrations["execution"]
+    if change == "wrapped-identity":
+        record = {
+            key: value for key, value in record.items() if key not in approvals.IDENTITY_KEYS
+        } | {"identity": chain.identity}
+    chain.publish("matrix", record)
+    with pytest.raises(approvals.AuthorityError, match="Identity|Registration|unexpected fields"):
+        chain.read("matrix")
+
+
+def test_identity_conflict_between_authorizations_is_refused(chain):
+    chain.publish("matrix")
+    fit = chain.record("fit")
+    fit["build"] = {**fit["build"], "wheel_sha256": "5" * 64}
+    chain.publish("fit", fit)
+    assert list(chain.read("matrix")) == ["matrix"]
+    with pytest.raises(approvals.AuthorityError, match="identity differs"):
+        chain.read("fit")
+
+
+def test_pending_execution_registration_refuses_every_identity(chain, monkeypatch):
+    chain.publish("matrix")
+    assert chain.read("matrix")
+    monkeypatch.setattr(approvals, "REGISTRATIONS", {**chain.registrations, "execution": None})
+    with pytest.raises(approvals.AuthorityError, match="not the approved one"):
+        chain.read("matrix")
+
+
+def test_formal_pins_keep_the_execution_registration_pending():
+    assert approvals.REGISTRATIONS["execution"] is None
+    assert approvals.REGISTRATIONS["scope"]["commit"] == "df3bb765aa50a23d767a5d4ea985d182c584ddd7"
+    assert approvals.PROFILES["rtx4070"]["sha256"].startswith("507149c3")
+
+
+@pytest.mark.parametrize("change", ("registration-edited", "registration-in-tag", "profile-in-tag"))
+def test_tagged_registration_and_profile_bytes_must_match_their_pins(tmp_path, monkeypatch, change):
+    chain = Chain(tmp_path, monkeypatch)
+    path = approvals.REGISTRATION_PATHS["scope"]
+    if change == "registration-edited":
+        chain.repo.commit("Edit", {path: b"edited\n"})
+        chain.repo.commit("Restore", {path: b"registration scope\n"})
+    elif change == "registration-in-tag":
+        monkeypatch.setitem(
+            chain.registrations, "scope", {**chain.registrations["scope"], "sha256": SHA}
+        )
+        chain.identity["registrations"] = chain.registrations
+    else:
+        monkeypatch.setitem(chain.profiles, "gb10", {**chain.profiles["gb10"], "sha256": SHA})
+    chain.publish("matrix")
+    with pytest.raises(
+        approvals.AuthorityError, match="Identity: a (registration|tagged)|added exactly once"
+    ):
+        chain.read("matrix")
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    (
+        ("matrix", "status"),
+        ("matrix", "missing-key"),
+        ("matrix", "extra-key"),
+        ("matrix", "timestamp"),
+        ("matrix", "output-names"),
+        ("matrix", "unsorted-output-names"),
+        ("matrix", "empty-code-map"),
+        ("matrix", "code-map-digest"),
+        ("matrix", "reference-extra"),
+        ("matrix", "deployment-digest"),
+        ("fit", "reference-digest"),
+        ("fit", "status"),
+        ("prediction", "outputs-geometry"),
+        ("prediction", "outputs-extra-stage"),
+        ("prediction", "deployments-missing"),
+        ("prediction", "deployments-digest"),
+        ("prediction", "attempt"),
+        ("prediction", "not-canonical"),
+        ("prediction", "duplicate-key"),
+        ("prediction", "byte-order-mark"),
+    ),
+)
+def test_authorization_with_an_inexact_shape_is_refused(chain, name, change):
+    names = ["matrix", "fit", "prediction"]
+    for earlier in names[: names.index(name)]:
+        chain.publish(earlier)
+    record, raw = chain.record(name), None
+    if change == "status":
+        record["status"] = "prediction_approved" if name != "prediction" else "fit_approved"
+    if change == "missing-key":
+        del record["build_receipt"]
+    if change == "extra-key":
+        record["note"] = "unregistered"
+    if change == "timestamp":
+        record["timestamp_utc"] = "2026-12-01T00:00:00Z"
+    if change == "output-names":
+        record["output_names"] = record["output_names"][:-1]
+    if change == "unsorted-output-names":
+        record["output_names"] = record["output_names"][::-1]
+    if change == "empty-code-map":
+        record["fit_code_sha256"] = {}
+    if change == "code-map-digest":
+        record["comparison_code_sha256"] = {"validation/check.py": "abc"}
+    if change == "reference-extra":
+        record["build_receipt"] = {**record["build_receipt"], "note": "x"}
+    if change == "deployment-digest":
+        record["deployment_sha256"] = "/private/deployment.json"
+    if change == "reference-digest":
+        record["matrix"] = {"path": "fixture.json", "sha256": "abc"}
+    if change == "outputs-geometry":
+        record["outputs"]["geometry"] = ["v03-near-l2-geometry.json"]
+    if change == "outputs-extra-stage":
+        record["outputs"]["freeze"] = []
+    if change == "deployments-missing":
+        del record["deployments"]["geometry"]
+    if change == "deployments-digest":
+        record["deployments"]["forecast"] = "A" * 64
+    if change == "attempt":
+        record["attempt"] = 1
+    if change == "not-canonical":
+        raw = json.dumps(record, indent=2).encode()
+    if change == "duplicate-key":
+        raw = canonical_json(record)[:-2] + b',"status":"prediction_approved"}\n'
+    if change == "byte-order-mark":
+        raw = b"\xef\xbb\xbf" + canonical_json(record)
+    chain.publish(name, record, raw)
+    with pytest.raises(approvals.AuthorityError, match="validation/v03-approvals/"):
+        chain.read(name)
+
+
+def test_expectation_must_equal_the_tag_blob_and_the_approved_digest(tmp_path, monkeypatch):
+    chain = Chain(tmp_path, monkeypatch)
+    git, record, _, revision = chain.open()
+    path = "release.txt"
+    approvals.authenticate_expectation(record, revision, path, b"release\n", digest(b"release\n"))
+    for raw, bound in ((b"other\n", digest(b"other\n")), (b"release\n", SHA)):
+        with pytest.raises(approvals.AuthorityError, match="approved bytes"):
+            approvals.authenticate_expectation(record, revision, path, raw, bound)
+    with pytest.raises(approvals.AuthorityError):
+        approvals.authenticate_expectation(record, revision, "absent.txt", b"", digest(b""))
+    git.close()
+
+
+def test_prediction_authorization_binds_published_release_approval_and_tool_pins(
+    tmp_path, monkeypatch
+):
+    chain = Chain(tmp_path, monkeypatch)
+    release, approval, pins = b"release\n", b"approval\n", b"pins\n"
+    # The score approval and the tool pins are part of the tag. The release precedes it.
+    chain.repo.git("tag", "-d", "v0.3-final")
+    chain.repo.commit(
+        "Bind",
+        {
+            approvals.RELEASE: release,
+            approvals.SCORE_APPROVAL: approval,
+            approvals.TOOLCHAIN_EXPECTATION: pins,
+        },
+    )
+    chain.repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    git, record, _, revision = chain.open()
+    bound = {
+        "release_sha256": digest(release),
+        "score_approval_sha256": digest(approval),
+        "toolchain_expectation_sha256": digest(pins),
+    }
+    approvals.verify_prediction_bindings(record, revision, bound)
+    for key in bound:
+        with pytest.raises(approvals.AuthorityError, match="published release or tagged pins"):
+            approvals.verify_prediction_bindings(record, revision, {**bound, key: SHA})
+    git.close()
+    chain.repo.commit("Edit approval after the tag", {approvals.SCORE_APPROVAL: b"edited\n"})
+    git, record, _, revision = chain.open()
+    with pytest.raises(approvals.AuthorityError, match="published release or tagged pins"):
+        approvals.verify_prediction_bindings(
+            record, revision, {**bound, "score_approval_sha256": digest(b"edited\n")}
+        )
+    git.close()
+
+
+# Deployments and roots.
+
+
+@pytest.fixture
+def deployed(tmp_path):
+    checkout = tmp_path / "checkout"
+    public = tmp_path / "public"
+    evidence = tmp_path / "evidence"
+    private = tmp_path / "private"
+    for directory in (checkout, public, evidence, private):
+        directory.mkdir()
+    identities = {
+        "public": {
+            "path": str(public),
+            "root_id_sha256": approvals.provision_root(str(public), "public_output"),
+        },
+        "evidence": {
+            "path": str(evidence),
+            "root_id_sha256": approvals.provision_root(str(evidence), "private_evidence"),
+        },
+    }
+
+    def write(stage="forecast", **changes):
+        record = {
+            "stage": stage,
+            "nonce": "ab" * 16,
+            "output_root": identities["public"],
+            "checkout": str(checkout),
+            "input_roots": {
+                role: {"path": str(tmp_path / role)} for role in approvals.INPUT_ROLES[stage]
+            },
+            approvals.STAGE_PRIVATE_KEY[stage]: {"opaque": True},
+        }
+        if stage != "geometry":
+            record["private_evidence_root"] = identities["evidence"]
+        record.update(changes)
+        for key in [key for key, value in record.items() if value is None]:
+            del record[key]
+        path = private / f"v03-{stage}-deployment.json"
+        path.unlink(missing_ok=True)
+        path.write_bytes(raw := canonical_json(record))
+        return str(path), digest(raw), record
+
+    return write, str(checkout), identities, tmp_path
+
+
+@pytest.mark.parametrize("stage", approvals.STAGES)
+def test_deployment_is_read_only_after_its_digest_matches(deployed, stage):
+    write, checkout, _, _ = deployed
+    path, sha, record = write(stage)
+    assert approvals.load_deployment(path, stage, sha, checkout) == record
+    with pytest.raises(approvals.AuthorityError, match="authorized digest"):
+        approvals.load_deployment(path, stage, SHA, checkout)
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "stage",
+        "nonce-short",
+        "nonce-uppercase",
+        "extra-key",
+        "missing-private-key",
+        "evidence-missing",
+        "checkout-other",
+        "input-role-extra",
+        "input-role-missing",
+        "input-path-relative",
+        "input-extra-field",
+        "output-root-noncanonical",
+        "output-root-in-checkout",
+        "evidence-in-public-root",
+        "public-root-in-evidence",
+        "git-binding",
+        "not-canonical",
+    ),
+)
+def test_deployment_with_an_inexact_shape_is_refused(deployed, change):
+    write, checkout, identities, base = deployed
+    changes = {}
+    if change == "stage":
+        changes["stage"] = "geometry"
+    if change == "nonce-short":
+        changes["nonce"] = "ab"
+    if change == "nonce-uppercase":
+        changes["nonce"] = "AB" * 16
+    if change == "extra-key":
+        changes["note"] = "unregistered"
+    if change == "missing-private-key":
+        changes["toolchain"] = None
+    if change == "evidence-missing":
+        changes["private_evidence_root"] = None
+    if change == "checkout-other":
+        changes["checkout"] = str(base / "other")
+    if change == "input-role-extra":
+        changes["input_roots"] = {"aot": {"path": "/a"}, "labels": {"path": "/b"}}
+    if change == "input-role-missing":
+        changes["input_roots"] = {}
+    if change == "input-path-relative":
+        changes["input_roots"] = {"aot": {"path": "aot"}}
+    if change == "input-extra-field":
+        changes["input_roots"] = {"aot": {"path": "/a", "sha256": SHA}}
+    if change == "output-root-noncanonical":
+        changes["output_root"] = {
+            **identities["public"],
+            "path": identities["public"]["path"] + "/",
+        }
+    if change == "output-root-in-checkout":
+        changes["output_root"] = {**identities["public"], "path": checkout + "/out"}
+    if change == "evidence-in-public-root":
+        changes["private_evidence_root"] = {
+            **identities["evidence"],
+            "path": identities["public"]["path"] + "/evidence",
+        }
+    if change == "public-root-in-evidence":
+        changes["output_root"] = {
+            **identities["public"],
+            "path": identities["evidence"]["path"] + "/public",
+        }
+    if change == "git-binding":
+        changes["git"] = {"executable": "/usr/bin/git", "sha256": SHA, "checkout": checkout}
+    path, sha, record = write(**changes)
+    if change == "not-canonical":
+        Path(path).write_bytes(raw := json.dumps(record).encode())
+        sha = digest(raw)
+    with pytest.raises(approvals.AuthorityError, match="Deployment"):
+        approvals.load_deployment(path, "forecast", sha, checkout)
+
+
+def test_deployment_file_must_be_private_canonical_and_outside_the_roots(deployed):
+    write, checkout, identities, base = deployed
+    path, sha, record = write()
+    raw = Path(path).read_bytes()
+    for target in (Path(checkout) / "d.json", Path(identities["public"]["path"]) / "d.json"):
+        target.write_bytes(raw)
+        with pytest.raises(approvals.AuthorityError, match="outside"):
+            approvals.load_deployment(str(target), "forecast", sha, checkout)
+    link = base / "private" / "link.json"
+    link.symlink_to(path)
+    for spelling in (str(link), path + "/", path.replace("/private/", "/private//"), "d.json"):
+        with pytest.raises(approvals.AuthorityError, match="canonical path"):
+            approvals.load_deployment(spelling, "forecast", sha, checkout)
+    alias = base / "alias"
+    alias.symlink_to(base / "private")
+    with pytest.raises(approvals.AuthorityError, match="canonical path"):
+        approvals.load_deployment(str(alias / Path(path).name), "forecast", sha, checkout)
+
+
+def test_root_identity_survives_reopening_and_detects_replacement(deployed):
+    _, _, identities, base = deployed
+    root = approvals.open_root(identities["public"], "public_output")
+    root.recheck()
+    root.close()
+    again = approvals.open_root(identities["public"], "public_output")
+    again.recheck()
+    with pytest.raises(approvals.AuthorityError, match="purpose"):
+        approvals.open_root(identities["public"], "private_evidence")
+    with pytest.raises(approvals.AuthorityError, match="approved digest"):
+        approvals.open_root({**identities["public"], "root_id_sha256": SHA}, "public_output")
+    with pytest.raises(FileExistsError):
+        approvals.provision_root(identities["public"]["path"], "public_output")
+
+    public = Path(identities["public"]["path"])
+    moved = base / "moved"
+    public.rename(moved)
+    public.mkdir()
+    (public / approvals.ROOT_ID).write_bytes((moved / approvals.ROOT_ID).read_bytes())
+    with pytest.raises(approvals.AuthorityError, match="replaced"):
+        again.recheck()
+    again.close()
+    # A copy placed back under the approved path cannot be told apart by a new process.
+    approvals.open_root(identities["public"], "public_output").close()
+
+
+@pytest.mark.parametrize(
+    "change", ("missing", "symlink", "indented", "extra-key", "schema", "nonce")
+)
+def test_root_identity_file_must_be_exact(tmp_path, change):
+    root = tmp_path / "root"
+    root.mkdir()
+    record = {"schema": "v03-root-id-v1", "purpose": "public_output", "nonce": "ab" * 16}
+    if change == "extra-key":
+        record["path"] = str(root)
+    if change == "schema":
+        record["schema"] = "v03-root-id-v2"
+    if change == "nonce":
+        record["nonce"] = "ab" * 8
+    raw = json.dumps(record, indent=2).encode() if change == "indented" else canonical_json(record)
+    identity = {"path": str(root), "root_id_sha256": digest(raw)}
+    if change == "symlink":
+        (tmp_path / "id.json").write_bytes(raw)
+        (root / approvals.ROOT_ID).symlink_to(tmp_path / "id.json")
+    elif change != "missing":
+        (root / approvals.ROOT_ID).write_bytes(raw)
+    with pytest.raises(approvals.AuthorityError):
+        approvals.open_root(identity, "public_output")
+
+
+# Markers and indexes.
+
+
+IDENTITY = {
+    "revision": "1" * 40,
+    "tag_object": "2" * 40,
+    "build": {"commit": "1" * 40, "dirty": False, "result_class": "formal", "wheel_sha256": SHA},
+    "profiles": approvals.PROFILES,
+    "registrations": {
+        name: {"commit": "6" * 40, "path": path, "sha256": SHA}
+        for name, path in approvals.REGISTRATION_PATHS.items()
+    },
+}
+
+
+def authorization(stage, sha=SHA):
+    path = approvals.APPROVALS[approvals.STAGE_APPROVAL[stage]][0]
+    return {"path": path, "commit": "7" * 40, "sha256": sha}
+
+
+@pytest.fixture
+def public_root(deployed):
+    _, _, identities, _ = deployed
+    root = approvals.open_root(identities["public"], "public_output")
+    yield root, Path(identities["public"]["path"])
+    root.close()
+
+
+def write_outputs(directory, stage):
+    for name in approvals.STAGE_OUTPUTS[stage]:
+        (directory / name).write_bytes(canonical_json({"fixture": name}))
+
+
+def test_complete_stage_has_a_marker_outputs_and_a_final_index(public_root):
+    root, directory = public_root
+    marker = approvals.reserve_marker(
+        root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
+    )
+    raw = (directory / marker["path"]).read_bytes()
+    assert marker == {"path": f".v03-forecast-{SHA}.started.json", "sha256": digest(raw)}
+    assert raw == canonical_json(json.loads(raw)) and json.loads(raw)["status"] == "started"
+    with pytest.raises(approvals.AuthorityError, match="missing"):
+        approvals.read_index(root, "forecast")
+    with pytest.raises(approvals.AuthorityError, match="stage output is missing"):
+        approvals.publish_index(root, "forecast", marker)
+    write_outputs(directory, "forecast")
+    reference = approvals.publish_index(root, "forecast", marker)
+    index, started, read = approvals.read_index(root, "forecast", reference["sha256"])
+    assert read == reference and started == json.loads(raw)
+    assert [row["path"] for row in index["artifacts"]] == sorted(
+        (marker["path"], *approvals.STAGE_OUTPUTS["forecast"])
+    )
+    assert "v03-forecast-run.json" not in {row["path"] for row in index["artifacts"]}
+    approvals.require_bound_run(index, authorization("forecast"), "4" * 64, IDENTITY)
+    for other in (
+        (authorization("forecast", "5" * 64), "4" * 64, IDENTITY),
+        (authorization("forecast"), SHA, IDENTITY),
+        (authorization("forecast"), "4" * 64, {**IDENTITY, "tag_object": "8" * 40}),
+    ):
+        with pytest.raises(approvals.AuthorityError, match="bound to another"):
+            approvals.require_bound_run(index, *other)
+    with pytest.raises(FileExistsError):
+        approvals.publish_index(root, "forecast", marker)
+    with pytest.raises(approvals.AuthorityError, match="bound digest"):
+        approvals.read_index(root, "forecast", SHA)
+
+
+@pytest.mark.parametrize(
+    "existing",
+    (
+        "same-marker",
+        "marker-of-another-authorization",
+        "marker-symlink",
+        "output",
+        "index",
+        "ir-directory",
+        "ir-file",
+    ),
+)
+def test_a_stage_with_an_earlier_marker_or_output_cannot_start(public_root, existing):
+    root, directory = public_root
+    name = {
+        "same-marker": f".v03-forecast-{SHA}.started.json",
+        "marker-of-another-authorization": f".v03-forecast-{'9' * 64}.started.json",
+        "marker-symlink": f".v03-forecast-{'9' * 64}.started.json",
+        "output": "v03-sensitivity.json",
+        "index": "v03-forecast-run.json",
+        "ir-directory": "ir",
+        "ir-file": "ir",
+    }[existing]
+    if existing == "ir-directory":
+        (directory / name).mkdir()
+    elif existing == "marker-symlink":
+        (directory / name).symlink_to(directory / "absent")
+    else:
+        (directory / name).write_bytes(b"{}\n")
+    before = sorted(os.listdir(directory))
+    with pytest.raises(FileExistsError):
+        approvals.reserve_marker(root, "forecast", IDENTITY, "4" * 64, authorization("forecast"))
+    assert sorted(os.listdir(directory)) == before
+
+
+def test_another_stage_does_not_block_and_geometry_binds_the_forecast_index(public_root):
+    root, directory = public_root
+    forecast = approvals.reserve_marker(
+        root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
+    )
+    write_outputs(directory, "forecast")
+    run = approvals.publish_index(root, "forecast", forecast)
+    with pytest.raises(approvals.AuthorityError, match="only geometry"):
+        approvals.reserve_marker(root, "geometry", IDENTITY, "5" * 64, authorization("geometry"))
+    with pytest.raises(approvals.AuthorityError, match="only geometry"):
+        approvals.reserve_marker(
+            root, "matrix", IDENTITY, "5" * 64, authorization("matrix"), forecast_run=run
+        )
+    geometry = approvals.reserve_marker(
+        root, "geometry", IDENTITY, "5" * 64, authorization("geometry"), forecast_run=run
+    )
+    write_outputs(directory, "geometry")
+    approvals.publish_index(root, "geometry", geometry)
+    index, started, _ = approvals.read_index(root, "geometry")
+    assert started["forecast_run"] == run and "forecast_run" not in index
+    assert approvals.read_index(root, "forecast", run["sha256"])[2] == run
+    matrix = approvals.reserve_marker(root, "matrix", IDENTITY, "5" * 64, authorization("matrix"))
+    assert matrix["path"].startswith(".v03-matrix-")
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "output-changed",
+        "output-removed",
+        "output-symlink",
+        "marker-changed",
+        "marker-removed",
+        "index-indented",
+        "index-extra-key",
+        "index-stage",
+        "index-lists-itself",
+        "index-identity",
+    ),
+)
+def test_index_that_no_longer_matches_the_root_is_refused(public_root, change):
+    root, directory = public_root
+    marker = approvals.reserve_marker(root, "fit", IDENTITY, "4" * 64, authorization("fit"))
+    write_outputs(directory, "fit")
+    approvals.publish_index(root, "fit", marker)
+    index_path = directory / "v03-fit-run.json"
+    index = json.loads(index_path.read_bytes())
+    output = directory / "v03-fit-bundle.json"
+    if change == "output-changed":
+        output.write_bytes(b"{}\n")
+    if change == "output-removed":
+        output.unlink()
+    if change == "output-symlink":
+        copy = directory.parent / "copy.json"
+        copy.write_bytes(output.read_bytes())
+        output.unlink()
+        output.symlink_to(copy)
+    if change == "marker-changed":
+        (directory / marker["path"]).chmod(0o644)
+        (directory / marker["path"]).write_bytes(b"{}\n")
+    if change == "marker-removed":
+        (directory / marker["path"]).unlink()
+    if change.startswith("index-"):
+        index_path.chmod(0o644)
+        if change == "index-extra-key":
+            index["note"] = "unregistered"
+        if change == "index-stage":
+            index["stage"] = "matrix"
+        if change == "index-lists-itself":
+            index["artifacts"].append({"path": "v03-fit-run.json", "sha256": SHA})
+        if change == "index-identity":
+            index["identity"] = {**IDENTITY, "tag_object": "8" * 40}
+        raw = (
+            json.dumps(index, indent=2).encode()
+            if change == "index-indented"
+            else canonical_json(index)
+        )
+        index_path.write_bytes(raw)
+    with pytest.raises(approvals.AuthorityError, match="Index|Identity"):
+        approvals.read_index(root, "fit")
+
+
+def test_marker_arguments_are_checked_before_anything_is_written(public_root):
+    root, directory = public_root
+    before = sorted(os.listdir(directory))
+    for arguments in (
+        ("freeze", IDENTITY, SHA, authorization("forecast")),
+        (
+            "forecast",
+            {**IDENTITY, "build": {**IDENTITY["build"], "dirty": 0}},
+            SHA,
+            authorization("forecast"),
+        ),
+        ("forecast", IDENTITY, "/private/deployment", authorization("forecast")),
+        ("forecast", IDENTITY, SHA, authorization("fit")),
+        ("forecast", IDENTITY, SHA, {**authorization("forecast"), "commit": "main"}),
+    ):
+        with pytest.raises(approvals.AuthorityError):
+            approvals.reserve_marker(root, *arguments)
+    assert sorted(os.listdir(directory)) == before
+
+
+# The pre-authorization import boundary, in a real interpreter.
+
+TRACE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from validation import v03_approvals as approvals
+approvals.GIT_CONFIG = open(sys.argv[2] + "/.git/config", "rb").read()
+approvals.REGISTRATIONS = eval(sys.argv[3])
+approvals.PROFILES = eval(sys.argv[4])
+checkout = sys.argv[2]
+approvals.admit_repository(checkout)
+git = approvals.StrictGit(checkout, "/usr/bin")
+pin = git.pin_published_main()
+history = approvals.History(git, pin)
+tag_object, revision = approvals.tagged_revision(git, history)
+approvals.read_authorizations(history, tag_object, revision, "prediction")
+git.close()
+allowed = {"validation", "validation.holdout", "validation.v03_approvals",
+           "validation.v03_artifacts", "__main__"}
+loaded = sorted(name for name in sys.modules
+                if name.split(".")[0] not in sys.stdlib_module_names and name not in allowed)
+print(repr(loaded))
+"""
+
+
+def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    git, _, _, _ = chain.open()
+    git.close()
+    root = str(Path(approvals.__file__).resolve().parents[1])
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            TRACE,
+            root,
+            str(chain.repo.clone),
+            repr(chain.registrations),
+            repr(chain.profiles),
+        ],
+        env={"PATH": "/usr/bin"},
+    )
+    assert output == b"[]\n"
+
+
+def test_authority_module_source_imports_no_plan_or_third_party_module():
+    import ast
+
+    tree = ast.parse(Path(approvals.__file__).read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        if isinstance(node, ast.ImportFrom):
+            imported.add(node.module)
+    assert imported == {
+        "hashlib",
+        "os",
+        "re",
+        "subprocess",
+        "threading",
+        "datetime",
+        "validation.v03_artifacts",
+    }
