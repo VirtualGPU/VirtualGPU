@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -83,13 +84,20 @@ GIT_SHA = digest(Path("/usr/bin/git").read_bytes())
 EXPECTATION = canonical_json({"git": {"executable": "/usr/bin/git", "sha256": GIT_SHA}})
 
 
+TOOLCHAIN = canonical_json(
+    {"git": {"executable": "/usr/bin/git", "sha256": GIT_SHA}, "tools": "fixture"}
+)
+REFERENCES = approvals.REFERENCE_PATHS
+
+
 def strict(repository):
     return approvals.StrictGit(str(repository.clone), EXPECTATION)
 
 
 def history(repository):
     git = strict(repository)
-    return git, approvals.History(git, git.reference(approvals.MAIN_REF))
+    git.pin_published_main()
+    return git, git.history()
 
 
 # Repository admission.
@@ -260,7 +268,10 @@ def test_strict_reader_uses_a_fixed_environment_and_fixed_references(cloned, mon
     for identifier in ("HEAD", main.upper(), main[:12], main + "\n" + main, "0" * 40):
         with pytest.raises(approvals.AuthorityError):
             git.object(identifier)
-    git.close()
+    git.finish()
+    for read in (git.head, git.status, lambda: git.object(main), git.finish):
+        with pytest.raises(approvals.AuthorityError, match="finished"):
+            read()
 
 
 def test_strict_reader_starts_git_only_from_the_fixed_program_and_search_path(cloned, monkeypatch):
@@ -278,7 +289,7 @@ def test_strict_reader_starts_git_only_from_the_fixed_program_and_search_path(cl
     main = git.reference(approvals.MAIN_REF)
     git.object(main)
     git.pin_published_main()
-    git.close()
+    git.finish()
     assert len(launched) == 4
     for program, path, options in launched:
         assert (program, path) == ("/usr/bin/git", "/usr/bin:/bin")
@@ -319,7 +330,7 @@ def test_output_limits_stop_a_command(cloned, monkeypatch):
     with pytest.raises(approvals.AuthorityError, match="output limit"):
         for _ in range(8):
             git.object(main)
-    git.close()
+    git.abandon()
 
 
 def test_shallow_history_is_refused(repository, monkeypatch, tmp_path):
@@ -336,7 +347,7 @@ def test_shallow_history_is_refused(repository, monkeypatch, tmp_path):
 
 def test_history_asks_git_itself_whether_the_repository_is_complete(cloned, monkeypatch):
     git = strict(cloned)
-    main = git.reference(approvals.MAIN_REF)
+    git.pin_published_main()
     real = git._run
 
     def shallow(*arguments):
@@ -346,8 +357,8 @@ def test_history_asks_git_itself_whether_the_repository_is_complete(cloned, monk
 
     monkeypatch.setattr(git, "_run", shallow)
     with pytest.raises(approvals.AuthorityError, match="shallow"):
-        approvals.History(git, main)
-    git.close()
+        git.history()
+    git.abandon()
 
 
 def test_no_git_command_runs_before_the_repository_is_admitted(cloned, monkeypatch):
@@ -418,6 +429,101 @@ def test_main_is_pinned_once_and_the_remote_must_exist(cloned):
         strict(cloned).pin_published_main()
 
 
+def replace_checkout(repository):
+    """Put a copy with new directories at the admitted checkout path."""
+    moved = repository.clone.parent / "moved-checkout"
+    repository.clone.rename(moved)
+    shutil.copytree(moved, repository.clone, symlinks=True)
+
+
+def append_alias(repository):
+    with (repository.clone / ".git/config").open("ab") as stream:
+        stream.write(b"[alias]\n\tstatus = !false\n")
+
+
+def add_alternates(repository):
+    (repository.clone / ".git/objects/info").mkdir(exist_ok=True)
+    (repository.clone / ".git/objects/info/alternates").write_bytes(b"/nonexistent\n")
+
+
+CHECKOUT_CHANGES = {
+    "checkout-replaced": (replace_checkout, "changed after it was admitted"),
+    "configuration-edited": (append_alias, "configuration differs"),
+    "feature-added": (add_alternates, "disallowed feature"),
+}
+
+
+@pytest.mark.parametrize("change", CHECKOUT_CHANGES)
+@pytest.mark.parametrize("moment", ("before-command", "before-batch", "at-finish"))
+def test_checkout_changed_after_admission_stops_git_and_the_final_check(
+    cloned, monkeypatch, change, moment
+):
+    alter, message = CHECKOUT_CHANGES[change]
+    git = strict(cloned)
+    main = git.pin_published_main()
+    if moment == "at-finish":
+        git.history()
+    launched = []
+    real = approvals.subprocess.Popen
+
+    def record(arguments, **options):
+        launched.append(arguments)
+        return real(arguments, **options)
+
+    monkeypatch.setattr(approvals.subprocess, "Popen", record)
+    alter(cloned)
+    reads = {
+        "before-command": (git.head, git.status, git.is_complete, git.finish),
+        "before-batch": (lambda: git.object(main),),
+        "at-finish": (git.finish,),
+    }[moment]
+    for read in reads:
+        with pytest.raises(approvals.AuthorityError, match=message):
+            read()
+    assert launched == []
+    git.abandon()
+
+
+def test_replaced_git_program_after_its_check_stops_git(cloned, monkeypatch):
+    git = strict(cloned)
+    launched = []
+    monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
+    monkeypatch.setattr(approvals, "read_private_file", lambda path: b"another program")
+    for read in (git.head, git.pin_published_main, git.finish):
+        with pytest.raises(approvals.AuthorityError, match="differs from the pinned executable"):
+            read()
+    assert launched == []
+
+
+def test_history_exists_only_for_the_main_pin_matched_to_the_remote(cloned):
+    git = strict(cloned)
+    local = git.reference(approvals.MAIN_REF)
+    with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
+        git.history()
+    for token in (local, object(), None):
+        with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
+            approvals.History(git, token)
+    with pytest.raises(TypeError):
+        approvals.History(git)
+    cloned.commit("Upstream moved", {"moved.txt": b"moved\n"})
+    with pytest.raises(approvals.AuthorityError, match="Fetch origin"):
+        git.pin_published_main()
+    with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
+        git.history()
+    with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
+        approvals.History(git, local)
+    with pytest.raises(approvals.AuthorityError, match="once"):
+        git.pin_published_main()
+    git.abandon()
+
+    cloned.refresh()
+    git = strict(cloned)
+    pin = git.pin_published_main()
+    record = git.history()
+    assert record.pin == pin != local and record.chain[1] == local
+    git.finish()
+
+
 # History.
 
 
@@ -437,7 +543,7 @@ def test_path_added_once_is_found_through_merges_and_squashes(repository, monkey
     assert record.blob(record.pin, path) == b"final\n"
     assert record.reaches(merge, side) and not record.reaches(side, merge)
     assert record.entry(side, "validation/v03-approvals")[0] == b"40000"
-    git.close()
+    git.finish()
 
 
 @pytest.mark.parametrize(
@@ -533,7 +639,7 @@ def test_path_that_was_not_added_exactly_once_is_refused(tmp_path, monkeypatch, 
     else:
         with pytest.raises(approvals.AuthorityError, match="added exactly once|absent from main"):
             record.introduction(path)
-    git.close()
+    git.finish()
 
 
 def test_tag_on_a_merged_side_line_is_an_ancestor_but_not_on_the_first_parent_chain(
@@ -552,7 +658,7 @@ def test_tag_on_a_merged_side_line_is_an_ancestor_but_not_on_the_first_parent_ch
     final = repo.commit("F", {"f.txt": b"f\n"})
     monkeypatch.setattr(approvals, "GIT_CONFIG", repo.make_clone())
     git, record = history(repo)
-    tag_object, revision = approvals.tagged_revision(git, record)
+    tag_object, revision = record.tag()
     assert revision == tagged and tag_object != tagged
     assert tagged not in record.chain and first in record.chain
     record.require_before(revision, final, "fixture")
@@ -563,7 +669,7 @@ def test_tag_on_a_merged_side_line_is_an_ancestor_but_not_on_the_first_parent_ch
         record.require_before(final, revision, "fixture")
     with pytest.raises(approvals.AuthorityError, match="Git order"):
         record.require_before(revision, first, "fixture")
-    git.close()
+    git.finish()
 
 
 def _loose(repo, identifier):
@@ -617,24 +723,27 @@ def test_missing_or_replaced_objects_anywhere_in_history_are_refused(
         path.write_bytes(_loose(repo, first if identifier != first else side).read_bytes())
     git = strict(repo)
     with pytest.raises(approvals.AuthorityError, match="Git (object|command)|not a commit"):
-        record = approvals.History(git, git.reference(approvals.MAIN_REF))
-        approvals.tagged_revision(git, record)
+        git.pin_published_main()
+        record = git.history()
+        record.tag()
         record.entry(side, "validation/side.txt")
         record.blob(side, "validation/side.txt")
-    git.close()
+    git.abandon()
 
 
 def test_first_parent_chain_must_match_the_commit_objects(cloned, monkeypatch):
     git = strict(cloned)
-    main = git.reference(approvals.MAIN_REF)
-    chain = git.first_parent(main)
+    chain = git.first_parent(git.pin_published_main())
     monkeypatch.setattr(git, "first_parent", lambda pin: [chain[0]])
     with pytest.raises(approvals.AuthorityError, match="first-parent history"):
-        approvals.History(git, main)
+        git.history()
+    git.abandon()
+    git = strict(cloned)
+    git.pin_published_main()
     monkeypatch.setattr(git, "first_parent", lambda pin: chain + [chain[-1]])
     with pytest.raises(approvals.AuthorityError, match="first-parent history"):
-        approvals.History(git, main)
-    git.close()
+        git.history()
+    git.abandon()
 
 
 # Timestamps.
@@ -693,7 +802,14 @@ class Chain:
         }
         monkeypatch.setattr(approvals, "REGISTRATIONS", self.registrations)
         monkeypatch.setattr(approvals, "PROFILES", self.profiles)
-        self.revision = repo.commit("Release", {"release.txt": b"release\n"})
+        self.bound = {
+            "release.txt": b"release\n",
+            approvals.FIT_EXPECTATION: EXPECTATION,
+            approvals.TOOLCHAIN_EXPECTATION: TOOLCHAIN,
+            approvals.RELEASE: b"release record\n",
+            approvals.SCORE_APPROVAL: b"score approval\n",
+        }
+        self.revision = repo.commit("Release", self.bound)
         repo.git("tag", "-a", "v0.3-final", "-m", "tag")
         self.tag_object = repo.git("rev-parse", "refs/tags/v0.3-final").strip()
         self.identity = {
@@ -711,38 +827,43 @@ class Chain:
         self.commits = {}
 
     def record(self, name):
-        reference = {"path": "fixture.json", "sha256": SHA}
+        reference = {role: {"path": path, "sha256": SHA} for role, path in REFERENCES.items()}
+        reference["environment_expectation"]["sha256"] = digest(EXPECTATION)
         common = {"status": approvals.APPROVALS[name][1], "timestamp_utc": STAMP, **self.identity}
         if name == "matrix":
             return {
                 **common,
                 "output_names": approvals.output_names("matrix"),
                 "historical_inputs_sha256": SHA,
-                "fit_code_sha256": {"validation/fit.py": SHA},
-                "comparison_code_sha256": {"validation/check.py": SHA},
-                "environment_expectation": reference,
-                "build_receipt": reference,
+                "fit_code_sha256": {
+                    path: SHA for path in (*approvals.CODE_ROOTS["fit_code_sha256"], "a/b.py")
+                },
+                "comparison_code_sha256": dict.fromkeys(
+                    approvals.CODE_ROOTS["comparison_code_sha256"], SHA
+                ),
+                "environment_expectation": reference["environment_expectation"],
+                "build_receipt": reference["build_receipt"],
                 "deployment_sha256": SHA,
             }
         if name == "fit":
             return {
                 **common,
                 "output_names": approvals.output_names("fit"),
-                "matrix_run": reference,
-                "matrix": reference,
-                "row_inventory": reference,
-                "stage1_receipt": reference,
+                "matrix_run": reference["matrix_run"],
+                "matrix": reference["matrix"],
+                "row_inventory": reference["row_inventory"],
+                "stage1_receipt": reference["stage1_receipt"],
                 "deployment_sha256": SHA,
             }
         return {
             **common,
             "outputs": {stage: approvals.output_names(stage) for stage in ("forecast", "geometry")},
-            "release_sha256": SHA,
-            "score_approval_sha256": SHA,
-            "fit_run": reference,
-            "fits": reference,
-            "stage2_receipt": reference,
-            "toolchain_expectation_sha256": SHA,
+            "release_sha256": digest(self.bound[approvals.RELEASE]),
+            "score_approval_sha256": digest(self.bound[approvals.SCORE_APPROVAL]),
+            "fit_run": reference["fit_run"],
+            "fits": reference["fits"],
+            "stage2_receipt": reference["stage2_receipt"],
+            "toolchain_expectation_sha256": digest(TOOLCHAIN),
             "deployments": {"forecast": SHA, "geometry": "4" * 64},
         }
 
@@ -752,22 +873,30 @@ class Chain:
         self.commits[name] = self.repo.commit(f"Approve {name}", {path: raw})
         return raw
 
-    def open(self):
+    def checkout(self):
         if not self.repo.clone.exists():
             self.monkeypatch.setattr(approvals, "GIT_CONFIG", self.repo.make_clone())
         else:
             self.repo.refresh()
+        return str(self.repo.clone)
+
+    def open(self):
+        self.checkout()
         git = strict(self.repo)
-        record = approvals.History(git, git.reference(approvals.MAIN_REF))
-        tag_object, revision = approvals.tagged_revision(git, record)
+        git.pin_published_main()
+        record = git.history()
+        tag_object, revision = record.tag()
         return git, record, tag_object, revision
 
     def read(self, through="prediction"):
         git, record, tag_object, revision = self.open()
         try:
-            return approvals.read_authorizations(record, tag_object, revision, through)
-        finally:
-            git.close()
+            result = approvals.read_authorizations(record, tag_object, revision, through)
+        except BaseException:
+            git.abandon()
+            raise
+        git.finish()
+        return result
 
 
 @pytest.fixture
@@ -828,7 +957,7 @@ def test_authorization_before_or_at_the_tag_is_refused(tmp_path, monkeypatch):
     assert revision == record.introduction(path)
     with pytest.raises(approvals.AuthorityError, match="Git order"):
         approvals.read_authorizations(record, tag_object, revision, "matrix")
-    git.close()
+    git.finish()
 
 
 def test_authorization_on_a_line_that_does_not_contain_the_tag_is_refused(tmp_path, monkeypatch):
@@ -844,7 +973,7 @@ def test_authorization_on_a_line_that_does_not_contain_the_tag_is_refused(tmp_pa
     assert record.reaches(record.pin, revision)
     with pytest.raises(approvals.AuthorityError, match="Git order"):
         approvals.read_authorizations(record, tag_object, revision, "matrix")
-    git.close()
+    git.finish()
 
 
 @pytest.mark.parametrize(
@@ -970,6 +1099,16 @@ def test_tagged_registration_and_profile_bytes_must_match_their_pins(tmp_path, m
         ("matrix", "empty-code-map"),
         ("matrix", "code-map-digest"),
         ("matrix", "reference-extra"),
+        ("matrix", "reference-other-path"),
+        ("matrix", "reference-absolute-path"),
+        ("matrix", "code-map-without-a-root"),
+        ("matrix", "code-map-absolute-key"),
+        ("matrix", "code-map-parent-key"),
+        ("matrix", "code-map-doubled-separator"),
+        ("matrix", "code-map-swapped"),
+        ("fit", "references-swapped"),
+        ("fit", "reference-in-subdirectory"),
+        ("prediction", "reference-of-another-role"),
         ("matrix", "deployment-digest"),
         ("fit", "reference-digest"),
         ("fit", "status"),
@@ -1003,13 +1142,36 @@ def test_authorization_with_an_inexact_shape_is_refused(chain, name, change):
     if change == "empty-code-map":
         record["fit_code_sha256"] = {}
     if change == "code-map-digest":
-        record["comparison_code_sha256"] = {"validation/check.py": "abc"}
+        record["comparison_code_sha256"]["validation/v03_check_fit.py"] = "abc"
     if change == "reference-extra":
         record["build_receipt"] = {**record["build_receipt"], "note": "x"}
     if change == "deployment-digest":
         record["deployment_sha256"] = "/private/deployment.json"
+    if change == "reference-other-path":
+        record["environment_expectation"]["path"] = approvals.TOOLCHAIN_EXPECTATION
+    if change == "reference-absolute-path":
+        record["build_receipt"]["path"] = "/private/v03-fit-build-receipt.json"
+    if change == "code-map-without-a-root":
+        del record["fit_code_sha256"]["validation/v03_fit_historical.py"]
+    if change == "code-map-absolute-key":
+        record["fit_code_sha256"]["/validation/extra.py"] = SHA
+    if change == "code-map-parent-key":
+        record["comparison_code_sha256"]["validation/../validation/extra.py"] = SHA
+    if change == "code-map-doubled-separator":
+        record["comparison_code_sha256"]["validation//extra.py"] = SHA
+    if change == "code-map-swapped":
+        record["fit_code_sha256"], record["comparison_code_sha256"] = (
+            record["comparison_code_sha256"],
+            record["fit_code_sha256"],
+        )
+    if change == "references-swapped":
+        record["matrix"], record["row_inventory"] = record["row_inventory"], record["matrix"]
+    if change == "reference-in-subdirectory":
+        record["matrix_run"]["path"] = "runs/v03-matrix-run.json"
+    if change == "reference-of-another-role":
+        record["fit_run"]["path"] = "v03-matrix-run.json"
     if change == "reference-digest":
-        record["matrix"] = {"path": "fixture.json", "sha256": "abc"}
+        record["matrix"] = {**record["matrix"], "sha256": "abc"}
     if change == "outputs-geometry":
         record["outputs"]["geometry"] = ["v03-near-l2-geometry.json"]
     if change == "outputs-extra-stage":
@@ -1041,7 +1203,7 @@ def test_expectation_must_equal_the_tag_blob_and_the_approved_digest(tmp_path, m
             approvals.authenticate_expectation(record, revision, path, raw, bound)
     with pytest.raises(approvals.AuthorityError):
         approvals.authenticate_expectation(record, revision, "absent.txt", b"", digest(b""))
-    git.close()
+    git.finish()
 
 
 def test_prediction_authorization_binds_published_release_approval_and_tool_pins(
@@ -1070,14 +1232,188 @@ def test_prediction_authorization_binds_published_release_approval_and_tool_pins
     for key in bound:
         with pytest.raises(approvals.AuthorityError, match="published release or tagged pins"):
             approvals.verify_prediction_bindings(record, revision, {**bound, key: SHA})
-    git.close()
+    git.finish()
     chain.repo.commit("Edit approval after the tag", {approvals.SCORE_APPROVAL: b"edited\n"})
     git, record, _, revision = chain.open()
     with pytest.raises(approvals.AuthorityError, match="published release or tagged pins"):
         approvals.verify_prediction_bindings(
             record, revision, {**bound, "score_approval_sha256": digest(b"edited\n")}
         )
-    git.close()
+    git.finish()
+
+
+# The batch reader's end and the single authority entry.
+
+BATCH = """
+import subprocess, sys
+mode, arguments = sys.argv[1], sys.argv[2:]
+child = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+output = sys.stdout.buffer
+while line := sys.stdin.buffer.readline():
+    child.stdin.write(line)
+    child.stdin.flush()
+    header = child.stdout.readline()
+    output.write(header)
+    fields = header.split()
+    if len(fields) == 3:
+        output.write(child.stdout.read(int(fields[2]) + 1))
+    output.flush()
+child.stdin.close()
+child.wait()
+if mode == "diagnostics":
+    sys.stderr.buffer.write(b"x" * (64 * 1024 + 1))
+if mode == "quiet-diagnostics":
+    sys.stderr.buffer.write(b"x" * (64 * 1024))
+if mode == "more-output":
+    output.write(b"x")
+sys.exit(9 if mode == "status" else 0)
+"""
+
+
+def faulty_batch(monkeypatch, mode):
+    """Answer every object like Git, then end the batch reader in the given way."""
+    real = approvals.subprocess.Popen
+    started = []
+
+    def launch(arguments, **options):
+        if arguments[-2:] == ["cat-file", "--batch"]:
+            started.append(mode)
+            arguments = [sys.executable, "-I", "-S", "-B", "-c", BATCH, mode, *arguments]
+        return real(arguments, **options)
+
+    monkeypatch.setattr(approvals.subprocess, "Popen", launch)
+    return started
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    (
+        ("diagnostics", "output limit"),
+        ("more-output", "output limit"),
+        ("status", "Git command failed"),
+    ),
+)
+def test_batch_reader_that_ends_badly_after_its_last_object_is_refused(
+    chain, monkeypatch, mode, message
+):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    checkout = chain.checkout()
+    assert approvals.read_authority(checkout, "forecast").pin == chain.commits["prediction"]
+
+    started = faulty_batch(monkeypatch, mode)
+    git, record, tag_object, revision = chain.open()
+    # Every object was returned and verified. Only the end of the process is wrong.
+    assert approvals.read_authorizations(record, tag_object, revision, "prediction")
+    with pytest.raises(approvals.AuthorityError, match=message):
+        git.finish()
+    with pytest.raises(approvals.AuthorityError, match="finished"):
+        record.blob(revision, "README.md")
+    read = []
+    with pytest.raises(approvals.AuthorityError, match=message):
+        approvals.read_authority(checkout, "forecast", lambda *a: read.append(a))
+    assert len(read) == 1 and started == [mode, mode]
+
+
+def test_batch_reader_within_its_limits_ends_cleanly(chain, monkeypatch):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    started = faulty_batch(monkeypatch, "quiet-diagnostics")
+    assert approvals.read_authority(chain.checkout(), "geometry").revision == chain.revision
+    assert started == ["quiet-diagnostics"]
+
+
+@pytest.mark.parametrize("stage", approvals.STAGES)
+def test_authority_is_returned_complete_after_the_reader_ended(chain, monkeypatch, stage):
+    raws = {name: chain.publish(name) for name in ("matrix", "fit", "prediction")}
+    checkout = chain.checkout()
+    name = approvals.STAGE_APPROVAL[stage]
+    events = []
+    real = approvals.StrictGit.finish
+
+    def finish(git):
+        events.append("finish")
+        return real(git)
+
+    def reader(history, tag_object, revision):
+        events.append("reader")
+        assert (tag_object, revision) == (chain.tag_object, chain.revision)
+        return history.blob(revision, "release.txt")
+
+    monkeypatch.setattr(approvals.StrictGit, "finish", finish)
+    result = approvals.read_authority(checkout, stage, reader)
+    assert events == ["reader", "finish"]
+    assert result.pin == result.head == chain.commits["prediction"]
+    assert (result.tag_object, result.revision) == (chain.tag_object, chain.revision)
+    assert result.identity == chain.identity and result.status == b""
+    assert result.record == chain.record(name) == result.authorizations[name][0]
+    assert result.authorization == {
+        "path": approvals.APPROVALS[name][0],
+        "commit": chain.commits[name],
+        "sha256": digest(raws[name]),
+    }
+    assert result.deployment_sha256 == ("4" * 64 if stage == "geometry" else SHA)
+    assert result.expectation == (TOOLCHAIN if name == "prediction" else EXPECTATION)
+    assert result.extra == b"release\n"
+    assert approvals.read_authority(checkout, stage).extra is None
+    with pytest.raises(AttributeError):
+        result.pin = "0" * 40
+    with pytest.raises(approvals.AuthorityError, match="reading the authority"):
+        approvals.Authority(object(), pin=result.pin)
+    with pytest.raises(TypeError):
+        approvals.Authority(pin=result.pin)
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "unknown-stage",
+        "main-not-fetched",
+        "expectation-edited",
+        "expectation-not-bound",
+        "expectation-missing",
+        "reader-fails",
+        "reader-replaces-checkout",
+    ),
+)
+def test_authority_is_not_returned_when_any_check_fails(chain, monkeypatch, change):
+    for name in ("matrix", "fit"):
+        chain.publish(name)
+    if change == "expectation-not-bound":
+        record = chain.record("prediction")
+        record["toolchain_expectation_sha256"] = SHA
+        chain.publish("prediction", record)
+    else:
+        chain.publish("prediction")
+    checkout = chain.checkout()
+    expectation = chain.repo.clone / approvals.TOOLCHAIN_EXPECTATION
+    stage, reader, error, message = "forecast", None, approvals.AuthorityError, "."
+    if change == "unknown-stage":
+        stage, message = "prediction", "Unknown stage"
+    if change == "main-not-fetched":
+        chain.repo.commit("Upstream moved", {"moved.txt": b"moved\n"})
+        message = "Fetch origin"
+    if change == "expectation-edited":
+        expectation.write_bytes(EXPECTATION)
+        message = "approved bytes"
+    if change == "expectation-not-bound":
+        message = "published release or tagged pins"
+    if change == "expectation-missing":
+        expectation.unlink()
+        message = "repository file is missing"
+    if change == "reader-fails":
+        reader, error, message = (lambda *a: 1 // 0), ZeroDivisionError, "division"
+    if change == "reader-replaces-checkout":
+        reader, message = (lambda *a: replace_checkout(chain.repo)), "changed after it was admitted"
+    abandoned = []
+    real = approvals.StrictGit.abandon
+    monkeypatch.setattr(
+        approvals.StrictGit, "abandon", lambda git: (abandoned.append(1), real(git))[1]
+    )
+    with pytest.raises(error, match=message):
+        approvals.read_authority(checkout, stage, reader)
+    started = change not in ("unknown-stage", "expectation-missing", "reader-replaces-checkout")
+    assert abandoned == [1] * started
 
 
 # Deployments and roots.
@@ -1213,19 +1549,44 @@ def test_deployment_file_must_be_private_canonical_and_outside_the_roots(deploye
     write, checkout, identities, base = deployed
     path, sha, record = write()
     raw = Path(path).read_bytes()
-    for target in (Path(checkout) / "d.json", Path(identities["public"]["path"]) / "d.json"):
+    name = Path(path).name
+    for target in (Path(checkout) / name, Path(identities["public"]["path"]) / name):
         target.write_bytes(raw)
         with pytest.raises(approvals.AuthorityError, match="outside"):
             approvals.load_deployment(str(target), "forecast", sha, checkout)
-    link = base / "private" / "link.json"
+    linked = base / "linked"
+    linked.mkdir()
+    link = linked / name
     link.symlink_to(path)
-    for spelling in (str(link), path + "/", path.replace("/private/", "/private//"), "d.json"):
+    for spelling in (str(link), path + "/", path.replace("/private/", "/private//"), name):
         with pytest.raises(approvals.AuthorityError, match="canonical path"):
             approvals.load_deployment(spelling, "forecast", sha, checkout)
     alias = base / "alias"
     alias.symlink_to(base / "private")
     with pytest.raises(approvals.AuthorityError, match="canonical path"):
         approvals.load_deployment(str(alias / Path(path).name), "forecast", sha, checkout)
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "unassigned.json",
+        "v03-fit-deployment.json",
+        "v03-forecast-deployment.json.copy",
+        "V03-forecast-deployment.json",
+    ),
+)
+def test_deployment_is_read_only_from_the_file_name_of_its_stage(deployed, monkeypatch, name):
+    write, checkout, _, base = deployed
+    path, sha, record = write()
+    assert approvals.load_deployment(path, "forecast", sha, checkout) == record
+    other = base / "private" / name
+    other.write_bytes(Path(path).read_bytes())
+    opened = []
+    monkeypatch.setattr(approvals, "read_private_file", lambda path: opened.append(path))
+    with pytest.raises(approvals.AuthorityError, match="fixed file name"):
+        approvals.load_deployment(str(other), "forecast", sha, checkout)
+    assert opened == []
 
 
 def test_root_identity_survives_reopening_and_detects_replacement(deployed):
@@ -1320,29 +1681,40 @@ def test_complete_stage_has_a_marker_outputs_and_a_final_index(public_root):
     assert marker == {"path": f".v03-forecast-{SHA}.started.json", "sha256": digest(raw)}
     assert raw == canonical_json(json.loads(raw)) and json.loads(raw)["status"] == "started"
     with pytest.raises(approvals.AuthorityError, match="missing"):
-        approvals.read_index(root, "forecast")
+        approvals.read_run(root, "forecast")
     with pytest.raises(approvals.AuthorityError, match="stage output is missing"):
         approvals.publish_index(root, "forecast", marker)
     write_outputs(directory, "forecast")
     reference = approvals.publish_index(root, "forecast", marker)
-    index, started, read = approvals.read_index(root, "forecast", reference["sha256"])
-    assert read == reference and started == json.loads(raw)
+    run = approvals.read_run(root, "forecast", reference["sha256"])
+    index = run.index
+    assert run.reference == reference and run.marker == json.loads(raw)
+    assert run.stage == "forecast" and run.root is root
+    assert run.outputs == {
+        name: canonical_json({"fixture": name}) for name in approvals.STAGE_OUTPUTS["forecast"]
+    }
+    with pytest.raises(AttributeError):
+        run.index = {}
+    with pytest.raises(approvals.AuthorityError, match="reading a complete stage"):
+        approvals.Run(object(), stage="forecast", index=index, root=root)
     assert [row["path"] for row in index["artifacts"]] == sorted(
         (marker["path"], *approvals.STAGE_OUTPUTS["forecast"])
     )
     assert "v03-forecast-run.json" not in {row["path"] for row in index["artifacts"]}
-    approvals.require_bound_run(index, authorization("forecast"), "4" * 64, IDENTITY)
+    approvals.require_bound_run(run, authorization("forecast"), "4" * 64, IDENTITY)
+    with pytest.raises(approvals.AuthorityError, match="bound to another"):
+        approvals.require_bound_run(index, authorization("forecast"), "4" * 64, IDENTITY)
     for other in (
         (authorization("forecast", "5" * 64), "4" * 64, IDENTITY),
         (authorization("forecast"), SHA, IDENTITY),
         (authorization("forecast"), "4" * 64, {**IDENTITY, "tag_object": "8" * 40}),
     ):
         with pytest.raises(approvals.AuthorityError, match="bound to another"):
-            approvals.require_bound_run(index, *other)
+            approvals.require_bound_run(run, *other)
     with pytest.raises(FileExistsError):
         approvals.publish_index(root, "forecast", marker)
     with pytest.raises(approvals.AuthorityError, match="bound digest"):
-        approvals.read_index(root, "forecast", SHA)
+        approvals.read_run(root, "forecast", SHA)
 
 
 @pytest.mark.parametrize(
@@ -1386,21 +1758,22 @@ def test_another_stage_does_not_block_and_geometry_binds_the_forecast_index(publ
         root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
     )
     write_outputs(directory, "forecast")
-    run = approvals.publish_index(root, "forecast", forecast)
+    reference = approvals.publish_index(root, "forecast", forecast)
+    run = approvals.read_run(root, "forecast")
     with pytest.raises(approvals.AuthorityError, match="only geometry"):
         approvals.reserve_marker(root, "geometry", IDENTITY, "5" * 64, authorization("geometry"))
     with pytest.raises(approvals.AuthorityError, match="only geometry"):
         approvals.reserve_marker(
-            root, "matrix", IDENTITY, "5" * 64, authorization("matrix"), forecast_run=run
+            root, "matrix", IDENTITY, "5" * 64, authorization("matrix"), forecast=run
         )
     geometry = approvals.reserve_marker(
-        root, "geometry", IDENTITY, "5" * 64, authorization("geometry"), forecast_run=run
+        root, "geometry", IDENTITY, "5" * 64, authorization("geometry"), forecast=run
     )
     write_outputs(directory, "geometry")
     approvals.publish_index(root, "geometry", geometry)
-    index, started, _ = approvals.read_index(root, "geometry")
-    assert started["forecast_run"] == run and "forecast_run" not in index
-    assert approvals.read_index(root, "forecast", run["sha256"])[2] == run
+    read = approvals.read_run(root, "geometry")
+    assert read.marker["forecast_run"] == reference and "forecast_run" not in read.index
+    assert approvals.read_run(root, "forecast", reference["sha256"]).reference == reference
     matrix = approvals.reserve_marker(root, "matrix", IDENTITY, "5" * 64, authorization("matrix"))
     assert matrix["path"].startswith(".v03-matrix-")
 
@@ -1459,7 +1832,282 @@ def test_index_that_no_longer_matches_the_root_is_refused(public_root, change):
         )
         index_path.write_bytes(raw)
     with pytest.raises(approvals.AuthorityError, match="Index|Identity"):
-        approvals.read_index(root, "fit")
+        approvals.read_run(root, "fit")
+
+
+def test_markers_and_indexes_exist_only_in_a_public_root_and_evidence_only_in_a_private_one(
+    deployed, public_root
+):
+    _, _, identities, _ = deployed
+    root, directory = public_root
+    evidence = Path(identities["evidence"]["path"])
+    private = approvals.open_root(identities["evidence"], "private_evidence")
+    assert (root.purpose, private.purpose) == ("public_output", "private_evidence")
+    marker = approvals.reserve_marker(root, "fit", IDENTITY, "4" * 64, authorization("fit"))
+    write_outputs(directory, "fit")
+    approvals.publish_index(root, "fit", marker)
+    for name in os.listdir(directory):
+        if name != approvals.ROOT_ID:
+            shutil.copy(directory / name, evidence / name)
+    before = sorted(os.listdir(evidence))
+    closed = approvals.open_root(identities["public"], "public_output")
+    closed.close()
+    for other in (private, closed, root.descriptor, str(directory), None):
+        with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
+            approvals.reserve_marker(other, "matrix", IDENTITY, SHA, authorization("matrix"))
+        with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
+            approvals.publish_index(other, "fit", marker)
+        with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
+            approvals.read_run(other, "fit")
+    assert sorted(os.listdir(evidence)) == before
+
+    for other in (root, closed, private.descriptor, None):
+        with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
+            approvals.write_private_evidence(other, "v03-fit-stage2-receipt.json", b"{}\n")
+    assert not (directory / "v03-fit-stage2-receipt.json").exists()
+    approvals.write_private_evidence(private, "v03-fit-stage2-receipt.json", b"{}\n")
+    assert (evidence / "v03-fit-stage2-receipt.json").read_bytes() == b"{}\n"
+    with pytest.raises(FileExistsError):
+        approvals.write_private_evidence(private, "v03-fit-stage2-receipt.json", b"{}\n")
+    private.close()
+
+
+def test_every_file_of_a_run_is_read_once_and_the_same_bytes_are_checked_and_returned(
+    public_root, monkeypatch
+):
+    root, directory = public_root
+    marker = approvals.reserve_marker(root, "fit", IDENTITY, "4" * 64, authorization("fit"))
+    write_outputs(directory, "fit")
+    real = approvals.read_regular
+    reads = []
+
+    def changing(descriptor, name):
+        """Give the true bytes on the first read of a name and other bytes on every later one."""
+        raw, identity = real(descriptor, name)
+        reads.append(name)
+        if name != approvals.ROOT_ID and reads.count(name) > 1:
+            raw = raw.replace(b"started", b"STARTED").replace(b"fixture", b"altered")
+        return raw, identity
+
+    monkeypatch.setattr(approvals, "read_regular", changing)
+    names = sorted((marker["path"], *approvals.STAGE_OUTPUTS["fit"]))
+    reference = approvals.publish_index(root, "fit", marker)
+    assert sorted(name for name in reads if name != approvals.ROOT_ID) == names
+    reads.clear()
+    run = approvals.read_run(root, "fit", reference["sha256"])
+    assert sorted(name for name in reads if name != approvals.ROOT_ID) == sorted(
+        (*names, "v03-fit-run.json")
+    )
+    listed = {row["path"]: row["sha256"] for row in run.index["artifacts"]}
+    assert listed == {
+        marker["path"]: digest(canonical_json(run.marker)),
+        **{name: digest(raw) for name, raw in run.outputs.items()},
+    }
+    assert listed[marker["path"]] == marker["sha256"] and run.marker["status"] == "started"
+    assert sorted(run.outputs) == sorted(approvals.STAGE_OUTPUTS["fit"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "status",
+        "stage",
+        "timestamp",
+        "identity",
+        "authorization-of-another-stage",
+        "authorization-commit",
+        "deployment-digest",
+        "extra-key",
+        "forecast-run-on-fit",
+        "not-canonical",
+    ),
+)
+def test_an_invalid_marker_is_never_indexed_or_accepted(public_root, change):
+    root, directory = public_root
+    record = {
+        "status": "started",
+        "stage": "fit",
+        "timestamp_utc": STAMP,
+        "identity": IDENTITY,
+        "deployment_sha256": "4" * 64,
+        "authorization": authorization("fit"),
+    }
+    valid = canonical_json(record)
+    if change == "status":
+        record["status"] = "wrong"
+    if change == "stage":
+        record["stage"] = "matrix"
+    if change == "timestamp":
+        record["timestamp_utc"] = "2026-12-01T00:00:00Z"
+    if change == "identity":
+        record["identity"] = {**IDENTITY, "build": {**IDENTITY["build"], "dirty": True}}
+    if change == "authorization-of-another-stage":
+        record["authorization"] = authorization("matrix")
+    if change == "authorization-commit":
+        record["authorization"] = {**authorization("fit"), "commit": "main"}
+    if change == "deployment-digest":
+        record["deployment_sha256"] = "/private/v03-fit-deployment.json"
+    if change == "extra-key":
+        record["note"] = "unregistered"
+    if change == "forecast-run-on-fit":
+        record["forecast_run"] = {"path": "v03-forecast-run.json", "sha256": SHA}
+    raw = (
+        json.dumps(record, indent=2).encode()
+        if change == "not-canonical"
+        else canonical_json(record)
+    )
+    name = approvals.marker_name("fit", SHA)
+    write_outputs(directory, "fit")
+    (directory / name).write_bytes(raw)
+    with pytest.raises(approvals.AuthorityError, match="Marker|Identity"):
+        approvals.publish_index(root, "fit", {"path": name, "sha256": digest(raw)})
+    assert not (directory / "v03-fit-run.json").exists()
+
+    # An index that an earlier program wrote for such a marker is refused as well.
+    (directory / name).write_bytes(valid)
+    approvals.publish_index(root, "fit", {"path": name, "sha256": digest(valid)})
+    index_path = directory / "v03-fit-run.json"
+    index = json.loads(index_path.read_bytes())
+    next(row for row in index["artifacts"] if row["path"] == name)["sha256"] = digest(raw)
+    index_path.chmod(0o644)
+    index_path.write_bytes(canonical_json(index))
+    (directory / name).write_bytes(raw)
+    with pytest.raises(approvals.AuthorityError, match="Marker|Identity"):
+        approvals.read_run(root, "fit")
+
+
+def test_index_marker_reference_must_name_this_attempt(public_root):
+    root, directory = public_root
+    marker = approvals.reserve_marker(root, "fit", IDENTITY, "4" * 64, authorization("fit"))
+    write_outputs(directory, "fit")
+    other = approvals.marker_name("fit", "9" * 64)
+    (directory / other).write_bytes((directory / marker["path"]).read_bytes())
+    for reference in (
+        {**marker, "sha256": SHA},
+        {**marker, "path": other},
+        {**marker, "path": "v03-fit-bundle.json"},
+        {**marker, "path": "/etc/hostname"},
+        {**marker, "path": None},
+        {**marker, "commit": "7" * 40},
+        marker["path"],
+    ):
+        with pytest.raises(approvals.AuthorityError, match="Index"):
+            approvals.publish_index(root, "fit", reference)
+    assert not (directory / "v03-fit-run.json").exists()
+    with pytest.raises(approvals.AuthorityError, match="unknown stage"):
+        approvals.publish_index(root, "freeze", marker)
+    with pytest.raises(approvals.AuthorityError, match="unknown stage"):
+        approvals.read_run(root, "freeze")
+
+
+def test_geometry_is_bound_to_the_verified_forecast_run_of_its_root(deployed, public_root):
+    _, _, _, base = deployed
+    root, directory = public_root
+    forecast = approvals.reserve_marker(
+        root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
+    )
+    write_outputs(directory, "forecast")
+    reference = approvals.publish_index(root, "forecast", forecast)
+    run = approvals.read_run(root, "forecast")
+
+    elsewhere = base / "elsewhere"
+    elsewhere.mkdir()
+    identity = {
+        "path": str(elsewhere),
+        "root_id_sha256": approvals.provision_root(str(elsewhere), "public_output"),
+    }
+    for name in os.listdir(directory):
+        if name != approvals.ROOT_ID:
+            shutil.copy(directory / name, elsewhere / name)
+    other = approvals.open_root(identity, "public_output")
+    foreign = approvals.read_run(other, "forecast")
+    assert foreign.reference == reference and foreign.root is not root
+    before = sorted(os.listdir(directory))
+    for unverified in (
+        reference,
+        {"path": "/private/v03-forecast-run.json", "sha256": SHA},
+        run.index,
+        foreign,
+        approvals.read_run(root, "forecast").marker,
+    ):
+        with pytest.raises(approvals.AuthorityError, match="verified forecast run of this root"):
+            approvals.reserve_marker(
+                root, "geometry", IDENTITY, "5" * 64, authorization("geometry"), forecast=unverified
+            )
+    assert sorted(os.listdir(directory)) == before
+    other.close()
+
+    geometry = approvals.reserve_marker(
+        root, "geometry", IDENTITY, "5" * 64, authorization("geometry"), forecast=run
+    )
+    write_outputs(directory, "geometry")
+    # The forecast index is replaced by another complete one before geometry is indexed.
+    index_path = directory / "v03-forecast-run.json"
+    original = index_path.read_bytes()
+    replaced = canonical_json({**json.loads(original), "timestamp_utc": STAMP})
+    index_path.chmod(0o644)
+    index_path.write_bytes(replaced)
+    assert approvals.read_run(root, "forecast").reference["sha256"] == digest(replaced)
+    with pytest.raises(approvals.AuthorityError, match="bound digest"):
+        approvals.publish_index(root, "geometry", geometry)
+    assert not (directory / "v03-geometry-run.json").exists()
+    index_path.write_bytes(original)
+    approvals.publish_index(root, "geometry", geometry)
+    assert approvals.read_run(root, "geometry").marker["forecast_run"] == reference
+    index_path.write_bytes(replaced)
+    with pytest.raises(approvals.AuthorityError, match="bound digest"):
+        approvals.read_run(root, "geometry")
+
+    # A marker that names another path for the forecast index is not a geometry marker.
+    marker_path = directory / geometry["path"]
+    started = json.loads(marker_path.read_bytes())
+    started["forecast_run"] = {"path": "/private/v03-forecast-run.json", "sha256": digest(replaced)}
+    marker_path.chmod(0o644)
+    marker_path.write_bytes(canonical_json(started))
+    with pytest.raises(approvals.AuthorityError, match="Index|Marker"):
+        approvals.read_run(root, "geometry")
+
+
+def descriptors():
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_failed_checks_leave_no_open_descriptor(cloned, deployed, tmp_path):
+    _, _, identities, _ = deployed
+    checkout = str(cloned.clone)
+    link = tmp_path / "link"
+    link.symlink_to(cloned.clone)
+    (cloned.clone / "linked").symlink_to(cloned.clone / ".git")
+    failing = (
+        lambda: approvals.admit_repository(checkout + "/absent/deeper"),
+        lambda: approvals.admit_repository(str(link)),
+        lambda: approvals.read_checkout_file(checkout, "absent/deeper/file.json"),
+        lambda: approvals.read_checkout_file(checkout, "linked/config"),
+        lambda: approvals.read_checkout_file(checkout, ".git/absent"),
+        lambda: approvals.open_root(
+            {**identities["public"], "root_id_sha256": SHA}, "public_output"
+        ),
+        lambda: approvals.open_root(identities["public"], "private_evidence"),
+        lambda: approvals.open_root(
+            {**identities["public"], "path": identities["public"]["path"] + "/absent"},
+            "public_output",
+        ),
+        lambda: approvals.provision_root(str(tmp_path / "absent" / "root"), "public_output"),
+        lambda: approvals.load_deployment(
+            str(tmp_path / "absent" / "v03-fit-deployment.json"), "fit", SHA, checkout
+        ),
+    )
+    before = descriptors()
+    for call in failing:
+        for _ in range(8):
+            with pytest.raises(approvals.AuthorityError):
+                call()
+    assert descriptors() == before
+    (cloned.clone / ".git/shallow").write_bytes(b"")
+    for _ in range(8):
+        with pytest.raises(approvals.AuthorityError, match="disallowed feature"):
+            approvals.admit_repository(checkout)
+    assert descriptors() == before
 
 
 def test_marker_arguments_are_checked_before_anything_is_written(public_root):
@@ -1492,13 +2140,9 @@ approvals.GIT_CONFIG = open(sys.argv[2] + "/.git/config", "rb").read()
 approvals.REGISTRATIONS = eval(sys.argv[3])
 approvals.PROFILES = eval(sys.argv[4])
 checkout = sys.argv[2]
-approvals.admit_repository(checkout)
-git = approvals.StrictGit(checkout, approvals.read_checkout_file(checkout, "expectation.json"))
-pin = git.pin_published_main()
-history = approvals.History(git, pin)
-tag_object, revision = approvals.tagged_revision(git, history)
-approvals.read_authorizations(history, tag_object, revision, "prediction")
-git.close()
+for stage in approvals.STAGES:
+    result = approvals.read_authority(checkout, stage)
+    assert result.authorization["path"] == approvals.APPROVALS[approvals.STAGE_APPROVAL[stage]][0]
 allowed = {"validation", "validation.holdout", "validation.v03_approvals",
            "validation.v03_artifacts", "__main__"}
 loaded = sorted(name for name in sys.modules
@@ -1511,8 +2155,7 @@ def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
     for name in ("matrix", "fit", "prediction"):
         chain.publish(name)
     git, _, _, _ = chain.open()
-    git.close()
-    (chain.repo.clone / "expectation.json").write_bytes(EXPECTATION)
+    git.finish()
     root = str(Path(approvals.__file__).resolve().parents[1])
     output = subprocess.check_output(
         [

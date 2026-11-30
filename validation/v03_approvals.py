@@ -3,16 +3,22 @@
 Everything here runs before a stage is authorized, so it imports the standard
 library and standard-library-only helpers. It never imports the capture plan.
 
-Call order for a producer:
+A producer calls ``read_authority(checkout, stage, reader)`` once. That function
+admits the repository, checks the installed Git against the checkout's
+expectation, pins published main, reads and validates history, reads the
+authorizations and runs ``reader`` on the open history. It returns only after the
+Git batch process ended cleanly and the repository was rechecked. Nothing read
+from history exists outside it before that final check.
 
-1. ``admit_repository(checkout)`` and ``verify_git_pin(expectation_bytes)``. No Git yet.
-2. ``StrictGit(checkout, expectation_bytes)``, then ``pin_published_main()`` once.
-3. ``History(git, pin)``, ``tagged_revision``, ``read_authorizations``.
-4. ``load_deployment`` with the digest from the authorization, then ``open_root``.
-5. ``reserve_marker`` before real inputs are read, ``publish_index`` last.
+Then: ``load_deployment`` with the digest from the authorization, ``open_root``,
+``read_run`` for upstream stages, ``reserve_marker`` before real inputs are read,
+and ``publish_index`` last.
 
-The checks detect inconsistency. They do not defend against a controlled host,
-a copied output root that is run elsewhere, or a marker that someone deleted.
+The checks detect inconsistency. Git still reaches the repository by path, so a
+replacement between two checks, a change inside the same inode, a replaced Git
+program between its check and its start, and Git's own path resolution are not
+excluded. Nor is a controlled host, a copied output root that is run elsewhere,
+or a marker that someone deleted.
 """
 
 import hashlib
@@ -60,6 +66,7 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 NONCE = re.compile(r"[0-9a-f]{32}")
 STAGE_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00")
+REPOSITORY_PATH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._+-]*(?:/[A-Za-z0-9._][A-Za-z0-9._+-]*)*")
 REGULAR_MODES = (b"100644", b"100755")
 
 STAGES = ("matrix", "fit", "forecast", "geometry")
@@ -105,6 +112,38 @@ ROOT_ID = ".v03-root-id.json"
 ROOT_SCHEMA = "v03-root-id-v1"
 ROOT_PURPOSES = ("public_output", "private_evidence")
 
+RELEASE = "validation/v03-manifest-release.json"
+SCORE_APPROVAL = "validation/v03-score-approval.json"
+FIT_EXPECTATION = "validation/v03-fit-environment.json"
+TOOLCHAIN_EXPECTATION = "validation/v03-prediction-toolchain.json"
+STAGE_EXPECTATION = {
+    "matrix": FIT_EXPECTATION,
+    "fit": FIT_EXPECTATION,
+    "forecast": TOOLCHAIN_EXPECTATION,
+    "geometry": TOOLCHAIN_EXPECTATION,
+}
+# Each reference role has one path. A reference to any other path is refused.
+REFERENCE_PATHS = {
+    "environment_expectation": FIT_EXPECTATION,
+    "build_receipt": "v03-fit-build-receipt.json",
+    "matrix_run": "v03-matrix-run.json",
+    "matrix": "v03-fit-matrix.json",
+    "row_inventory": "v03-fit-row-inventory.json",
+    "stage1_receipt": "v03-fit-stage1-receipt.json",
+    "fit_run": "v03-fit-run.json",
+    "fits": "v03-fit-bundle.json",
+    "stage2_receipt": "v03-fit-stage2-receipt.json",
+    "forecast_run": "v03-forecast-run.json",
+}
+CODE_ROOTS = {
+    "fit_code_sha256": (
+        "validation/v03_fit_environment.py",
+        "validation/v03_fit_historical.py",
+        "validation/v03_historical_fit.py",
+    ),
+    "comparison_code_sha256": ("validation/v03_check_fit.py", "validation/v03_fit_checker.py"),
+}
+
 REGISTRATION_PATHS = {
     "scope": "validation/v03-training-profile-amendment.md",
     "execution": "validation/v03-training-execution-amendment.md",
@@ -128,6 +167,8 @@ PROFILES = {
         "sha256": "507149c3f2a56d38eff34eba1561a7a445eb9a35b0b3f1e17c22ab874a84d021",
     },
 }
+
+_INTERNAL = object()
 
 
 class AuthorityError(ValueError):
@@ -164,10 +205,22 @@ def _exact(record, keys, label):
     return record
 
 
-def _ref(value, label):
+def _reference(value, role, label):
+    """A reference names the one path assigned to its role and a SHA-256."""
     _exact(value, ("path", "sha256"), label)
-    if type(value["path"]) is not str or not value["path"] or not _is(DIGEST, value["sha256"]):
-        raise AuthorityError(f"{label}: expected a path and a SHA-256")
+    if value["path"] != REFERENCE_PATHS[role] or not _is(DIGEST, value["sha256"]):
+        raise AuthorityError(f"{label}: expected the path assigned to this role and a SHA-256")
+    return value
+
+
+def _authorization_reference(value, stage, label):
+    _exact(value, ("path", "commit", "sha256"), label)
+    if (
+        value["path"] != APPROVALS[STAGE_APPROVAL[stage]][0]
+        or not _is(COMMIT, value["commit"])
+        or not _is(DIGEST, value["sha256"])
+    ):
+        raise AuthorityError(f"{label}: unexpected authorization reference")
     return value
 
 
@@ -180,7 +233,7 @@ def _absent(directory, name):
     except FileNotFoundError:
         return True
     except OSError:
-        return False
+        pass
     return False
 
 
@@ -194,12 +247,60 @@ def _subdirectory(directory, name):
         raise AuthorityError("Repository metadata is reached through a link") from None
 
 
+def _admit(root, opened):
+    """Check an opened checkout. Return directory identities and configuration bytes."""
+
+    def enter(directory, name):
+        child = _subdirectory(directory, name)
+        if child is not None:
+            opened.append(child)
+        return child
+
+    git = enter(root, ".git")
+    if git is None:
+        raise AuthorityError("The checkout has no ordinary .git directory")
+    try:
+        config, _ = read_regular(git, "config")
+    except ValueError:
+        raise AuthorityError("The repository configuration is not a regular file") from None
+    if config != GIT_CONFIG:
+        raise AuthorityError("The repository configuration differs from an ordinary clone")
+    objects, refs, info = enter(git, "objects"), enter(git, "refs"), enter(git, "info")
+    if objects is None or refs is None:
+        raise AuthorityError("The repository has no object or reference directory")
+    object_info, pack = enter(objects, "info"), enter(objects, "pack")
+    refused = [
+        *((git, name) for name in ("config.worktree", "shallow", "commondir", "gitdir")),
+        (refs, "replace"),
+        *((info, name) for name in ("grafts",) if info is not None),
+        *(
+            (object_info, name)
+            for name in ("alternates", "http-alternates")
+            if object_info is not None
+        ),
+    ]
+    if not all(_absent(directory, name) for directory, name in refused):
+        raise AuthorityError("The repository uses a disallowed feature")
+    if pack is not None and any(name.endswith(".promisor") for name in os.listdir(pack)):
+        raise AuthorityError("The repository uses a disallowed feature")
+    if not _absent(git, "packed-refs"):
+        try:
+            packed, _ = read_regular(git, "packed-refs")
+        except ValueError:
+            raise AuthorityError("The packed references are not a regular file") from None
+        if any(b" refs/replace/" in line for line in packed.split(b"\n")):
+            raise AuthorityError("The repository uses a disallowed feature")
+    identities = tuple((d.st_dev, d.st_ino) for d in (os.fstat(root), os.fstat(git)))
+    return identities, config
+
+
 def admit_repository(checkout):
     """Check the clone's configuration bytes and reject repository features, before any Git.
 
     The checkout must be an ordinary clone of the public repository whose
     configuration was never edited. Alternates, grafts, shallow history, promisor
-    packs, replacement refs and per-worktree configuration are refused.
+    packs, replacement refs and per-worktree configuration are refused. Returns the
+    identities of the checkout and .git directories and the configuration bytes.
     """
     try:
         root = open_directory(checkout)
@@ -207,52 +308,7 @@ def admit_repository(checkout):
         raise AuthorityError("The checkout is not a canonical real directory") from None
     opened = [root]
     try:
-        git = _subdirectory(root, ".git")
-        if git is None:
-            raise AuthorityError("The checkout has no ordinary .git directory")
-        opened.append(git)
-        try:
-            config, _ = read_regular(git, "config")
-        except ValueError:
-            raise AuthorityError("The repository configuration is not a regular file") from None
-        if config != GIT_CONFIG:
-            raise AuthorityError("The repository configuration differs from an ordinary clone")
-        for name in ("config.worktree", "shallow", "commondir", "gitdir"):
-            if not _absent(git, name):
-                raise AuthorityError("The repository uses a disallowed feature")
-        info = _subdirectory(git, "info")
-        if info is not None:
-            opened.append(info)
-            if not _absent(info, "grafts"):
-                raise AuthorityError("The repository uses a disallowed feature")
-        objects = _subdirectory(git, "objects")
-        if objects is None:
-            raise AuthorityError("The repository has no object directory")
-        opened.append(objects)
-        object_info = _subdirectory(objects, "info")
-        if object_info is not None:
-            opened.append(object_info)
-            for name in ("alternates", "http-alternates"):
-                if not _absent(object_info, name):
-                    raise AuthorityError("The repository uses a disallowed feature")
-        pack = _subdirectory(objects, "pack")
-        if pack is not None:
-            opened.append(pack)
-            if any(name.endswith(".promisor") for name in os.listdir(pack)):
-                raise AuthorityError("The repository uses a disallowed feature")
-        refs = _subdirectory(git, "refs")
-        if refs is None:
-            raise AuthorityError("The repository has no reference directory")
-        opened.append(refs)
-        if not _absent(refs, "replace"):
-            raise AuthorityError("The repository uses a disallowed feature")
-        if not _absent(git, "packed-refs"):
-            try:
-                packed, _ = read_regular(git, "packed-refs")
-            except ValueError:
-                raise AuthorityError("The packed references are not a regular file") from None
-            if any(b" refs/replace/" in line for line in packed.split(b"\n")):
-                raise AuthorityError("The repository uses a disallowed feature")
+        return _admit(root, opened)
     finally:
         for descriptor in opened:
             os.close(descriptor)
@@ -260,9 +316,9 @@ def admit_repository(checkout):
 
 def read_checkout_file(checkout, relative):
     """Read a tracked file from the checkout by its fixed repository path, without links."""
-    parts = relative.split("/") if type(relative) is str else []
-    if not parts or not private_path("/" + relative):
+    if not _is(REPOSITORY_PATH, relative) or {".", ".."} & set(relative.split("/")):
         raise AuthorityError("A repository path is not written canonically")
+    parts = relative.split("/")
     try:
         directory = open_directory(checkout)
     except ValueError:
@@ -274,20 +330,29 @@ def read_checkout_file(checkout, relative):
                 raise AuthorityError("A required repository file is missing")
             os.close(directory)
             directory = child
-        return read_regular(directory, parts[-1])[0]
-    except ValueError as error:
-        if isinstance(error, AuthorityError):
-            raise
-        raise AuthorityError("A required repository file is missing") from None
+        try:
+            return read_regular(directory, parts[-1])[0]
+        except ValueError:
+            raise AuthorityError("A required repository file is missing") from None
     finally:
         os.close(directory)
+
+
+def _require_git(sha256):
+    try:
+        actual = _sha256(read_private_file(GIT))
+    except ValueError:
+        raise AuthorityError("The pinned Git executable is not a regular file") from None
+    if actual != sha256:
+        raise AuthorityError("The installed Git differs from the pinned executable")
 
 
 def verify_git_pin(expectation_raw):
     """Check the installed Git against the checkout's tagged expectation, before running it.
 
-    The expectation is still untrusted here. Authenticate its bytes against the tag
-    and the approved chain with ``authenticate_expectation`` once history is read.
+    The expectation is still untrusted here. Its bytes are matched to the tag and to
+    the approved chain once history is read. Only the program file and its parent
+    directories are opened without following a link.
     """
     try:
         record = read_canonical(expectation_raw)
@@ -297,31 +362,46 @@ def verify_git_pin(expectation_raw):
     _exact(pin, ("executable", "sha256"), "Git pin")
     if pin["executable"] != GIT or not _is(DIGEST, pin["sha256"]):
         raise AuthorityError("Git pin: expected the fixed executable and its SHA-256")
-    try:
-        actual = _sha256(read_private_file(GIT))
-    except ValueError:
-        raise AuthorityError("The pinned Git executable is not a regular file") from None
-    if actual != pin["sha256"]:
-        raise AuthorityError("The installed Git differs from the pinned executable")
+    _require_git(pin["sha256"])
     return pin["sha256"]
 
 
 # Strict Git reader.
 
 
-def _drain(stream, limit, sink):
-    data = stream.read(limit + 1)
-    sink.append(len(data) > limit)
-    if sink[-1]:
-        while stream.read(65536):
-            pass
+class _Stream:
+    """Read one pipe on a thread, counting bytes. Stop the process at the limit."""
+
+    def __init__(self, process, stream, limit, keep):
+        self.overflow = False
+        self.data = bytearray()
+        self._process, self._stream, self._limit, self._keep = process, stream, limit, keep
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+
+    def _read(self):
+        total = 0
+        while chunk := self._stream.read1(65536):
+            total += len(chunk)
+            if total > self._limit:
+                self.overflow = True
+                self._process.kill()
+                return
+            if self._keep:
+                self.data += chunk
+
+    def finish(self):
+        """Wait for the end of the stream. Return whether it stayed within the limit."""
+        self._thread.join()
+        return not self.overflow
 
 
 class StrictGit:
     """Run the six local history commands and the one remote query in a fixed environment.
 
     Git starts only after the repository is admitted and the installed executable
-    matches the pin in the checkout's expectation. The search path of these Git
+    matches the pin in the checkout's expectation. Both are checked again before
+    every start and when the reader finishes. The search path of these Git
     processes is a constant. It is separate from the path a stage verifies after
     authorization, and neither stands in for the other.
     """
@@ -331,10 +411,9 @@ class StrictGit:
             raise AuthorityError("The checkout is not written canonically")
         if GIT != GIT_PATH.split(":")[0] + "/git":
             raise AuthorityError("The fixed search path does not resolve Git first")
-        admit_repository(checkout)
-        verify_git_pin(expectation_raw)
-        path = GIT_PATH
         self._checkout = checkout
+        self._admitted = admit_repository(checkout)
+        self._git_sha256 = verify_git_pin(expectation_raw)
         self._environment = {
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -344,14 +423,25 @@ class StrictGit:
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_OPTIONAL_LOCKS": "0",
             "LC_ALL": "C",
-            "PATH": path,
+            "PATH": GIT_PATH,
         }
         self._batch = None
+        self._batch_errors = None
         self._batch_bytes = 0
-        self._batch_overflow = []
-        self._pinned = False
+        self._pin = None
+        self._pin_attempted = False
+        self._finished = False
+
+    def recheck(self):
+        """Reopen the fixed checkout path and require the admitted directories and bytes."""
+        if admit_repository(self._checkout) != self._admitted:
+            raise AuthorityError("The checkout changed after it was admitted")
+        _require_git(self._git_sha256)
 
     def _run(self, *arguments):
+        if self._finished:
+            raise AuthorityError("This Git reader has finished")
+        self.recheck()
         process = subprocess.Popen(
             [
                 "/usr/bin/git",
@@ -367,21 +457,17 @@ class StrictGit:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        overflow = []
-        errors = threading.Thread(target=_drain, args=(process.stderr, STDERR_LIMIT, overflow))
-        errors.start()
-        output = process.stdout.read(STDOUT_LIMIT + 1)
-        if len(output) > STDOUT_LIMIT:
-            process.kill()
-        errors.join()
+        errors = _Stream(process, process.stderr, STDERR_LIMIT, keep=False)
+        output = _Stream(process, process.stdout, STDOUT_LIMIT, keep=True)
+        complete = output.finish() & errors.finish()
         status = process.wait()
         process.stdout.close()
         process.stderr.close()
-        if len(output) > STDOUT_LIMIT or overflow[0]:
+        if not complete:
             raise AuthorityError("A Git command exceeded its output limit")
         if status:
             raise AuthorityError("A Git command failed")
-        return output
+        return bytes(output.data)
 
     def is_complete(self):
         if self._run("rev-parse", "--is-shallow-repository") != b"false\n":
@@ -421,19 +507,23 @@ class StrictGit:
 
     def pin_published_main(self):
         """Pin main once: the local remote-tracking ref must equal the remote branch now."""
-        if self._pinned:
+        if self._pin_attempted:
             raise AuthorityError("Published main is pinned once per run")
-        self._pinned = True
+        self._pin_attempted = True
         pin = self.reference(MAIN_REF)
         remote = self._run("ls-remote", "--exit-code", "origin", "refs/heads/main")
         if remote != f"{pin}\trefs/heads/main\n".encode():
             raise AuthorityError("Fetch origin. The cached main differs from published main.")
+        self._pin = pin
         return pin
+
+    def history(self):
+        """History of the main pin that this reader matched to the remote. No other pin."""
+        return History(self, _INTERNAL)
 
     def _read(self, size):
         self._batch_bytes += size
         if self._batch_bytes > STDOUT_LIMIT:
-            self.close()
             raise AuthorityError("A Git command exceeded its output limit")
         data = self._batch.stdout.read(size)
         if len(data) != size:
@@ -441,10 +531,16 @@ class StrictGit:
         return data
 
     def object(self, identifier):
-        """Read one object through the persistent batch reader and recompute its Git SHA-1."""
+        """Read one object through the persistent batch reader and recompute its Git SHA-1.
+
+        Nothing read here is trusted until ``finish`` has ended the batch reader cleanly.
+        """
         if not _is(COMMIT, identifier):
             raise AuthorityError("Expected a 40-character lowercase object ID")
+        if self._finished:
+            raise AuthorityError("This Git reader has finished")
         if self._batch is None:
+            self.recheck()
             self._batch = subprocess.Popen(
                 [
                     "/usr/bin/git",
@@ -461,11 +557,7 @@ class StrictGit:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            threading.Thread(
-                target=_drain,
-                args=(self._batch.stderr, STDERR_LIMIT, self._batch_overflow),
-                daemon=True,
-            ).start()
+            self._batch_errors = _Stream(self._batch, self._batch.stderr, STDERR_LIMIT, keep=False)
         try:
             self._batch.stdin.write(identifier.encode() + b"\n")
             self._batch.stdin.flush()
@@ -486,19 +578,55 @@ class StrictGit:
         if self._read(1) != b"\n":
             raise AuthorityError("A Git object is missing or truncated")
         digest = hashlib.sha1(kind + b" " + fields[2] + b"\0" + payload, usedforsecurity=False)
-        if digest.hexdigest() != identifier or (self._batch_overflow and self._batch_overflow[0]):
+        if digest.hexdigest() != identifier:
             raise AuthorityError("A Git object does not match its ID")
         return kind.decode(), payload
 
-    def close(self):
-        if self._batch is not None:
-            process, self._batch = self._batch, None
+    def finish(self):
+        """End the batch reader and require a clean end. Only then is what was read trusted.
+
+        Close its input, read its output to the end, wait for Git to exit by itself and
+        require no further output, no exceeded limit and exit status zero. Then recheck
+        the repository and the Git program. After this the reader reads nothing more.
+        """
+        if self._finished:
+            raise AuthorityError("This Git reader has finished")
+        self._finished = True
+        process, errors = self._batch, self._batch_errors
+        self._batch = None
+        if process is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            extra = process.stdout.read(1)
+            if extra:
+                process.kill()
+            quiet = errors.finish()
+            status = process.wait()
+            process.stdout.close()
+            process.stderr.close()
+            if extra or not quiet:
+                raise AuthorityError("A Git command exceeded its output limit")
+            if status:
+                raise AuthorityError("A Git command failed")
+        if admit_repository(self._checkout) != self._admitted:
+            raise AuthorityError("The checkout changed after it was admitted")
+        _require_git(self._git_sha256)
+
+    def abandon(self):
+        """Stop the batch reader after an error, without judging it. Nothing read is trusted."""
+        self._finished = True
+        process, errors = self._batch, self._batch_errors
+        self._batch = None
+        if process is not None:
+            process.kill()
             for stream in (process.stdin, process.stdout):
                 try:
                     stream.close()
                 except OSError:
                     pass
-            process.kill()
+            errors.finish()
             process.wait()
             process.stderr.close()
 
@@ -542,16 +670,22 @@ def _tree_entries(payload):
 
 
 class History:
-    """All commits reachable from pinned main, with the validated first-parent chain."""
+    """All commits reachable from the remotely matched main pin, with its first-parent chain.
 
-    def __init__(self, git, pin):
+    Created only by ``StrictGit.history``. What it returns is trusted only after
+    ``StrictGit.finish`` succeeded, which ``read_authority`` does for its callers.
+    """
+
+    def __init__(self, git, token):
+        if token is not _INTERNAL or not isinstance(git, StrictGit) or git._pin is None:
+            raise AuthorityError("History needs a successful check of published main")
         git.is_complete()
         self._git = git
-        self.pin = pin
-        self.chain = git.first_parent(pin)
+        self.pin = git._pin
+        self.chain = git.first_parent(self.pin)
         self._commits = {}
         self._trees = {}
-        pending = [pin]
+        pending = [self.pin]
         while pending:
             identifier = pending.pop()
             if identifier in self._commits:
@@ -566,7 +700,6 @@ class History:
             following = self.chain[position + 1 : position + 2]
             if list(parents[:1]) != following:
                 raise AuthorityError("The first-parent history does not match the commits")
-        self._index = {identifier: position for position, identifier in enumerate(self.chain)}
 
     def reaches(self, descendant, ancestor):
         """Whether ancestor is reachable from descendant through any parents."""
@@ -621,8 +754,10 @@ class History:
     def introduction(self, path):
         """The one first-parent main commit that added a path which never changed afterwards.
 
-        Compare every main commit with its first parent only. A later edit, removal,
-        rename away, type or mode change counts even when the final bytes match.
+        Compare every main commit with its first parent only, at the exact path.
+        Absent in the parent and a regular file in the commit is the addition, also
+        when the file was moved there from another path. A later edit, removal,
+        move away, type or mode change counts even when the final bytes match.
         """
         previous, added = None, None
         for commit in reversed(self.chain):
@@ -636,23 +771,22 @@ class History:
             raise AuthorityError("A published record is absent from main")
         return added
 
-
-def tagged_revision(git, history):
-    """Resolve the fixed v0.3 tag to its object and commit, which main must contain."""
-    tag_object = git.reference(TAG_REF)
-    kind, payload = git.object(tag_object)
-    revision = tag_object
-    if kind == "tag":
-        lines = payload.split(b"\n\n", 1)[0].split(b"\n")
-        target = lines[0].partition(b" ")
-        if target[0] != b"object" or lines[1:2] != [b"type commit"]:
+    def tag(self):
+        """Resolve the fixed v0.3 tag to its object and commit, which main must contain."""
+        tag_object = self._git.reference(TAG_REF)
+        kind, payload = self._git.object(tag_object)
+        revision = tag_object
+        if kind == "tag":
+            lines = payload.split(b"\n\n", 1)[0].split(b"\n")
+            target = lines[0].partition(b" ")
+            if target[0] != b"object" or lines[1:2] != [b"type commit"]:
+                raise AuthorityError("The tag does not name a commit")
+            revision = target[2].decode("ascii", "replace")
+        elif kind != "commit":
             raise AuthorityError("The tag does not name a commit")
-        revision = target[2].decode("ascii", "replace")
-    elif kind != "commit":
-        raise AuthorityError("The tag does not name a commit")
-    if not _is(COMMIT, revision) or not history.reaches(history.pin, revision):
-        raise AuthorityError("The tagged commit is absent from pinned main history")
-    return tag_object, revision
+        if not _is(COMMIT, revision) or revision not in self._commits:
+            raise AuthorityError("The tagged commit is absent from pinned main history")
+        return tag_object, revision
 
 
 def authenticate_expectation(history, revision, path, raw, bound_sha256):
@@ -663,10 +797,12 @@ def authenticate_expectation(history, revision, path, raw, bound_sha256):
 
 # Identity and the three authorizations.
 
+IDENTITY_KEYS = ("revision", "tag_object", "build", "profiles", "registrations")
+
 
 def checked_identity(identity):
     """Validate the exact common identity shape and types."""
-    _exact(identity, ("revision", "tag_object", "build", "profiles", "registrations"), "Identity")
+    _exact(identity, IDENTITY_KEYS, "Identity")
     build = _exact(
         identity["build"], ("commit", "dirty", "result_class", "wheel_sha256"), "Identity build"
     )
@@ -712,7 +848,6 @@ def verify_identity(history, identity, tag_object, revision):
             raise AuthorityError("Identity: a tagged profile differs from its approved bytes")
 
 
-IDENTITY_KEYS = ("revision", "tag_object", "build", "profiles", "registrations")
 APPROVAL_KEYS = {
     "matrix": (
         "output_names",
@@ -742,6 +877,16 @@ APPROVAL_KEYS = {
         "deployments",
     ),
 }
+APPROVAL_DIGESTS = {
+    "matrix": ("historical_inputs_sha256", "deployment_sha256"),
+    "fit": ("deployment_sha256",),
+    "prediction": ("release_sha256", "score_approval_sha256", "toolchain_expectation_sha256"),
+}
+APPROVAL_REFERENCES = {
+    "matrix": ("environment_expectation", "build_receipt"),
+    "fit": ("matrix_run", "matrix", "row_inventory", "stage1_receipt"),
+    "prediction": ("fit_run", "fits", "stage2_receipt"),
+}
 
 
 def index_name(stage):
@@ -753,13 +898,22 @@ def output_names(stage):
     return sorted((*STAGE_OUTPUTS[stage], index_name(stage)))
 
 
-def _code_map(value, label):
+def _code_map(value, role, label):
+    """Repository paths as written, each with a SHA-256, including the roots of this map.
+
+    The entry that uses a map still compares it with the reviewed closure and tag blobs.
+    """
     if (
         type(value) is not dict
-        or not value
-        or any(type(k) is not str or not k or not _is(DIGEST, v) for k, v in value.items())
+        or any(
+            not _is(REPOSITORY_PATH, path)
+            or {".", ".."} & set(path.split("/"))
+            or not _is(DIGEST, digest)
+            for path, digest in value.items()
+        )
+        or not set(CODE_ROOTS[role]) <= value.keys()
     ):
-        raise AuthorityError(f"{label}: expected a map from paths to SHA-256")
+        raise AuthorityError(f"{label}: expected repository paths with SHA-256 and the fixed roots")
 
 
 def _checked_approval(name, record):
@@ -769,23 +923,13 @@ def _checked_approval(name, record):
         raise AuthorityError(f"{path}: unexpected status")
     require_stage_timestamp(record["timestamp_utc"], path)
     checked_identity({key: record[key] for key in IDENTITY_KEYS})
-    digests = {
-        "matrix": ("historical_inputs_sha256", "deployment_sha256"),
-        "fit": ("deployment_sha256",),
-        "prediction": ("release_sha256", "score_approval_sha256", "toolchain_expectation_sha256"),
-    }[name]
-    references = {
-        "matrix": ("environment_expectation", "build_receipt"),
-        "fit": ("matrix_run", "matrix", "row_inventory", "stage1_receipt"),
-        "prediction": ("fit_run", "fits", "stage2_receipt"),
-    }[name]
-    if not all(_is(DIGEST, record[key]) for key in digests):
+    if not all(_is(DIGEST, record[key]) for key in APPROVAL_DIGESTS[name]):
         raise AuthorityError(f"{path}: expected SHA-256 digests")
-    for key in references:
-        _ref(record[key], path)
+    for role in APPROVAL_REFERENCES[name]:
+        _reference(record[role], role, path)
     if name == "matrix":
-        _code_map(record["fit_code_sha256"], path)
-        _code_map(record["comparison_code_sha256"], path)
+        for role in CODE_ROOTS:
+            _code_map(record[role], role, path)
     if name == "prediction":
         _exact(record["outputs"], ("forecast", "geometry"), path)
         _exact(record["deployments"], ("forecast", "geometry"), path)
@@ -835,11 +979,6 @@ def read_authorizations(history, tag_object, revision, through):
     return result
 
 
-RELEASE = "validation/v03-manifest-release.json"
-SCORE_APPROVAL = "validation/v03-score-approval.json"
-TOOLCHAIN_EXPECTATION = "validation/v03-prediction-toolchain.json"
-
-
 def verify_prediction_bindings(history, revision, record):
     """Match the prediction authorization to the published release, score approval and tool pins.
 
@@ -866,6 +1005,73 @@ def stage_deployment_sha256(stage, record):
     return record["deployment_sha256"]
 
 
+class Authority:
+    """What one stage may rely on after history was read and its reader ended cleanly."""
+
+    def __init__(self, token, **fields):
+        if token is not _INTERNAL:
+            raise AuthorityError("An authority result is created by reading the authority")
+        self.__dict__.update(fields)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("An authority result is read-only")
+
+
+def read_authority(checkout, stage, reader=None):
+    """Verify everything a producer needs from Git, and return it only after a clean end.
+
+    Reads the stage's expectation from the checkout, admits the repository, checks
+    the installed Git, pins published main once, validates history, the tag and the
+    authorizations up to this stage, and matches the expectation to its tag blob and
+    approved digest. ``reader(history, tag_object, revision)`` may read further
+    blobs and paths. It must only read. Its return value is in ``extra``.
+
+    The result has ``pin``, ``tag_object``, ``revision``, ``identity``,
+    ``authorizations`` (name to record and reference), ``authorization`` (this
+    stage's reference), ``record`` (this stage's record), ``deployment_sha256``,
+    ``expectation`` (bytes), ``head``, ``status`` and ``extra``.
+    """
+    if stage not in STAGES:
+        raise AuthorityError("Unknown stage")
+    path = STAGE_EXPECTATION[stage]
+    expectation = read_checkout_file(checkout, path)
+    git = StrictGit(checkout, expectation)
+    try:
+        pin = git.pin_published_main()
+        history = git.history()
+        tag_object, revision = history.tag()
+        name = STAGE_APPROVAL[stage]
+        authorizations = read_authorizations(history, tag_object, revision, name)
+        record, reference = authorizations[name]
+        if name == "prediction":
+            verify_prediction_bindings(history, revision, record)
+            bound = record["toolchain_expectation_sha256"]
+        else:
+            bound = authorizations["matrix"][0]["environment_expectation"]["sha256"]
+        authenticate_expectation(history, revision, path, expectation, bound)
+        head, status = git.head(), git.status()
+        extra = None if reader is None else reader(history, tag_object, revision)
+    except BaseException:
+        git.abandon()
+        raise
+    git.finish()
+    return Authority(
+        _INTERNAL,
+        pin=pin,
+        tag_object=tag_object,
+        revision=revision,
+        identity={key: record[key] for key in IDENTITY_KEYS},
+        authorizations=authorizations,
+        authorization=reference,
+        record=record,
+        deployment_sha256=stage_deployment_sha256(stage, record),
+        expectation=expectation,
+        head=head,
+        status=status,
+        extra=extra,
+    )
+
+
 # Private deployments and root identities.
 
 
@@ -883,11 +1089,14 @@ def _inside(path, parent):
 def load_deployment(path, stage, expected_sha256, checkout):
     """Read a private deployment after matching its digest to the published authorization.
 
-    The stage-specific object (``runtime``, ``toolchain`` or ``environment``) is returned
-    as written. Its owner validates it. No embedded path is used before the digest matches.
+    The file must have the fixed name of its stage. The stage-specific object
+    (``runtime``, ``toolchain`` or ``environment``) is returned as written. Its owner
+    validates it. No embedded path is used before the digest matches.
     """
     if stage not in STAGES or not _is(DIGEST, expected_sha256):
         raise AuthorityError("Deployment: unknown stage or digest")
+    if not private_path(path) or path.rpartition("/")[2] != f"v03-{stage}-deployment.json":
+        raise AuthorityError("Deployment: not the fixed file name at a canonical path")
     try:
         raw = read_private_file(path)
     except ValueError:
@@ -922,7 +1131,7 @@ def load_deployment(path, stage, expected_sha256, checkout):
         raise AuthorityError("Deployment: private files and outputs must be outside the checkout")
     if len(roots) == 2 and (_inside(roots[0], roots[1]) or _inside(roots[1], roots[0])):
         raise AuthorityError("Deployment: the evidence root must be outside the public root")
-    if any(_inside(path, root) for root in roots[:1]):
+    if _inside(path, roots[0]):
         raise AuthorityError("Deployment: the record must be outside the public root")
     return record
 
@@ -945,13 +1154,15 @@ def provision_root(path, purpose):
 
 
 class Root:
-    """An output root held open by descriptor, with its verified identity file."""
+    """An output root held open by descriptor, with its verified identity file and purpose."""
 
     def __init__(self, identity, purpose):
         _directory_identity(identity, "Root identity")
         if purpose not in ROOT_PURPOSES:
             raise AuthorityError("Root identity: unexpected purpose")
-        self._identity, self._purpose = identity, purpose
+        self._identity = identity
+        self.purpose = purpose
+        self.descriptor = None
         try:
             self.descriptor = open_directory(identity["path"])
         except ValueError:
@@ -974,7 +1185,7 @@ class Root:
         _exact(record, ("schema", "purpose", "nonce"), "Root identity")
         if (
             record["schema"] != ROOT_SCHEMA
-            or record["purpose"] != self._purpose
+            or record["purpose"] != self.purpose
             or not _is(NONCE, record["nonce"])
         ):
             raise AuthorityError("Root identity: unexpected schema, purpose or nonce")
@@ -999,7 +1210,21 @@ class Root:
 
 
 def open_root(identity, purpose):
+    """Open a root whose identity file states the given purpose. The root keeps that purpose."""
     return Root(identity, purpose)
+
+
+def _require_root(root, purpose):
+    if not isinstance(root, Root) or root.purpose != purpose or root.descriptor is None:
+        raise AuthorityError("This file belongs in a verified root of another purpose")
+    return root
+
+
+def write_private_evidence(root, name, raw):
+    """Write one private evidence file once. Only a verified private evidence root accepts it."""
+    _require_root(root, "private_evidence")
+    root.recheck()
+    publish_exclusive(root.descriptor, name, raw)
 
 
 # Attempt markers and completion indexes.
@@ -1011,31 +1236,54 @@ def marker_name(stage, authorization_sha256):
     return f".v03-{stage}-{authorization_sha256}.started.json"
 
 
-def reserve_marker(root, stage, identity, deployment_sha256, authorization, forecast_run=None):
+def _checked_marker(raw, stage):
+    """The one validation of marker bytes, used when creating, indexing and reading."""
+    try:
+        marker = read_canonical(raw)
+    except ValueError:
+        raise AuthorityError("Marker: not canonical JSON") from None
+    keys = ["status", "stage", "timestamp_utc", "identity", "deployment_sha256", "authorization"]
+    if stage == "geometry":
+        keys.append("forecast_run")
+    _exact(marker, keys, "Marker")
+    if marker["status"] != "started" or marker["stage"] != stage:
+        raise AuthorityError("Marker: unexpected status or stage")
+    require_stage_timestamp(marker["timestamp_utc"], "Marker")
+    checked_identity(marker["identity"])
+    _authorization_reference(marker["authorization"], stage, "Marker authorization")
+    if not _is(DIGEST, marker["deployment_sha256"]):
+        raise AuthorityError("Marker: expected a deployment SHA-256")
+    if stage == "geometry":
+        _reference(marker["forecast_run"], "forecast_run", "Marker forecast index")
+    return marker
+
+
+class Run:
+    """A complete stage read once: the index, its marker and the exact bytes of each output.
+
+    Use ``outputs`` for the verified bytes. A later reopening of a file reads bytes
+    that this object did not check.
+    """
+
+    def __init__(self, token, **fields):
+        if token is not _INTERNAL:
+            raise AuthorityError("A run is created by reading a complete stage")
+        self.__dict__.update(fields)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("A verified run is read-only")
+
+
+def reserve_marker(root, stage, identity, deployment_sha256, authorization, forecast=None):
     """Create the attempt marker before any real input is read.
 
     Refuse when any fixed output of this stage, its index or any marker of this stage
-    already exists. Another stage's files do not block. Returns the marker ref.
+    already exists. Another stage's files do not block. Geometry passes the ``Run``
+    that ``read_run`` returned for the forecast in this same root. Returns the marker ref.
     """
+    _require_root(root, "public_output")
     if stage not in STAGES:
         raise AuthorityError("Marker: unknown stage or digest")
-    checked_identity(identity)
-    _exact(authorization, ("path", "commit", "sha256"), "Marker authorization")
-    if (
-        authorization["path"] != APPROVALS[STAGE_APPROVAL[stage]][0]
-        or not _is(COMMIT, authorization["commit"])
-        or not _is(DIGEST, authorization["sha256"])
-        or not _is(DIGEST, deployment_sha256)
-    ):
-        raise AuthorityError("Marker: unexpected authorization or deployment digest")
-    if (stage == "geometry") != (forecast_run is not None):
-        raise AuthorityError("Marker: only geometry binds the forecast index")
-    pattern = re.compile(rf"\.v03-{stage}-[0-9a-f]{{64}}\.started\.json")
-    names = set(os.listdir(root.descriptor))
-    if names & set(output_names(stage)) or any(pattern.fullmatch(name) for name in names):
-        raise FileExistsError("This stage already has a marker or outputs")
-    if stage == "forecast" and "ir" in names:
-        raise FileExistsError("This stage already has a marker or outputs")
     record = {
         "status": "started",
         "stage": stage,
@@ -1044,46 +1292,65 @@ def reserve_marker(root, stage, identity, deployment_sha256, authorization, fore
         "deployment_sha256": deployment_sha256,
         "authorization": authorization,
     }
+    if (stage == "geometry") != (forecast is not None):
+        raise AuthorityError("Marker: only geometry binds the forecast index")
     if stage == "geometry":
-        record["forecast_run"] = _ref(forecast_run, "Marker forecast index")
+        verified = isinstance(forecast, Run) and forecast.stage == "forecast"
+        if not verified or forecast.root is not root:
+            raise AuthorityError("Marker: geometry needs the verified forecast run of this root")
+        record["forecast_run"] = forecast.reference
+    try:
+        raw = canonical_json(record)
+    except (TypeError, ValueError):
+        raise AuthorityError("Marker: unexpected fields") from None
+    _checked_marker(raw, stage)
+    pattern = re.compile(rf"\.v03-{stage}-[0-9a-f]{{64}}\.started\.json")
+    names = set(os.listdir(root.descriptor))
+    if names & set(output_names(stage)) or any(pattern.fullmatch(name) for name in names):
+        raise FileExistsError("This stage already has a marker or outputs")
+    if stage == "forecast" and "ir" in names:
+        raise FileExistsError("This stage already has a marker or outputs")
     name = marker_name(stage, authorization["sha256"])
-    raw = canonical_json(record)
     root.recheck()
     create_exclusive(root.descriptor, name, raw)
     return {"path": name, "sha256": _sha256(raw)}
 
 
-def _artifacts(root, names):
-    references = []
+def _read_outputs(root, names):
+    """Read each named file once. Return its bytes and its reference."""
+    contents, references = {}, []
     for name in sorted(names):
         try:
-            raw, _ = read_regular(root.descriptor, name)
+            contents[name], _ = read_regular(root.descriptor, name)
         except ValueError:
             raise AuthorityError("Index: a stage output is missing") from None
-        references.append({"path": name, "sha256": _sha256(raw)})
-    return references
+        references.append({"path": name, "sha256": _sha256(contents[name])})
+    return contents, references
 
 
 def publish_index(root, stage, marker):
     """Publish the completion index last, after every fixed output of the stage is synced.
 
-    The index repeats the marker's identity, authorization and deployment digest and
-    lists the marker and the fixed outputs by name and SHA-256. Returns the index ref.
+    The marker is read once and validated in full before anything is published. The
+    index repeats its identity, authorization and deployment digest and lists the
+    marker and the fixed outputs by name and SHA-256. Returns the index ref.
     """
-    _ref(marker, "Index marker")
-    try:
-        started = read_canonical(read_regular(root.descriptor, marker["path"])[0])
-    except ValueError:
-        raise AuthorityError("Index: the attempt marker is missing") from None
-    keys = ["status", "stage", "timestamp_utc", "identity", "deployment_sha256", "authorization"]
-    if stage == "geometry":
-        keys.append("forecast_run")
-    _exact(started, keys, "Marker")
-    _exact(started["authorization"], ("path", "commit", "sha256"), "Marker authorization")
-    if started["stage"] != stage or marker["path"] != marker_name(
-        stage, started["authorization"]["sha256"]
+    _require_root(root, "public_output")
+    if stage not in STAGES:
+        raise AuthorityError("Index: unknown stage")
+    _exact(marker, ("path", "sha256"), "Index marker")
+    if type(marker["path"]) is not str or not marker["path"].startswith(f".v03-{stage}-"):
+        raise AuthorityError("Index: the attempt marker belongs to another attempt")
+    contents, references = _read_outputs(root, (marker["path"], *STAGE_OUTPUTS[stage]))
+    started = _checked_marker(contents[marker["path"]], stage)
+    if (
+        marker["path"] != marker_name(stage, started["authorization"]["sha256"])
+        or _sha256(contents[marker["path"]]) != marker["sha256"]
     ):
         raise AuthorityError("Index: the attempt marker belongs to another attempt")
+    if stage == "geometry":
+        # The forecast index in this root now must be the one the geometry marker names.
+        read_run(root, "forecast", started["forecast_run"]["sha256"])
     record = {
         "status": "complete",
         "stage": stage,
@@ -1091,22 +1358,37 @@ def publish_index(root, stage, marker):
         "identity": started["identity"],
         "authorization": started["authorization"],
         "deployment_sha256": started["deployment_sha256"],
-        "artifacts": _artifacts(root, (marker["path"], *STAGE_OUTPUTS[stage])),
+        "artifacts": references,
     }
-    if next(row for row in record["artifacts"] if row["path"] == marker["path"]) != marker:
-        raise AuthorityError("Index: the attempt marker changed")
     raw = canonical_json(record)
     root.recheck()
     publish_exclusive(root.descriptor, index_name(stage), raw)
     return {"path": index_name(stage), "sha256": _sha256(raw)}
 
 
-def read_index(root, stage, expected_sha256=None):
-    """Read a complete stage: the index, its marker and every listed output by digest.
+INDEX_KEYS = (
+    "status",
+    "stage",
+    "timestamp_utc",
+    "identity",
+    "authorization",
+    "deployment_sha256",
+    "artifacts",
+)
 
-    Returns ``(index, marker, ref)``. Without the index a run is incomplete and
-    nothing in the root is a result.
+
+def read_run(root, stage, expected_sha256=None):
+    """Read a complete stage once: the index, its marker and every listed output.
+
+    Each file is read a single time. The same bytes give the digest that the index
+    lists and the content that is returned. Geometry's marker must name the forecast
+    index that is in this root now. Without the index a run is incomplete and
+    nothing in the root is a result. Returns a ``Run`` with ``stage``, ``index``,
+    ``marker``, ``reference``, ``outputs`` (name to bytes) and ``root``.
     """
+    _require_root(root, "public_output")
+    if stage not in STAGES:
+        raise AuthorityError("Index: unknown stage")
     try:
         raw, _ = read_regular(root.descriptor, index_name(stage))
         index = read_canonical(raw)
@@ -1114,61 +1396,42 @@ def read_index(root, stage, expected_sha256=None):
         raise AuthorityError("Index: missing or not canonical") from None
     if expected_sha256 is not None and _sha256(raw) != expected_sha256:
         raise AuthorityError("Index: bytes differ from the bound digest")
-    _exact(
-        index,
-        (
-            "status",
-            "stage",
-            "timestamp_utc",
-            "identity",
-            "authorization",
-            "deployment_sha256",
-            "artifacts",
-        ),
-        "Index",
-    )
+    _exact(index, INDEX_KEYS, "Index")
     if index["status"] != "complete" or index["stage"] != stage:
         raise AuthorityError("Index: unexpected status or stage")
     require_stage_timestamp(index["timestamp_utc"], "Index")
     checked_identity(index["identity"])
-    authorization = _exact(index["authorization"], ("path", "commit", "sha256"), "Index")
-    if (
-        authorization["path"] != APPROVALS[STAGE_APPROVAL[stage]][0]
-        or not _is(COMMIT, authorization["commit"])
-        or not _is(DIGEST, authorization["sha256"])
-        or not _is(DIGEST, index["deployment_sha256"])
-    ):
+    authorization = _authorization_reference(index["authorization"], stage, "Index")
+    if not _is(DIGEST, index["deployment_sha256"]):
         raise AuthorityError("Index: unexpected authorization or deployment digest")
-    marker = marker_name(stage, authorization["sha256"])
-    names = sorted((marker, *STAGE_OUTPUTS[stage]))
-    if type(index["artifacts"]) is not list or index["artifacts"] != _artifacts(root, names):
+    name = marker_name(stage, authorization["sha256"])
+    contents, references = _read_outputs(root, (name, *STAGE_OUTPUTS[stage]))
+    if index["artifacts"] != references:
         raise AuthorityError("Index: listed outputs differ from the files in the root")
-    try:
-        started = read_canonical(read_regular(root.descriptor, marker)[0])
-    except ValueError:
-        raise AuthorityError("Index: the attempt marker is not canonical") from None
-    keys = ["status", "stage", "timestamp_utc", "identity", "deployment_sha256", "authorization"]
-    if stage == "geometry":
-        keys.append("forecast_run")
-    _exact(started, keys, "Marker")
-    if (
-        started["status"] != "started"
-        or started["stage"] != stage
-        or any(
-            started[key] != index[key] for key in ("identity", "deployment_sha256", "authorization")
-        )
-    ):
+    started = _checked_marker(contents.pop(name), stage)
+    bound = ("identity", "deployment_sha256", "authorization")
+    if any(started[key] != index[key] for key in bound):
         raise AuthorityError("Index: the attempt marker differs from the index")
-    require_stage_timestamp(started["timestamp_utc"], "Marker")
-    return index, started, {"path": index_name(stage), "sha256": _sha256(raw)}
+    if stage == "geometry":
+        # The forecast index in this root now must be the one the geometry marker names.
+        read_run(root, "forecast", started["forecast_run"]["sha256"])
+    return Run(
+        _INTERNAL,
+        stage=stage,
+        index=index,
+        marker=started,
+        reference={"path": index_name(stage), "sha256": _sha256(raw)},
+        outputs=contents,
+        root=root,
+    )
 
 
-def require_bound_run(index, authorization, deployment_sha256, identity):
-    """Require a verified index to belong to one authorization, deployment and identity."""
+def require_bound_run(run, authorization, deployment_sha256, identity):
+    """Require a verified run to belong to one authorization, deployment and identity."""
     if (
-        index["authorization"] != authorization
-        or index["deployment_sha256"] != deployment_sha256
-        or index["identity"] != identity
+        not isinstance(run, Run)
+        or run.index["authorization"] != authorization
+        or run.index["deployment_sha256"] != deployment_sha256
+        or run.index["identity"] != identity
     ):
         raise AuthorityError("Index: bound to another authorization, deployment or identity")
-
