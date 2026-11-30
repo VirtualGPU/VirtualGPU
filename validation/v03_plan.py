@@ -23,7 +23,8 @@ SCORE_CODE = tuple(f"validation/{name}.py" for name in (
     "attention", "attention_baseline", "attention_runner", "baseline", "experiment",
     "holdout", "neusight", "pair_precision", "posthoc", "provenance", "runner", "score",
     "v02_inputs", "v02_score", "v03_archives", "v03_artifacts", "v03_controls", "v03_dependencies",
-    "v03_aot_identity", "v03_coverage", "v03_fits", "v03_forecast_rows", "v03_geometry", "v03_ldmatrix",
+    "v03_aot_identity", "v03_coverage", "v03_fits", "v03_forecast", "v03_forecast_rows", "v03_geometry",
+    "v03_ldmatrix",
     "v03_method_predictions", "v03_plan", "v03_predict", "v03_ptxas", "v03_score", "v03_toolchain",
 )) + (
     "python/virtualgpu/__init__.py", "python/virtualgpu/api.py", "python/virtualgpu/autotune.py",
