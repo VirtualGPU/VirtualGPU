@@ -119,7 +119,7 @@ def binary_receipt(binary, output, mode, arch, cuobjdump="cuobjdump"):
     return result
 
 
-def point_checks(raw, mode=MODE):
+def point_checks(raw, mode=MODE, *, strict_trace=True):
     """Validate the frozen geometry and keep a reason for every void point."""
     rows = raw["points"]
     keys = [tuple(row[name] for name in KEY_FIELDS) for row in rows]
@@ -162,7 +162,8 @@ def point_checks(raw, mode=MODE):
         if row["region_bytes"] != region:
             raise ValueError(f"{key}: unexpected region size.")
 
-        placements = row["smids_by_launch"]
+        errors = []
+        placements = row.get("smids_by_launch", [])
         trial_count = 1
         if pilot:
             trials = row.get("sizing_trials", [])
@@ -175,22 +176,26 @@ def point_checks(raw, mode=MODE):
             trial_count = len(trials)
         elif "sizing_trials" in row:
             raise ValueError(f"{key}: unexpected pilot trials in a formal process.")
-        if (
-            len(placements) != trial_count * (warmup + samples)
-            or len(row["launch_ns_samples"]) != samples
+        if not isinstance(placements, list):
+            placements = []
+        times = row.get("launch_ns_samples")
+        if len(placements) != trial_count * (warmup + samples) or (
+            not isinstance(times, list) or len(times) != samples
         ):
-            raise ValueError(f"{key}: incomplete launch trace.")
+            if strict_trace:
+                raise ValueError(f"{key}: incomplete launch trace.")
+            errors.append("incomplete launch trace")
         bad_launches = []
         for index, smids in enumerate(placements):
             if (
-                len(smids) != sms * ctas
+                not isinstance(smids, list)
+                or len(smids) != sms * ctas
                 or any(type(smid) is not int or not 0 <= smid < slots for smid in smids)
                 or len(counts := Counter(smids)) != sms
                 or any(count != ctas for count in counts.values())
             ):
                 bad_launches.append(index)
-        errors = []
-        if row["ctas_per_sm_fit"] != ctas:
+        if row.get("ctas_per_sm_fit") != ctas:
             errors.append("occupancy does not match the requested CTA count")
         if bad_launches:
             errors.append("observed placement does not match the requested CTA count")

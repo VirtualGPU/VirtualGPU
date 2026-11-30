@@ -8,18 +8,47 @@ import math
 import re
 import struct
 import subprocess
+import zipfile
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from statistics import median, quantiles
 
-from microbench import long_capture, long_launch, sync_load_share
+from microbench import long_launch, sync_load_share
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILE_SHA256 = "f5fa8ecccc7900bf409a2c06f6119fd57c1c915c5d97d537d152335612ab0006"
 APPROVAL_PATH = "validation/r1-gb10-approval.json"
 MANIFEST_PATH = "docs/results/analysis/v0.3-r1-gb10-freeze/manifest.json"
 CAPTURE_INPUTS = {"binary", "schedule", "schedule_record", "sass_receipt", "sass", "resources"}
+PROFILE_PATH = "profiles/gb10-0.23.0.json"
+ANALYSIS_DIR = "docs/results/analysis"
+REGISTRATIONS = tuple(
+    f"{ANALYSIS_DIR}/{name}.md"
+    for name in (
+        "v0.3-l1-reuse-model-registration",
+        "v0.3-l1-reuse-model-amendment",
+        "v0.3-sync-load-gemm-plan",
+        "v0.3-r1-gb10-scoring-amendment",
+    )
+) + ("docs/components/long-launch-capture.md", f"{ANALYSIS_DIR}/v0.3-r1-speed-ir-sha256.tsv")
+SOURCES = (
+    "validation/r1_gb10.py",
+    "microbench/r1_gb10_capture.py",
+    "microbench/diagnostic_capture.py",
+    "microbench/capture_posthoc.py",
+    "microbench/dram_reference.py",
+    "microbench/host_quiet.py",
+    "microbench/long_capture.py",
+    "microbench/long_launch.py",
+    "microbench/repeat_mlp.py",
+    "microbench/sync_load_share.py",
+    "microbench/src/sync_load_share.cuh",
+    "microbench/src/sync_load_reuse.cuh",
+    "microbench/src/long_read.cuh",
+    "microbench/src/vgpu_bench.cu",
+    "scripts/recheck_mechanisms.py",
+)
 POINTS = {"/".join(map(str, key)): key for key in sorted(sync_load_share.POINTS_BY_TARGET[121])}
 JUDGED_DEFAULT = {
     key
@@ -88,13 +117,89 @@ def export_pilot(pilot_bytes):
     }
 
 
-def startup_gates(binary, run_dir, device):
-    """Use the long-launch thermal and host gates before each GB10 process."""
-    if device.get("integrated") is not True or device.get("sm_count") != 48:
-        raise ValueError("Expected the integrated GB10 device before startup gates")
-    return long_capture.round_gates(
-        binary, run_dir, {"device": device}, long_capture.WARMUP_SECONDS
-    )()
+def frozen_schedule(pilot):
+    """Build the registered schedule while excluding observed timing fields."""
+    mode = sync_load_share.MODE
+    schedule, _ = long_launch.freeze(mode, pilot)
+    return schedule.encode(), {
+        "mode": mode,
+        "schedule_sha256": sha256(schedule.encode()).hexdigest(),
+        "points": [
+            {"point": long_launch.identity(mode, ("points",), row), "steps": row["steps"]}
+            for row in pilot["points"]
+        ],
+    }
+
+
+def json_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+
+
+def point_irs(design, builder, *, barriers=1):
+    """Use the registered synthetic builder for the two frozen lengths."""
+    validate_pilot_design(design)
+    result = {}
+    nbytes, warps, sms = 8192, 4, 48
+    for row in design:
+        grid = sms * row["ctas_per_sm"]
+        load = builder.resident(nbytes) if row["level"] == "l2" else builder.stream(grid, nbytes)
+        short = []
+        for steps in (row["steps"] // 2, row["steps"]):
+            ir = builder.kernel(
+                grid=grid,
+                warps=warps,
+                steps=steps,
+                smem_bytes=row["dynamic_smem_bytes"],
+                load=load,
+                mma=warps * 8,
+                smem_load=2 * warps * 32 * 16,
+                smem_store=2 * nbytes,
+                asynchronous=False,
+            )
+            pipeline = ir["body"]["pipeline_loop"]
+            template = pipeline["ops"].pop(0)
+            access = ir["access_map"].pop("acc")
+            tensor = ir["tensors"].pop()
+            for operand, shared in (
+                ("a", row["sharing"] in {"full", "a_only"}),
+                ("b", row["sharing"] == "full"),
+            ):
+                ir["tensors"].append(
+                    {
+                        **tensor,
+                        "id": operand,
+                        "cache_policy": "default" if row["load"] == "default" else "bypass_l1",
+                    }
+                )
+                ir["access_map"][operand] = {
+                    **access,
+                    "entries": [
+                        [*entry[:2], nbytes * (entry[1] % sms if shared else entry[1]), *entry[3:]]
+                        for entry in access["entries"]
+                    ],
+                }
+                pipeline["ops"].insert(
+                    len(ir["tensors"]) - 1,
+                    {
+                        **template,
+                        "op_id": f"load_{operand}",
+                        "tensor_id": operand,
+                        "access_ref": operand,
+                    },
+                )
+            pipeline["ops"].append(
+                {
+                    "kind": "barrier",
+                    "op_id": "barrier",
+                    "count": barriers,
+                    "stage_offset": 0,
+                    "warp_group_id": 0,
+                }
+            )
+            ir["metadata"]["target_arch"] = "sm_121"
+            short.append(json_bytes(ir))
+        result[_point_key(row)] = tuple(short)
+    return result
 
 
 def prediction_slopes(profile_bytes, point_irs, predict_batch):
@@ -180,7 +285,9 @@ def reduce_processes(schedule_record, runs):
                 3,
             ):
                 raise ValueError("Unexpected device, sample count or warmup count")
-            placement = sync_load_share.point_checks(raw)["points"]
+            if any("sizing_trials" in point for point in raw["points"]):
+                raise ValueError("Pilot trials cannot supply formal process data")
+            placement = sync_load_share.point_checks(raw, strict_trace=False)["points"]
             counts = {
                 tier: {"evaluated": 0, "inclusive": 0, "exclusive": 0} for tier in ("l2", "dram")
             }
@@ -307,14 +414,129 @@ def score_predictions(predictions, measured, capture_status):
     }
 
 
+def published_bytes(path):
+    return subprocess.check_output(["git", "show", f"refs/remotes/origin/main:{path}"], cwd=ROOT)
+
+
+def registration_bindings():
+    result = {}
+    for name in REGISTRATIONS:
+        raw = (ROOT / name).read_bytes()
+        if raw != published_bytes(name):
+            raise ValueError(f"Registration differs from published main: {name}")
+        result[name] = sha256(raw).hexdigest()
+    return result
+
+
+def source_bindings():
+    return {name: sha256((ROOT / name).read_bytes()).hexdigest() for name in SOURCES}
+
+
+def build_binding(core, builder, wheel):
+    build = core.build_info()
+    head = builder.git_output(ROOT, "rev-parse", "HEAD").decode().strip()
+    if not builder.clean_build(build) or build["commit"] != head:
+        raise ValueError("Expected a clean formal core built at this checkout")
+    if builder.git_output(ROOT, "status", "--porcelain", "--", *builder.COMPILED_PATHS):
+        raise ValueError("The compiled sources differ from the clean checkout")
+    module = Path(core.__file__)
+    with zipfile.ZipFile(wheel) as archive:
+        if archive.read(f"virtualgpu/{module.name}") != module.read_bytes():
+            raise ValueError("The loaded core does not match the frozen wheel")
+    return {
+        "build": build,
+        "compiled_source_sha256": builder.compiled_source_sha(ROOT, head),
+        "wheel_sha256": sha256(wheel.read_bytes()).hexdigest(),
+    }
+
+
+def freeze_predictions(design_bytes, export_receipt, capture_inputs, profile, builder, core):
+    """Build predictions from the timing-free design and attest their inputs."""
+    design = json.loads(design_bytes)
+    validate_pilot_design(design)
+    bindings = capture_input_bindings(capture_inputs)
+    receipt = json.loads(export_receipt)
+    if (
+        receipt["design_sha256"] != sha256(design_bytes).hexdigest()
+        or receipt["schedule_sha256"] != bindings["schedule"]
+        or receipt["binary_sha256"] != bindings["binary"]
+        or re.fullmatch(r"[0-9a-f]{64}", receipt["pilot_sha256"]) is None
+    ):
+        raise ValueError("The pilot export receipt does not match the frozen inputs")
+    placements = receipt["placement"]
+    if [_point_key(entry["point"]) for entry in placements] != list(map(_point_key, design)):
+        raise ValueError("The pilot placement receipt does not match the design")
+    if any(row["point"]["level"] == "l2" and row["status"] != "valid" for row in placements):
+        raise ValueError("The pilot has an invalid L2 placement")
+    mode = sync_load_share.MODE
+    expected = [
+        {"point": long_launch.identity(mode, ("points",), row), "steps": row["steps"]}
+        for row in design
+    ]
+    frozen = json.loads(capture_inputs["schedule_record"])["points"]
+    if [
+        {"point": row["point"], "steps": row["steps"]} for row in frozen
+    ] != expected or capture_inputs["schedule"] != "".join(
+        f"{row['steps']}\n" for row in design
+    ).encode():
+        raise ValueError("The pilot design differs from the bound schedule")
+
+    irs = point_irs(design, builder)
+    primary = prediction_slopes(profile, irs, core.predict_batch)
+    two_barriers = prediction_slopes(
+        profile, point_irs(design, builder, barriers=2), core.predict_batch
+    )
+    if json_bytes(primary) != json_bytes(two_barriers):
+        raise ValueError("Writing two barriers changes the frozen predictions")
+    return primary, irs, bindings
+
+
+def freeze_to_directory(design, receipt, capture_inputs, wheel, output):
+    """Create a publishable prediction package, without opening capture data."""
+    from virtualgpu import _core
+
+    from scripts import recheck_mechanisms as builder
+
+    registrations = registration_bindings()
+    sources = source_bindings()
+    if any(sha256(published_bytes(name)).hexdigest() != digest for name, digest in sources.items()):
+        raise ValueError("Freeze code differs from published main")
+    core = build_binding(_core, builder, wheel)
+    profile = (ROOT / PROFILE_PATH).read_bytes()
+    predictions, irs, capture_hashes = freeze_predictions(
+        design, receipt, capture_inputs, profile, builder, _core
+    )
+    files = {"pilot-design.json": design, "pilot-export-receipt.json": receipt}
+    for key, (short, long) in irs.items():
+        name = key.replace("/", "-")
+        files[f"ir/{name}-short.json"] = short
+        files[f"ir/{name}-long.json"] = long
+    manifest = {
+        "device": "gb10",
+        "profile": PROFILE_PATH,
+        "profile_sha256": sha256(profile).hexdigest(),
+        "core": core,
+        "registrations": registrations,
+        "sources": sources,
+        "capture_inputs": capture_hashes,
+        "pilot_sha256": json.loads(receipt)["pilot_sha256"],
+        "public_artifacts": {name: sha256(raw).hexdigest() for name, raw in files.items()},
+        "prediction_settings": {"l2_state": "warm", "draws": 0, "seed": 17},
+        "one_and_two_barriers_bit_identical": True,
+        "predictions": predictions,
+    }
+    output.mkdir(exist_ok=False)
+    (output / "ir").mkdir()
+    for name, raw in files.items():
+        (output / name).write_bytes(raw)
+    (output / "manifest.json").write_bytes(json_bytes(manifest))
+
+
 def approved_freeze(frozen_path, expected_sha256, capture_inputs):
     """Read the exact approved bytes before any formal device operation."""
     if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
         raise ValueError("Expected an independently supplied freeze SHA-256")
-    published = subprocess.check_output(
-        ["git", "show", f"refs/remotes/origin/main:{APPROVAL_PATH}"], cwd=ROOT
-    )
-    approval = json.loads(published)
+    approval = json.loads(published_bytes(APPROVAL_PATH))
     if (
         approval.get("status") != "approved"
         or approval.get("manifest") != MANIFEST_PATH
@@ -330,15 +552,54 @@ def approved_freeze(frozen_path, expected_sha256, capture_inputs):
     bundle = json.loads(frozen)
     if bundle.get("device") != "gb10" or bundle.get("profile_sha256") != PROFILE_SHA256:
         raise ValueError("The frozen device or profile differs from the registration")
+    if (
+        bundle.get("registrations") != registration_bindings()
+        or bundle.get("sources") != source_bindings()
+    ):
+        raise ValueError("Local registration or code differs from the approved freeze")
+    if (
+        bundle.get("profile") != PROFILE_PATH
+        or sha256((ROOT / PROFILE_PATH).read_bytes()).hexdigest() != PROFILE_SHA256
+    ):
+        raise ValueError("The local profile differs from the approved freeze")
+    artifacts = bundle["public_artifacts"]
+    expected = {"pilot-design.json", "pilot-export-receipt.json"} | {
+        f"ir/{key.replace('/', '-')}-{length}.json"
+        for key in POINTS
+        for length in ("short", "long")
+    }
+    if artifacts.keys() != expected or any(
+        sha256((path.parent / name).read_bytes()).hexdigest() != digest
+        for name, digest in artifacts.items()
+    ):
+        raise ValueError("Public artifacts differ from the approved freeze")
+    if capture_input_bindings(capture_inputs) != bundle.get("capture_inputs"):
+        raise ValueError("The capture inputs differ from the approved freeze")
+    return bundle
+
+
+def capture_input_bindings(capture_inputs):
     if capture_inputs.keys() != CAPTURE_INPUTS:
         raise ValueError("Expected all frozen capture inputs")
     local_bindings = {name: sha256(raw).hexdigest() for name, raw in capture_inputs.items()}
-    if local_bindings != bundle.get("capture_inputs"):
-        raise ValueError("The capture inputs differ from the approved freeze")
     record = json.loads(capture_inputs["schedule_record"])
-    if record.get("mode") != sync_load_share.MODE:
+    if (
+        record.keys() != {"mode", "schedule_sha256", "points"}
+        or record["mode"] != sync_load_share.MODE
+    ):
         raise ValueError("The schedule is not for sync-load-share")
+    allowed_fields = set(long_launch.DESIGN_FIELDS[sync_load_share.MODE]["points"]) | {"field"}
+    if any(
+        row.keys() != {"point", "steps"} or row["point"].keys() != allowed_fields
+        for row in record["points"]
+    ):
+        raise ValueError("Schedule record contains fields outside the timing-free design")
     long_launch.check_schedule(record, capture_inputs["schedule"])
+    check_binary_receipt(capture_inputs, local_bindings)
+    return local_bindings
+
+
+def check_binary_receipt(capture_inputs, local_bindings):
     receipt = json.loads(capture_inputs["sass_receipt"])
     if (
         receipt.get("status") != "passed"
@@ -350,23 +611,138 @@ def approved_freeze(frozen_path, expected_sha256, capture_inputs):
         )
     ):
         raise ValueError("The SASS receipt does not qualify the bound GB10 binary")
-    return bundle
+
+
+def capture_arguments(parser, *, scheduled=True):
+    names = CAPTURE_INPUTS if scheduled else CAPTURE_INPUTS - {"schedule", "schedule_record"}
+    for name in sorted(names):
+        parser.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
+
+
+def capture_files(args, *, scheduled=True):
+    names = CAPTURE_INPUTS if scheduled else CAPTURE_INPUTS - {"schedule", "schedule_record"}
+    return {name: getattr(args, name).read_bytes() for name in names}
+
+
+def write_new(path, raw):
+    with path.open("xb") as stream:
+        stream.write(raw)
+
+
+def export_command(args):
+    if args.design == args.receipt or args.design.exists() or args.receipt.exists():
+        raise ValueError("Use two different new output paths")
+    design, receipt = export_pilot(args.pilot.read_bytes())
+    write_new(args.design, design)
+    write_new(args.receipt, json_bytes(receipt))
+
+
+def archive_runs(run_dir):
+    runs = []
+    hashes = {}
+    for index, path in enumerate(sorted(run_dir.glob("process-*.json"))):
+        if path.name != f"process-{index:02d}.json":
+            raise ValueError("Capture processes are missing or out of sequence")
+        raw = path.read_bytes()
+        hashes[path.name] = sha256(raw).hexdigest()
+        row = json.loads(raw)
+        attempt = row["attempt"]
+        if re.fullmatch(rf"attempt-{index:02d}-\d{{2,}}", attempt) is None:
+            raise ValueError("The process is not bound to a registered attempt")
+        attempt_dir = run_dir / attempt
+        startup = (attempt_dir / "startup.json").read_bytes()
+        report = json.loads(startup)
+        if (
+            report.get("status") != "passed"
+            or not {"thermal_stability", "host_quiet"} <= report["gates"].keys()
+        ):
+            raise ValueError("Missing passed startup gates for a measured process")
+        original = (attempt_dir / "raw.json").read_bytes()
+        trace = (attempt_dir / "trace.json").read_bytes()
+        if (
+            sha256(original).hexdigest() != row["raw_sha256"]
+            or sha256(trace).hexdigest() != row["trace_sha256"]
+            or json.loads(original) != row["raw"]
+            or json.loads(trace)["host_check"] != row["host_check"]
+        ):
+            raise ValueError("The process differs from its raw timing or host evidence")
+        for name, content in (
+            ("raw.json", original),
+            ("trace.json", trace),
+            ("startup.json", startup),
+        ):
+            hashes[f"{attempt}/{name}"] = sha256(content).hexdigest()
+        runs.append(row)
+    return runs, hashes
+
+
+def score_archive(bundle, run_dir, freeze_sha256, schedule_record):
+    header = json.loads((run_dir / "capture.json").read_bytes())
+    if (
+        header.get("freeze_sha256") != freeze_sha256
+        or header.get("capture_inputs") != bundle["capture_inputs"]
+    ):
+        raise ValueError("Capture archive is not bound to the approved freeze")
+    runs, hashes = archive_runs(run_dir)
+    reduced = reduce_processes(schedule_record, runs)
+    judgement = score_predictions(
+        bundle["predictions"], reduced.get("measured", {}), reduced["status"]
+    )
+    return {
+        "freeze_sha256": freeze_sha256,
+        "process_sha256": hashes,
+        "reduction": reduced,
+        "judgement": {"joint_verdict": "incomplete", **judgement},
+        "predictions": bundle["predictions"],
+    }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Export a timing-free GB10 R1 pilot design.")
-    parser.add_argument("pilot", type=Path)
-    parser.add_argument("design", type=Path)
-    parser.add_argument("receipt", type=Path)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    export = commands.add_parser("export-pilot")
+    for name in ("pilot", "design", "receipt"):
+        export.add_argument(name, type=Path)
+    freeze = commands.add_parser("freeze")
+    capture_arguments(freeze)
+    for name in ("design", "receipt", "wheel"):
+        freeze.add_argument("--" + name, type=Path, required=True)
+    freeze.add_argument("output", type=Path)
+    score = commands.add_parser("score")
+    capture_arguments(score)
+    score.add_argument("--manifest", type=Path, required=True)
+    score.add_argument("--freeze-sha256", required=True)
+    score.add_argument("run_dir", type=Path)
+    score.add_argument("output", type=Path)
     args = parser.parse_args()
-    if args.design == args.receipt or args.design.exists() or args.receipt.exists():
-        parser.error("Use two different new output paths")
-    design, receipt = export_pilot(args.pilot.read_bytes())
-    with args.design.open("xb") as stream:
-        stream.write(design)
-    with args.receipt.open("x") as stream:
-        json.dump(receipt, stream, indent=2, sort_keys=True)
-        stream.write("\n")
+    if args.command == "export-pilot":
+        export_command(args)
+    elif args.command == "freeze":
+        freeze_to_directory(
+            args.design.read_bytes(),
+            args.receipt.read_bytes(),
+            capture_files(args),
+            args.wheel,
+            args.output,
+        )
+    else:
+        try:
+            bundle = approved_freeze(args.manifest, args.freeze_sha256, capture_files(args))
+            result = score_archive(
+                bundle,
+                args.run_dir,
+                args.freeze_sha256,
+                json.loads(args.schedule_record.read_bytes()),
+            )
+        except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+            result = {
+                "judgement": {
+                    "joint_verdict": "incomplete",
+                    "verdict": "not decided",
+                    "reason": str(exc),
+                }
+            }
+        write_new(args.output, json_bytes(result))
 
 
 if __name__ == "__main__":

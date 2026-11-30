@@ -168,9 +168,31 @@ For the original grid, add `--mode sync-load-reuse`. Keep the raw SM
 IDs and the report, including any void point. Launch IDs are recorded
 in issue order, including warmups and earlier pilot trials. The checker
 validates the grid, region sizes, shared-memory requests, occupancy
-and CTA counts for every launch. Use `microbench.long_launch`
-to freeze and verify the launch schedule. On Spark 1, size and run the
-mode under the GPU lock using the registered three host-checked
-processes in one session, with at most one replacement for a failed
-host check. Freeze and commit the model predictions after the pilot
-and before the first capture process.
+and CTA counts for every launch.
+
+The GB10 campaign has separate entry points. For their arguments use
+`python -m microbench.r1_gb10_capture pilot --help`,
+`python -m validation.r1_gb10 freeze --help`,
+`python -m microbench.r1_gb10_capture formal --help` and
+`python -m validation.r1_gb10 score --help`.
+
+1. After the registration and implementation merge and the coordinator
+   releases the device steps, use the qualified binary and its SASS
+   receipt to run `pilot` under the inherited GPU lock. Keep the raw
+   pilot in the private archive. The command exports a timing-free
+   design, its receipt, the schedule and a separate timing-free
+   schedule record.
+2. Use `freeze` on a CPU with the clean formal core wheel. Pass the
+   export, receipt, schedule, binary and matching SASS evidence
+   explicitly. The bundle contains both lengths of every point's IR
+   and the locked prediction manifest. Publish it for independent
+   review before asking for capture approval.
+3. After the independently reviewed manifest SHA is approved on main
+   and formal capture is released, run `formal` under the inherited GPU
+   lock with the exact approved manifest, SHA and bound inputs. Keep
+   every startup receipt and timed process. An explicitly released
+   restart after a failed startup can use `--resume`; a process that
+   may already have timed is never silently replaced.
+4. Use `score` with the approved freeze and the private formal
+   archive. It verifies the input bindings, reduces the formal
+   processes and reports only the GB10 decision.
