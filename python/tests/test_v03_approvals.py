@@ -1846,6 +1846,156 @@ def test_no_authorization_may_exist_in_the_tagged_tree(tmp_path, monkeypatch, pr
     assert unusable(git, record)
 
 
+# Freeze reads the authorizations again. It has no stage of its own.
+
+
+def test_freeze_reads_the_three_authorizations_through_the_same_final_check(chain, monkeypatch):
+    raws = {name: chain.publish(name) for name in ("matrix", "fit", "prediction")}
+    checkout = chain.checkout()
+    events = []
+    real = approvals._StrictGit.finish
+    monkeypatch.setattr(
+        approvals._StrictGit, "finish", lambda git: (events.append("finish"), real(git))[1]
+    )
+
+    def reader(history, tag_object, revision):
+        events.append("reader")
+        return history.blob(revision, "release.txt")
+
+    result = approvals.read_authority(checkout, "freeze", reader)
+    assert events == ["reader", "finish"] and result.extra == b"release\n"
+    assert result.deployment_sha256 is None
+    assert result.record == chain.record("prediction")
+    assert result.record["deployments"] == {"forecast": SHA, "geometry": "4" * 64}
+    assert list(result.authorizations) == ["matrix", "fit", "prediction"]
+    assert result.authorization == {
+        "path": approvals.APPROVALS["prediction"][0],
+        "commit": chain.commits["prediction"],
+        "sha256": digest(raws["prediction"]),
+    }
+    assert result.expectation == TOOLCHAIN and result.identity == chain.identity
+    assert (result.tag_object, result.revision) == (chain.tag_object, chain.revision)
+    # HEAD and status are observations. The freeze entry applies its own registered rule.
+    assert result.pin == result.head == chain.commits["prediction"] and result.status == b""
+    forecast = approvals.read_authority(checkout, "forecast")
+    for field in ("pin", "tag_object", "revision", "identity", "authorizations", "expectation"):
+        assert getattr(result, field) == getattr(forecast, field)
+    assert "freeze" not in approvals.STAGES and "freeze" not in approvals.STAGE_OUTPUTS
+    assert "freeze" not in approvals.STAGE_APPROVAL and "freeze" not in approvals.INPUT_ROLES
+    assert list(approvals.AUTHORITY_READERS) == [*approvals.STAGES, "freeze"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "prediction-authorization-missing",
+        "expectation-edited",
+        "expectation-of-the-fit-stages",
+        "git-pin-wrong",
+        "expectation-not-bound",
+        "main-not-fetched",
+        "batch-ends-badly",
+        "checkout-replaced-by-reader",
+        "reader-fails",
+    ),
+)
+def test_freeze_authority_is_not_returned_when_any_check_fails(chain, monkeypatch, change):
+    for name in ("matrix", "fit"):
+        chain.publish(name)
+    record = chain.record("prediction")
+    if change == "expectation-not-bound":
+        record["toolchain_expectation_sha256"] = digest(EXPECTATION)
+    if change != "prediction-authorization-missing":
+        chain.publish("prediction", record)
+    checkout = chain.checkout()
+    expectation = chain.repo.clone / approvals.TOOLCHAIN_EXPECTATION
+    reader, error, message = None, approvals.AuthorityError, "."
+    if change == "prediction-authorization-missing":
+        message = "absent from main"
+    if change == "expectation-edited":
+        expectation.write_bytes(TOOLCHAIN.replace(b"fixture", b"another"))
+        message = "approved bytes"
+    if change == "expectation-of-the-fit-stages":
+        expectation.write_bytes(EXPECTATION)
+        message = "approved bytes"
+    if change == "git-pin-wrong":
+        wrong = {"git": {"executable": "/usr/bin/git", "sha256": SHA}, "tools": "fixture"}
+        expectation.write_bytes(canonical_json(wrong))
+        message = "differs from the pinned executable"
+    if change == "expectation-not-bound":
+        message = "published release or tagged pins"
+    if change == "main-not-fetched":
+        chain.repo.commit("Upstream moved", {"moved.txt": b"moved\n"})
+        message = "Fetch origin"
+    if change == "batch-ends-badly":
+        faulty_batch(monkeypatch, "status")
+        message = "Git command failed"
+    if change == "checkout-replaced-by-reader":
+        reader, message = (lambda *a: replace_checkout(chain.repo)), "changed after it was admitted"
+    if change == "reader-fails":
+        reader, error, message = (lambda *a: 1 // 0), ZeroDivisionError, "division"
+    readers = []
+    real = approvals._StrictGit.__init__
+    monkeypatch.setattr(
+        approvals._StrictGit, "__init__", lambda git, *a: (readers.append(git), real(git, *a))[1]
+    )
+    with pytest.raises(error, match=message):
+        approvals.read_authority(checkout, "freeze", reader)
+    assert len(readers) == 1
+    if change != "git-pin-wrong":
+        assert unusable(readers[0])
+
+
+def test_freeze_with_an_authorization_inside_the_tag_is_refused(tmp_path, monkeypatch):
+    chain = Chain(tmp_path, monkeypatch)
+    path = approvals.APPROVALS["prediction"][0]
+    chain.repo.git("tag", "-d", "v0.3-final")
+    chain.revision = chain.repo.commit("Release that holds the path", {path: b"early\n"})
+    chain.repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    chain.repo.commit("Remove", remove=[path])
+    with pytest.raises(approvals.AuthorityError, match="already present in the tagged tree"):
+        approvals.read_authority(chain.checkout(), "freeze")
+
+
+def test_freeze_has_no_marker_index_evidence_or_deployment(deployed, public_root):
+    write, checkout, identities, base = deployed
+    root, directory = public_root
+    private = approvals.open_root(identities["evidence"], "private_evidence")
+    path, sha, record = write("forecast")
+    named = base / "private" / "v03-freeze-deployment.json"
+    raw = canonical_json({**record, "stage": "freeze"})
+    named.write_bytes(raw)
+    before = sorted(os.listdir(directory)), sorted(os.listdir(identities["evidence"]["path"]))
+    reference = {"path": f".v03-freeze-{SHA}.started.json", "sha256": SHA}
+    prediction = authorization("forecast")
+    refused = (
+        lambda: approvals.load_deployment(str(named), "freeze", digest(raw), checkout),
+        lambda: approvals.load_deployment(path, "freeze", sha, checkout),
+        lambda: approvals.stage_deployment_sha256("freeze", {"deployments": {"freeze": SHA}}),
+        lambda: approvals.reserve_marker(root, "freeze", IDENTITY, SHA, prediction),
+        lambda: approvals.publish_index(root, "freeze", reference),
+        lambda: approvals.read_run(root, "freeze"),
+        lambda: approvals.write_private_evidence(private, "freeze", "v03-freeze.json", b"{}\n"),
+        lambda: approvals.write_private_evidence(private, None, "v03-freeze.json", b"{}\n"),
+        lambda: approvals.marker_name("freeze", SHA),
+        lambda: approvals.index_name("freeze"),
+        lambda: approvals.output_names("freeze"),
+    )
+    for call in refused:
+        with pytest.raises(approvals.AuthorityError, match="unknown stage"):
+            call()
+    assert before == (
+        sorted(os.listdir(directory)),
+        sorted(os.listdir(identities["evidence"]["path"])),
+    )
+    # The deployments freeze may load are the two that the prediction record binds.
+    assert approvals.load_deployment(path, "forecast", sha, checkout) == record
+    for unknown in ("prediction", "Freeze", "freeze ", "", None, ["freeze"]):
+        with pytest.raises(approvals.AuthorityError, match="Unknown stage"):
+            approvals.read_authority(checkout, unknown)
+    private.close()
+
+
 # Deployments and roots.
 
 
@@ -2293,12 +2443,12 @@ def test_markers_and_indexes_exist_only_in_a_public_root_and_evidence_only_in_a_
 
     for other in (root, closed, private.descriptor, None):
         with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
-            approvals.write_private_evidence(other, "v03-fit-stage2-receipt.json", b"{}\n")
+            approvals.write_private_evidence(other, "fit", "v03-fit-stage2-receipt.json", b"{}\n")
     assert not (directory / "v03-fit-stage2-receipt.json").exists()
-    approvals.write_private_evidence(private, "v03-fit-stage2-receipt.json", b"{}\n")
+    approvals.write_private_evidence(private, "fit", "v03-fit-stage2-receipt.json", b"{}\n")
     assert (evidence / "v03-fit-stage2-receipt.json").read_bytes() == b"{}\n"
     with pytest.raises(FileExistsError):
-        approvals.write_private_evidence(private, "v03-fit-stage2-receipt.json", b"{}\n")
+        approvals.write_private_evidence(private, "fit", "v03-fit-stage2-receipt.json", b"{}\n")
     private.close()
 
 

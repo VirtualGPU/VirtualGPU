@@ -125,6 +125,13 @@ STAGE_EXPECTATION = {
     "forecast": TOOLCHAIN_EXPECTATION,
     "geometry": TOOLCHAIN_EXPECTATION,
 }
+# What read_authority reads for each caller: the last authorization and the expectation file.
+# Freeze has no authorization, marker, index, evidence or deployment of its own. It reads
+# again what prediction was given, so it is listed here and in no stage table.
+AUTHORITY_READERS = {
+    **{stage: (STAGE_APPROVAL[stage], STAGE_EXPECTATION[stage]) for stage in STAGES},
+    "freeze": ("prediction", TOOLCHAIN_EXPECTATION),
+}
 # Each reference role has one path. A reference to any other path is refused.
 REFERENCE_PATHS = {
     "environment_expectation": FIT_EXPECTATION,
@@ -963,12 +970,14 @@ APPROVAL_REFERENCES = {
 
 
 def index_name(stage):
+    if stage not in STAGES:
+        raise AuthorityError("Index: unknown stage")
     return f"v03-{stage}-run.json"
 
 
 def output_names(stage):
     """The sorted fixed JSON names and completion index that a stage is authorized to write."""
-    return sorted((*STAGE_OUTPUTS[stage], index_name(stage)))
+    return sorted((index_name(stage), *STAGE_OUTPUTS[stage]))
 
 
 def _code_map(value, role, label):
@@ -1079,6 +1088,8 @@ def verify_prediction_bindings(history, revision, record):
 
 def stage_deployment_sha256(stage, record):
     """The deployment digest that an authorization binds for one stage."""
+    if stage not in STAGES:
+        raise AuthorityError("Deployment: unknown stage or digest")
     if stage in ("forecast", "geometry"):
         return record["deployments"][stage]
     return record["deployment_sha256"]
@@ -1106,6 +1117,12 @@ def read_authority(checkout, stage, reader=None):
     status empty. Forecast and geometry get ``head`` and ``status`` as observations
     only: their entries still run their own registered code checks.
 
+    ``stage`` may also be ``freeze``. It reads the three authorizations again through
+    the prediction authorization and the Git pin of the toolchain expectation, with the
+    same start, pin, history and final check. Its ``deployment_sha256`` is None: the
+    forecast and geometry digests are in the verified prediction ``record``. Nothing
+    else about freeze is checked here.
+
     ``reader(history, tag_object, revision)`` may read further blobs and paths. It
     must only read. Its return value is in ``extra``. The history answers nothing
     after this function returned or failed.
@@ -1115,16 +1132,15 @@ def read_authority(checkout, stage, reader=None):
     stage's reference), ``record`` (this stage's record), ``deployment_sha256``,
     ``expectation`` (bytes), ``head``, ``status`` and ``extra``.
     """
-    if stage not in STAGES:
+    if type(stage) is not str or stage not in AUTHORITY_READERS:
         raise AuthorityError("Unknown stage")
-    path = STAGE_EXPECTATION[stage]
+    name, path = AUTHORITY_READERS[stage]
     expectation = read_checkout_file(checkout, path)
     git = _StrictGit(checkout, expectation)
     try:
         pin = git.pin_published_main()
         history = git.history()
         tag_object, revision = history.tag()
-        name = STAGE_APPROVAL[stage]
         authorizations = read_authorizations(history, tag_object, revision, name)
         record, reference = authorizations[name]
         if name == "prediction":
@@ -1150,7 +1166,7 @@ def read_authority(checkout, stage, reader=None):
         authorizations=authorizations,
         authorization=reference,
         record=record,
-        deployment_sha256=stage_deployment_sha256(stage, record),
+        deployment_sha256=None if stage == "freeze" else stage_deployment_sha256(stage, record),
         expectation=expectation,
         head=head,
         status=status,
@@ -1306,12 +1322,15 @@ def _require_root(root, purpose):
     return root
 
 
-def write_private_evidence(root, name, raw):
+def write_private_evidence(root, stage, name, raw):
     """Write one private evidence file once. Only a verified private evidence root accepts it.
 
-    The root comes from ``open_root``. The entry of each stage fixes its exact file names.
+    The root comes from ``open_root``. ``stage`` is one of the four output stages, so
+    freeze writes none. The entry of each stage fixes its exact file names.
     """
     _require_root(root, "private_evidence")
+    if stage not in STAGES:
+        raise AuthorityError("Private evidence: unknown stage")
     root.recheck()
     publish_exclusive(root.descriptor, name, raw)
 
