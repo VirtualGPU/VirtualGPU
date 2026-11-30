@@ -25,6 +25,7 @@ from validation.v03_geometry import (
     LOW_BYTES,
     NEAR_L2_29,
     RESIDENT_WAVE,
+    UNCOMPUTABLE_REASON,
     verify_geometry_before_release,
 )
 from validation.v03_ldmatrix import canonical_ir
@@ -217,7 +218,18 @@ def geometry_package(tmp_path):
     from copy import deepcopy
 
     suite = {
-        family: {"devices": {"gb10": {"cases": [{"case_id": family, "config_ids": ["config"]}]}}}
+        family: {
+            "devices": {
+                "gb10": {
+                    "cases": [
+                        {
+                            "case_id": family,
+                            "config_ids": ["config", "uncomputable", "failed_cfg", "unsup_cfg"],
+                        }
+                    ]
+                }
+            }
+        }
         for family in FEATURE_WIDTHS
     }
     wave = {key: {"ctas": count, "full_wave_capacity": 96} for key, count in RESIDENT_WAVE.items()}
@@ -228,7 +240,18 @@ def geometry_package(tmp_path):
     }
     official = {
         "ir": {
-            f"gb10-{family}": {family: {"config": {"status": "ok", "sha256": DIGEST}}}
+            f"gb10-{family}": {
+                family: {
+                    "config": {"status": "ok", "sha256": DIGEST},
+                    "uncomputable": {"status": "ok", "sha256": DIGEST},
+                    "failed_cfg": {
+                        "status": "failed",
+                        "stage": "capture_aot",
+                        "reason": "compile error",
+                    },
+                    "unsup_cfg": {"status": "unsupported", "reason": ["smem_limit"]},
+                }
+            }
             for family in FEATURE_WIDTHS
         }
     }
@@ -241,17 +264,50 @@ def geometry_package(tmp_path):
     }
     source = dict.fromkeys(DIAGNOSTIC_SOURCES, DIGEST)
     release = {key: DIGEST for key in ("aot", "gemm", "attention")}
-    row = {
+    ok_row = {
         "warm": {
             "w1": {"status": "ok", "bytes": LOW_BYTES},
             "w2": {"status": "ok", "bytes": HIGH_BYTES},
         },
         "cold": {
             "w1": {"status": "ok", "bytes": HIGH_BYTES + 1},
-            "w2": {"status": "uncomputable", "reason": "fixture"},
+            "w2": {"status": "ok", "bytes": LOW_BYTES - 1},
         },
     }
-    rows = {family: {family: {"config": deepcopy(row)}} for family in FEATURE_WIDTHS}
+    uncomputable_row = {
+        cache: {
+            metric: {"status": "uncomputable", "reason": UNCOMPUTABLE_REASON}
+            for metric in ("w1", "w2")
+        }
+        for cache in ("warm", "cold")
+    }
+    failed_row = {
+        cache: {
+            metric: {
+                "status": "missing",
+                "reason": "official IR missing (capture_aot): compile error",
+            }
+            for metric in ("w1", "w2")
+        }
+        for cache in ("warm", "cold")
+    }
+    unsup_row = {
+        cache: {
+            metric: {"status": "unsupported", "reason": '["smem_limit"]'} for metric in ("w1", "w2")
+        }
+        for cache in ("warm", "cold")
+    }
+    rows = {
+        family: {
+            family: {
+                "config": deepcopy(ok_row),
+                "uncomputable": deepcopy(uncomputable_row),
+                "failed_cfg": deepcopy(failed_row),
+                "unsup_cfg": deepcopy(unsup_row),
+            }
+        }
+        for family in FEATURE_WIDTHS
+    }
     report = {
         "inputs": {
             "revision": REVISION,
@@ -264,7 +320,7 @@ def geometry_package(tmp_path):
             "official_predictions_sha256": freeze["predictions"]["sha256"],
         },
         "rows": rows,
-        "configuration_counts": {family: 1 for family in FEATURE_WIDTHS},
+        "configuration_counts": {family: 4 for family in FEATURE_WIDTHS},
         "w1_w2_hits": [
             {
                 "family": family,
@@ -310,6 +366,14 @@ def test_geometry_distinguishes_closed_band_and_unavailable(tmp_path, geometry_p
         "unknown_status",
         "incorrect_triplet",
         "combined_near_l2",
+        "ok_as_missing",
+        "failed_as_uncomputable",
+        "failed_stage_mismatch",
+        "unsup_as_missing",
+        "w1_w2_availability_split",
+        "w1_w2_reason_split",
+        "uncomputable_as_unsupported",
+        "unsupported_as_uncomputable",
     ],
 )
 def test_geometry_rejects_unbound_or_incomplete_artifacts(tmp_path, geometry_package, mutation):
@@ -331,6 +395,47 @@ def test_geometry_rejects_unbound_or_incomplete_artifacts(tmp_path, geometry_pac
         report["resident_wave"] = {}
     if mutation == "combined_near_l2":
         report["near_l2_issue_29"] = {}
+    if mutation == "ok_as_missing":
+        report["rows"]["gemm"]["gemm"]["config"]["cold"] = {
+            metric: {"status": "missing", "reason": "forged"} for metric in ("w1", "w2")
+        }
+    if mutation == "failed_as_uncomputable":
+        report["rows"]["gemm"]["gemm"]["failed_cfg"]["warm"] = {
+            metric: {"status": "uncomputable", "reason": UNCOMPUTABLE_REASON}
+            for metric in ("w1", "w2")
+        }
+    if mutation == "failed_stage_mismatch":
+        report["rows"]["gemm"]["gemm"]["failed_cfg"]["warm"] = {
+            metric: {
+                "status": "missing",
+                "reason": "official IR missing (frozen_frontend): compile error",
+            }
+            for metric in ("w1", "w2")
+        }
+    if mutation == "unsup_as_missing":
+        report["rows"]["gemm"]["gemm"]["unsup_cfg"]["warm"] = {
+            metric: {"status": "missing", "reason": '["smem_limit"]'} for metric in ("w1", "w2")
+        }
+    if mutation == "w1_w2_availability_split":
+        report["rows"]["gemm"]["gemm"]["config"]["cold"]["w2"] = {
+            "status": "uncomputable",
+            "reason": UNCOMPUTABLE_REASON,
+        }
+    if mutation == "w1_w2_reason_split":
+        report["rows"]["gemm"]["gemm"]["uncomputable"]["warm"]["w2"] = {
+            "status": "unsupported",
+            "reason": "Occupancy(TooMuchSharedMemory { bytes: 1, max: 0 })",
+        }
+    if mutation == "uncomputable_as_unsupported":
+        report["rows"]["gemm"]["gemm"]["uncomputable"]["warm"] = {
+            metric: {"status": "unsupported", "reason": UNCOMPUTABLE_REASON}
+            for metric in ("w1", "w2")
+        }
+    if mutation == "unsupported_as_uncomputable":
+        report["rows"]["gemm"]["gemm"]["uncomputable"]["warm"] = {
+            metric: {"status": "uncomputable", "reason": "Occupancy(TooMuchSharedMemory)"}
+            for metric in ("w1", "w2")
+        }
     write()
     if mutation == "missing_artifact":
         del freeze["near_l2"]

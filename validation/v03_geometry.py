@@ -1,9 +1,12 @@
 """Validate the independent pre-opening GB10 geometry artifact."""
 
+import json
+
 from validation.holdout import sha256
 from validation.v02_inputs import TARGETS
 from validation.v02_score import CACHES, require_digest
 from validation.v03_artifacts import load_archives
+from validation.v03_forecast_rows import SHARED_FAILURE_STAGES
 from validation.v03_ldmatrix import canonical_ir
 from validation.v03_plan import FAMILIES
 
@@ -13,6 +16,7 @@ DIAGNOSTIC_SOURCES = (
     "crates/vgpu-core/src/python.rs",
     "validation/v03_near_l2_diagnostic.py",
 )
+UNCOMPUTABLE_REASON = "L2 geometry requires inline strided access maps"
 LOW_BYTES = 18 * 1024**2
 HIGH_BYTES = 30 * 1024**2
 NOT_AVAILABLE = {"missing", "unsupported", "uncomputable"}
@@ -35,6 +39,32 @@ def diagnostic_source_digests(revision, read_tagged_file):
     return {path: sha256(read_tagged_file(revision, path)) for path in DIAGNOSTIC_SOURCES}
 
 
+def _format_official_reason(reason):
+    if isinstance(reason, str):
+        if reason.strip():
+            return reason
+        raise ValueError("Official IR unavailable reason must be non-empty")
+    if isinstance(reason, (list, dict)) and reason:
+        return json.dumps(reason, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    raise ValueError("Official IR unavailable reason must be a non-empty string or structure")
+
+
+def official_ir_unavailable(ir_record):
+    """Map a non-ok official IR binding to its unique expected geometry metric record."""
+    status = ir_record.get("status")
+    if status == "unsupported":
+        return {"status": "unsupported", "reason": _format_official_reason(ir_record.get("reason"))}
+    if status == "failed":
+        stage = ir_record.get("stage")
+        if not isinstance(stage, str) or stage not in SHARED_FAILURE_STAGES:
+            raise ValueError("Official IR failure must name a registered failure stage")
+        reason = ir_record.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Official IR failure must carry a non-empty string reason")
+        return {"status": "missing", "reason": f"official IR missing ({stage}): {reason}"}
+    raise ValueError(f"Unsupported official IR status for geometry: {status!r}")
+
+
 def _metric(entry):
     status = entry["status"]
     if status == "ok":
@@ -53,6 +83,33 @@ def _metric(entry):
     ):
         raise ValueError("Expected an explicit unavailable geometry reason")
     return False
+
+
+def _validate_cache_pair(metrics, ir):
+    if set(metrics) != {"w1", "w2"}:
+        raise ValueError("Both model footprints must be reported explicitly")
+    in_band = {metric: _metric(metrics[metric]) for metric in ("w1", "w2")}
+    w1, w2 = metrics["w1"], metrics["w2"]
+    if ir["status"] != "ok":
+        if w1["status"] == "ok" or w2["status"] == "ok":
+            raise ValueError("Geometry reports bytes without a matched official IR")
+        expected = official_ir_unavailable(ir)
+        if w1 != expected or w2 != expected:
+            raise ValueError("Geometry unavailable status differs from the official IR record")
+        return in_band
+    if w1["status"] == "missing" or w2["status"] == "missing":
+        raise ValueError("Geometry cannot mark a matched official IR as missing")
+    if w1["status"] == "ok" and w2["status"] == "ok":
+        return in_band
+    if w1["status"] == "ok" or w2["status"] == "ok":
+        raise ValueError("Geometry W1 and W2 cannot disagree on availability for one cache regime")
+    if w1 != w2:
+        raise ValueError("Geometry W1 and W2 must share the same unavailable status and reason")
+    if w1["status"] == "uncomputable" and w1["reason"] != UNCOMPUTABLE_REASON:
+        raise ValueError("Geometry uncomputable status requires the inline strided access reason")
+    if w1["status"] == "unsupported" and w1["reason"] == UNCOMPUTABLE_REASON:
+        raise ValueError("Inline strided access limitation must be classified as uncomputable")
+    return in_band
 
 
 def _coverage(rows, inputs, official_ir):
@@ -79,14 +136,9 @@ def _coverage(rows, inputs, official_ir):
                 if set(record) != set(CACHES):
                     raise ValueError("Geometry must cover both cache regimes")
                 for cache in CACHES:
-                    metrics = record[cache]
-                    if set(metrics) != {"w1", "w2"}:
-                        raise ValueError("Both model footprints must be reported explicitly")
+                    in_band = _validate_cache_pair(record[cache], ir)
                     for metric in ("w1", "w2"):
-                        in_band = _metric(metrics[metric])
-                        if ir["status"] != "ok" and metrics[metric]["status"] == "ok":
-                            raise ValueError("Geometry reports bytes without a matched official IR")
-                        if in_band:
+                        if in_band[metric]:
                             result.append(
                                 {
                                     "family": family,
