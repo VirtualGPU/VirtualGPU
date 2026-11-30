@@ -220,7 +220,7 @@ def bound_toolchain(tmp_path):
     import base64
     import json
 
-    from validation.v03_toolchain import STARTUP_FLAGS
+    from validation.v03_toolchain import PUBLIC_ENVIRONMENT, STARTUP_FLAGS
 
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -308,13 +308,6 @@ def bound_toolchain(tmp_path):
     return expectation, binding, runtime, (lambda record: json.dumps(record).encode())
 
 
-PUBLIC_ENVIRONMENT = {
-    "CUDA_VISIBLE_DEVICES": "",
-    "LANG": "fixture-language",
-    "LC_ALL": "fixture-locale",
-    "TRITON_BACKENDS_IN_TREE": "1",
-    "TZ": "fixture-zone",
-}
 IDENTITY = {
     "revision": "1" * 40,
     "tag_object": "2" * 40,
@@ -363,8 +356,7 @@ def test_matching_toolchain_produces_a_receipt_without_private_values(tmp_path, 
     (
         "unknown-field",
         "status",
-        "missing-time-zone",
-        "visible-device",
+        "time-zone",
         "startup",
         "unsorted-wheels",
         "duplicate-wheel",
@@ -382,12 +374,8 @@ def test_expectation_with_unreviewed_content_is_rejected(bound_toolchain, change
         expectation["hostname"] = "fixture"
     if change == "status":
         expectation["status"] = "fixture"
-    if change == "missing-time-zone":
-        expectation["environment"] = {
-            key: value for key, value in expectation["environment"].items() if key != "TZ"
-        }
-    if change == "visible-device":
-        expectation["environment"] = {**expectation["environment"], "CUDA_VISIBLE_DEVICES": "0"}
+    if change == "time-zone":
+        expectation["environment"] = {**expectation["environment"], "TZ": "Local/Zone"}
     if change == "startup":
         expectation["startup_flags"] = {**expectation["startup_flags"], "no_site": False}
     if change == "unsorted-wheels":
@@ -402,7 +390,7 @@ def test_expectation_with_unreviewed_content_is_rejected(bound_toolchain, change
         expectation["native_files"][0]["role"] = "loader"
     if change == "path-field":
         expectation["wheels"][0]["archive"] = "/private/wheel"
-    with pytest.raises(ValueError, match="expectation|Wheels|Assemblers|Native|CUDA"):
+    with pytest.raises(ValueError, match="expectation|Wheels|Assemblers|Native"):
         load_expectation(encode(expectation))
 
 

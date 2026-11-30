@@ -13,7 +13,7 @@ from validation.v03_coverage import freeze_coverage
 from validation.v03_forecast_rows import SENSITIVITY_SCENARIOS
 from validation.v03_ldmatrix import transform_sha256
 from validation.v03_plan import DEVICES, FAMILIES
-from validation.v03_toolchain import STARTUP_FLAGS, toolchain_receipt
+from validation.v03_toolchain import PUBLIC_ENVIRONMENT, STARTUP_FLAGS, toolchain_receipt
 
 REVISION = "1" * 40
 CODE = "2" * 40
@@ -34,13 +34,7 @@ EXPECTATION = json.dumps(
             for target, basename in (("sm_121", "ptxas-blackwell"), ("sm_89", "ptxas"))
         ],
         "native_files": [{"role": "interpreter", "sha256": DIGEST}],
-        "environment": {
-            "CUDA_VISIBLE_DEVICES": "",
-            "LANG": "fixture-language",
-            "LC_ALL": "fixture-locale",
-            "TRITON_BACKENDS_IN_TREE": "1",
-            "TZ": "fixture-zone",
-        },
+        "environment": PUBLIC_ENVIRONMENT,
     }
 ).encode()
 
