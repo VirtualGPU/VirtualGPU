@@ -292,6 +292,11 @@ def test_utc_decimal_and_ref_path_validators():
 # 3. §1 & §5 & A2 Path grammar, StandardLibrary, checker sys.path
 # ---------------------------------------------------------------------------
 
+def test_private_path_valid_dot_and_internal_plus_minus():
+    assert entry.validate_private_abs_path("/tmp/.v03-root-id.json") == ("tmp", ".v03-root-id.json")
+    assert entry.validate_private_abs_path("/opt/a+b-c/v1.0_x") == ("opt", "a+b-c", "v1.0_x")
+
+
 @pytest.mark.parametrize(
     ("bad_path", "pattern"),
     [
@@ -341,7 +346,9 @@ def test_stdlib_symlink_directory_rejected(tmp_path: Path, monkeypatch: pytest.M
         ("missing_dir", "Rejected missing, non-directory, or symlink path component"),
         ("leaf_symlink", "Rejected missing, non-directory, or symlink path component"),
         ("site_packages", "site-packages/dist-packages rejected"),
+        ("site_packages_child", "site-packages/dist-packages rejected"),
         ("dist_packages", "site-packages/dist-packages rejected"),
+        ("dist_packages_child", "site-packages/dist-packages rejected"),
     ],
 )
 def test_standard_library_counterexamples(
@@ -353,9 +360,9 @@ def test_standard_library_counterexamples(
     sym_leaf = tmp_path / "sym_leaf"
     sym_leaf.symlink_to(d1)
     sp = tmp_path / "site-packages"
-    sp.mkdir()
+    (sp / "child").mkdir(parents=True)
     dp = tmp_path / "dist-packages"
-    dp.mkdir()
+    (dp / "child").mkdir(parents=True)
     cases = {
         "duplicate": ([str(d1), str(d1)], [str(d1), str(d1)]),
         "reordered": ([str(d2), str(d1)], [str(d1), str(d2)]),
@@ -363,7 +370,9 @@ def test_standard_library_counterexamples(
         "missing_dir": ([str(tmp_path / "missing")], [str(tmp_path / "missing")]),
         "leaf_symlink": ([str(sym_leaf)], [str(sym_leaf)]),
         "site_packages": ([str(sp)], [str(sp)]),
+        "site_packages_child": ([str(sp / "child")], [str(sp / "child")]),
         "dist_packages": ([str(dp)], [str(dp)]),
+        "dist_packages_child": ([str(dp / "child")], [str(dp / "child")]),
     }
     declared, observed = cases[case_id]
     monkeypatch.setattr(entry, "derive_actual_stdlib_roots", lambda: list(observed))
@@ -496,16 +505,9 @@ def test_checker_import_paths_a2_rule_and_counterexamples(
 # 4. §5 & §12 VerifiedDirectory, RootId, publish residues, FIFO & FD leaks
 # ---------------------------------------------------------------------------
 
-def test_publish_residues_fifo_and_no_fd_leak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # FIFO rejected without hang (P1)
-    fifo = tmp_path / "p.fifo"
-    os.mkfifo(fifo)
-    with pytest.raises(entry.CheckError, match="not a regular file"):
-        entry.read_regular_bytes(str(fifo), role="fifo")
-
-    # Root-ID tamper before publish (P2)
-    pub_path = tmp_path / "pub_ok"
-    pub_id = _make_root_dir(pub_path, "public_output", nonce="1" * 32)
+def test_verified_directory_root_id_validation(tmp_path: Path):
+    pub_path = tmp_path / "pub_root_check"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="0" * 32)
     with entry.VerifiedDirectory(
         pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
     ) as vdir:
@@ -514,23 +516,75 @@ def test_publish_residues_fifo_and_no_fd_leak(tmp_path: Path, monkeypatch: pytes
         with pytest.raises(entry.CheckError, match="destination already exists"):
             entry.publish_canonical_json_once(vdir, "ok.json", {"a": 2})
 
-        # Post-link unlink failure preserves target and temp
-        with monkeypatch.context() as mp:
-            mp.setattr(os, "unlink", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("unlink_err")))
-            with pytest.raises(entry.CheckError, match="temporary file cleanup; target may exist"):
-                entry.publish_canonical_json_once(vdir, "post-unlink.json", {"x": 2})
-        assert (pub_path / "post-unlink.json").exists()
-        assert list(pub_path.glob(".post-unlink.json.*.partial"))
+    with pytest.raises(entry.CheckError, match="purpose mismatch"):
+        entry.VerifiedDirectory(
+            pub_id["path"], expected_purpose="private_evidence", expected_root_id_sha256=pub_id["root_id_sha256"]
+        )
+    with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+        entry.VerifiedDirectory(
+            pub_id["path"], expected_purpose="public_output", expected_root_id_sha256="f" * 64
+        )
 
-        # Root-ID tamper stops publish
-        (pub_path / entry.ROOT_ID_FILENAME).write_bytes(b'{"tampered":true}\n')
-        with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
-            entry.publish_canonical_json_once(vdir, "after_tamper.json", {"x": 3})
-        assert not (pub_path / "after_tamper.json").exists()
 
-    # Dir swap leaves target in former directory
+def test_publish_prelink_failure_cleans_temp_without_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pub_path = tmp_path / "pub_prelink"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="1" * 32)
+    with entry.VerifiedDirectory(
+        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+    ) as vdir:
+        monkeypatch.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("prelink_fsync_err")))
+        with pytest.raises(entry.CheckError, match="publication failed during temporary file sync"):
+            entry.publish_canonical_json_once(vdir, "prelink.json", {"x": 1})
+    assert not (pub_path / "prelink.json").exists()
+    assert not list(pub_path.glob(".prelink.json.*.partial"))
+
+
+def test_publish_postlink_unlink_failure_preserves_target_and_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pub_path = tmp_path / "pub_post_unlink"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="2" * 32)
+    with entry.VerifiedDirectory(
+        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+    ) as vdir:
+        monkeypatch.setattr(os, "unlink", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("unlink_err")))
+        with pytest.raises(entry.CheckError, match="temporary file cleanup; target may exist"):
+            entry.publish_canonical_json_once(vdir, "post-unlink.json", {"x": 2})
+    assert (pub_path / "post-unlink.json").exists()
+    assert list(pub_path.glob(".post-unlink.json.*.partial"))
+
+
+def test_publish_postlink_dir_fsync_failure_preserves_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pub_path = tmp_path / "pub_post_dirfsync"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="3" * 32)
+    orig_fsync = os.fsync
+    calls = {"n": 0}
+
+    def fail_on_second(fd):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("dir_fsync_err")
+        orig_fsync(fd)
+
+    with entry.VerifiedDirectory(
+        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+    ) as vdir:
+        monkeypatch.setattr(os, "fsync", fail_on_second)
+        with pytest.raises(entry.CheckError, match="directory fsync; target may exist"):
+            entry.publish_canonical_json_once(vdir, "post-dirfsync.json", {"x": 3})
+    assert (pub_path / "post-dirfsync.json").exists()
+    assert not list(pub_path.glob(".post-dirfsync.json.*.partial"))
+
+
+def test_publish_dir_swap_leaves_target_in_former_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     swap_path, swap_old = tmp_path / "swap_pub", tmp_path / "swap_old"
-    swap_id = _make_root_dir(swap_path, "public_output", nonce="2" * 32)
+    swap_id = _make_root_dir(swap_path, "public_output", nonce="4" * 32)
     orig_fsync = os.fsync
     calls = {"n": 0}
 
@@ -550,16 +604,36 @@ def test_publish_residues_fifo_and_no_fd_leak(tmp_path: Path, monkeypatch: pytes
                 entry.publish_canonical_json_once(sdir, "swapped.json", {"x": 4})
     assert not (swap_path / "swapped.json").exists() and (swap_old / "swapped.json").exists()
 
+
+def test_fifo_root_id_tamper_and_no_fd_leak(tmp_path: Path):
+    # FIFO rejected without hang (P1)
+    fifo = tmp_path / "p.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(entry.CheckError, match="not a regular file"):
+        entry.read_regular_bytes(str(fifo), role="fifo")
+
+    # Root-ID tamper before publish (P2)
+    pub_path = tmp_path / "pub_tamper"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="5" * 32)
+    with entry.VerifiedDirectory(
+        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+    ) as vdir:
+        (pub_path / entry.ROOT_ID_FILENAME).write_bytes(b'{"tampered":true}\n')
+        with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+            entry.publish_canonical_json_once(vdir, "after_tamper.json", {"x": 5})
+        assert not (pub_path / "after_tamper.json").exists()
+
     # FD leak check across repeated failures (P3)
     fds_before = len(os.listdir("/proc/self/fd"))
     for _ in range(30):
-        for fn in (
-            lambda: entry.read_regular_bytes(str(fifo), role="fifo"),
-            lambda: entry.read_strict_json_file(str(tmp_path / "missing.json"), role="m"),
-            lambda: entry.VerifiedDirectory(pub_id["path"], expected_purpose="public_output", expected_root_id_sha256="0" * 64),
-        ):
-            with pytest.raises(entry.CheckError):
-                fn()
+        with pytest.raises(entry.CheckError, match="not a regular file"):
+            entry.read_regular_bytes(str(fifo), role="fifo")
+        with pytest.raises(entry.CheckError, match="cannot open regular file without following symlinks"):
+            entry.read_strict_json_file(str(tmp_path / "missing.json"), role="m")
+        with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+            entry.VerifiedDirectory(
+                pub_id["path"], expected_purpose="public_output", expected_root_id_sha256="0" * 64
+            )
     assert len(os.listdir("/proc/self/fd")) == fds_before
 
 
@@ -567,7 +641,9 @@ def test_publish_residues_fifo_and_no_fd_leak(tmp_path: Path, monkeypatch: pytes
 # 5. §8 & B-6 Environment expectation schema, /proc/self/maps '(deleted)', /proc/self/exe
 # ---------------------------------------------------------------------------
 
-def test_environment_expectation_schema_and_maps_deleted_detection():
+def test_checker_environment_verification_positive_and_counterexamples(
+    monkeypatch: pytest.MonkeyPatch,
+):
     good_env = {
         "git": {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
         "python": {
@@ -592,6 +668,61 @@ def test_environment_expectation_schema_and_maps_deleted_detection():
     with pytest.raises(entry.CheckError, match="exact schema"):
         entry.validate_fit_environment_expectation(bad_missing)
 
+    # Positive checker environment check succeeds even when producer thread env vars are unset
+    cur_exe = os.path.realpath(sys.executable)
+    cur_libm_path = NO_SYMLINK_PROBE["libm"]
+    cur_libm_sha = NO_SYMLINK_PROBE["libm_sha256"]
+    cur_py_sha = hashlib.sha256(Path(cur_exe).read_bytes()).hexdigest()
+    cur_env = copy.deepcopy(good_env)
+    cur_env["python"]["version"] = platform.python_version()
+    cur_env["python"]["executable_sha256"] = cur_py_sha
+    cur_env["libraries"]["libm"] = cur_libm_sha
+    cur_dep = {
+        "runtime": {
+            "interpreter": cur_exe,
+            "libraries": {"libm": cur_libm_path},
+        }
+    }
+    monkeypatch.setattr(sys, "executable", cur_exe)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    res = entry.observe_and_verify_checker_environment(cur_env, cur_dep)
+    assert res["architecture"] == "x86_64"
+    assert res["libm"]["sha256"] == cur_libm_sha
+    assert res["python"]["sha256"] == cur_py_sha
+
+    # Library role mismatch rejected
+    bad_dep_role = copy.deepcopy(cur_dep)
+    bad_dep_role["runtime"]["libraries"]["libz"] = cur_libm_path
+    with pytest.raises(entry.CheckError, match="deployment library role set disagrees"):
+        entry.observe_and_verify_checker_environment(cur_env, bad_dep_role)
+
+    # Interpreter path, version, SHA-256, libm SHA-256, and arch mismatches rejected
+    bad_dep_exe = copy.deepcopy(cur_dep)
+    bad_dep_exe["runtime"]["interpreter"] = "/usr/bin/nonexistent_python_bin"
+    with pytest.raises(entry.CheckError, match="running interpreter disagrees with deployment"):
+        entry.observe_and_verify_checker_environment(cur_env, bad_dep_exe)
+
+    bad_ver = copy.deepcopy(cur_env)
+    bad_ver["python"]["version"] = "3.99.99"
+    with pytest.raises(entry.CheckError, match="running version disagrees with expectation"):
+        entry.observe_and_verify_checker_environment(bad_ver, cur_dep)
+
+    bad_py_sha = copy.deepcopy(cur_env)
+    bad_py_sha["python"]["executable_sha256"] = "0" * 64
+    with pytest.raises(entry.CheckError, match="running interpreter SHA-256 mismatch"):
+        entry.observe_and_verify_checker_environment(bad_py_sha, cur_dep)
+
+    bad_libm_sha = copy.deepcopy(cur_env)
+    bad_libm_sha["libraries"]["libm"] = "0" * 64
+    with pytest.raises(entry.CheckError, match="libm SHA-256 mismatch"):
+        entry.observe_and_verify_checker_environment(bad_libm_sha, cur_dep)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(platform, "machine", lambda: "aarch64")
+        with pytest.raises(entry.CheckError, match="architecture must be x86_64"):
+            entry.observe_and_verify_checker_environment(cur_env, cur_dep)
+
     # /proc/self/maps '(deleted)' preserved and NOT stripped (B6)
     deleted_line = (
         "7f0000000000-7f0000001000 r-xp 00000000 08:20 12345 "
@@ -609,6 +740,10 @@ def test_git_pin_and_shadow_symlink_rejection(tmp_path: Path):
     assert entry.verify_git_pin({"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}) == REAL_GIT_SHA256
     with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
         entry.verify_git_pin({"executable": REAL_GIT, "sha256": "0" * 64})
+    with pytest.raises(entry.CheckError, match="executable must be /usr/bin/git"):
+        entry.verify_git_pin({"executable": "/bin/git", "sha256": REAL_GIT_SHA256})
+    with pytest.raises(entry.CheckError, match="empty entry in fixed PATH rejected"):
+        entry._resolve_git_in_path(":/usr/bin:/bin")
 
     # N-1 / B8: earlier shadowing symlink git in PATH is rejected rather than skipped
     shadow_dir = tmp_path / "shadow_bin"
@@ -625,6 +760,9 @@ def test_git_pin_and_shadow_symlink_rejection(tmp_path: Path):
     ("case_id", "pattern"),
     [
         ("extra_lf", "exact required bytes"),
+        ("spaces_not_tab", "exact required bytes"),
+        ("extensions_section", "exact required bytes"),
+        ("legacy_dotted_section", "exact required bytes"),
         ("format0_config_worktree", "config.worktree: forbidden repository feature"),
         ("commondir", "commondir: forbidden repository feature"),
         ("gitdir", "gitdir: forbidden repository feature"),
@@ -647,6 +785,16 @@ def test_repository_admission_a1_counterexamples(tmp_path: Path, case_id: str, p
 
     if case_id == "extra_lf":
         (repo / ".git" / "config").write_bytes(entry.FORMAL_GIT_CONFIG_BYTES + b"\n")
+    elif case_id == "spaces_not_tab":
+        (repo / ".git" / "config").write_bytes(entry.FORMAL_GIT_CONFIG_BYTES.replace(b"\t", b"    "))
+    elif case_id == "extensions_section":
+        (repo / ".git" / "config").write_bytes(
+            entry.FORMAL_GIT_CONFIG_BYTES + b"[extensions]\n\tworktreeConfig = true\n"
+        )
+    elif case_id == "legacy_dotted_section":
+        (repo / ".git" / "config").write_bytes(
+            entry.FORMAL_GIT_CONFIG_BYTES + b"[core.extra]\n\tfoo = bar\n"
+        )
     elif case_id == "format0_config_worktree":
         (repo / ".git" / "config.worktree").write_text("[core]\n\tbare = false\n", encoding="utf-8")
     elif case_id == "commondir":
@@ -809,7 +957,7 @@ def test_catfile_batch_multiplex_trailing_stdout_deadlocks_and_exception_masking
     git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
     reader = entry.StrictOfflineGitReader(str(tiny), git_pin=git_pin)
     assert reader.read_blob_at_commit(c2, "a.txt")[0] == b"hello\n"
-    with pytest.raises(entry.CheckError):
+    with pytest.raises(entry.CheckError, match="Missing or malformed Git object"):
         reader._batch.read_object("0" * 40)
     with pytest.raises(entry.CheckError, match="closed or failed"):
         reader.is_ancestor(c1, c2, strict=True)
@@ -822,6 +970,115 @@ def test_catfile_batch_multiplex_trailing_stdout_deadlocks_and_exception_masking
     dup_tag = f"object {'1'*40}\nobject {'2'*40}\ntype commit\ntag v0.3-final\n\nmsg\n".encode("ascii")
     with pytest.raises(entry.CheckError, match="Duplicate object header"):
         entry._parse_tag_object(dup_tag)
+
+
+def test_offline_git_reader_ancestry_immutability_missing_parent_and_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Restored full Git history checks: second-parent tag, merge, revert, missing parent & cumulative cap."""
+    repo = tmp_path / "hist_repo"
+    _init_formal_temp_repo(repo)
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    c_a = _commit_file(repo, "base.txt", b"root\n", "root A")
+    _git(repo, "checkout", "-b", "side")
+    c_t = _commit_file(repo, "side.txt", b"side\n", "tag T on side")
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "side", "-m", "merge M")
+    c_m = _git(repo, "rev-parse", "HEAD")
+    c_f = _commit_file(repo, "auth/ok.json", b'{"ok":true}\n', "add auth F")
+
+    _commit_file(repo, "bad/mode.txt", b"m\n", "add mode")
+    _commit_file(repo, "bad/mode.txt", b"m\n", "chmod mode", mode=0o755)
+    _commit_file(repo, "bad/revert.txt", b"v1\n", "add revert")
+    _commit_file(repo, "bad/revert.txt", b"v2\n", "edit revert")
+    _commit_file(repo, "bad/revert.txt", b"v1\n", "revert back to v1")
+    _commit_file(repo, "bad/readd.txt", b"r\n", "add readd")
+    _git(repo, "rm", "bad/readd.txt")
+    _git(repo, "commit", "-m", "rm readd")
+    _commit_file(repo, "bad/readd.txt", b"r\n", "readd")
+    _commit_file(repo, "bad/oldname.txt", b"x\n", "add oldname")
+    _git(repo, "mv", "bad/oldname.txt", "bad/newname.txt")
+    _git(repo, "commit", "-m", "rename")
+    main_tip = _pin_local_main(repo)
+
+    # Ignored file rejects clean-tree gate
+    (repo / ".gitignore").write_text("ignored.tmp\n", encoding="utf-8")
+    (repo / "ignored.tmp").write_text("secret\n", encoding="utf-8")
+    with pytest.raises(entry.CheckError, match="Working tree is not clean"):
+        entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
+    (repo / "ignored.tmp").unlink()
+    (repo / ".gitignore").unlink()
+
+    with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as reader:
+        assert reader.main_pin == main_tip
+        assert reader.is_ancestor(c_t, c_f, strict=True)
+        assert not reader.is_ancestor(c_f, c_t, strict=True)
+        assert not reader.is_ancestor(c_t, c_t, strict=True)
+        assert reader.is_ancestor(c_t, c_t, strict=False)
+        with pytest.raises(entry.CheckError, match="not on the first-parent"):
+            reader.first_parent_position(c_t)
+        assert reader.verify_immutable_first_parent_addition("side.txt")[0] == c_m
+        assert reader.verify_immutable_first_parent_addition("auth/ok.json")[0] == c_f
+        assert reader.verify_immutable_first_parent_addition("base.txt", allow_root_introduction=True)[0] == c_a
+        with pytest.raises(entry.CheckError, match="cannot be introduced in root commit"):
+            reader.verify_immutable_first_parent_addition("base.txt", allow_root_introduction=False)
+        for bad_path in ("bad/mode.txt", "bad/revert.txt", "bad/readd.txt", "bad/oldname.txt"):
+            with pytest.raises(entry.CheckError, match="modified, mode-changed, or deleted"):
+                reader.verify_immutable_first_parent_addition(bad_path)
+
+    # Absent K15 tag fails and marks reader failed (B-2)
+    r_k15 = entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
+    with pytest.raises(entry.CheckError, match="Git command failed"):
+        r_k15.verify_k15_v02_tag_ref()
+    with pytest.raises(entry.CheckError, match="previously failed"):
+        r_k15.close()
+
+    # Missing non-first-parent reachable commit fails full-graph check
+    obj_path = repo / ".git" / "objects" / c_t[:2] / c_t[2:]
+    os.chmod(obj_path, 0o644)
+    obj_path.unlink()
+    with pytest.raises(entry.CheckError, match="Missing or malformed Git object"):
+        entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
+
+
+def test_cat_file_batch_cumulative_stdout_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Cumulative stdout cap across multiple objects in _CatFileBatch."""
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+    cum_repo = tmp_path / "cum_cap_repo"
+    _init_formal_temp_repo(cum_repo)
+    _commit_file(cum_repo, "f1.bin", b"A" * 500, "f1")
+    c_cum2 = _commit_file(cum_repo, "f2.bin", b"B" * 500, "f2")
+    _pin_local_main(cum_repo, c_cum2)
+    r_cum = entry.StrictOfflineGitReader(str(cum_repo), git_pin=git_pin)
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "GIT_STDOUT_LIMIT", r_cum._batch._stdout_total + 700)
+        r_cum.read_blob_at_commit(c_cum2, "f1.bin")
+        with pytest.raises(entry.CheckError, match="cumulative stdout exceeded 64 MiB limit"):
+            r_cum.read_blob_at_commit(c_cum2, "f2.bin")
+    with pytest.raises(entry.CheckError, match="previously failed"):
+        r_cum.close()
+
+
+def test_reader_failed_state_blocks_cached_reads(tmp_path: Path):
+    """After a non-batch reader failure sets _failed=True, even cached reads must be rejected (B-2)."""
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+    repo = tmp_path / "fail_cache_repo"
+    _init_formal_temp_repo(repo)
+    c1 = _commit_file(repo, "cached.txt", b"hello\n", "c1")
+    _pin_local_main(repo, c1)
+    r = entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
+    # Prime blob cache while healthy
+    assert r.read_blob_at_commit(c1, "cached.txt")[0] == b"hello\n"
+    # Trigger a reader-level failure
+    with pytest.raises(entry.CheckError, match="Git command failed"):
+        r.verify_k15_v02_tag_ref()
+    assert r._failed
+    # Subsequent cached read must still fail because reader is failed/closed
+    with pytest.raises(entry.CheckError, match="closed or failed"):
+        r.read_blob_at_commit(c1, "cached.txt")
+    with pytest.raises(entry.CheckError, match="previously failed"):
+        r.close()
 
 
 def test_decisions_11a_rename_into_path_modes_and_symlink_rejection(tmp_path: Path):
@@ -1406,12 +1663,16 @@ def test_v10_receipts_valid_pass_fail_and_b9_semantics():
         ("s1_coverage_plus_value", "sole record"),
         ("s1_leading_zero_index", "invalid value field"),
         ("s1_owner_approved", "exact schema"),
+        ("s1_wrong_checked_rows", "must equal 3612"),
+        ("s1_status_mismatch", "disagrees with family pass flags"),
         ("s2_missing_checker_roots", "missing required code root"),
         ("s2_negative_maxima_a", "must be nonnegative"),
         ("s2_maxima_e_gt_eps_without_failure", "B_e failures must match"),
         ("s2_wrong_family_worst_row", "unregistered source or family mismatch"),
         ("s2_same_row_be_and_arith", "same row cannot have both B_e and arithmetic"),
         ("s2_arith_nonnull_e", "null maxima.e"),
+        ("s2_zero_e_with_worst_row", "must be null when maxima.e is zero"),
+        ("s2_disallowed_rule", "disallowed failure rule"),
         ("s2_unsorted_failures", "strictly sorted"),
     ],
 )
@@ -1435,6 +1696,10 @@ def test_v10_receipt_b9_counterexamples(case_id: str, pattern: str):
             rec["families"]["gemm"]["failures"] = [{"rule": "value", "row_index": 0, "field": "tile.values[01]"}]
         elif case_id == "s1_owner_approved":
             rec["owner_approved"] = False
+        elif case_id == "s1_wrong_checked_rows":
+            rec["families"]["gemm"]["checked_rows"] = 100
+        elif case_id == "s1_status_mismatch":
+            rec["status"] = "FAIL"
         with pytest.raises(entry.CheckError, match=pattern):
             entry.validate_stage1_receipt(rec)
     else:
@@ -1471,6 +1736,17 @@ def test_v10_receipt_b9_counterexamples(case_id: str, pattern: str):
             rec["status"] = "FAIL"
             rec["families"]["gemm"]["class_b"]["pass"] = False
             rec["families"]["gemm"]["class_b"]["failures"] = [{"rule": "arithmetic", "row_index": 5, "field": None}]
+        elif case_id == "s2_zero_e_with_worst_row":
+            rec["families"]["gemm"]["class_b"]["e_worst_row"] = {
+                "source": "gb10-v02-gemm",
+                "case_id": "c1",
+                "config_id": "cfg1",
+                "cache": "warm",
+            }
+        elif case_id == "s2_disallowed_rule":
+            rec["status"] = "FAIL"
+            rec["families"]["gemm"]["class_b"]["pass"] = False
+            rec["families"]["gemm"]["class_b"]["failures"] = [{"rule": "parameters", "row_index": None, "field": None}]
         elif case_id == "s2_unsorted_failures":
             rec["status"] = "FAIL"
             rec["families"]["gemm"]["class_b"]["pass"] = False
