@@ -762,7 +762,12 @@ def _resolve_git_in_path(path_env: str) -> str | None:
 
 
 def verify_git_pin(git_pin: Any) -> str:
-    """Verify GitPin schema, /usr/bin/git real-file SHA-256, and FORMAL_GIT_PATH resolution."""
+    """Verify GitPin schema, /usr/bin/git real-file SHA-256, and FORMAL_GIT_PATH resolution.
+
+    Per DECISIONS-11A N1, no-follow symlink checks apply only to /usr/bin/git and its
+    parent directories; the second PATH entry (/bin, often a symlink on merged-/usr) is
+    not inspected once /usr/bin/git resolves first.
+    """
     pin = _require_exact_keys(git_pin, frozenset({"executable", "sha256"}), label="git_pin")
     if pin["executable"] != FORMAL_GIT_EXECUTABLE:
         raise CheckError("git_pin: executable must be /usr/bin/git")
@@ -1132,17 +1137,16 @@ def _strict_git_env() -> dict[str, str]:
 
 def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
     """Run one allowed offline Git command with strict env and 64 MiB / 64 KiB I/O caps."""
-    argv = [
-        FORMAL_GIT_EXECUTABLE,
-        "--no-pager",
-        "-C",
-        checkout,
-        "-c",
-        "core.commitGraph=false",
-        *git_args,
-    ]
     proc = subprocess.Popen(
-        argv,
+        [
+            FORMAL_GIT_EXECUTABLE,
+            "--no-pager",
+            "-C",
+            checkout,
+            "-c",
+            "core.commitGraph=false",
+            *git_args,
+        ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1193,18 +1197,17 @@ class _CatFileBatch:
     """Single persistent ``git cat-file --batch`` process with cumulative I/O caps and SHA-1 check."""
 
     def __init__(self, checkout: str) -> None:
-        argv = [
-            FORMAL_GIT_EXECUTABLE,
-            "--no-pager",
-            "-C",
-            checkout,
-            "-c",
-            "core.commitGraph=false",
-            "cat-file",
-            "--batch",
-        ]
         self._proc = subprocess.Popen(
-            argv,
+            [
+                FORMAL_GIT_EXECUTABLE,
+                "--no-pager",
+                "-C",
+                checkout,
+                "-c",
+                "core.commitGraph=false",
+                "cat-file",
+                "--batch",
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1645,8 +1648,16 @@ class StrictOfflineGitReader:
     ) -> tuple[str, bytes, str]:
         """Verify exact path was added once as a regular file on first-parent main and never changed.
 
-        Detects any later modification, mode-only change, deletion, rename endpoint,
-        re-addition, or edit-then-revert. Returns (intro_commit, blob_bytes, sha256).
+        Accepts regular file modes 100644 or 100755 (rejects symlinks, gitlinks, directories).
+        Rejects any later content change, mode-only change, deletion, move-out, move-back,
+        re-addition, or edit-then-revert. Root commit additions are rejected unless
+        ``allow_root_introduction=True`` (post-tag authorizations require strict tag ancestry
+        and can never be introduced at root).
+
+        Note (DECISIONS-11A N5, PENDING OWNER APPROVAL — new rule, not a v10 confirmation):
+        only the fixed path is judged absent->present on first-parent history without
+        similarity/rename detection, so renaming another file into the fixed path counts as
+        one addition; moving away, moving back, or modifying afterward is rejected.
         """
         validate_repo_relative_path(rel_path, label="immutable_path")
         # Walk from oldest (root) to newest (main_pin) along first-parent chain

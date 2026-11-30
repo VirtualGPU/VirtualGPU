@@ -727,6 +727,60 @@ def test_offline_git_reader_ancestry_immutability_missing_parent_and_caps(
         entry.StrictOfflineGitReader(str(repo2), git_pin=git_pin)
 
 
+def test_decisions_11a_rename_into_path_modes_and_symlink_rejection(tmp_path: Path):
+    """Test DECISIONS-11 §4 & DECISIONS-11A N5 (pending owner approval) and N1."""
+    repo = tmp_path / "d11a_repo"
+    _init_formal_temp_repo(repo)
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    _commit_file(repo, "root.txt", b"root\n", "root")
+
+    # 1. N5: rename another file into fixed path counts as one addition
+    _commit_file(repo, "staging/draft.json", b'{"a":1}\n', "stage draft")
+    (repo / "auth").mkdir(exist_ok=True)
+    _git(repo, "mv", "staging/draft.json", "auth/renamed_in.json")
+    _git(repo, "commit", "-m", "rename into fixed path")
+    c_renamed_in = _git(repo, "rev-parse", "HEAD")
+
+    # 2. N5: rename into fixed path, then move away and move back -> rejected
+    _commit_file(repo, "staging/draft2.json", b'{"b":2}\n', "stage draft2")
+    _git(repo, "mv", "staging/draft2.json", "auth/move_cycle.json")
+    _git(repo, "commit", "-m", "rename into move_cycle")
+    _git(repo, "mv", "auth/move_cycle.json", "staging/away.json")
+    _git(repo, "commit", "-m", "move away")
+    _git(repo, "mv", "staging/away.json", "auth/move_cycle.json")
+    _git(repo, "commit", "-m", "move back")
+
+    # 3. Mode 100755 accepted if unchanged; changing 100755 -> 100644 rejected
+    c_exec_ok = _commit_file(repo, "auth/exec_ok.json", b'{"e":1}\n', "add 755 ok", mode=0o755)
+    _commit_file(repo, "auth/exec_changed.json", b'{"e":2}\n', "add 755", mode=0o755)
+    _commit_file(repo, "auth/exec_changed.json", b'{"e":2}\n', "chmod 644", mode=0o644)
+
+    # 4. Symlink (mode 120000) introduced at fixed path -> rejected
+    sym_path = repo / "auth" / "sym_entry.json"
+    sym_path.symlink_to("../root.txt")
+    _git(repo, "add", "auth/sym_entry.json")
+    _git(repo, "commit", "-m", "add symlink")
+
+    _pin_local_main(repo)
+
+    with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as reader:
+        intro_ren, raw_ren, _ = reader.verify_immutable_first_parent_addition("auth/renamed_in.json")
+        assert intro_ren == c_renamed_in and raw_ren == b'{"a":1}\n'
+
+        with pytest.raises(entry.CheckError, match="modified, mode-changed, or deleted"):
+            reader.verify_immutable_first_parent_addition("auth/move_cycle.json")
+
+        intro_755, raw_755, _ = reader.verify_immutable_first_parent_addition("auth/exec_ok.json")
+        assert intro_755 == c_exec_ok and raw_755 == b'{"e":1}\n'
+
+        with pytest.raises(entry.CheckError, match="modified, mode-changed, or deleted"):
+            reader.verify_immutable_first_parent_addition("auth/exec_changed.json")
+
+        with pytest.raises(entry.CheckError, match="not a regular file"):
+            reader.verify_immutable_first_parent_addition("auth/sym_entry.json")
+
+
 # ---------------------------------------------------------------------------
 # 7. End-to-end offline authorization chain, K15 v0.2-final, deployment,
 #    and real `-I -S -B` bootstrap (using NO_SYMLINK_PYTHON)
