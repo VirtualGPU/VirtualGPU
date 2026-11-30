@@ -101,3 +101,25 @@ def test_ir_store_that_differs_from_the_index_is_rejected(tmp_path, change):
         target.mkdir()
     with pytest.raises((ValueError, OSError)):
         verify_ir_store(tmp_path, _index(*bodies))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    (
+        b"\xef\xbb\xbf" + FIRST,
+        FIRST.decode().encode("utf-16"),
+        FIRST.decode().encode("utf-16-le"),
+        FIRST.decode().encode("utf-32-le"),
+        b'{"body":"\xed\xa0\x80"}',
+        b'{"body":"\xc0\xaf"}',
+        b'{"body":"\xe2\x82"}',
+    ),
+)
+def test_stored_ir_must_be_strict_utf8_even_with_a_matching_digest(tmp_path, raw):
+    with pytest.raises(ValueError):
+        store_ir(tmp_path, {sha256(raw): raw})
+    assert not (tmp_path / "ir").exists()
+    (tmp_path / "ir").mkdir()
+    (tmp_path / "ir" / f"{sha256(raw)}.json").write_bytes(raw)
+    with pytest.raises(ValueError):
+        verify_ir_store(tmp_path, _index(raw))

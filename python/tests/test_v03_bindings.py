@@ -278,6 +278,9 @@ def test_capture_code_guard_is_only_called_at_the_capture_entry_point():
         "wrong-status",
         "duplicate-field",
         "overflowing-number",
+        "byte-order-mark",
+        "utf-16",
+        "surrogate-bytes",
         "local-time",
         "unpublished",
     ),
@@ -296,6 +299,12 @@ def test_stage_approval_is_added_once_after_the_tag(tmp_path, monkeypatch, histo
         record = record[:-1] + b', "status": "prediction_approved"}'
     if history == "overflowing-number":
         record = record[:-1] + b', "extra": [-1e999]}'
+    if history == "byte-order-mark":
+        record = b"\xef\xbb\xbf" + record
+    if history == "utf-16":
+        record = record.decode().encode("utf-16")
+    if history == "surrogate-bytes":
+        record = record[:-1] + b', "extra": "\xed\xa0\x80"}'
     if history == "local-time":
         record = record.replace(b"+00:00", b"+08:00")
 
@@ -403,12 +412,19 @@ CURRENT_RECORDS = {
         b'  "extra": {"nested": [1, NaN]},\n',
         b'  "extra": [{"nested": -Infinity}],\n',
         b'  "extra": {"nested": 1e999},\n',
+        b'  "extra": "\xed\xa0\x80",\n',
+        b"byte-order-mark",
+        b"utf-16",
         b"changed-after-digest",
     ),
 )
 def test_published_scoring_records_are_parsed_strictly(monkeypatch, path, addition):
     raw = CURRENT_RECORDS[path]
     served = raw if addition is None else raw.replace(b"{\n", b"{\n" + addition, 1)
+    if addition == b"byte-order-mark":
+        served = b"\xef\xbb\xbf" + raw
+    if addition == b"utf-16":
+        served = raw.decode().encode("utf-16")
     digest = sha256(raw if addition == b"changed-after-digest" else served)
     reads = []
 

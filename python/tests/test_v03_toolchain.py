@@ -768,3 +768,25 @@ def test_same_bytes_in_a_replaced_file_change_the_boundary_identity(bound_toolch
     after = observe_boundary(public, toolchain, runtime)
     with pytest.raises(ValueError, match="identities changed"):
         require_unchanged_toolchain(before, after)
+
+
+@pytest.mark.parametrize("record", ("expectation", "binding"))
+@pytest.mark.parametrize("encoding", ("bom", "utf-16", "utf-16-le", "utf-32-be", "surrogate"))
+def test_toolchain_records_must_be_strict_utf8(bound_toolchain, record, encoding):
+    from validation.v03_toolchain import load_expectation, load_private_binding
+
+    expectation, binding, _, encode = bound_toolchain
+    public = load_expectation(encode(expectation))
+    load_private_binding(encode(binding), public)
+    raw = encode(expectation if record == "expectation" else binding)
+    if encoding == "bom":
+        raw = b"\xef\xbb\xbf" + raw
+    elif encoding == "surrogate":
+        raw = raw.replace(b'"status"', b'"st\xed\xa0\x80"').replace(b'"nonce"', b'"n\xed\xa0\x80"')
+    else:
+        raw = raw.decode().encode(encoding)
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        if record == "expectation":
+            load_expectation(raw)
+        else:
+            load_private_binding(raw, public)
