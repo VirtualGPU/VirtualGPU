@@ -1,0 +1,92 @@
+# Proposed v0.3 prediction artifact failure amendment
+
+**Status: proposed.** This rule was drafted before any v0.3 holdout
+predictions were generated or timing labels read. It requires approval
+from both project owners and must merge before implementation. The
+[v0.2 CPU prediction archive](README.md#v02-cpu-prediction-archive)
+already retained failed and mismatched artifacts. The v0.3 registrations
+require failed rows to remain in the archives, but did not specify how to
+classify a prediction-time mismatch with released AOT metadata.
+
+## Per-configuration disposition
+
+Use the digest-bound, released AOT record for each manifest
+configuration. Compare the normal recompilation with that record
+before making a prediction or deriving a comparison IR. Reuse the
+[v0.2 artifact comparison](v02_predict.py) and
+[shared identity check](score.py). It compares the artifact hash
+protocol, compiler and assembler names and versions, compiled target,
+PTX digest, launch grid, registers per thread, total shared bytes,
+FP fusion, PTX options, and expected assembler optimization setting.
+Require both the comparison status to be `matched` and its
+`ttgir_match` boolean to be true. Record the differing fields and the
+TTGIR result with the failure reason.
+
+The comparison does not independently check `num_warps`,
+`num_stages`, the static and dynamic shared-byte split, the static
+resource gate, or estimated resident CTAs. It does not compare a cubin
+digest. The [published AOT index](v03-holdout-aot-audit.json) binds the
+configuration artifact files by digest. Read the comparable fields
+from those records.
+
+| Condition | Archived status and stage |
+| --- | --- |
+| Released capture AOT compilation failed | `failed`, `capture_aot`. Retain the recorded reason. |
+| Recompilation or extraction by the frozen frontend failed | `failed`, `frozen_frontend`. Retain the reason, following v0.2. |
+| Artifact comparison reported a mismatch or TTGIR did not match | `failed`, `artifact_match`. Retain the comparison reason. |
+| Configuration is resource-unsupported under the existing rules | Preserve the existing unsupported disposition and reason. The comparison does not change this rule. |
+
+Every official failure above is a failed row for core, roofline with
+wave quantization, and the NeuSight-style baseline in both cache
+regimes. The baselines share the frontend failure rather than using a
+different artifact or manufacturing a latency. For the twelve
+[#66 sensitivity scenarios](v03-rtx4070-freeze-use-amendment.md#descriptive-sensitivity-and-freeze-order)
+and both arms of the
+[ldmatrix comparison](v03-freeze-conditions-amendment.md#registered-holdout-comparisons),
+retain the same failure in each applicable regime, scenario or arm,
+using only the methods specified for that archive. In particular,
+ldmatrix compares two core variants. Apply the artifact check to the
+unmodified recompilation shared by the variants. Retain the registered
+transform contract for the legacy variant. Do not replace or omit the
+configuration or retry it in any archive.
+
+A failure of the prediction toolchain identity check is run-level,
+including a change detected after compilation. Discard that run's
+unpublished output and publish no partial archive. Per-configuration
+failures above are recorded in an otherwise verified run and do not
+trigger a new run-level failure threshold.
+
+## Freeze receipt and scoring
+
+Publish separate archive failure counts by cohort and stage in the
+freeze. Identify the counting scope by archive and, as applicable,
+scenario or arm, cache regime and method. List every mismatched
+`(cohort, case_id, config_id)` with its comparison evidence. Report
+the affected archive rows separately from the unique mismatch keys,
+since one comparison can affect more than one row. Bind the receipt
+to the archive digests, and make it available to Luke before opening
+approval. The receipt adds no automatic abort threshold for failed
+rows.
+
+The [preregistration](v03-preregistration.md#freeze-and-release)
+requires coverage of all four cohorts including failed and unsupported
+rows. [Freeze conditions](v03-freeze-conditions-amendment.md#timing-and-archive-isolation)
+require full case, configuration and cache-regime coverage and
+separate official, sensitivity and control archives. This rule
+preserves those inventories. Official scoring still receives only
+the official archive. Sensitivity uses no labels. The ldmatrix report
+uses the paired predictions available in both arms and separately
+reports missing pairs.
+
+The [v0.3 scorer](v03_score.py) uses the existing
+[row validation and scoring](v02_score.py). A failed prediction
+counts toward status and coverage reporting. It supplies no nominal
+latency or draws to ranking, pair prediction or error metrics.
+Pairs lacking a forecast are reported as unavailable, and the
+rank comparison uses candidates with predictions and eligible
+measurements. A prediction failure does not alter measurement
+eligibility or remove a hardware-eligible measured candidate from
+the oracle. If a measured eligible case has no core shortlist, the
+existing rule fails both shortlist criteria. Keep the
+[registered thresholds](v03-preregistration.md#decisions), opening
+requirements and formal scoring procedure unchanged.
