@@ -105,10 +105,16 @@ def binary_receipt(binary, output, mode, arch, cuobjdump="cuobjdump"):
     if sha256(binary.read_bytes()).hexdigest() != digest:
         raise ValueError("The binary changed during disassembly.")
     result = sass_check(sass, mode)
+    # The registered sm_121 build reports this baseline for both sync-load modes.
+    expected_shared = RESERVED if arch == "sm_121" else 0
     for _, branch, info in symbols:
         usage = {name: int(value) for name, value in re.findall(r"(\w+):(\d+)", info)}
         result["instances"][LOADS[int(branch)]]["resources"] = usage
-        if not all(usage.get(name) == 0 for name in ("STACK", "LOCAL", "SHARED")):
+        if (
+            usage.get("STACK") != 0
+            or usage.get("LOCAL") != 0
+            or usage.get("SHARED") != expected_shared
+        ):
             result["status"] = "failed"
     result |= {
         "mode": mode,
