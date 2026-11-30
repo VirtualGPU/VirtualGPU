@@ -79,8 +79,12 @@ def cloned(repository, monkeypatch):
     return repository
 
 
+GIT_SHA = digest(Path("/usr/bin/git").read_bytes())
+EXPECTATION = canonical_json({"git": {"executable": "/usr/bin/git", "sha256": GIT_SHA}})
+
+
 def strict(repository):
-    return approvals.StrictGit(str(repository.clone), "/usr/bin")
+    return approvals.StrictGit(str(repository.clone), EXPECTATION)
 
 
 def history(repository):
@@ -259,16 +263,50 @@ def test_strict_reader_uses_a_fixed_environment_and_fixed_references(cloned, mon
     git.close()
 
 
-def test_strict_reader_requires_canonical_checkout_and_path(cloned):
-    for checkout, path in (
-        (str(cloned.clone) + "/", "/usr/bin"),
-        (str(cloned.clone), ""),
-        (str(cloned.clone), "/usr/bin:relative"),
-        (str(cloned.clone), "/usr/bin::/bin"),
-        ("relative", "/usr/bin"),
-    ):
-        with pytest.raises(approvals.AuthorityError):
-            approvals.StrictGit(checkout, path)
+def test_strict_reader_starts_git_only_from_the_fixed_program_and_search_path(cloned, monkeypatch):
+    assert approvals.GIT == "/usr/bin/git" and approvals.GIT_PATH == "/usr/bin:/bin"
+    monkeypatch.setenv("PATH", "/nonexistent")
+    launched = []
+    real = approvals.subprocess.Popen
+
+    def record(arguments, **options):
+        launched.append((arguments[0], options["env"]["PATH"], sorted(options)))
+        return real(arguments, **options)
+
+    monkeypatch.setattr(approvals.subprocess, "Popen", record)
+    git = strict(cloned)
+    main = git.reference(approvals.MAIN_REF)
+    git.object(main)
+    git.pin_published_main()
+    git.close()
+    assert len(launched) == 4
+    for program, path, options in launched:
+        assert (program, path) == ("/usr/bin/git", "/usr/bin:/bin")
+        assert options == ["env", "stderr", "stdin", "stdout"]
+
+
+@pytest.mark.parametrize(
+    "change", ("checkout-trailing-slash", "checkout-relative", "wrong-pin", "no-pin", "search-path")
+)
+def test_no_git_process_starts_before_checkout_and_pin_are_checked(cloned, monkeypatch, change):
+    checkout, expectation = str(cloned.clone), EXPECTATION
+    if change == "checkout-trailing-slash":
+        checkout += "/"
+    if change == "checkout-relative":
+        checkout = "relative"
+    if change == "wrong-pin":
+        expectation = canonical_json({"git": {"executable": "/usr/bin/git", "sha256": SHA}})
+    if change == "no-pin":
+        expectation = canonical_json({})
+    if change == "search-path":
+        monkeypatch.setattr(approvals, "GIT_PATH", "/bin:/usr/bin")
+    launched = []
+    monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
+    with pytest.raises(approvals.AuthorityError):
+        approvals.StrictGit(checkout, expectation)
+    assert launched == []
+    with pytest.raises(TypeError):
+        approvals.StrictGit(str(cloned.clone), EXPECTATION, "/usr/bin")
 
 
 def test_output_limits_stop_a_command(cloned, monkeypatch):
@@ -416,6 +454,11 @@ def test_path_added_once_is_found_through_merges_and_squashes(repository, monkey
         "symlink",
         "never-added",
         "in-root-commit",
+        "executable-file",
+        "gitlink",
+        "renamed-in-then-away",
+        "renamed-in-away-and-back",
+        "renamed-in-then-added-again",
     ),
 )
 def test_path_that_was_not_added_exactly_once_is_refused(tmp_path, monkeypatch, change):
@@ -426,16 +469,34 @@ def test_path_that_was_not_added_exactly_once_is_refused(tmp_path, monkeypatch, 
         repo.commit("Later", {"later.txt": b"later\n"})
     else:
         repo.commit("Start", {"README.md": b"start\n"})
-    if change == "renamed-into-place":
+    if change.startswith("renamed-in"):
         repo.commit("Elsewhere", {"elsewhere.json": b"record\n"})
         (repo.upstream / path).parent.mkdir(parents=True)
         repo.git("mv", "elsewhere.json", path)
-        repo.commit("Move into place")
+        placed = repo.commit("Move into place")
+        if change != "renamed-into-place":
+            repo.git("mv", path, "elsewhere.json")
+            repo.commit("Move away")
+        if change == "renamed-in-away-and-back":
+            repo.git("mv", "elsewhere.json", path)
+            repo.commit("Move back")
+        if change == "renamed-in-then-added-again":
+            repo.commit("Add again", {path: b"record\n"})
+    elif change == "executable-file":
+        (repo.upstream / path).parent.mkdir(parents=True)
+        (repo.upstream / path).write_bytes(b"record\n")
+        (repo.upstream / path).chmod(0o755)
+        placed = repo.commit("Add executable")
+        repo.commit("Later", {"later.txt": b"later\n"})
+    elif change == "gitlink":
+        target = repo.git("rev-parse", "HEAD").strip()
+        repo.git("update-index", "--add", "--cacheinfo", f"160000,{target},{path}")
+        repo.git("commit", "--quiet", "-m", "Gitlink")
     elif change == "symlink":
         (repo.upstream / path).parent.mkdir(parents=True)
         (repo.upstream / path).symlink_to("../../README.md")
         repo.commit("Link")
-    elif change not in ("never-added", "in-root-commit"):
+    elif change not in ("never-added", "in-root-commit", "executable-file", "gitlink"):
         repo.commit("Add", {path: b"record\n"})
     if change == "edited":
         repo.commit("Edit", {path: b"record\n\n"})
@@ -458,9 +519,12 @@ def test_path_that_was_not_added_exactly_once_is_refused(tmp_path, monkeypatch, 
         repo.commit("Directory", {path + "/inner.json": b"record\n"})
     monkeypatch.setattr(approvals, "GIT_CONFIG", repo.make_clone())
     git, record = history(repo)
-    if change == "renamed-into-place":
-        # The exact path appears once. Its earlier life under another name is not this path.
-        assert record.introduction(path) == record.pin
+    if change in ("renamed-into-place", "executable-file"):
+        # The exact path appears once, as a regular file of either mode. An earlier life
+        # under another name is not this path, and removing that other name changes nothing.
+        assert record.introduction(path) == placed
+        assert record.entry(placed, path)[0] in (b"100644", b"100755")
+        assert record.entry(record.pin, "elsewhere.json") is None
     elif change == "in-root-commit":
         root = record.chain[-1]
         assert record.introduction(path) == root
@@ -1429,7 +1493,7 @@ approvals.REGISTRATIONS = eval(sys.argv[3])
 approvals.PROFILES = eval(sys.argv[4])
 checkout = sys.argv[2]
 approvals.admit_repository(checkout)
-git = approvals.StrictGit(checkout, "/usr/bin")
+git = approvals.StrictGit(checkout, approvals.read_checkout_file(checkout, "expectation.json"))
 pin = git.pin_published_main()
 history = approvals.History(git, pin)
 tag_object, revision = approvals.tagged_revision(git, history)
@@ -1448,6 +1512,7 @@ def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
         chain.publish(name)
     git, _, _, _ = chain.open()
     git.close()
+    (chain.repo.clone / "expectation.json").write_bytes(EXPECTATION)
     root = str(Path(approvals.__file__).resolve().parents[1])
     output = subprocess.check_output(
         [

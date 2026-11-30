@@ -6,7 +6,7 @@ library and standard-library-only helpers. It never imports the capture plan.
 Call order for a producer:
 
 1. ``admit_repository(checkout)`` and ``verify_git_pin(expectation_bytes)``. No Git yet.
-2. ``StrictGit(checkout, path)``, then ``pin_published_main()`` once.
+2. ``StrictGit(checkout, expectation_bytes)``, then ``pin_published_main()`` once.
 3. ``History(git, pin)``, ``tagged_revision``, ``read_authorizations``.
 4. ``load_deployment`` with the digest from the authorization, then ``open_root``.
 5. ``reserve_marker`` before real inputs are read, ``publish_index`` last.
@@ -34,6 +34,8 @@ from validation.v03_artifacts import (
 )
 
 GIT = "/usr/bin/git"
+# Search path of the Git processes started here. Not taken from the environment or a deployment.
+GIT_PATH = "/usr/bin:/bin"
 ORIGIN_URL = "https://github.com/VirtualGPU/VirtualGPU.git"
 GIT_CONFIG = (
     "[core]\n"
@@ -316,15 +318,22 @@ def _drain(stream, limit, sink):
 
 
 class StrictGit:
-    """Run the six local history commands and the one remote query in a fixed environment."""
+    """Run the six local history commands and the one remote query in a fixed environment.
 
-    def __init__(self, checkout, path):
-        if not private_path(checkout) or type(path) is not str:
-            raise AuthorityError("The checkout or PATH is not written canonically")
-        if not path or not all(private_path(entry) for entry in path.split(":")):
-            raise AuthorityError("The checkout or PATH is not written canonically")
-        # No Git command runs against a repository that was not admitted first.
+    Git starts only after the repository is admitted and the installed executable
+    matches the pin in the checkout's expectation. The search path of these Git
+    processes is a constant. It is separate from the path a stage verifies after
+    authorization, and neither stands in for the other.
+    """
+
+    def __init__(self, checkout, expectation_raw):
+        if not private_path(checkout):
+            raise AuthorityError("The checkout is not written canonically")
+        if GIT != GIT_PATH.split(":")[0] + "/git":
+            raise AuthorityError("The fixed search path does not resolve Git first")
         admit_repository(checkout)
+        verify_git_pin(expectation_raw)
+        path = GIT_PATH
         self._checkout = checkout
         self._environment = {
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -344,8 +353,15 @@ class StrictGit:
 
     def _run(self, *arguments):
         process = subprocess.Popen(
-            ["git", "--no-pager", "-C", self._checkout, "-c", "core.commitGraph=false", *arguments],
-            executable=GIT,
+            [
+                "/usr/bin/git",
+                "--no-pager",
+                "-C",
+                self._checkout,
+                "-c",
+                "core.commitGraph=false",
+                *arguments,
+            ],
             env=self._environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -431,7 +447,7 @@ class StrictGit:
         if self._batch is None:
             self._batch = subprocess.Popen(
                 [
-                    "git",
+                    "/usr/bin/git",
                     "--no-pager",
                     "-C",
                     self._checkout,
@@ -440,7 +456,6 @@ class StrictGit:
                     "cat-file",
                     "--batch",
                 ],
-                executable=GIT,
                 env=self._environment,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,

@@ -33,6 +33,27 @@ def _compiler_site(owner, line, col, expression):
     )
 
 
+_APPROVALS_PATH = "validation/v03_approvals.py"
+_APPROVALS_SHA256 = "b01c2ba4419751b3a8ab4a28f30485c8379040021d7053cf25c4fe679df6b67f"
+_STRICT_GIT = '["/usr/bin/git", "--no-pager", "-C", self._checkout, "-c", "core.commitGraph=false", '
+
+
+def _strict_git_site(owner, line, col, arguments, stdin):
+    """One exact launch of the pinned Git program by the strict history reader."""
+    call = ast.parse(
+        f"subprocess.Popen({_STRICT_GIT}{arguments}], env=self._environment, "
+        f"stdin=subprocess.{stdin}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)",
+        mode="eval",
+    ).body
+    return DynamicSite(
+        _APPROVALS_PATH,
+        _APPROVALS_SHA256,
+        ("StrictGit", owner),
+        (line, col),
+        ast.dump(call, include_attributes=False),
+    )
+
+
 # These pins describe reachable code, including batch functions excluded
 # from v0.3 execution. They do not restrict the general compiler at runtime.
 APPROVED_SITES = {
@@ -66,6 +87,8 @@ APPROVED_SITES = {
         'subprocess.run([ptxas_path, *flags, ptx_file, "-o", cubin_file], '
         "capture_output=True, text=True, check=False)",
     ): (),
+    _strict_git_site("_run", 355, 18, "*arguments", "DEVNULL"): (),
+    _strict_git_site("object", 448, 26, '"cat-file", "--batch"', "PIPE"): (),
 }
 
 
@@ -162,7 +185,8 @@ def _literal_git(node):
         and bool(node.args[0].elts)
         and isinstance(node.args[0].elts[0], ast.Constant)
         and node.args[0].elts[0].value == "git"
-        and not any(keyword.arg == "shell" for keyword in node.keywords)
+        # A keyword can replace the program or add a shell. Expanded keywords can hide either.
+        and not any(keyword.arg in (None, "executable", "shell") for keyword in node.keywords)
     )
 
 

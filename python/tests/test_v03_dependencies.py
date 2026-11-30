@@ -1,6 +1,7 @@
 """Exercise source hash and import closure rules without importing fixture modules."""
 
 import ast
+from dataclasses import replace
 
 import pytest
 
@@ -105,3 +106,99 @@ def test_registered_compiler_sites_are_invalidated_by_source_change(tmp_path):
     (tmp_path / compiler).write_text(source + "# different source\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Unreviewed dynamic call"):
         import_closure(tmp_path, roots, tracked, APPROVED_SITES)
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        'subprocess.Popen(["git"], executable="/other/program")',
+        'subprocess.run(["git", "status"], executable=program)',
+        'subprocess.check_output(["git", "status"], shell=True)',
+        'subprocess.check_output(["git", "status"], shell=False)',
+        'subprocess.run(["git", "status"], **options)',
+        'subprocess.Popen(["git", "status"], cwd=root, **{"executable": "/other/program"})',
+        'subprocess.Popen(["/usr/bin/git", "status"])',
+        'subprocess.Popen(["/usr/bin/git", "status"], env=environment)',
+        'subprocess.Popen(("/other/git", "status"))',
+        "subprocess.Popen(arguments)",
+        'subprocess.Popen([program, "status"])',
+        'subprocess.Popen(["git " , "status"])',
+        'subprocess.Popen(args=["git", "status"])',
+    ),
+)
+def test_only_a_plain_literal_git_command_is_exempt_from_registration(tmp_path, call):
+    source = f"import subprocess\ndef launch(program, root, options, arguments, environment):\n    {call}\n"
+    tracked = write_sources(tmp_path, {"entry.py": source})
+    with pytest.raises(ValueError, match="Unreviewed dynamic call"):
+        import_closure(tmp_path, ("entry",), tracked, {})
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        'subprocess.check_output(["git", "status"])',
+        'subprocess.check_output(["git", *arguments], cwd=root)',
+        'subprocess.run(("git", "merge-base", "--is-ancestor", a, b), cwd=root)',
+        'subprocess.check_output(["git", *arguments], cwd=root, text=True)',
+    ),
+)
+def test_plain_literal_git_commands_stay_exempt(tmp_path, call):
+    source = f"import subprocess\ndef launch(arguments, root, a, b):\n    {call}\n"
+    tracked = write_sources(tmp_path, {"entry.py": source})
+    assert import_closure(tmp_path, ("entry",), tracked, {}) == {"entry.py"}
+
+
+def test_registered_absolute_git_call_is_bound_to_its_exact_arguments(tmp_path):
+    path = "entry.py"
+    call = 'subprocess.Popen(["/usr/bin/git", "--no-pager", "status"], env=environment)'
+    raw = f"import subprocess\ndef launch(environment):\n    {call}\n"
+    tracked = write_sources(tmp_path, {path: raw})
+    expression = ast.dump(ast.parse(call, mode="eval").body, include_attributes=False)
+    site = DynamicSite(path, sha256(raw.encode()), ("launch",), (3, 4), expression)
+    assert import_closure(tmp_path, ("entry",), tracked, {site: ()}) == {path}
+    for changed in (
+        call.replace('"status"', '"fetch"'),
+        call.replace("env=environment", "env=environment, shell=True"),
+        call.replace("/usr/bin/git", "/usr/local/bin/git"),
+        call.replace(", env=environment", ""),
+    ):
+        other = raw.replace(call, changed)
+        (tmp_path / path).write_text(other, encoding="utf-8")
+        for pinned in (site, replace(site, source_sha256=sha256(other.encode()))):
+            with pytest.raises(ValueError, match="Unreviewed dynamic call"):
+                import_closure(tmp_path, ("entry",), tracked, {pinned: ()})
+    moved = raw.replace("def launch(environment):", "def other(environment):")
+    (tmp_path / path).write_text(moved, encoding="utf-8")
+    with pytest.raises(ValueError, match="Unreviewed dynamic call"):
+        import_closure(
+            tmp_path, ("entry",), tracked, {replace(site, source_sha256=sha256(moved.encode())): ()}
+        )
+
+
+def test_strict_git_launches_are_registered_one_by_one_and_bound_to_their_source(tmp_path):
+    from validation import v03_plan
+    from validation.v03_dependencies import APPROVED_SITES
+
+    path = "validation/v03_approvals.py"
+    registered = sorted((site.owner, site.position) for site in APPROVED_SITES if site.path == path)
+    assert [owner for owner, _ in registered] == [("StrictGit", "_run"), ("StrictGit", "object")]
+    source = (v03_plan.REPO_ROOT / path).read_text(encoding="utf-8")
+    assert source.count("subprocess.Popen(") == 2 and "executable=" not in source
+    helpers = {"validation/v03_artifacts.py": ""}
+    roots = ("validation.v03_approvals",)
+    tracked = write_sources(tmp_path, {path: source, **helpers})
+    assert import_closure(tmp_path, roots, tracked, APPROVED_SITES) == set(tracked)
+    for changed in (
+        source.replace('"cat-file",\n', '"fetch",\n', 1),
+        source.replace(
+            '"--no-pager",\n', '"--no-pager",\n                "--exec-path=/other",\n', 1
+        ),
+        source.replace("env=self._environment,", "env=None,", 1),
+        source.replace('"/usr/bin/git",', '"/usr/local/bin/git",', 1),
+        source + "\n\ndef other():\n    subprocess.Popen(['/usr/bin/git', 'fetch'])\n",
+        source + "# comment only\n",
+    ):
+        assert changed != source
+        (tmp_path / path).write_text(changed, encoding="utf-8")
+        with pytest.raises(ValueError, match="Unreviewed dynamic call"):
+            import_closure(tmp_path, roots, tracked, APPROVED_SITES)
