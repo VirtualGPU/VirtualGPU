@@ -11,7 +11,126 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// 1. MMA throughput vs warps per SM (mma.sync.aligned.m16n8k16)
+// Architecture-guarded PTX & L2 working-set helpers (sm_75 Turing + sm_80+ Ampere/Ada/Hopper/Blackwell)
+// ---------------------------------------------------------------------------
+
+static inline double host_mma_flops_per_op(int major, int minor = 0) {
+  (void)minor;
+  // sm_80+ executes m16n8k16 (4096 FLOPs/op); sm_75 executes m16n8k8 (2048 FLOPs/op).
+  return (major >= 8) ? 4096.0 : 2048.0;
+}
+
+static inline size_t warm_l2_pow2_bytes(size_t raw_l2_bytes,
+                                        size_t default_bytes,
+                                        size_t divisor = 4ULL) {
+  const size_t phys_l2 = (raw_l2_bytes > 0) ? raw_l2_bytes : (32ULL * 1024ULL * 1024ULL);
+  if (phys_l2 >= 24ULL * 1024ULL * 1024ULL) {
+    return default_bytes;
+  }
+  const size_t cap = std::max<size_t>(256ULL * 1024ULL, phys_l2 / divisor);
+  size_t p2 = 256ULL * 1024ULL;
+  while (p2 * 2ULL <= cap && p2 * 2ULL <= default_bytes) {
+    p2 *= 2ULL;
+  }
+  return std::min<size_t>(default_bytes, p2);
+}
+
+static __device__ __forceinline__ void ptx_mma_f16_f32(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif __CUDA_ARCH__ >= 750
+  (void)a2;
+  (void)a3;
+  (void)b1;
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+      : "r"(a0), "r"(a1), "r"(b0));
+#else
+  (void)c0;
+  (void)c1;
+  (void)c2;
+  (void)c3;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)b0;
+  (void)b1;
+  __trap();
+#endif
+}
+
+static __device__ __forceinline__ void ptx_mma_bf16_f32(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)c0;
+  (void)c1;
+  (void)c2;
+  (void)c3;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)b0;
+  (void)b1;
+  __trap();
+#endif
+}
+
+static __device__ __forceinline__ void ptx_cp_async_cg_16(uint32_t smem_addr, const void* gptr) {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gptr) : "memory");
+#else
+  (void)smem_addr;
+  (void)gptr;
+  __trap();
+#endif
+}
+
+static __device__ __forceinline__ void ptx_cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+#else
+  __trap();
+#endif
+}
+
+template <int N>
+static __device__ __forceinline__ void ptx_cp_async_wait_group() {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#else
+  __trap();
+#endif
+}
+
+static __device__ __forceinline__ void ptx_cp_async_wait_all() {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_all;\n" ::: "memory");
+#else
+  __trap();
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 1. MMA throughput vs warps per SM (m16n8k16 on sm_80+, m16n8k8 on sm_75)
 // ---------------------------------------------------------------------------
 
 template <bool IS_BF16>
@@ -31,47 +150,15 @@ __global__ void mma_m16n8k16_kernel(float* __restrict__ sink, int iters) {
 
   for (int i = 0; i < iters; ++i) {
     if constexpr (!IS_BF16) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     } else {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_bf16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_bf16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_bf16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_bf16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     }
   }
 
@@ -110,6 +197,9 @@ static int run_mma(int device, int samples, int warmup, LaunchSchedule* schedule
   const int sm_count = prop.multiProcessorCount;
   const int max_warps_per_block = prop.maxThreadsPerBlock / prop.warpSize;
   const int max_warps_per_sm = prop.maxThreadsPerMultiProcessor / prop.warpSize;
+  const double mma_flops_per_op = host_mma_flops_per_op(prop.major);
+  const char* mma_f16_key =
+      (prop.major >= 8) ? "mma.sync:f16:f16:f32:16x8x16" : "mma.sync:f16:f16:f32:16x8x8";
 
   std::vector<int> warp_counts;
   for (int w : {1, 2, 4, 8, 16, 32}) {
@@ -142,7 +232,7 @@ static int run_mma(int device, int samples, int warmup, LaunchSchedule* schedule
       if (schedule) {
         std::printf("%s\n      {\"mma_warps_per_sm\": %d", wi ? "," : "", warps);
         auto timed = schedule->time_point(iters, 1, 1 << 28, warmup, samples, ev_start, ev_stop, [] {}, launch);
-        const double flops = static_cast<double>(warps) * timed.length * 4.0 * 4096.0;
+        const double flops = static_cast<double>(warps) * timed.length * 4.0 * mma_flops_per_op;
         std::printf(", \"tflops_per_sm_samples\": [");
         for (size_t k = 0; k < timed.launch_ns.size(); ++k) {
           std::printf("%s%.4f", k ? ", " : "", flops / 1e3 / timed.launch_ns[k]);
@@ -150,7 +240,7 @@ static int run_mma(int device, int samples, int warmup, LaunchSchedule* schedule
         std::printf("]}");
         continue;
       }
-      double flops_per_sm = static_cast<double>(warps) * iters * 4.0 * 4096.0;
+      double flops_per_sm = static_cast<double>(warps) * iters * 4.0 * mma_flops_per_op;
 
       for (int w = 0; w < warmup; ++w) {
         if (!is_bf16) {
@@ -194,11 +284,13 @@ static int run_mma(int device, int samples, int warmup, LaunchSchedule* schedule
   int fma_threads = fma_warps * 32;
   int fma_iters = 40000;
   if (schedule) {
-    // Emission order: both MMA tables, then FP32 FMA.
+    // Emission order: MMA table(s), then FP32 FMA.
     std::printf("{\n  \"sm_count\": %d,\n  \"samples\": %d,\n  \"mma\": {\n", sm_count, samples);
-    measure_mma_variant("mma.sync:f16:f16:f32:16x8x16", false);
-    std::printf(",\n");
-    measure_mma_variant("mma.sync:bf16:bf16:f32:16x8x16", true);
+    measure_mma_variant(mma_f16_key, false);
+    if (prop.major >= 8) {
+      std::printf(",\n");
+      measure_mma_variant("mma.sync:bf16:bf16:f32:16x8x16", true);
+    }
     std::printf("\n  },\n  \"fp32_fma\": {\"warps_per_sm\": %d", fma_warps);
     auto timed = schedule->time_point(fma_iters, 1, 1 << 28, warmup, samples, ev_start, ev_stop, [] {},
                                       [&](int length) { fp32_fma_kernel<<<sm_count, fma_threads>>>(d_sink, length); });
@@ -231,9 +323,11 @@ static int run_mma(int device, int samples, int warmup, LaunchSchedule* schedule
   }
 
   std::printf("{\n  \"sm_count\": %d,\n  \"samples\": %d,\n  \"mma\": {\n", sm_count, samples);
-  measure_mma_variant("mma.sync:f16:f16:f32:16x8x16", false);
-  std::printf(",\n");
-  measure_mma_variant("mma.sync:bf16:bf16:f32:16x8x16", true);
+  measure_mma_variant(mma_f16_key, false);
+  if (prop.major >= 8) {
+    std::printf(",\n");
+    measure_mma_variant("mma.sync:bf16:bf16:f32:16x8x16", true);
+  }
   std::printf("\n  },\n  \"fp32_fma_tflops_samples\": [");
   for (size_t k = 0; k < fp32_samples.size(); ++k) {
     if (k > 0) std::printf(", ");
@@ -337,13 +431,10 @@ __global__ void l2_read_cp_async_kernel(const uint4* __restrict__ src,
       size_t smem_off = (static_cast<size_t>(slot) * SUB_PER_STAGE + sub) * 256ULL + tid;
       uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem[smem_off]));
       const void* gptr = src + idx;
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                   :
-                   : "r"(smem_addr), "l"(gptr)
-                   : "memory");
+      ptx_cp_async_cg_16(smem_addr, gptr);
       idx = (idx + stride) & vec4_mask;
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   };
 
   #pragma unroll
@@ -351,10 +442,10 @@ __global__ void l2_read_cp_async_kernel(const uint4* __restrict__ src,
     issue_group(s);
   }
   for (int step = STAGES; step < steps; ++step) {
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(STAGES - 1));
+    ptx_cp_async_wait_group<STAGES - 1>();
     issue_group(step % STAGES);
   }
-  asm volatile("cp.async.wait_all;\n" ::);
+  ptx_cp_async_wait_all();
   __syncthreads();
   uint4 v = smem[tid];
   if (v.x == 0xdeadbeefu && v.y == 0xdeadbeefu) {
@@ -368,8 +459,10 @@ static int run_l2(int device, int samples, int warmup, LaunchSchedule* schedule 
   const int sm_count = prop.multiProcessorCount;
   const size_t l2_bytes = std::max<size_t>(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
 
-  // Working set for pure L2 BW: ~25% of L2, clamped to [2 MB, 12 MB].
-  size_t l2_ws_bytes = std::max<size_t>(2ULL * 1024ULL * 1024ULL,
+  // Working set for pure L2 BW: ~25% of L2, clamped to [1 MB, 12 MB] on <16 MiB L2 and [2 MB, 12 MB] otherwise.
+  const size_t min_l2_ws_bytes =
+      (l2_bytes < 16ULL * 1024ULL * 1024ULL) ? (1ULL * 1024ULL * 1024ULL) : (2ULL * 1024ULL * 1024ULL);
+  size_t l2_ws_bytes = std::max<size_t>(min_l2_ws_bytes,
                                         std::min<size_t>(12ULL * 1024ULL * 1024ULL, l2_bytes / 4));
   l2_ws_bytes = (l2_ws_bytes / (1024ULL * 1024ULL)) * (1024ULL * 1024ULL);
 
@@ -381,10 +474,14 @@ static int run_l2(int device, int samples, int warmup, LaunchSchedule* schedule 
                                         : (1ULL * 1024ULL * 1024ULL));
 
   // Sweep sizes from ~0.1x to ~2.5x L2 to locate the effective L2 capacity cliff.
+  const size_t sweep_step_bytes =
+      (l2_bytes < 16ULL * 1024ULL * 1024ULL) ? (64ULL * 1024ULL) : (1024ULL * 1024ULL);
+  const size_t sweep_min_bytes =
+      (l2_bytes < 16ULL * 1024ULL * 1024ULL) ? (256ULL * 1024ULL) : (1024ULL * 1024ULL);
   std::vector<size_t> sweep_bytes;
   for (double frac : {0.10, 0.25, 0.50, 0.65, 0.75, 0.85, 0.95, 1.05, 1.20, 1.50, 2.00, 2.50}) {
-    size_t sz = static_cast<size_t>((l2_bytes * frac) / (1024ULL * 1024ULL)) * (1024ULL * 1024ULL);
-    sz = std::max<size_t>(1ULL * 1024ULL * 1024ULL, sz);
+    size_t sz = static_cast<size_t>((l2_bytes * frac) / sweep_step_bytes) * sweep_step_bytes;
+    sz = std::max<size_t>(sweep_min_bytes, sz);
     if (sweep_bytes.empty() || sz > sweep_bytes.back()) {
       sweep_bytes.push_back(sz);
     }
@@ -418,8 +515,9 @@ static int run_l2(int device, int samples, int warmup, LaunchSchedule* schedule 
 
   const int threads = 512;
   const size_t l2_vec4 = l2_ws_bytes / sizeof(uint4);
-  // 4 MiB power-of-two hot L2 buffer for ILP-8 L2 read ceiling sweep (fits in 24-36 MiB L2).
-  const size_t ilp8_ws_bytes = 4ULL * 1024ULL * 1024ULL;
+  // Power-of-two hot L2 buffer for ILP-8 L2 read ceiling sweep (4 MiB on >= 24 MiB L2, <= 0.25x L2 otherwise).
+  const size_t ilp8_ws_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 4ULL * 1024ULL * 1024ULL, 4ULL);
   const size_t ilp8_mask = (ilp8_ws_bytes / sizeof(uint4)) - 1ULL;
   const size_t cp_mask = (cp_ws_bytes / sizeof(uint4)) - 1ULL;
 
@@ -643,13 +741,13 @@ __global__ void cp_async_bw_kernel(const uint4* __restrict__ src,
     uint32_t stage = static_cast<uint32_t>(i & 3);
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem[stage * 256 + tid]));
     const void* gptr = src + ((base + static_cast<size_t>(i) * step) & n_vec4_mask);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gptr));
-    asm volatile("cp.async.commit_group;\n" ::);
+    ptx_cp_async_cg_16(smem_addr, gptr);
+    ptx_cp_async_commit();
     if (i >= 3) {
-      asm volatile("cp.async.wait_group 2;\n" ::);
+      ptx_cp_async_wait_group<2>();
     }
   }
-  asm volatile("cp.async.wait_all;\n" ::);
+  ptx_cp_async_wait_all();
   __syncthreads();
   uint4 v = smem[tid];
   if (v.x == 0xdeadbeefu && v.y == 0xdeadbeefu) {
@@ -710,8 +808,10 @@ static int run_cp_async(int device, int samples, int warmup, LaunchSchedule* sch
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
   const int sm_count = prop.multiProcessorCount;
 
-  // Power-of-two L2-resident source buffer (8 MB = 524288 uint4).
-  const size_t n_vec4 = 524288ULL;
+  // Power-of-two L2-resident source buffer (8 MB on >= 24 MiB L2 GPUs, <= 0.25x L2 otherwise).
+  const size_t src_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 8ULL * 1024ULL * 1024ULL, 4ULL);
+  const size_t n_vec4 = src_bytes / sizeof(uint4);
   const size_t n_vec4_mask = n_vec4 - 1ULL;
   uint4* d_src = nullptr;
   uint4* d_sink = nullptr;
@@ -723,7 +823,7 @@ static int run_cp_async(int device, int samples, int warmup, LaunchSchedule* sch
   CUDA_CHECK(cudaEventCreate(&ev_start));
   CUDA_CHECK(cudaEventCreate(&ev_stop));
 
-  // 1) cp.async per-SM BW (1 CTA/SM, 256 threads, 16 B/thread/iter).
+  // 1) cp.async per-SM BW (1 CTA/SM, 256 threads, 16 B/thread/iter; sm_80+ only).
   const int cp_iters = 16384;
   const double cp_bytes_per_sm = static_cast<double>(256) * 16.0 * cp_iters;
   if (schedule) {
@@ -735,12 +835,16 @@ static int run_cp_async(int device, int samples, int warmup, LaunchSchedule* sch
     };
     std::printf("{\n  \"sm_count\": %d,\n  \"samples\": %d,\n  \"cp_async\": {\"threads_per_sm\": 256",
                 sm_count, samples);
-    auto cp = schedule->time_point(
-        cp_iters, 1, 1 << 28, warmup, samples, ev_start, ev_stop, [] {}, [&](int length) {
-          cp_async_bw_kernel<<<sm_count, 256>>>(d_src, d_sink, n_vec4_mask, length);
-        });
-    std::printf("},\n  \"cp_async_bw_per_sm_gbps_samples\": [");
-    rates(cp, 256.0 * 16.0);
+    if (prop.major >= 8) {
+      auto cp = schedule->time_point(
+          cp_iters, 1, 1 << 28, warmup, samples, ev_start, ev_stop, [] {}, [&](int length) {
+            cp_async_bw_kernel<<<sm_count, 256>>>(d_src, d_sink, n_vec4_mask, length);
+          });
+      std::printf("},\n  \"cp_async_bw_per_sm_gbps_samples\": [");
+      rates(cp, 256.0 * 16.0);
+    } else {
+      std::printf("},\n  \"cp_async_bw_per_sm_gbps_samples\": [");
+    }
     uint32_t seed = 1;
     std::printf("],\n  \"smem\": {\"threads_per_sm\": 512");
     auto sm = schedule->time_point(16384, 1, 1 << 28, warmup, samples, ev_start, ev_stop, [] {},
@@ -756,21 +860,23 @@ static int run_cp_async(int device, int samples, int warmup, LaunchSchedule* sch
     CUDA_CHECK(cudaFree(d_sink));
     return 0;
   }
-  for (int w = 0; w < warmup; ++w) {
-    cp_async_bw_kernel<<<sm_count, 256>>>(d_src, d_sink, n_vec4_mask, 1024);
-  }
-  CUDA_CHECK(cudaDeviceSynchronize());
-
   std::vector<double> cp_samples;
-  cp_samples.reserve(samples);
-  for (int s = 0; s < samples; ++s) {
-    CUDA_CHECK(cudaEventRecord(ev_start));
-    cp_async_bw_kernel<<<sm_count, 256>>>(d_src, d_sink, n_vec4_mask, cp_iters);
-    CUDA_CHECK(cudaEventRecord(ev_stop));
-    CUDA_CHECK(cudaEventSynchronize(ev_stop));
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
-    cp_samples.push_back((cp_bytes_per_sm / 1e9) / (static_cast<double>(ms) / 1e3));
+  if (prop.major >= 8) {
+    for (int w = 0; w < warmup; ++w) {
+      cp_async_bw_kernel<<<sm_count, 256>>>(d_src, d_sink, n_vec4_mask, 1024);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    cp_samples.reserve(samples);
+    for (int s = 0; s < samples; ++s) {
+      CUDA_CHECK(cudaEventRecord(ev_start));
+      cp_async_bw_kernel<<<sm_count, 256>>>(d_src, d_sink, n_vec4_mask, cp_iters);
+      CUDA_CHECK(cudaEventRecord(ev_stop));
+      CUDA_CHECK(cudaEventSynchronize(ev_stop));
+      float ms = 0.0f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+      cp_samples.push_back((cp_bytes_per_sm / 1e9) / (static_cast<double>(ms) / 1e3));
+    }
   }
 
   // 2) Shared memory per-SM BW (512 threads = 16 warps/SM, 4 x 16B = 64 B/thread/iter, read-only).
@@ -903,9 +1009,11 @@ static int run_latency(int device, int samples, int warmup = 1, LaunchSchedule* 
   const int sm_count = prop.multiProcessorCount;
   const size_t l2_bytes = std::max<size_t>(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
 
-  const size_t l2_chain_bytes = 4ULL * 1024ULL * 1024ULL;
+  const size_t l2_chain_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 4ULL * 1024ULL * 1024ULL, 8ULL);
   const size_t dram_chain_bytes = std::max<size_t>(128ULL * 1024ULL * 1024ULL, l2_bytes * 3ULL);
-  const size_t bg_l2_bytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t bg_l2_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 8ULL * 1024ULL * 1024ULL, 4ULL);
   const size_t bg_dram_bytes = std::max<size_t>(128ULL * 1024ULL * 1024ULL, l2_bytes * 3ULL);
 
   auto h_l2_chain = build_random_chain(l2_chain_bytes, 256, 101);
@@ -1372,9 +1480,11 @@ static int run_latency_curve(int device, int samples, int warmup = 1,
   const int sm_count = prop.multiProcessorCount;
   const size_t l2_bytes = std::max<size_t>(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
 
-  const size_t l2_chain_bytes = 4ULL * 1024ULL * 1024ULL;
+  const size_t l2_chain_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 4ULL * 1024ULL * 1024ULL, 8ULL);
   const size_t dram_chain_bytes = std::max<size_t>(128ULL * 1024ULL * 1024ULL, l2_bytes * 3ULL);
-  const size_t bg_l2_bytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t bg_l2_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 8ULL * 1024ULL * 1024ULL, 4ULL);
   // Use >= 256 MiB (> 7x L2 on RTX 4070) so background DRAM traffic has zero L2 reuse.
   const size_t bg_dram_bytes = std::max<size_t>(256ULL * 1024ULL * 1024ULL, l2_bytes * 6ULL);
 
@@ -1605,10 +1715,14 @@ static int run_l2_rescan(int device, int samples, int warmup = 1, LaunchSchedule
   // Dense sampling around the L2 thrashing cliff (0.96x - 1.25x L2).
   std::vector<double> ratios = {
       0.25, 0.50, 0.75, 0.90, 0.96, 1.00, 1.04, 1.08, 1.12, 1.16, 1.25, 1.50, 2.00, 3.00, 4.00};
+  const size_t step_bytes =
+      (l2_bytes < 16ULL * 1024ULL * 1024ULL) ? (64ULL * 1024ULL) : (1024ULL * 1024ULL);
+  const size_t min_ws_bytes =
+      (l2_bytes < 16ULL * 1024ULL * 1024ULL) ? (256ULL * 1024ULL) : (1024ULL * 1024ULL);
   std::vector<size_t> ws_list;
   for (double r : ratios) {
-    size_t sz = static_cast<size_t>((l2_bytes * r) / (1024ULL * 1024ULL)) * (1024ULL * 1024ULL);
-    sz = std::max<size_t>(1ULL * 1024ULL * 1024ULL, sz);
+    size_t sz = static_cast<size_t>((l2_bytes * r) / step_bytes) * step_bytes;
+    sz = std::max<size_t>(min_ws_bytes, sz);
     if (ws_list.empty() || sz > ws_list.back()) {
       ws_list.push_back(sz);
     }
@@ -1784,10 +1898,10 @@ __global__ void mlp_cp_async_kernel(const uint4* __restrict__ src,
       size_t smem_off = (static_cast<size_t>(slot) * SUB_PER_STAGE + sub) * 256ULL + tid;
       uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem[smem_off]));
       const void* gptr = src + idx;
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gptr) : "memory");
+      ptx_cp_async_cg_16(smem_addr, gptr);
       idx = (idx + stride) & n_vec4_mask;
     }
-    asm volatile("cp.async.commit_group;\n" :: : "memory");
+    ptx_cp_async_commit();
   };
 
   #pragma unroll
@@ -1797,15 +1911,15 @@ __global__ void mlp_cp_async_kernel(const uint4* __restrict__ src,
 
   for (int step = STAGES; step < steps; ++step) {
     if constexpr (STAGES == 1) {
-      asm volatile("cp.async.wait_group 0;\n" ::);
+      ptx_cp_async_wait_group<0>();
     } else if constexpr (STAGES == 2) {
-      asm volatile("cp.async.wait_group 1;\n" ::);
+      ptx_cp_async_wait_group<1>();
     } else if constexpr (STAGES == 4) {
-      asm volatile("cp.async.wait_group 3;\n" ::);
+      ptx_cp_async_wait_group<3>();
     }
     issue_group(step % STAGES);
   }
-  asm volatile("cp.async.wait_all;\n" ::);
+  ptx_cp_async_wait_all();
   __syncthreads();
   uint4 v = smem[tid];
   if (v.x == 0xdeadbeefu && v.y == 0xdeadbeefu) {
@@ -1865,10 +1979,11 @@ static int run_mlp(int device, int samples, int warmup, LaunchSchedule* schedule
   const int sm_count = prop.multiProcessorCount;
 
   // Power-of-two buffers for cheap bitmask wrap:
-  // DRAM = 256 MiB (> 7x L2 on RTX 4070), L2 = 8 MiB (< 0.25x L2).
+  // DRAM = 256 MiB (> 7x L2 on RTX 4070), L2 = <= 0.25x L2 (8 MiB on >= 24 MiB L2 GPUs).
   const size_t dram_bytes = (schedule ? 1024ULL : 256ULL) * LaunchSchedule::MiB;
   const size_t flush_bytes = 256ULL * LaunchSchedule::MiB;
-  const size_t l2_bytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t l2_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 8ULL * 1024ULL * 1024ULL, 4ULL);
   const size_t dram_mask = (dram_bytes / sizeof(uint4)) - 1ULL;
   const size_t l2_mask = (l2_bytes / sizeof(uint4)) - 1ULL;
 
@@ -1940,6 +2055,7 @@ static int run_mlp(int device, int samples, int warmup, LaunchSchedule* schedule
     bool first_out = true;
     for (const char* mode_name : {"cp_async", "ld_global_v4"}) {
       bool is_cp = (std::strcmp(mode_name, "cp_async") == 0);
+      if (is_cp && prop.major < 8) continue;
       for (const auto& pt : pts) {
         int ctas = pt.ctas;
         int mult = pt.mult;
@@ -2071,7 +2187,8 @@ static int run_mlp_order(int device, int samples, int warmup, const std::string&
   const int sm_count = prop.multiProcessorCount;
   const size_t dram_bytes = 1024ULL * LaunchSchedule::MiB;
   const size_t flush_bytes = 256ULL * LaunchSchedule::MiB;
-  const size_t l2_bytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t l2_bytes =
+      warm_l2_pow2_bytes(static_cast<size_t>(prop.l2CacheSize), 8ULL * 1024ULL * 1024ULL, 4ULL);
   uint4 *d_dram = nullptr, *d_flush = nullptr, *d_l2 = nullptr, *d_sink = nullptr;
   CUDA_CHECK(cudaMalloc(&d_dram, dram_bytes));
   CUDA_CHECK(cudaMalloc(&d_flush, flush_bytes));
@@ -2092,6 +2209,7 @@ static int run_mlp_order(int device, int samples, int warmup, const std::string&
     const bool is_cp = p.issue_mode == "cp_async";
     const int mult = p.bytes_per_cta / 4096;
     if ((!is_dram && p.field != "l2_bw_by_bytes_in_flight") || (!is_cp && p.issue_mode != "ld_global_v4") ||
+        (is_cp && prop.major < 8) ||
         (mult != 1 && mult != 2 && mult != 4 && mult != 8) || p.bytes_per_cta % 4096 != 0 ||
         p.bytes_in_flight != static_cast<size_t>(p.ctas) * p.bytes_per_cta) {
       std::fprintf(stderr, "mlp-order: invalid point %zu\n", pi);
@@ -2219,9 +2337,9 @@ __global__ void closed_loop_cp_async_kernel(const uint4* __restrict__ src,
       uint32_t smem_addr = static_cast<uint32_t>(
           __cvta_generic_to_shared(slot_ptr + static_cast<size_t>(v) * 256ULL + tid));
       const void* gptr = src + ((cur_base + static_cast<size_t>(v) * 256ULL) & n_vec4_mask);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gptr));
+      ptx_cp_async_cg_16(smem_addr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::);
+    ptx_cp_async_commit();
   };
 
   // Prefill TOKENS stages into the ring buffer.
@@ -2238,13 +2356,13 @@ __global__ void closed_loop_cp_async_kernel(const uint4* __restrict__ src,
   for (int step = 0; step < steps; ++step) {
     // Wait until the oldest stage arrives, leaving at most (TOKENS - 1) stages in flight.
     if constexpr (TOKENS == 1) {
-      asm volatile("cp.async.wait_group 0;\n" ::);
+      ptx_cp_async_wait_group<0>();
     } else if constexpr (TOKENS == 2) {
-      asm volatile("cp.async.wait_group 1;\n" ::);
+      ptx_cp_async_wait_group<1>();
     } else if constexpr (TOKENS == 3) {
-      asm volatile("cp.async.wait_group 2;\n" ::);
+      ptx_cp_async_wait_group<2>();
     } else if constexpr (TOKENS == 4) {
-      asm volatile("cp.async.wait_group 3;\n" ::);
+      ptx_cp_async_wait_group<3>();
     }
     // Hold the arrived stage buffer during compute before releasing and refilling it.
     spin_cycles(compute_cycles);
@@ -2255,7 +2373,7 @@ __global__ void closed_loop_cp_async_kernel(const uint4* __restrict__ src,
     }
   }
 
-  asm volatile("cp.async.wait_all;\n" ::);
+  ptx_cp_async_wait_all();
   __syncthreads();
   uint4 val = smem[tid];
   if (val.x == 0xdeadbeefu && val.y == 0xdeadbeefu) {
@@ -2302,14 +2420,16 @@ static int run_closed_loop(int device, int samples, int warmup, LaunchSchedule* 
   // max(256 MiB, 8 x L2); the legacy path keeps its v0.2 size.
   size_t dram_bytes = 256ULL * LaunchSchedule::MiB;
   while (schedule && dram_bytes < 8ULL * static_cast<size_t>(prop.l2CacheSize)) dram_bytes *= 2;
-  const size_t l2_bytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t l2_bytes = warm_l2_pow2_bytes(prop.l2CacheSize, 8ULL * 1024ULL * 1024ULL);
   const size_t dram_mask = (dram_bytes / sizeof(uint4)) - 1ULL;
   const size_t l2_mask = (l2_bytes / sizeof(uint4)) - 1ULL;
   const size_t flush_vec4 = dram_bytes / sizeof(uint4);
 
   // Opt-in to 64 KB dynamic shared memory for tokens=4, stage_bytes=16384.
-  CUDA_CHECK(cudaFuncSetAttribute(
-      closed_loop_cp_async_kernel<4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+  if (prop.major >= 8) {
+    CUDA_CHECK(cudaFuncSetAttribute(
+        closed_loop_cp_async_kernel<4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+  }
 
   uint4* d_dram = nullptr;
   uint4* d_flush = nullptr;
@@ -2366,6 +2486,7 @@ static int run_closed_loop(int device, int samples, int warmup, LaunchSchedule* 
     bool first = true;
 
     for (int tokens : token_list) {
+      if (tokens > 0 && prop.major < 8) continue;
       const char* mode_name = (tokens == 0) ? "ld_global_v4" : "cp_async";
       for (int ctas : cta_list) {
         for (int stage_bytes : stage_bytes_list) {
@@ -2510,10 +2631,10 @@ __global__ void l2_merge_cp_async_kernel(const uint4* __restrict__ src,
       uint32_t smem_addr = static_cast<uint32_t>(
           __cvta_generic_to_shared(smem + static_cast<size_t>(v) * 256ULL + tid));
       const void* gptr = src + ((base + static_cast<size_t>(v) * 256ULL) & n_vec4_mask);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gptr));
+      ptx_cp_async_cg_16(smem_addr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::);
-    asm volatile("cp.async.wait_group 0;\n" ::);
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_group<0>();
     base = (base + group_stride_vec4) & n_vec4_mask;
   }
 
@@ -2531,6 +2652,18 @@ __global__ void l2_merge_cp_async_kernel(const uint4* __restrict__ src,
 static int run_l2_merge(int device, int samples, int warmup, LaunchSchedule* schedule = nullptr) {
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+  if (prop.major < 8) {
+    cudaEvent_t ev_start, ev_stop;
+    CUDA_CHECK(cudaEventCreate(&ev_start));
+    CUDA_CHECK(cudaEventCreate(&ev_stop));
+    const double cycles_per_ns = measure_cycles_per_ns(ev_start, ev_stop);
+    CUDA_CHECK(cudaEventDestroy(ev_start));
+    CUDA_CHECK(cudaEventDestroy(ev_stop));
+    std::printf(
+        "{\n  \"samples\": %d,\n  \"cycles_per_ns\": %.4f,\n  \"l2_merge_by_sharing\": []\n}\n",
+        samples, cycles_per_ns);
+    return 0;
+  }
   const int sm_count = prop.multiProcessorCount;
 
   // With a schedule, leaders read cold data from a 1 GiB buffer without wrapping.
@@ -2734,14 +2867,14 @@ __global__ void stage_overhead_cp_async_kernel(const uint4* __restrict__ hot_src
 
   auto issue_tiny = [&](int slot) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem[slot * nthreads + tid]));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gptr) : "memory");
-    asm volatile("cp.async.commit_group;\n" :: : "memory");
+    ptx_cp_async_cg_16(smem_addr, gptr);
+    ptx_cp_async_commit();
   };
 
   // Warmup and prefill TOKENS stages.
   for (int w = 0; w < 16; ++w) {
     issue_tiny(w % TOKENS);
-    asm volatile("cp.async.wait_all;\n" ::);
+    ptx_cp_async_wait_all();
     __syncthreads();
   }
   #pragma unroll
@@ -2753,19 +2886,19 @@ __global__ void stage_overhead_cp_async_kernel(const uint4* __restrict__ hot_src
 
   for (int step = 0; step < steps; ++step) {
     if constexpr (TOKENS == 1) {
-      asm volatile("cp.async.wait_group 0;\n" ::);
+      ptx_cp_async_wait_group<0>();
     } else if constexpr (TOKENS == 2) {
-      asm volatile("cp.async.wait_group 1;\n" ::);
+      ptx_cp_async_wait_group<1>();
     } else if constexpr (TOKENS == 3) {
-      asm volatile("cp.async.wait_group 2;\n" ::);
+      ptx_cp_async_wait_group<2>();
     } else if constexpr (TOKENS == 4) {
-      asm volatile("cp.async.wait_group 3;\n" ::);
+      ptx_cp_async_wait_group<3>();
     }
     __syncthreads();
     issue_tiny(step % TOKENS);
   }
 
-  asm volatile("cp.async.wait_all;\n" ::);
+  ptx_cp_async_wait_all();
   __syncthreads();
   if (tid == 0) {
     uint64_t t1 = static_cast<uint64_t>(clock64());
@@ -2816,20 +2949,31 @@ template <int TOKENS>
 __global__ void fixed_sync_empty_kernel(double* __restrict__ out_cycles_per_stage, int steps) {
   #pragma unroll
   for (int s = 0; s < TOKENS; ++s) {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   }
   __syncthreads();
   uint64_t t0 = (threadIdx.x == 0) ? static_cast<uint64_t>(clock64()) : 0;
   for (int step = 0; step < steps; ++step) {
-    if constexpr (TOKENS == 1) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    else if constexpr (TOKENS == 2) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-    else if constexpr (TOKENS == 3) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-    else if constexpr (TOKENS == 4) asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+    if constexpr (TOKENS == 1) ptx_cp_async_wait_group<0>();
+    else if constexpr (TOKENS == 2) ptx_cp_async_wait_group<1>();
+    else if constexpr (TOKENS == 3) ptx_cp_async_wait_group<2>();
+    else if constexpr (TOKENS == 4) ptx_cp_async_wait_group<3>();
     __syncthreads();
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   }
-  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  ptx_cp_async_wait_all();
   __syncthreads();
+  if (threadIdx.x == 0) {
+    out_cycles_per_stage[0] = static_cast<double>(static_cast<uint64_t>(clock64()) - t0) / static_cast<double>(steps);
+  }
+}
+
+__global__ void fixed_sync_bar_only_kernel(double* __restrict__ out_cycles_per_stage, int steps) {
+  __syncthreads();
+  uint64_t t0 = (threadIdx.x == 0) ? static_cast<uint64_t>(clock64()) : 0;
+  for (int step = 0; step < steps; ++step) {
+    asm volatile("bar.sync 0;\n" ::: "memory");
+  }
   if (threadIdx.x == 0) {
     out_cycles_per_stage[0] = static_cast<double>(static_cast<uint64_t>(clock64()) - t0) / static_cast<double>(steps);
   }
@@ -2843,16 +2987,16 @@ __global__ void min_async_roundtrip_kernel(const uint4* __restrict__ hot_src,
   uint32_t tid = threadIdx.x;
   uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem[0]));
   for (int w = 0; w < 16; ++w) {
-    if (tid == 0) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(hot_src) : "memory");
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-    asm volatile("cp.async.wait_all;\n" ::: "memory");
+    if (tid == 0) ptx_cp_async_cg_16(saddr, hot_src);
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_all();
     __syncthreads();
   }
   uint64_t t0 = (tid == 0) ? static_cast<uint64_t>(clock64()) : 0;
   for (int step = 0; step < steps; ++step) {
-    if (tid == 0) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(hot_src) : "memory");
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    if (tid == 0) ptx_cp_async_cg_16(saddr, hot_src);
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_group<0>();
     __syncthreads();
   }
   if (tid == 0) {
@@ -2912,6 +3056,7 @@ static int run_stage_overhead(int device, int samples, int warmup, LaunchSchedul
   for (int warps : warp_list) {
     int threads = warps * 32;
     for (int tokens : token_list) {
+      if (tokens > 0 && prop.major < 8) continue;
       const char* mode_name = (tokens == 0) ? "ld_global_v4" : "cp_async";
       size_t dyn_smem = static_cast<size_t>(std::max(1, tokens)) * static_cast<size_t>(threads) * sizeof(uint4);
 
@@ -2966,8 +3111,10 @@ static int run_stage_overhead(int device, int samples, int warmup, LaunchSchedul
   for (int warps : warp_list) {
     int threads = warps * 32;
     for (int tokens : {1, 2, 3, 4}) {
+      if (prop.major < 8 && tokens > 1) continue;
       auto launch_fs_n = [&](int n) {
-        if (tokens == 1) fixed_sync_empty_kernel<1><<<grid, threads>>>(d_out, n);
+        if (prop.major < 8) fixed_sync_bar_only_kernel<<<grid, threads>>>(d_out, n);
+        else if (tokens == 1) fixed_sync_empty_kernel<1><<<grid, threads>>>(d_out, n);
         else if (tokens == 2) fixed_sync_empty_kernel<2><<<grid, threads>>>(d_out, n);
         else if (tokens == 3) fixed_sync_empty_kernel<3><<<grid, threads>>>(d_out, n);
         else fixed_sync_empty_kernel<4><<<grid, threads>>>(d_out, n);
@@ -3001,7 +3148,9 @@ static int run_stage_overhead(int device, int samples, int warmup, LaunchSchedul
     }
   }
 
-  if (schedule) {
+  if (prop.major < 8) {
+    std::printf("\n  ],\n  \"min_async_roundtrip_ns_samples\": []\n}\n");
+  } else if (schedule) {
     std::printf("\n  ],\n  \"min_async_roundtrip\": {\"num_warps\": 4");
     auto timed = scheduled(steps, [&](int n) { min_async_roundtrip_kernel<<<1, 128>>>(d_hot, d_sink, d_out, n); });
     std::printf(",\n  \"min_async_roundtrip_ns_samples\": [");
@@ -3062,9 +3211,9 @@ __global__ void closed_loop_mma_kernel(const uint4* __restrict__ src,
     for (int v = 0; v < 4; ++v) {
       uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(slot_ptr + v * 128 + tid));
       const void* gptr = src + ((cur_base + static_cast<size_t>(v) * 128ULL) & n_vec4_mask);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+      ptx_cp_async_cg_16(saddr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   };
 
   int issued = 0;
@@ -3078,32 +3227,16 @@ __global__ void closed_loop_mma_kernel(const uint4* __restrict__ src,
   }
 
   for (int step = 0; step < steps; ++step) {
-    if constexpr (TOKENS == 1) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    else if constexpr (TOKENS == 2) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-    else if constexpr (TOKENS == 3) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-    else if constexpr (TOKENS == 4) asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+    if constexpr (TOKENS == 1) ptx_cp_async_wait_group<0>();
+    else if constexpr (TOKENS == 2) ptx_cp_async_wait_group<1>();
+    else if constexpr (TOKENS == 3) ptx_cp_async_wait_group<2>();
+    else if constexpr (TOKENS == 4) ptx_cp_async_wait_group<3>();
 
     for (int m = 0; m < mma_iters; ++m) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     }
 
     if (issued < steps) {
@@ -3113,7 +3246,7 @@ __global__ void closed_loop_mma_kernel(const uint4* __restrict__ src,
     }
   }
 
-  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  ptx_cp_async_wait_all();
   __syncthreads();
   float sum = c00 + c01 + c02 + c03 + c10 + c11 + c12 + c13 +
               c20 + c21 + c22 + c23 + c30 + c31 + c32 + c33 + static_cast<float>(smem[tid].x);
@@ -3153,9 +3286,9 @@ __global__ void closed_loop_mma_8w_kernel(const uint4* __restrict__ src,
     for (int v = 0; v < 2; ++v) {
       uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(slot_ptr + v * 256 + tid));
       const void* gptr = src + ((cur_base + static_cast<size_t>(v) * 256ULL) & n_vec4_mask);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+      ptx_cp_async_cg_16(saddr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   };
 
   int issued = 0;
@@ -3169,9 +3302,9 @@ __global__ void closed_loop_mma_8w_kernel(const uint4* __restrict__ src,
   }
 
   for (int step = 0; step < steps; ++step) {
-    if constexpr (TOKENS == 1) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    else if constexpr (TOKENS == 2) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-    else if constexpr (TOKENS == 4) asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+    if constexpr (TOKENS == 1) ptx_cp_async_wait_group<0>();
+    else if constexpr (TOKENS == 2) ptx_cp_async_wait_group<1>();
+    else if constexpr (TOKENS == 4) ptx_cp_async_wait_group<3>();
 
     if constexpr (LD_PASSES > 0) {
       asm volatile("bar.sync 0;\n" ::: "memory");
@@ -3197,26 +3330,10 @@ __global__ void closed_loop_mma_8w_kernel(const uint4* __restrict__ src,
     }
 
     for (int m = 0; m < mma_iters; ++m) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     }
 
     if constexpr (LD_PASSES > 0) {
@@ -3230,7 +3347,7 @@ __global__ void closed_loop_mma_8w_kernel(const uint4* __restrict__ src,
     }
   }
 
-  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  ptx_cp_async_wait_all();
   __syncthreads();
   float sum = c00 + c01 + c02 + c03 + c10 + c11 + c12 + c13 +
               c20 + c21 + c22 + c23 + c30 + c31 + c32 + c33 +
@@ -3252,6 +3369,13 @@ static void dispatch_closed_loop_mma_8w(int tokens, int active_ctas, size_t dyn_
 static int run_closed_loop_mma(int device, int samples, int warmup, LaunchSchedule* schedule = nullptr) {
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+  if (prop.major < 8) {
+    std::printf(
+        "{\n  \"samples\": %d,\n  \"ns_per_mma_iter\": 0.000,\n"
+        "  \"peak_tflops_per_sm\": 0.0000,\n  \"dram_closed_loop_mma\": []\n}\n",
+        samples);
+    return 0;
+  }
   const int sm_count = prop.multiProcessorCount;
 
   // Scheduled launches run longer, so the DRAM buffer is a power of two of at least
@@ -3289,8 +3413,8 @@ static int run_closed_loop_mma(int device, int samples, int warmup, LaunchSchedu
   float cal_ms = 1.0f;
   CUDA_CHECK(cudaEventElapsedTime(&cal_ms, ev_start, ev_stop));
   const double ns_per_mma_iter = (static_cast<double>(cal_ms) * 1e6) / static_cast<double>(cal_iters);
-  // 4 warps * 4 unrolled m16n8k16 * 4096 FLOPs = 65536 FLOPs per CTA per iter.
-  const double flops_per_cta_iter = 4.0 * 4.0 * 4096.0;
+  const double mma_flops = host_mma_flops_per_op(prop.major, prop.minor);
+  const double flops_per_cta_iter = 4.0 * 4.0 * mma_flops;
   const double peak_tflops_per_sm = (flops_per_cta_iter / 1e12) / (ns_per_mma_iter / 1e9);
 
   const int stage_bytes = 8192;
@@ -3410,7 +3534,7 @@ static int run_closed_loop_mma(int device, int samples, int warmup, LaunchSchedu
   float cal_ms_8w = 1.0f;
   CUDA_CHECK(cudaEventElapsedTime(&cal_ms_8w, ev_start, ev_stop));
   const double ns_per_mma_iter_8w = (static_cast<double>(cal_ms_8w) * 1e6) / static_cast<double>(cal_iters_8w);
-  const double flops_per_cta_iter_8w = 8.0 * 4.0 * 4096.0;
+  const double flops_per_cta_iter_8w = 8.0 * 4.0 * mma_flops;
   const double peak_tflops_per_sm_8w = (flops_per_cta_iter_8w / 1e12) / (ns_per_mma_iter_8w / 1e9);
 
   for (int ld_passes : {0, 4, 8}) {
@@ -3556,12 +3680,9 @@ __global__ void mma_chain_stage_kernel(const uint4* __restrict__ init_src,
       for (int i = 0; i < M_CHAIN; ++i) {
         const int ra = (LD_PER_WARP > 0) ? (i % REGS_N) : 0;
         const int rb = (LD_PER_WARP > 0) ? ((i + 1) % REGS_N) : 0;
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-            : "r"(reg[ra][0]), "r"(reg[ra][1]), "r"(reg[ra][2]), "r"(reg[ra][3]),
-              "r"(reg[rb][0]), "r"(reg[rb][1]));
+        ptx_mma_f16_f32(c00, c01, c02, c03,
+                        reg[ra][0], reg[ra][1], reg[ra][2], reg[ra][3],
+                        reg[rb][0], reg[rb][1]);
       }
     } else {
       constexpr int FULL_GROUPS = M_CHAIN / 4;
@@ -3577,59 +3698,38 @@ __global__ void mma_chain_stage_kernel(const uint4* __restrict__ init_src,
         const int rb2 = (LD_PER_WARP > 0) ? ((i0 + 3) % REGS_N) : 0;
         const int ra3 = (LD_PER_WARP > 0) ? ((i0 + 3) % REGS_N) : 0;
         const int rb3 = (LD_PER_WARP > 0) ? ((i0 + 4) % REGS_N) : 0;
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-            : "r"(reg[ra0][0]), "r"(reg[ra0][1]), "r"(reg[ra0][2]), "r"(reg[ra0][3]),
-              "r"(reg[rb0][0]), "r"(reg[rb0][1]));
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-            : "r"(reg[ra1][0]), "r"(reg[ra1][1]), "r"(reg[ra1][2]), "r"(reg[ra1][3]),
-              "r"(reg[rb1][0]), "r"(reg[rb1][1]));
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-            : "r"(reg[ra2][0]), "r"(reg[ra2][1]), "r"(reg[ra2][2]), "r"(reg[ra2][3]),
-              "r"(reg[rb2][0]), "r"(reg[rb2][1]));
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-            : "r"(reg[ra3][0]), "r"(reg[ra3][1]), "r"(reg[ra3][2]), "r"(reg[ra3][3]),
-              "r"(reg[rb3][0]), "r"(reg[rb3][1]));
+        ptx_mma_f16_f32(c00, c01, c02, c03,
+                        reg[ra0][0], reg[ra0][1], reg[ra0][2], reg[ra0][3],
+                        reg[rb0][0], reg[rb0][1]);
+        ptx_mma_f16_f32(c10, c11, c12, c13,
+                        reg[ra1][0], reg[ra1][1], reg[ra1][2], reg[ra1][3],
+                        reg[rb1][0], reg[rb1][1]);
+        ptx_mma_f16_f32(c20, c21, c22, c23,
+                        reg[ra2][0], reg[ra2][1], reg[ra2][2], reg[ra2][3],
+                        reg[rb2][0], reg[rb2][1]);
+        ptx_mma_f16_f32(c30, c31, c32, c33,
+                        reg[ra3][0], reg[ra3][1], reg[ra3][2], reg[ra3][3],
+                        reg[rb3][0], reg[rb3][1]);
       }
       if constexpr (REM >= 1) {
         const int rb0 = (LD_PER_WARP > 0) ? (1 % REGS_N) : 0;
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-            : "r"(reg[0][0]), "r"(reg[0][1]), "r"(reg[0][2]), "r"(reg[0][3]),
-              "r"(reg[rb0][0]), "r"(reg[rb0][1]));
+        ptx_mma_f16_f32(c00, c01, c02, c03,
+                        reg[0][0], reg[0][1], reg[0][2], reg[0][3],
+                        reg[rb0][0], reg[rb0][1]);
       }
       if constexpr (REM >= 2) {
         const int ra1 = (LD_PER_WARP > 0) ? (1 % REGS_N) : 0;
         const int rb1 = (LD_PER_WARP > 0) ? (2 % REGS_N) : 0;
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-            : "r"(reg[ra1][0]), "r"(reg[ra1][1]), "r"(reg[ra1][2]), "r"(reg[ra1][3]),
-              "r"(reg[rb1][0]), "r"(reg[rb1][1]));
+        ptx_mma_f16_f32(c10, c11, c12, c13,
+                        reg[ra1][0], reg[ra1][1], reg[ra1][2], reg[ra1][3],
+                        reg[rb1][0], reg[rb1][1]);
       }
       if constexpr (REM >= 3) {
         const int ra2 = (LD_PER_WARP > 0) ? (2 % REGS_N) : 0;
         const int rb2 = (LD_PER_WARP > 0) ? (3 % REGS_N) : 0;
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-            : "r"(reg[ra2][0]), "r"(reg[ra2][1]), "r"(reg[ra2][2]), "r"(reg[ra2][3]),
-              "r"(reg[rb2][0]), "r"(reg[rb2][1]));
+        ptx_mma_f16_f32(c20, c21, c22, c23,
+                        reg[ra2][0], reg[ra2][1], reg[ra2][2], reg[ra2][3],
+                        reg[rb2][0], reg[rb2][1]);
       }
     }
 
@@ -3812,7 +3912,7 @@ __global__ void serial_stage_fill_kernel(const uint4* __restrict__ src,
         if (tid < 128) {
           uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + tid));
           const void* gptr = src + ((base + tid) & l2_mask);
-          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+          ptx_cp_async_cg_16(saddr, gptr);
         }
       } else {
         constexpr int VECS = STAGE_BYTES / (NUM_WARPS * 32 * 16);
@@ -3821,11 +3921,11 @@ __global__ void serial_stage_fill_kernel(const uint4* __restrict__ src,
           size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
           uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
           const void* gptr = src + ((base + off) & l2_mask);
-          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+          ptx_cp_async_cg_16(saddr, gptr);
         }
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     } else {
       if constexpr (STAGE_BYTES == 2048 && NUM_WARPS == 8) {
         if (tid < 128) {
@@ -3921,8 +4021,8 @@ static int run_serial_fill(int device, int samples, int warmup, LaunchSchedule* 
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
   const int sm_count = prop.multiProcessorCount;
 
-  // 4 MiB working set (<< 36 MiB L2 on RTX 4070), pre-warmed in L2 before timing.
-  const size_t l2_bytes = 4ULL * 1024ULL * 1024ULL;
+  // 4 MiB working set on >= 24 MiB L2 GPUs; scaled to <= 0.25x L2 on smaller-L2 SKUs.
+  const size_t l2_bytes = warm_l2_pow2_bytes(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
   const size_t l2_mask = (l2_bytes / sizeof(uint4)) - 1ULL;
   uint4* d_l2 = nullptr;
   uint32_t* d_sink = nullptr;
@@ -3943,6 +4043,7 @@ static int run_serial_fill(int device, int samples, int warmup, LaunchSchedule* 
 
   for (int grid : grid_list) {
     for (bool use_cp : {true, false}) {
+      if (use_cp && prop.major < 8) continue;
       const char* t_mode = use_cp ? "cp_async" : "ld_st";
       for (bool with_ldm : {false, true}) {
         const char* r_mode = with_ldm ? "fill_and_ldmatrix" : "fill_only";
@@ -4063,10 +4164,10 @@ __global__ void sync_stage_loop_kernel(const uint4* __restrict__ src,
         size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
         const void* gptr = src + ((base + off) & buf_mask);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+        ptx_cp_async_cg_16(saddr, gptr);
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     } else {
       uint4 vals[VECS];
       #pragma unroll
@@ -4106,26 +4207,10 @@ __global__ void sync_stage_loop_kernel(const uint4* __restrict__ src,
     }
 
     for (int m = 0; m < mma_iters; ++m) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     }
 
     asm volatile("bar.sync 0;\n" ::: "memory");
@@ -4171,7 +4256,7 @@ static int run_sync_loop(int device, int samples, int warmup, LaunchSchedule* sc
   // max(256 MiB, 8 x L2); the legacy path keeps its v0.2 size.
   size_t dram_bytes = 256ULL * LaunchSchedule::MiB;
   while (schedule && dram_bytes < 8ULL * static_cast<size_t>(prop.l2CacheSize)) dram_bytes *= 2;
-  const size_t l2_bytes = 4ULL * 1024ULL * 1024ULL;
+  const size_t l2_bytes = warm_l2_pow2_bytes(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
   const size_t dram_mask = (dram_bytes / sizeof(uint4)) - 1ULL;
   const size_t l2_mask = (l2_bytes / sizeof(uint4)) - 1ULL;
   const size_t flush_vec4 = dram_bytes / sizeof(uint4);
@@ -4208,11 +4293,12 @@ static int run_sync_loop(int device, int samples, int warmup, LaunchSchedule* sc
   };
   const double ns_per_iter_4w = cal_mma_ns(4, 20000);
   const double ns_per_iter_8w = cal_mma_ns(8, 10000);
+  const double mma_flops = host_mma_flops_per_op(prop.major, prop.minor);
 
   const std::vector<int> bytes_list = {4096, 8192, 16384};
   const std::vector<int> warp_list = {4, 8};
   const std::vector<int> cps_list = {1, 2, 3};
-  // mma_iters in {0, 2, 8, 16} => 0 / 8 / 32 / 64 m16n8k16 MMAs per warp per stage.
+  // mma_iters in {0, 2, 8, 16} => 0 / 8 / 32 / 64 MMAs per warp per stage.
   const std::vector<int> mma_iters_list = {0, 2, 8, 16};
 
   std::printf("{\n  \"samples\": %d,\n  \"sync_stage_loop\": [", samples);
@@ -4223,10 +4309,11 @@ static int run_sync_loop(int device, int samples, int warmup, LaunchSchedule* sc
     const uint4* buf = is_dram ? d_dram : d_l2;
     const size_t mask = is_dram ? dram_mask : l2_mask;
     for (bool use_cp : {false, true}) {
+      if (use_cp && prop.major < 8) continue;
       const char* t_mode = use_cp ? "cp_async_s1" : "ld_st_sync";
       for (int warps : warp_list) {
         const double ns_per_iter = (warps == 4) ? ns_per_iter_4w : ns_per_iter_8w;
-        const double flops_per_cta_iter = static_cast<double>(warps) * 4.0 * 4096.0;
+        const double flops_per_cta_iter = static_cast<double>(warps) * 4.0 * mma_flops;
         for (int sb : bytes_list) {
           for (int cps : cps_list) {
             const int active_ctas = sm_count * cps;
@@ -4382,8 +4469,8 @@ static int run_gmem_issue(int device, int samples, int warmup, LaunchSchedule* s
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
   const int sm_count = prop.multiProcessorCount;
 
-  // 4 MiB hot L2 buffer (fits comfortably in both 36 MiB RTX 4070 L2 and 24 MiB GB10 L2).
-  const size_t l2_bytes = 4ULL * 1024ULL * 1024ULL;
+  // 4 MiB hot L2 buffer on >= 24 MiB L2 GPUs; scaled to <= 0.25x L2 on smaller-L2 SKUs.
+  const size_t l2_bytes = warm_l2_pow2_bytes(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
   uint8_t* d_l2 = nullptr;
   uint32_t* d_sink = nullptr;
   CUDA_CHECK(cudaMalloc(&d_l2, l2_bytes));
@@ -4890,9 +4977,9 @@ __global__ void strided_mlp_cp_async_kernel(const uint4* __restrict__ src,
       size_t smem_off = (static_cast<size_t>(slot) * SUB_PER_STAGE + sub) * 256ULL + tid;
       uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem[smem_off]));
       const void* gptr = src + g_idx;
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gptr) : "memory");
+      ptx_cp_async_cg_16(smem_addr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   };
 
   #pragma unroll
@@ -4902,13 +4989,13 @@ __global__ void strided_mlp_cp_async_kernel(const uint4* __restrict__ src,
   }
 
   for (int step = STAGES; step < steps; ++step) {
-    if constexpr (STAGES == 1) asm volatile("cp.async.wait_group 0;\n" ::);
-    else if constexpr (STAGES == 2) asm volatile("cp.async.wait_group 1;\n" ::);
-    else if constexpr (STAGES == 4) asm volatile("cp.async.wait_group 3;\n" ::);
+    if constexpr (STAGES == 1) ptx_cp_async_wait_group<0>();
+    else if constexpr (STAGES == 2) ptx_cp_async_wait_group<1>();
+    else if constexpr (STAGES == 4) ptx_cp_async_wait_group<3>();
     issue_group(step % STAGES, base_seg);
     base_seg += segs_per_grid_stage;
   }
-  asm volatile("cp.async.wait_all;\n" ::);
+  ptx_cp_async_wait_all();
   __syncthreads();
   uint4 v = smem[tid];
   if (v.x == 0xdeadbeefu && v.y == 0xdeadbeefu) {
@@ -4928,6 +5015,10 @@ static void dispatch_strided_mlp(int mult, int ctas, size_t dyn_smem,
 static int run_strided_mlp(int device, int samples, int warmup, LaunchSchedule* schedule = nullptr) {
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+  if (prop.major < 8) {
+    std::printf("{\n  \"samples\": %d,\n  \"dram_bw_by_bytes_in_flight_strided\": []\n}\n", samples);
+    return 0;
+  }
   const int sm_count = prop.multiProcessorCount;
 
   const size_t dram_bytes = (schedule ? 2048ULL : 256ULL) * LaunchSchedule::MiB;
@@ -5322,26 +5413,10 @@ __global__ void mma_softmax_chain_kernel(float* __restrict__ sink, int steps) {
     constexpr int GROUPS = M_HALF / 4;
     #pragma unroll
     for (int g = 0; g < GROUPS; ++g) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(r00), "+f"(r01), "+f"(r02), "+f"(r03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(r10), "+f"(r11), "+f"(r12), "+f"(r13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(r20), "+f"(r21), "+f"(r22), "+f"(r23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(r30), "+f"(r31), "+f"(r32), "+f"(r33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(r00, r01, r02, r03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(r10, r11, r12, r13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(r20, r21, r22, r23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(r30, r31, r32, r33, a0, a1, a2, a3, b0, b1);
     }
   };
 
@@ -5610,10 +5685,10 @@ __global__ void sync_loop_ablation_kernel(const uint4* __restrict__ src,
         size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
         const void* gptr = src + ((base + off) & buf_mask);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+        ptx_cp_async_cg_16(saddr, gptr);
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     } else if constexpr (VARIANT == 2) {
       uint4 vals[VECS];
       #pragma unroll
@@ -5656,26 +5731,10 @@ __global__ void sync_loop_ablation_kernel(const uint4* __restrict__ src,
     }
 
     for (int m = 0; m < mma_iters; ++m) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     }
 
     asm volatile("bar.sync 0;\n" ::: "memory");
@@ -5741,6 +5800,7 @@ static int run_sync_loop_ablation(int device, int samples, int warmup, LaunchSch
   std::printf("{\n  \"samples\": %d,\n  \"sync_stage_loop_ablation\": [", samples);
   bool first = true;
   for (int v = 0; v < 4; ++v) {
+    if (v == 0 && prop.major < 8) continue;
     for (int warps : warp_list) {
       for (int sb : bytes_list) {
         for (int mma_iters : mma_iters_list) {
@@ -5875,7 +5935,9 @@ static void dispatch_gmem_ctrl_n(int batch_n, int threads, const uint8_t* d_l2,
 }
 
 static int run_gmem_issue_controlled(int device, int samples, int warmup, LaunchSchedule* schedule = nullptr) {
-  const size_t l2_bytes = 4ULL * 1024ULL * 1024ULL;
+  cudaDeviceProp prop{};
+  CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+  const size_t l2_bytes = warm_l2_pow2_bytes(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
   uint8_t* d_l2 = nullptr;
   uint32_t* d_sink = nullptr;
   CUDA_CHECK(cudaMalloc(&d_l2, l2_bytes));
@@ -6122,9 +6184,11 @@ static int run_l1_carveout(int device, int samples, int warmup, LaunchSchedule* 
   std::printf(",");
   run_l1_carveout_one<4>(65536, samples, warmup, cycles_per_ns, ws_kb_list, h_ring, d_ring, d_sink, d_out,
                          schedule, ev_start, ev_stop);
-  std::printf(",");
-  run_l1_carveout_one<5>(std::min(102400, max_optin), samples, warmup, cycles_per_ns, ws_kb_list, h_ring, d_ring, d_sink, d_out,
-                         schedule, ev_start, ev_stop);
+  if (max_optin > 65536) {
+    std::printf(",");
+    run_l1_carveout_one<5>(std::min(102400, max_optin), samples, warmup, cycles_per_ns, ws_kb_list, h_ring, d_ring, d_sink, d_out,
+                           schedule, ev_start, ev_stop);
+  }
   std::printf("\n  ]\n}\n");
 
   CUDA_CHECK(cudaEventDestroy(ev_start));
@@ -6172,10 +6236,10 @@ void sync_stage_loop_multicta_kernel(const uint4* __restrict__ src,
         size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
         const void* gptr = src + ((base + off) & buf_mask);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+        ptx_cp_async_cg_16(saddr, gptr);
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     } else {
       uint4 vals[VECS];
       #pragma unroll
@@ -6215,26 +6279,10 @@ void sync_stage_loop_multicta_kernel(const uint4* __restrict__ src,
     }
 
     for (int m = 0; m < mma_iters; ++m) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     }
 
     asm volatile("bar.sync 0;\n" ::: "memory");
@@ -6289,7 +6337,7 @@ static int run_sync_loop_multicta(int device, int samples, int warmup, LaunchSch
   // max(256 MiB, 8 x L2); the legacy path keeps its v0.2 size.
   size_t dram_bytes = 256ULL * LaunchSchedule::MiB;
   while (schedule && dram_bytes < 8ULL * static_cast<size_t>(prop.l2CacheSize)) dram_bytes *= 2;
-  const size_t l2_bytes = 4ULL * 1024ULL * 1024ULL;
+  const size_t l2_bytes = warm_l2_pow2_bytes(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
   const size_t dram_mask = (dram_bytes / sizeof(uint4)) - 1ULL;
   const size_t l2_mask = (l2_bytes / sizeof(uint4)) - 1ULL;
   const size_t flush_vec4 = dram_bytes / sizeof(uint4);
@@ -6324,7 +6372,7 @@ static int run_sync_loop_multicta(int device, int samples, int warmup, LaunchSch
     return (static_cast<double>(ms) * 1e6) / static_cast<double>(cal_iters);
   };
   const double ns_per_iter_4w = cal_mma_ns(4, 20000);
-  const double flops_per_cta_iter = 4.0 * 4.0 * 4096.0;
+  const double flops_per_cta_iter = 4.0 * 4.0 * host_mma_flops_per_op(prop.major, prop.minor);
 
   std::printf("{\n  \"samples\": %d,\n  \"occupancy_check\": [", samples);
   bool first_occ = true;
@@ -6339,9 +6387,11 @@ static int run_sync_loop_multicta(int device, int samples, int warmup, LaunchSch
     query_multicta_occ<2048, false>(mb, regs, lb); emit_occ("ld_st_sync", 2048, mb, regs, lb);
     query_multicta_occ<4096, false>(mb, regs, lb); emit_occ("ld_st_sync", 4096, mb, regs, lb);
     query_multicta_occ<8192, false>(mb, regs, lb); emit_occ("ld_st_sync", 8192, mb, regs, lb);
-    query_multicta_occ<2048, true>(mb, regs, lb);  emit_occ("cp_async_s1", 2048, mb, regs, lb);
-    query_multicta_occ<4096, true>(mb, regs, lb);  emit_occ("cp_async_s1", 4096, mb, regs, lb);
-    query_multicta_occ<8192, true>(mb, regs, lb);  emit_occ("cp_async_s1", 8192, mb, regs, lb);
+    if (prop.major >= 8) {
+      query_multicta_occ<2048, true>(mb, regs, lb);  emit_occ("cp_async_s1", 2048, mb, regs, lb);
+      query_multicta_occ<4096, true>(mb, regs, lb);  emit_occ("cp_async_s1", 4096, mb, regs, lb);
+      query_multicta_occ<8192, true>(mb, regs, lb);  emit_occ("cp_async_s1", 8192, mb, regs, lb);
+    }
   }
   std::printf("\n  ],\n  \"sync_stage_loop\": [");
 
@@ -6356,6 +6406,7 @@ static int run_sync_loop_multicta(int device, int samples, int warmup, LaunchSch
     const size_t mask = is_dram ? dram_mask : l2_mask;
     const int legacy_steps = is_dram ? 128 : 512;
     for (bool use_cp : {false, true}) {
+      if (use_cp && prop.major < 8) continue;
       const char* t_mode = use_cp ? "cp_async_s1" : "ld_st_sync";
       for (int sb : bytes_list) {
         for (int cps : cps_list) {
@@ -6481,10 +6532,10 @@ __global__ void fvl_serial_fill_kernel(const uint4* __restrict__ src, uint32_t* 
       size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
       uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
       const void* gptr = src + ((base + off) & l2_mask);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+      ptx_cp_async_cg_16(saddr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_group<0>();
     asm volatile("bar.sync 0;\n" ::: "memory");
 
     #pragma unroll
@@ -6535,10 +6586,10 @@ __global__ void fvl_sync_loop_kernel(const uint4* __restrict__ src, float* __res
       size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
       uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
       const void* gptr = src + ((base + off) & buf_mask);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+      ptx_cp_async_cg_16(saddr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_group<0>();
     asm volatile("bar.sync 0;\n" ::: "memory");
 
     #pragma unroll
@@ -6557,14 +6608,10 @@ __global__ void fvl_sync_loop_kernel(const uint4* __restrict__ src, float* __res
 
     if constexpr (HAS_MMA_LOOP) {
       for (int m = 0; m < mma_iters; ++m) {
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+        ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+        ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+        ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
       }
     }
 
@@ -6684,10 +6731,10 @@ void sync_stage_loop_const_kernel(const uint4* __restrict__ src,
         size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
         const void* gptr = src + ((base + off) & buf_mask);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+        ptx_cp_async_cg_16(saddr, gptr);
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     } else {
       // Batch up to 4 uint4 loads per thread at a time to avoid artificial register spilling on 12-32 KB stages.
       constexpr int CHUNK = (VECS <= 4) ? VECS : 4;
@@ -6737,14 +6784,10 @@ void sync_stage_loop_const_kernel(const uint4* __restrict__ src,
     if constexpr (MMA_ITERS > 0) {
       #pragma unroll 1
       for (int m = 0; m < MMA_ITERS; ++m) {
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+        ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+        ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+        ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
       }
     }
 
@@ -6771,7 +6814,7 @@ static int run_sync_loop_reconcile(int device, int samples, int warmup, LaunchSc
   // max(256 MiB, 8 x L2); the legacy path keeps its v0.2 size.
   size_t dram_bytes = 256ULL * LaunchSchedule::MiB;
   while (schedule && dram_bytes < 8ULL * static_cast<size_t>(prop.l2CacheSize)) dram_bytes *= 2;
-  const size_t l2_bytes = 4ULL * 1024ULL * 1024ULL;
+  const size_t l2_bytes = warm_l2_pow2_bytes(prop.l2CacheSize, 4ULL * 1024ULL * 1024ULL);
   const size_t dram_mask = (dram_bytes / sizeof(uint4)) - 1ULL;
   const size_t l2_mask = (l2_bytes / sizeof(uint4)) - 1ULL;
   const size_t flush_vec4 = dram_bytes / sizeof(uint4);
@@ -6804,6 +6847,7 @@ static int run_sync_loop_reconcile(int device, int samples, int warmup, LaunchSc
   };
   const double ns_per_iter_4w = cal_mma_ns(4, 20000);
   const double ns_per_iter_8w = cal_mma_ns(8, 10000);
+  const double mma_flops = host_mma_flops_per_op(prop.major, prop.minor);
 
   std::printf("{\n  \"samples\": %d,\n  \"sync_stage_loop\": [", samples);
   bool first = true;
@@ -6815,7 +6859,7 @@ static int run_sync_loop_reconcile(int device, int samples, int warmup, LaunchSc
     const uint4* buf = is_dram ? d_dram : d_l2;
     const size_t mask = is_dram ? dram_mask : l2_mask;
     const double ns_per_iter = (warps == 4) ? ns_per_iter_4w : ns_per_iter_8w;
-    const double flops_per_cta_iter = static_cast<double>(warps) * 4.0 * 4096.0;
+    const double flops_per_cta_iter = static_cast<double>(warps) * 4.0 * mma_flops;
     const int mma_chain_len = mma_iters * 4;
     const double solo_tc_ns = static_cast<double>(mma_iters) * ns_per_iter;
 
@@ -6964,7 +7008,9 @@ static int run_sync_loop_reconcile(int device, int samples, int warmup, LaunchSc
     }
   };
   run_l2_all(std::false_type{});
-  run_l2_all(std::true_type{});
+  if (prop.major >= 8) {
+    run_l2_all(std::true_type{});
+  }
 
   // Part B: Large stages (12, 24, 32 KB), 4 & 8 warps, cps 1/2/3 (subject to smem occupancy), L2 & DRAM, mma 0 & 32.
   auto run_large = [&](bool is_dram, auto cp_c, auto w_c) {
@@ -6978,8 +7024,10 @@ static int run_sync_loop_reconcile(int device, int samples, int warmup, LaunchSc
   for (bool is_dram : {false, true}) {
     run_large(is_dram, std::false_type{}, std::integral_constant<int, 4>{});
     run_large(is_dram, std::false_type{}, std::integral_constant<int, 8>{});
-    run_large(is_dram, std::true_type{}, std::integral_constant<int, 4>{});
-    run_large(is_dram, std::true_type{}, std::integral_constant<int, 8>{});
+    if (prop.major >= 8) {
+      run_large(is_dram, std::true_type{}, std::integral_constant<int, 4>{});
+      run_large(is_dram, std::true_type{}, std::integral_constant<int, 8>{});
+    }
   }
 
   std::printf("\n  ]\n}\n");
@@ -7001,11 +7049,8 @@ static int run_sync_loop_reconcile(int device, int samples, int warmup, LaunchSc
 // DEP: 0 = free (next loads issued right after the last barrier, as compiled),
 // 1 = dep (next load address depends on the last MMA results), 2 = noload, 3 = nocompute.
 // MI: MMA groups of 4 independent m16n8k16 per warp, per MMA block.
-#define OVL_MMA(acc0, acc1, acc2, acc3)                                                           \
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, " \
-               "{%8,%9}, {%0,%1,%2,%3};\n"                                                         \
-               : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)                                    \
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+#define OVL_MMA(acc0, acc1, acc2, acc3) \
+  ptx_mma_f16_f32(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1)
 
 template <int PATTERN, int DEP, int STAGE_BYTES, int NUM_WARPS, int MI>
 __global__ void ovl_kernel(const uint4* __restrict__ src, float* __restrict__ sink, size_t buf_mask,
@@ -7043,10 +7088,10 @@ __global__ void ovl_kernel(const uint4* __restrict__ src, float* __restrict__ si
         size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
         const void* gptr = src + ((base + off) & buf_mask);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+        ptx_cp_async_cg_16(saddr, gptr);
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     }
     asm volatile("bar.sync 0;\n" ::: "memory");
     #pragma unroll
@@ -7124,13 +7169,13 @@ __global__ void ovl_share_kernel(const uint4* __restrict__ src, float* __restric
         size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
         const void* gptr = src + ((base + off) & buf_mask);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+        ptx_cp_async_cg_16(saddr, gptr);
         if constexpr (SPLIT) {
-          if (v == VECS / 2 - 1) asm volatile("cp.async.commit_group;\n" ::: "memory");
+          if (v == VECS / 2 - 1) ptx_cp_async_commit();
         }
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     }
     asm volatile("bar.sync 0;\n" ::: "memory");
     if constexpr (DEP != 4) {
@@ -7516,11 +7561,8 @@ static int run_sync_loop_bytes(int device, int samples, int warmup) {
 // The cold region starts at cold_start, which the host advances after every launch so no launch rereads
 // cold data within 256 MiB of its last read. FD = 0: no cold vectors. NOLOAD: no copies in the loop. The cold vectors are vector 0 of the lowest
 // threads, so each thread issues its cold copy first.
-#define MISS_MMA(acc0, acc1, acc2, acc3)                                                          \
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, " \
-               "{%8,%9}, {%0,%1,%2,%3};\n"                                                         \
-               : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)                                    \
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+#define MISS_MMA(acc0, acc1, acc2, acc3) \
+  ptx_mma_f16_f32(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1)
 
 template <bool NOLOAD, int STAGE_BYTES, int NUM_WARPS, int MI, int FD, int G>
 __global__ void miss_kernel(const uint4* __restrict__ hot, const uint4* __restrict__ cold, float* __restrict__ sink,
@@ -7557,10 +7599,10 @@ __global__ void miss_kernel(const uint4* __restrict__ hot, const uint4* __restri
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
         const void* gptr = off < COLD_U4 ? static_cast<const void*>(cold + ((cold_base + off) & cold_mask))
                                          : static_cast<const void*>(hot + ((hot_base + off) & hot_mask));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+        ptx_cp_async_cg_16(saddr, gptr);
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     }
     asm volatile("bar.sync 0;\n" ::: "memory");
     #pragma unroll
@@ -7694,11 +7736,8 @@ static int run_sync_loop_miss(int device, int samples, int warmup) {
 // and how many steps the start time had already passed when it learned of it. The
 // region is addressed with `mask` from `start`: the host advances `start` after every launch on a
 // 256 MiB ring (cold), or passes a 4 MiB mask and start 0 (warm L2 baseline).
-#define DELTA_MMA(acc0, acc1, acc2, acc3)                                                         \
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, " \
-               "{%8,%9}, {%0,%1,%2,%3};\n"                                                         \
-               : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)                                    \
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+#define DELTA_MMA(acc0, acc1, acc2, acc3) \
+  ptx_mma_f16_f32(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1)
 
 static __device__ __forceinline__ void delta_publish(unsigned* flag, unsigned value) {
   asm volatile("st.release.gpu.global.u32 [%0], %1;\n" :: "l"(flag), "r"(value) : "memory");
@@ -7762,10 +7801,10 @@ __global__ void delta_kernel(const uint4* __restrict__ cold, float* __restrict__
     for (int v = 0; v < VECS; ++v) {
       size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
       uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(cold + ((base + off) & cold_mask)) : "memory");
+      ptx_cp_async_cg_16(saddr, cold + ((base + off) & cold_mask));
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_group<0>();
     asm volatile("bar.sync 0;\n" ::: "memory");
     latency += clock64() - t0;
     #pragma unroll
@@ -7976,11 +8015,8 @@ static int run_sync_loop_delta(int device, int samples, int warmup, bool flag_on
 // (cycles from a barrier before its copies to the barrier after wait_group 0) and its finish time; the
 // output is the mean over all CTAs, since the first issuer of a step changes from step to step. The
 // region is addressed with `mask` from `start`, as in sync-loop-delta (cold ring or warm 4 MiB).
-#define FREE_MMA(acc0, acc1, acc2, acc3)                                                          \
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, " \
-               "{%8,%9}, {%0,%1,%2,%3};\n"                                                         \
-               : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)                                    \
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+#define FREE_MMA(acc0, acc1, acc2, acc3) \
+  ptx_mma_f16_f32(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1)
 
 template <int STAGE_BYTES, int NUM_WARPS, int MI, int G, bool STAMP>
 __global__ void free_kernel(const uint4* __restrict__ src, float* __restrict__ sink, size_t mask, size_t start,
@@ -8012,10 +8048,10 @@ __global__ void free_kernel(const uint4* __restrict__ src, float* __restrict__ s
     for (int v = 0; v < VECS; ++v) {
       size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
       uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(src + ((base + off) & mask)) : "memory");
+      ptx_cp_async_cg_16(saddr, src + ((base + off) & mask));
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_group<0>();
     asm volatile("bar.sync 0;\n" ::: "memory");
     latency += clock64() - t0;
     #pragma unroll
@@ -8196,11 +8232,8 @@ static int run_sync_loop_free(int device, int samples, int warmup) {
 // (lock) or with CTA c held back c * stagger_ns (stag), to see whether the CTAs' simultaneous stages
 // meet the L2 bandwidth. Each CTA records %globaltimer at the start of steps 0, 16, 64, 256, S/2 and
 // S - 1, and its cycles per step after the start offset; block 0 records the SM clock.
-#define BURST_MMA(acc0, acc1, acc2, acc3)                                                         \
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, " \
-               "{%8,%9}, {%0,%1,%2,%3};\n"                                                         \
-               : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)                                    \
-               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+#define BURST_MMA(acc0, acc1, acc2, acc3) \
+  ptx_mma_f16_f32(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1)
 
 constexpr int BURST_STAMPS = 6;
 
@@ -8245,10 +8278,10 @@ __global__ void burst_kernel(const uint4* __restrict__ src, float* __restrict__ 
       for (int v = 0; v < VECS; ++v) {
         size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
         uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(src + ((base + off) & mask)) : "memory");
+        ptx_cp_async_cg_16(saddr, src + ((base + off) & mask));
       }
-      asm volatile("cp.async.commit_group;\n" ::: "memory");
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      ptx_cp_async_commit();
+      ptx_cp_async_wait_group<0>();
     }
     asm volatile("bar.sync 0;\n" ::: "memory");
     #pragma unroll
@@ -8421,18 +8454,18 @@ __global__ void l2_cp_async_kernel(const uint4* __restrict__ src, uint4* __restr
     for (int sub = 0; sub < 2; ++sub) {
       const size_t off = (static_cast<size_t>(slot) * 2 + sub) * blockDim.x + tid;
       const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem[off]));
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(src + idx) : "memory");
+      ptx_cp_async_cg_16(saddr, src + idx);
       idx = (idx + stride) & mask;
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   };
   #pragma unroll
   for (int s = 0; s < 4; ++s) issue(s);
   for (int step = 4; step < steps; ++step) {
-    asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+    ptx_cp_async_wait_group<3>();
     issue(step & 3);
   }
-  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  ptx_cp_async_wait_all();
   __syncthreads();
   if (smem[tid].x == 0xdeadbeefu) sink[tid & 1023u] = smem[tid];
 }
@@ -8514,9 +8547,7 @@ __global__ void mma_ilp_kernel(float* __restrict__ sink, int steps, uint32_t see
     for (int n = 0; n < N; ++n) {
       #pragma unroll
       for (int i = 0; i < ILP; ++i) {
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(acc[i][0]), "+f"(acc[i][1]), "+f"(acc[i][2]), "+f"(acc[i][3])
-                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        ptx_mma_f16_f32(acc[i][0], acc[i][1], acc[i][2], acc[i][3], a0, a1, a2, a3, b0, b1);
       }
     }
   }

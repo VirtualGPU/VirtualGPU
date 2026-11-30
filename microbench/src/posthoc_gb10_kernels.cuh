@@ -59,9 +59,9 @@ __global__ void __launch_bounds__(128) b_stream_kernel(const uint8_t* __restrict
                          (static_cast<uint64_t>(k) * rows_per_stage + row) * row_stride + col;
       const uint32_t s = static_cast<uint32_t>(
           __cvta_generic_to_shared(slot_ptr + static_cast<size_t>(v) * 128u + tid));
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(g) : "memory");
+      ptx_cp_async_cg_16(s, g);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   };
 
   uint32_t issued = 0;
@@ -72,27 +72,23 @@ __global__ void __launch_bounds__(128) b_stream_kernel(const uint8_t* __restrict
   uint32_t acc = 0;
   float c[4][4] = {};
   for (uint32_t step = 0; step < k_steps; ++step) {
-    if constexpr (TOKENS == 1) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    else if constexpr (TOKENS == 2) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-    else if constexpr (TOKENS == 3) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-    else asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+    if constexpr (TOKENS == 1) ptx_cp_async_wait_group<0>();
+    else if constexpr (TOKENS == 2) ptx_cp_async_wait_group<1>();
+    else if constexpr (TOKENS == 3) ptx_cp_async_wait_group<2>();
+    else ptx_cp_async_wait_group<3>();
     __syncthreads();
     acc ^= smem[static_cast<size_t>(step % TOKENS) * (kStage / 16u) + tid].x;
     const uint32_t a = 0x3c003c00u + (acc & 7u);
     for (uint32_t m = 0; m < mma_iters; ++m) {
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c[j][0]), "+f"(c[j][1]), "+f"(c[j][2]), "+f"(c[j][3])
-            : "r"(a), "r"(a), "r"(a), "r"(a), "r"(a), "r"(a));
+        ptx_mma_f16_f32(c[j][0], c[j][1], c[j][2], c[j][3], a, a, a, a, a, a);
       }
     }
     __syncthreads();
     if (issued < k_steps) issue(step % TOKENS, issued), ++issued;
   }
-  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  ptx_cp_async_wait_all();
   float sum = 0.0f;
   #pragma unroll
   for (int j = 0; j < 4; ++j) sum += c[j][0] + c[j][1] + c[j][2] + c[j][3];
@@ -540,9 +536,9 @@ __global__ void __launch_bounds__(256) staged_mma_kernel(const uint4* __restrict
     for (int v = 0; v < VPT; ++v) {
       const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(slot_ptr + v * 256 + tid));
       const void* g = src + base + static_cast<size_t>(v) * 256u + tid;
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(g) : "memory");
+      ptx_cp_async_cg_16(s, g);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ptx_cp_async_commit();
   };
 
   int issued = 0;
@@ -551,9 +547,9 @@ __global__ void __launch_bounds__(256) staged_mma_kernel(const uint4* __restrict
     if (issued < steps) issue(issued % TOKENS), ++issued;
   }
   for (int step = 0; step < steps; ++step) {
-    if constexpr (TOKENS == 1) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    else if constexpr (TOKENS == 2) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-    else asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    if constexpr (TOKENS == 1) ptx_cp_async_wait_group<0>();
+    else if constexpr (TOKENS == 2) ptx_cp_async_wait_group<1>();
+    else ptx_cp_async_wait_group<2>();
     asm volatile("bar.sync 0;\n" ::: "memory");
     uint4* cur = smem + static_cast<size_t>(step % TOKENS) * kStageVec4;
     #pragma unroll
@@ -570,17 +566,13 @@ __global__ void __launch_bounds__(256) staged_mma_kernel(const uint4* __restrict
     for (int m = 0; m < mma_iters; ++m) {
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c[j][0]), "+f"(c[j][1]), "+f"(c[j][2]), "+f"(c[j][3])
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        ptx_mma_f16_f32(c[j][0], c[j][1], c[j][2], c[j][3], a0, a1, a2, a3, b0, b1);
       }
     }
     asm volatile("bar.sync 0;\n" ::: "memory");
     if (issued < steps) issue(step % TOKENS), ++issued;
   }
-  asm volatile("cp.async.wait_all;\n" ::: "memory");
+  ptx_cp_async_wait_all();
   float sum = static_cast<float>(live);
   #pragma unroll
   for (int j = 0; j < 4; ++j) sum += c[j][0] + c[j][1] + c[j][2] + c[j][3];
