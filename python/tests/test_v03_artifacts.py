@@ -171,4 +171,62 @@ def test_strict_json_keeps_ordinary_values_exactly():
     for key in ("float", "zero", "tiny", "large"):
         assert struct.pack("<d", value[key]) == struct.pack("<d", json.loads(raw)[key])
     assert value["tiny"] > 0 and value["text"] == "\u00e9\u4e2d" and value["raw"] == "\u00e9"
-    assert artifacts.strict_json(raw.decode()) == value
+    escaped = artifacts.strict_json(
+        b'{"lone": "\\ud800", "pair": "\\ud83d\\ude00", "mark": "\\ufeff"}'
+    )
+    assert escaped == {"lone": "\ud800", "pair": "\U0001f600", "mark": "\ufeff"}
+    assert artifacts.strict_json("\U0001f600 \u00e9".join(('{"k": "', '"}')).encode()) == {
+        "k": "\U0001f600 \u00e9"
+    }
+
+
+ENCODED = '{"key": "value", "n": 1.5}'
+
+
+@pytest.mark.parametrize(
+    "raw",
+    (
+        b"\xef\xbb\xbf" + ENCODED.encode(),
+        ENCODED.encode("utf-16"),
+        ENCODED.encode("utf-16-le"),
+        ENCODED.encode("utf-16-be"),
+        b"\xff\xfe" + ENCODED.encode("utf-16-le"),
+        b"\xfe\xff" + ENCODED.encode("utf-16-be"),
+        ENCODED.encode("utf-32"),
+        ENCODED.encode("utf-32-le"),
+        ENCODED.encode("utf-32-be"),
+        b"\xff\xfe\x00\x00" + ENCODED.encode("utf-32-le"),
+        b"\x00\x00\xfe\xff" + ENCODED.encode("utf-32-be"),
+        b'{"a":"\xed\xa0\x80"}',
+        b'{"a":"\xed\xb0\x80"}',
+        b'{"a":"\xed\xa0\xbd\xed\xb8\x80"}',
+        b'{"a":"\xc0\xaf"}',
+        b'{"a":"\xe0\x80\xaf"}',
+        b'{"a":"\xf0\x80\x80\xaf"}',
+        b'{"a":"\xc1\xbf"}',
+        b'{"a":"\xe2\x82"}',
+        b'{"a":"\xf0\x9f\x98"}',
+        b'{"a":"\xc3',
+        b'{"a":"\x80"}',
+        b'{"a":"\xf8\x88\x80\x80\x80"}',
+        b'{"a":"\xf4\x90\x80\x80"}',
+        b'{"a":"\xff"}',
+    ),
+)
+def test_strict_json_requires_plain_strict_utf8(tmp_path, raw):
+    with pytest.raises(ValueError) as caught:
+        artifacts.strict_json(raw)
+    assert str(caught.value) == "Invalid JSON"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    (tmp_path / "archive.json").write_bytes(raw)
+    with pytest.raises(ValueError) as loaded:
+        artifacts.load_archives(tmp_path, {"official": reference("archive.json", raw)})
+    assert str(loaded.value) == "Invalid JSON" and str(tmp_path) not in str(loaded.value)
+
+
+@pytest.mark.parametrize(
+    "value", (ENCODED, bytearray(ENCODED.encode()), memoryview(ENCODED.encode()), None, {}, 1)
+)
+def test_strict_json_accepts_only_bytes(value):
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        artifacts.strict_json(value)
