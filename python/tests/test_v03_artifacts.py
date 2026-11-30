@@ -483,3 +483,35 @@ def test_earlier_writers_keep_their_byte_layout(tmp_path):
     assert (tmp_path / "legacy.json").read_bytes() == expected
     assert (tmp_path / "legacy-marker.json").read_bytes() == expected
     assert expected != artifacts.canonical_json(record)
+
+
+def test_failed_directory_and_file_opens_leave_no_open_descriptor(tmp_path):
+    real = tmp_path / "real"
+    (real / "inner").mkdir(parents=True)
+    (real / "inner" / "file.json").write_bytes(b"{}\n")
+    (tmp_path / "alias").symlink_to(real)
+    (real / "linked").symlink_to(real / "inner")
+    failing = (
+        lambda: artifacts.open_directory(str(real / "absent" / "deeper" / "deepest")),
+        lambda: artifacts.open_directory(str(tmp_path / "alias" / "inner")),
+        lambda: artifacts.open_directory(str(real / "linked")),
+        lambda: artifacts.open_directory(str(real / "inner" / "file.json")),
+        lambda: artifacts.read_private_file(str(real / "absent" / "file.json")),
+        lambda: artifacts.read_private_file(str(real / "inner" / "absent.json")),
+        lambda: artifacts.read_private_file(str(real / "linked" / "file.json")),
+        lambda: artifacts.read_private_file(str(real / "inner")),
+    )
+    before = len(os.listdir("/proc/self/fd"))
+    for call in failing:
+        for _ in range(8):
+            with pytest.raises(ValueError):
+                call()
+    assert len(os.listdir("/proc/self/fd")) == before
+    descriptor = artifacts.open_directory(str(real / "inner"))
+    assert len(os.listdir("/proc/self/fd")) == before + 1
+    for name in ("absent.json", "../inner/file.json", "file.json/"):
+        with pytest.raises(ValueError):
+            artifacts.read_regular(descriptor, name)
+    assert artifacts.read_regular(descriptor, "file.json")[0] == b"{}\n"
+    os.close(descriptor)
+    assert len(os.listdir("/proc/self/fd")) == before

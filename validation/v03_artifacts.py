@@ -214,12 +214,17 @@ def open_directory(path):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         descriptor = os.open("/", flags)
-        for part in path.split("/")[1:]:
-            child = os.open(part, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
     except OSError:
         raise ValueError("A private directory is missing or reached through a link") from None
+    for part in path.split("/")[1:]:
+        try:
+            child = os.open(part, flags, dir_fd=descriptor)
+        except OSError:
+            raise ValueError("A private directory is missing or reached through a link") from None
+        finally:
+            # The parent is closed whether or not the next component opened.
+            os.close(descriptor)
+        descriptor = child
     return descriptor
 
 
