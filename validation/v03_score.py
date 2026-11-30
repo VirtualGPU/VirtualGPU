@@ -16,7 +16,12 @@ from validation.v02_score import (
     verify_reports,
 )
 from validation.v03_archives import verify_archives
-from validation.v03_artifacts import publish_result, require_hard_links, reserve_attempt
+from validation.v03_artifacts import (
+    publish_result,
+    require_hard_links,
+    reserve_attempt,
+    strict_json,
+)
 from validation.v03_controls import ldmatrix_report
 from validation.v03_dependencies import APPROVED_SITES, import_closure
 from validation.v03_fits import load_bound_fit, tagged_training_approval
@@ -108,10 +113,19 @@ def verify_published_seals(main, references):
             raise ValueError(f"{name}: frozen seal differs from the published seal")
 
 
+def require_strict_record(main, path, digest):
+    """Reject duplicate fields and non-finite numbers in the bytes that were just verified."""
+    raw = git("show", f"{main}:{path}")
+    if sha256(raw) != digest:
+        raise ValueError(f"{path}: published bytes changed between reads")
+    strict_json(raw)
+
+
 def verify_score_approval(main, freeze, release, release_sha, revision):
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError("Score approval verification requires complete Git history")
     approval, digest = read_published(main, SCORE_APPROVAL, "score_approved")
+    require_strict_record(main, SCORE_APPROVAL, digest)
     if "fits" in approval:
         raise ValueError("Score approval precedes the fit output and cannot bind it")
     frozen_fields = ("score_code_commit", "profiles")
@@ -170,6 +184,9 @@ def verified_freeze(main, release, release_sha, root):
     if (opened_at == frozen_at or opened["freeze_sha256"] != sha
             or datetime.fromisoformat(opened["timestamp_utc"]) < datetime.fromisoformat(freeze["timestamp_utc"])):
         raise ValueError("Opening authorization must follow and identify the published freeze")
+    # JSON validity only. The opening gate above keeps its place before any further access.
+    require_strict_record(main, FREEZE, sha)
+    require_strict_record(main, OPEN, opening_sha)
     verify_seal_order(main, plan_commit, frozen_at)
     revision = published_tag_revision()
     if revision == frozen_at:

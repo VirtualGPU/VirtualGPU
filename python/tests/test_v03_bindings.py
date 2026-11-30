@@ -1,8 +1,10 @@
 """Exercise v0.3 scoring bindings with synthetic artifacts only."""
 
+import json
+
 import pytest
 
-from validation import v03_plan, v03_score
+from validation import v03_approvals, v03_plan, v03_score
 from validation.holdout import sha256
 
 APPROVAL_COMMIT = "1" * 40
@@ -114,6 +116,8 @@ def test_score_code_gate_before_profile_or_report_access(monkeypatch, tmp_path, 
     def git(*args):
         if args == ("show", f"{TAG_COMMIT}:{v03_score.SCORE_APPROVAL}"):
             return b"approval fixture"
+        if args[0] == "show" and args[1].startswith("main:"):
+            return json.dumps(records[args[1].removeprefix("main:")]).encode()
         replies = {
             ("rev-parse", "--is-shallow-repository"): "true" if change == "shallow" else "false",
             (
@@ -335,14 +339,14 @@ def test_stage_approval_is_added_once_after_the_tag(tmp_path, monkeypatch, histo
         commit("Restore", raw=record)
     accepted = history in ("added-after", "merged-after")
     if accepted:
-        approval, digest, commit_id = v03_plan.read_added_once(
+        approval, digest, commit_id = v03_approvals.read_added_once(
             "main", path, "prediction_approved", tag
         )
         assert (approval["status"], commit_id) == ("prediction_approved", added)
         assert digest == sha256(record)
     else:
         with pytest.raises((ValueError, CalledProcessError)):
-            v03_plan.read_added_once("main", path, "prediction_approved", tag)
+            v03_approvals.read_added_once("main", path, "prediction_approved", tag)
 
 
 @pytest.mark.parametrize(
@@ -365,10 +369,75 @@ def test_stage_approval_is_added_once_after_the_tag(tmp_path, monkeypatch, histo
 )
 def test_stage_approval_requires_the_exact_utc_form(written):
     with pytest.raises(ValueError, match="UTC"):
-        v03_plan.require_stage_timestamp(written, "fixture")
+        v03_approvals.require_stage_timestamp(written, "fixture")
 
 
 def test_stage_approval_accepts_microsecond_utc_before_any_tag_time():
     # Git ancestry orders the records. The written time is a format check only.
     for written in ("2026-12-01T12:34:56.000001+00:00", "1999-01-01T00:00:00.000000+00:00"):
-        v03_plan.require_stage_timestamp(written, "fixture")
+        v03_approvals.require_stage_timestamp(written, "fixture")
+
+
+CURRENT_RECORDS = {
+    # The published manifest release shows the current key order and timestamp form.
+    v03_score.FREEZE: b'{\n  "status": "predictions_frozen",\n'
+    b'  "timestamp_utc": "2026-12-02T07:53:59.793831+00:00",\n'
+    b'  "revision": "'
+    + TAG_COMMIT.encode()
+    + b'",\n  "seals": {"gb10-gemm": {"path": "s.json"}}\n}\n',
+    v03_score.OPEN: b'{\n  "status": "opening_approved",\n'
+    b'  "timestamp_utc": "2026-12-03T08:45:53.599627+00:00",\n'
+    b'  "freeze_sha256": "' + FREEZE_SHA.encode() + b'"\n}\n',
+    v03_score.SCORE_APPROVAL: b'{\n  "status": "score_approved",\n'
+    b'  "timestamp_utc": "2026-12-01T22:26:57.460390+00:00",\n'
+    b'  "control_ids": ["ldmatrix"]\n}\n',
+}
+
+
+@pytest.mark.parametrize("path", sorted(CURRENT_RECORDS))
+@pytest.mark.parametrize(
+    "addition",
+    (
+        None,
+        b'  "status": "duplicate",\n',
+        b'  "extra": {"nested": [1, NaN]},\n',
+        b'  "extra": [{"nested": -Infinity}],\n',
+        b'  "extra": {"nested": 1e999},\n',
+        b"changed-after-digest",
+    ),
+)
+def test_published_scoring_records_are_parsed_strictly(monkeypatch, path, addition):
+    raw = CURRENT_RECORDS[path]
+    served = raw if addition is None else raw.replace(b"{\n", b"{\n" + addition, 1)
+    digest = sha256(raw if addition == b"changed-after-digest" else served)
+    reads = []
+
+    def git(*args):
+        reads.append(args)
+        return served + (b" " if addition == b"changed-after-digest" else b"")
+
+    monkeypatch.setattr(v03_score, "git", git)
+    if addition is None:
+        v03_score.require_strict_record("main", path, digest)
+        assert json.loads(raw)["status"] == json.loads(served)["status"]
+    else:
+        with pytest.raises(ValueError):
+            v03_score.require_strict_record("main", path, digest)
+    assert reads == [("show", f"main:{path}")]
+
+
+def test_strict_parsing_keeps_the_order_of_the_opening_gate(monkeypatch, tmp_path):
+    """A missing opening record still stops before any other access, as it did before."""
+    accessed = []
+
+    def read(_main, path, _status):
+        accessed.append(path)
+        if path == v03_score.OPEN:
+            raise ValueError("missing opening record")
+        return {}, FREEZE_SHA
+
+    monkeypatch.setattr(v03_score, "read_published", read)
+    monkeypatch.setattr(v03_score, "git", lambda *args: pytest.fail("read before the opening gate"))
+    with pytest.raises(ValueError, match="missing opening record"):
+        v03_score.verified_freeze("main", {}, "release", tmp_path)
+    assert accessed == [v03_score.FREEZE, v03_score.OPEN]

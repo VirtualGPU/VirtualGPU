@@ -20,6 +20,7 @@ from validation.v03_score import (
 
 KERNEL_MODULES = {"gemm": "validation.runner", "attention": "validation.attention"}
 PREDICTION_ROOTS = (
+    "validation.v03_approvals",
     "validation.v03_forecast",
     "validation.v03_predict",
     "validation.v03_aot_identity",
