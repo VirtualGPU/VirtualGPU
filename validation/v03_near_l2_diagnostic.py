@@ -1,19 +1,17 @@
-"""Generate and verify the pre-opening GB10 near-L2 geometry artifact."""
+"""Core reader and artifact builder for pre-opening GB10 near-L2 geometry diagnostics."""
 
-import argparse
 import json
 from pathlib import Path
 
 from validation.holdout import sha256
 from validation.provenance import REPO_ROOT, require_formal_build
 from validation.v02_inputs import TARGETS
-from validation.v02_score import CACHES, require_digest, require_timestamp
+from validation.v02_score import CACHES, require_digest
 from validation.v03_archives import checked_ir_bindings
 from validation.v03_artifacts import (
     open_archive,
     publish_result,
     require_hard_links,
-    reserve_attempt,
     unique_object,
 )
 from validation.v03_geometry import (
@@ -30,8 +28,6 @@ from validation.v03_plan import (
     DEVICES,
     FAMILIES,
     git,
-    load_plan,
-    published_main,
     read_published,
     require_reviewed_code,
 )
@@ -45,7 +41,6 @@ from validation.v03_score import (
     verify_score_approval,
 )
 
-AUTHORIZATION_STATUS = "near_l2_authorized"
 UNCOMPUTABLE_REASON = "L2 geometry requires inline strided access maps"
 U64_MAX = (1 << 64) - 1
 
@@ -91,20 +86,6 @@ def read_official_archive(root, relative, expected_sha256):
     if sha256(raw) != expected_sha256:
         raise ValueError("Official predictions archive SHA-256 mismatch")
     return _parse_strict_json(raw, relative)
-
-
-def verify_authorization(root, relative, expected):
-    """Verify the separate post-tag authorization record for geometry generation."""
-    with open_archive(root, relative) as (stream, _):
-        raw = stream.read()
-    record = _parse_strict_json(raw, relative)
-    if record.get("status") != AUTHORIZATION_STATUS:
-        raise ValueError(f"{relative}: expected {AUTHORIZATION_STATUS}")
-    require_timestamp(record.get("timestamp_utc"), "Near-L2 authorization")
-    for field, value in expected.items():
-        if record.get(field) != value:
-            raise ValueError(f"{relative}: authorization {field} differs from the checked inputs")
-    return record, sha256(raw)
 
 
 def verify_diagnostic_sources(revision, read_tagged_file, repo_root=REPO_ROOT):
@@ -362,97 +343,10 @@ def build_geometry_artifact(
     return verify_geometry(artifact, freeze_view, inputs, release_inputs, official, sources)
 
 
-def generate_geometry_artifact(
-    root,
-    official_path,
-    official_predictions_sha256,
-    output,
-    authorization_path,
-    main,
-    release,
-    release_sha,
-    inputs,
-    core,
-    repo_root=REPO_ROOT,
-):
-    """Run the full checked geometry generation and publish once without overwrite."""
-    require_digest(official_predictions_sha256, "Official predictions")
-    output = Path(output).absolute()
-    marker = output.parent / f".v03-near-l2-{official_predictions_sha256}.started.json"
-    if output.exists():
-        raise FileExistsError(output)
-    if marker.exists():
-        raise FileExistsError(marker)
-    if output.resolve() == marker.resolve():
-        raise ValueError("Output path must differ from the attempt marker")
-
-    checkout = verify_diagnostic_checkout(main, release, release_sha, core, repo_root=repo_root)
-    _, auth_sha = verify_authorization(
-        root,
-        authorization_path,
-        {
-            "revision": checkout["revision"],
-            "tag_object": checkout["tag_object"],
-            "official_predictions_sha256": official_predictions_sha256,
-            "profile_sha256": checkout["gb10_profile_sha256"],
-        },
-    )
-    official = read_official_archive(root, official_path, official_predictions_sha256)
-    verify_official_archive_bindings(official, checkout, inputs, release["inputs"])
-
-    require_hard_links(output.parent)
-    reserve_attempt(
-        marker,
-        {
-            "revision": checkout["revision"],
-            "tag_object": checkout["tag_object"],
-            "release_sha256": release_sha,
-            "score_approval_sha256": checkout["score_approval_sha256"],
-            "authorization_sha256": auth_sha,
-            "official_predictions_sha256": official_predictions_sha256,
-            "profile_sha256": checkout["gb10_profile_sha256"],
-            "output": str(output),
-        },
-    )
-    artifact = build_geometry_artifact(
-        root,
-        official,
-        official_predictions_sha256,
-        inputs,
-        release["inputs"],
-        checkout,
-        core.diagnose_l2_geometry,
-    )
-    publish_result(output, artifact)
-    return artifact
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="Archive root holding official archive and ir/")
-    parser.add_argument("official_path", help="Canonical relative path to the official archive")
-    parser.add_argument("official_sha256", help="Expected SHA-256 of the official archive")
-    parser.add_argument("authorization", help="Canonical relative path to the authorization JSON")
-    parser.add_argument("output", type=Path, help="Unused destination path for geometry artifact")
-    args = parser.parse_args()
-
-    main_revision = published_main()
-    release, release_sha, inputs = load_plan(main_revision)
-    from virtualgpu import _core
-
-    generate_geometry_artifact(
-        args.root.resolve(),
-        args.official_path,
-        args.official_sha256,
-        args.output,
-        args.authorization,
-        main_revision,
-        release,
-        release_sha,
-        inputs,
-        _core,
-    )
-
-
-if __name__ == "__main__":
-    main()
+def write_geometry_artifact(destination, artifact):
+    """Durably publish one verified geometry artifact without overwriting an existing file."""
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    require_hard_links(destination.parent)
+    publish_result(destination, artifact)
