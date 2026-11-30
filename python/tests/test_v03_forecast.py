@@ -61,11 +61,13 @@ def test_stored_ir_matches_the_official_index(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "change", ("unreferenced", "missing", "changed", "noncanonical", "symlink", "directory")
+    "change",
+    ("unreferenced", "missing", "changed", "noncanonical", "overflow", "symlink", "directory"),
 )
 def test_ir_store_that_differs_from_the_index_is_rejected(tmp_path, change):
     spaced = b'{"body": 1}'
-    bodies = [FIRST, spaced if change == "noncanonical" else SECOND]
+    second = {"noncanonical": spaced, "overflow": b'{"body":1e999}'}.get(change, SECOND)
+    bodies = [FIRST, second]
     store_ir(tmp_path, {sha256(raw): raw for raw in bodies})
     target = tmp_path / "ir" / f"{sha256(SECOND)}.json"
     if change == "unreferenced":

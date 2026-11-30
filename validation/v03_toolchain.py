@@ -4,7 +4,6 @@ import base64
 import csv
 import hashlib
 import io
-import json
 import os
 import stat
 from dataclasses import dataclass
@@ -12,7 +11,7 @@ from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
-from validation.v03_artifacts import unique_object
+from validation.v03_artifacts import strict_json
 from validation.v03_ptxas import TARGETS as PTXAS_TARGETS
 from validation.v03_ptxas import PtxasPin
 
@@ -299,17 +298,10 @@ BOUNDARY_CHECKS = {"before": "matched", "after": "matched"}
 
 
 def _json_object(raw, keys, label):
-    try:
-        record = json.loads(raw, object_pairs_hook=unique_object, parse_constant=_reject_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"{label}: invalid JSON") from error
+    record = strict_json(raw)
     if not isinstance(record, dict) or record.keys() != set(keys):
         raise ValueError(f"{label}: unexpected fields")
     return record
-
-
-def _reject_constant(name):
-    raise ValueError(f"Non-finite JSON value: {name}")
 
 
 def _digest(value):

@@ -7,7 +7,7 @@ from subprocess import check_output, run
 from validation.holdout import sha256
 from validation.provenance import COMMIT_SHA, REPO_ROOT
 from validation.v02_score import require_timestamp
-from validation.v03_artifacts import unique_object
+from validation.v03_artifacts import strict_json
 
 PLAN = "validation/v03-manifest-release.json"
 OPEN = "validation/v03-label-release.json"
@@ -71,7 +71,7 @@ def read_added_once(main, path, status, after):
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError(f"{path}: verification requires complete Git history")
     raw = git("show", f"{main}:{path}")
-    record = json.loads(raw, object_pairs_hook=unique_object)
+    record = strict_json(raw)
     if not isinstance(record, dict) or record.get("status") != status:
         raise ValueError(f"{path}: expected {status}")
     require_timestamp(record.get("timestamp_utc"), path)

@@ -273,6 +273,7 @@ def test_capture_code_guard_is_only_called_at_the_capture_entry_point():
         "renamed-into-place",
         "wrong-status",
         "duplicate-field",
+        "overflowing-number",
         "local-time",
         "unpublished",
     ),
@@ -287,6 +288,8 @@ def test_stage_approval_is_added_once_after_the_tag(tmp_path, monkeypatch, histo
         record = record.replace(b"prediction_approved", b"fit_approved")
     if history == "duplicate-field":
         record = record[:-1] + b', "status": "prediction_approved"}'
+    if history == "overflowing-number":
+        record = record[:-1] + b', "extra": [-1e999]}'
     if history == "local-time":
         record = record.replace(b"+00:00", b"+08:00")
 

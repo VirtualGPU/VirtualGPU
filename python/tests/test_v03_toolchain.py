@@ -394,7 +394,10 @@ def test_expectation_with_unreviewed_content_is_rejected(bound_toolchain, change
         load_expectation(encode(expectation))
 
 
-@pytest.mark.parametrize("raw", (b"", b"[]", b'{"status": 1, "status": 2}', b'{"status": NaN}'))
+@pytest.mark.parametrize(
+    "raw",
+    (b"", b"[]", b'{"status": 1, "status": 2}', b'{"status": NaN}', b'{"status": 1e999}'),
+)
 def test_expectation_requires_strict_json(raw):
     from validation.v03_toolchain import load_expectation
 

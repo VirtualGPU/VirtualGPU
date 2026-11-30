@@ -1,12 +1,11 @@
 """Formal v0.3 forecast entry: verified inputs in, write-once outputs out."""
 
-import json
 import os
 import stat
 
 from validation.holdout import sha256
 from validation.v02_score import require_digest
-from validation.v03_artifacts import sync_directory, unique_object
+from validation.v03_artifacts import strict_json, sync_directory
 from validation.v03_ldmatrix import canonical_ir
 
 IR_DIRECTORY = "ir"
@@ -72,7 +71,7 @@ def verify_ir_store(root, official_ir):
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("Stored official IR is not a regular file")
                 raw = stream.read()
-            if sha256(raw) != digest or canonical_ir(json.loads(raw, object_pairs_hook=unique_object)) != raw:
+            if sha256(raw) != digest or canonical_ir(strict_json(raw)) != raw:
                 raise ValueError(f"Stored official IR differs from its digest: {digest}")
     finally:
         os.close(directory)
