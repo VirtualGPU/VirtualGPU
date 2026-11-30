@@ -216,4 +216,4 @@ new measurements.
 
 [RTX 4070 registered results](../docs/results/analysis/v0.3-rtx4070-check-results.md)
 
-[Proposed v0.3 freeze conditions amendment](v03-freeze-conditions-amendment.md)
+[v0.3 freeze conditions amendment](v03-freeze-conditions-amendment.md)
