@@ -29,6 +29,7 @@ def make_raw(capability=121, mode=share.MODE):
         )
     return {
         "sm_count": 2,
+        "l2_bytes": 512 << 10,
         "smid_slots": 6,
         "compute_capability": capability,
         "samples": 2,
@@ -87,6 +88,21 @@ def test_duplicate_geometry_cannot_replace_an_expected_point():
     raw["points"][0] = deepcopy(raw["points"][1])
     with pytest.raises(ValueError, match="registered device grid"):
         share.point_checks(raw)
+
+
+def test_legacy_rtx4070_dram_region_scales_with_physical_l2():
+    raw = make_raw(capability=89, mode=share.REUSE_MODE)
+    raw.update(sm_count=46, smid_slots=48, l2_bytes=37_748_736)
+    for row in raw["points"]:
+        row["smids_by_launch"] = [list(range(46)) * row["ctas_per_sm"] for _ in range(3)]
+        if row["level"] == "dram":
+            row["region_bytes"] = 6_564_997
+    assert all(
+        row["status"] == "valid" for row in share.point_checks(raw, share.REUSE_MODE)["points"]
+    )
+    next(row for row in raw["points"] if row["level"] == "dram")["region_bytes"] = 4 << 20
+    with pytest.raises(ValueError, match="unexpected region size"):
+        share.point_checks(raw, share.REUSE_MODE)
 
 
 def test_pilot_checks_placement_from_the_first_sizing_trial():

@@ -142,6 +142,13 @@ def point_checks(raw, mode=MODE):
     ):
         raise ValueError("Invalid SM count, SM ID range, sample count or warmup count.")
 
+    dram_region = 4 << 20
+    if mode == REUSE_MODE:
+        l2_bytes = raw.get("l2_bytes")
+        if type(l2_bytes) is not int or l2_bytes <= 0:
+            raise ValueError("The legacy mode requires a positive integer L2 size.")
+        dram_region = max(dram_region, 16 * l2_bytes // (2 * sms))
+
     results = []
     pilot = "sizing_trials" in rows[0]
     for key, row in zip(keys, rows, strict=True):
@@ -149,7 +156,7 @@ def point_checks(raw, mode=MODE):
         request = (CARVEOUT // ctas - RESERVED) // GRANULARITY * GRANULARITY
         claimed = row["dynamic_smem_bytes"]
         total = (claimed + RESERVED) * ctas
-        region = (64 << 10) if level == "l2" else (4 << 20)
+        region = (64 << 10) if level == "l2" else dram_region
         if claimed != request or not PREVIOUS_CARVEOUT < total <= CARVEOUT:
             raise ValueError(f"{key}: shared-memory request does not force the largest carveout.")
         if row["region_bytes"] != region:
