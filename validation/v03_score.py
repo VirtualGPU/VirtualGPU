@@ -228,6 +228,11 @@ def prepare_collection(freeze, inputs, root, aot_directory, archive, capture_pro
             for filename, row in (seal["reports"] | seal["failures"]).items():
                 if row["case_id"] != key:
                     continue
+                session, attempt = row.get("session"), row.get("attempt")
+                # JSON true and 1.0 compare equal to 1. Attempts start at 1 and have no registered limit.
+                if (type(session) is not int or session not in (1, 2, 3)
+                        or type(attempt) is not int or attempt < 1):
+                    raise ValueError(f"{name}/{filename}: session and attempt must be registered integers")
                 if (filename != session_receipt_name(key, row["session"], row["attempt"])
                         or row["aot_sha256"] != artifact["sha256"]
                         or row["manifest_sha256"] != inputs["aot"]["manifests"][family]

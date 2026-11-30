@@ -63,6 +63,18 @@ def checked_ir_bindings(bindings, inventory):
                     raise ValueError(f"{cohort}/{case_id}: unknown IR status")
 
 
+# The exact top-level fields that the forecast entry writes for each role.
+ROLE_FIELDS = {
+    "official": {"forecasts", "ir"},
+    "sensitivity": {"ir", "scenarios"},
+    "control/ldmatrix": {"transform_sha256", "variants"},
+}
+NESTED_FIELDS = {
+    "sensitivity": ("scenarios", {"profile_sha256", "forecasts"}),
+    "control/ldmatrix": ("variants", {"forecasts", "ir"}),
+}
+
+
 def check_archive_identity(role, archive, freeze, manifest_inputs):
     expected = {
         "role": role,
@@ -77,8 +89,17 @@ def check_archive_identity(role, archive, freeze, manifest_inputs):
         "draws": DRAWS,
         "seed": SEED,
     }
-    if any(archive.get(key) != value for key, value in expected.items()):
+    if not isinstance(archive, dict) or archive.keys() != expected.keys() | ROLE_FIELDS[role]:
+        raise ValueError(f"{role}: archive fields differ from its registered role")
+    if any(archive[key] != value for key, value in expected.items()):
         raise ValueError(f"{role}: archive identity differs from the approved freeze")
+    if role in NESTED_FIELDS:
+        name, fields = NESTED_FIELDS[role]
+        rows = archive[name]
+        if not isinstance(rows, dict) or any(
+            not isinstance(row, dict) or row.keys() != fields for row in rows.values()
+        ):
+            raise ValueError(f"{role}: {name} fields differ from the registered role")
     require_formal_build(archive.get("build"), freeze["revision"], f"{role} archive")
 
 

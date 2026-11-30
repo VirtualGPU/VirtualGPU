@@ -769,3 +769,93 @@ def test_mixed_source_commits_stop_before_marker_and_reports(
         )
     assert not list(tmp_path.glob(".v03-score-*")) and not result.exists()
     assert not list(tmp_path.glob("v03-control-*"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "session-true",
+        "session-float",
+        "session-text",
+        "session-four",
+        "attempt-true",
+        "attempt-float",
+        "attempt-zero",
+        "attempt-text",
+        "failed-attempt-float",
+    ),
+)
+def test_receipts_need_integer_sessions_and_attempts(
+    tmp_path, monkeypatch, sealed_collection, change
+):
+    inputs, release, freeze, seals, aot_directory, write_seals = sealed_collection
+    seal = seals["gb10-attention"]
+    row = seal["reports"].pop("fixture-session-1.json")
+    session = {"session-true": True, "session-float": 1.0, "session-text": "1"}.get(change, 1)
+    attempt = {"attempt-true": True, "attempt-float": 1.0, "attempt-text": "1"}.get(change, 1)
+    if change == "attempt-zero":
+        attempt = 0
+    name = "fixture-session-1.json"
+    if change == "session-four":
+        session = 4
+        row = seal["reports"].pop("fixture-session-3.json")
+    seal["reports"][name] = {**row, "session": session, "attempt": attempt}
+    if change == "failed-attempt-float":
+        _retry_third_session(seal, SOURCE)
+        seal["failures"]["fixture-session-3.json"]["attempt"] = 1.0
+    write_seals()
+
+    def opened(*args):
+        pytest.fail("Scoring continued with an invalid session or attempt")
+
+    monkeypatch.setattr(v03_score, "require_hard_links", opened)
+    with pytest.raises(ValueError, match="session and attempt"):
+        v03_score.run_scoring(
+            "main",
+            tmp_path,
+            aot_directory,
+            tmp_path / "result.json",
+            freeze,
+            DIGEST,
+            DIGEST,
+            release,
+            inputs,
+        )
+    assert not list(tmp_path.glob(".v03-score-*"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "legacy-code-commit-kept",
+        "legacy-approval-digest",
+        "unknown-top-level",
+        "unknown-scenario-field",
+        "unknown-variant-field",
+        "missing-transform",
+    ),
+)
+def test_produced_bundle_with_fields_outside_its_role_is_rejected(
+    tmp_path, produced_freeze, change
+):
+    from validation.v03_predict import publish_verified_freeze
+
+    inputs, release, freeze, bundle, write = produced_freeze
+    if change == "legacy-code-commit-kept":
+        # The correct field stays. An older, contradictory field rides along.
+        bundle["official"]["score_code_commit"] = REVISION
+    if change == "legacy-approval-digest":
+        bundle["sensitivity"]["score_approval_sha256"] = DIGEST
+    if change == "unknown-top-level":
+        bundle["control/ldmatrix"]["note"] = "unregistered"
+    if change == "unknown-scenario-field":
+        next(iter(bundle["sensitivity"]["scenarios"].values()))["note"] = "unregistered"
+    if change == "unknown-variant-field":
+        bundle["control/ldmatrix"]["variants"]["legacy"]["note"] = "unregistered"
+    if change == "missing-transform":
+        del bundle["control/ldmatrix"]["transform_sha256"]
+    write()
+    destination = tmp_path / "freeze.json"
+    with pytest.raises(ValueError):
+        publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+    assert not destination.exists()
