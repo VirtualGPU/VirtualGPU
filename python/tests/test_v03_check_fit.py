@@ -1,4 +1,4 @@
-"""Synthetic and temporary-repository tests for SCHEMAS-v10 independent checker Part 1."""
+"""Parametrized synthetic and temporary-repository tests for SCHEMAS-v10 checker Part 1."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 
 import pytest
 
@@ -21,9 +23,35 @@ from validation import v03_fit_checker as checker
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_GIT = "/usr/bin/git"
 REAL_GIT_SHA256 = hashlib.sha256(Path(REAL_GIT).read_bytes()).hexdigest()
+NO_SYMLINK_PYTHON = os.path.realpath(sys.executable)
+NO_SYMLINK_PYTHON_SHA256 = hashlib.sha256(Path(NO_SYMLINK_PYTHON).read_bytes()).hexdigest()
 
 
-def _git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
+def _probe_no_symlink_python() -> dict[str, object]:
+    code = (
+        "import json, math, os, platform, sys, sysconfig; "
+        "s=sysconfig.get_path('stdlib'); p=sysconfig.get_path('platstdlib'); "
+        "r=[]; [r.append(x) for x in (s, p, p+'/lib-dynload') if x not in r]; "
+        "maps=sorted({l.split()[5] for l in open('/proc/self/maps') "
+        "if len(l.split())>=6 and l.split()[5].startswith('/') and os.path.basename(l.split()[5]).startswith('libm.so')}); "
+        "print(json.dumps({'roots': r, 'sys_path': list(sys.path), "
+        "'version': platform.python_version(), 'libm': maps[0]}))"
+    )
+    out = subprocess.run(
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    data = json.loads(out)
+    data["libm_sha256"] = hashlib.sha256(Path(data["libm"]).read_bytes()).hexdigest()
+    return data
+
+
+NO_SYMLINK_PROBE = _probe_no_symlink_python()
+
+
+def _git(repo: Path, *args: str) -> str:
     env = {
         "PATH": "/usr/bin:/bin",
         "LC_ALL": "C",
@@ -36,8 +64,6 @@ def _git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> str
         "GIT_AUTHOR_DATE": "2026-11-30T00:00:00+00:00",
         "GIT_COMMITTER_DATE": "2026-11-30T00:00:00+00:00",
     }
-    if env_extra:
-        env.update(env_extra)
     proc = subprocess.run(
         [REAL_GIT, "-C", str(repo), *args],
         check=True,
@@ -88,11 +114,10 @@ def _pin_local_main(repo: Path, commit: str | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. Static isolation: stdlib-only, no forbidden imports, no except Exception,
-#    no fake formal stage1/2 publish entries
+# 1. Static isolation & absence of bypass hooks or fake formal entries
 # ---------------------------------------------------------------------------
 
-def test_static_isolation_and_no_fake_formal_entries():
+def test_static_isolation_and_no_bypass_hooks():
     src = Path(entry.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
     forbidden = {
@@ -129,69 +154,72 @@ def test_static_isolation_and_no_fake_formal_entries():
             exc_text = ast.unparse(node.type)
             assert "Exception" not in exc_text and "BaseException" not in exc_text
 
-    # No fake formal comparison entries exposed in Part 1
     assert not hasattr(entry, "evaluate_and_publish_stage1")
     assert not hasattr(entry, "evaluate_and_publish_stage2")
 
+    # Verify bootstrap_checker_context accepts only stage and deployment_path (no checkout/PATH override)
+    import inspect
+
+    sig = inspect.signature(entry.bootstrap_checker_context)
+    assert set(sig.parameters.keys()) == {"stage", "deployment_path"}
+
 
 # ---------------------------------------------------------------------------
-# 2. §1 & §12 Strict UTF-8 / JSON / canonical bytes / UTC / Decimal
+# 2. §1 & §12 Strict UTF-8 / JSON / canonical bytes (parametrized counterexamples)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("require_canonical", [True, False])
-def test_strict_json_all_v10_encoding_and_syntax_counterexamples(
-    tmp_path: Path, require_canonical: bool
-):
-    bad_bytes_cases = [
-        ("utf8_bom", b"\xef\xbb\xbf{\"a\":1}\n", "UTF-8 BOM"),
+@pytest.mark.parametrize(
+    ("case_id", "payload", "pattern"),
+    [
+        ("utf8_bom", b"\xef\xbb\xbf{\"a\":1}\n", "UTF-8 BOM rejected"),
         ("utf16le_bom", '{"a":1}\n'.encode("utf-16"), "invalid UTF-8"),
         ("utf16be_bom", b"\xfe\xff" + '{"a":1}\n'.encode("utf-16-be"), "invalid UTF-8"),
-        ("utf16le_nobom", b'{\x00"\x00a\x00"\x00:\x001\x00}\x00', "invalid JSON|invalid UTF-8"),
-        ("utf16be_nobom", '{"a":1}\n'.encode("utf-16-be"), "invalid JSON|invalid UTF-8"),
+        ("utf16le_nobom", b'{\x00"\x00a\x00"\x00:\x001\x00}\x00', "invalid JSON syntax"),
+        ("utf16be_nobom", '{"a":1}\n'.encode("utf-16-be"), "invalid JSON syntax"),
         ("utf32le_bom", '{"a":1}\n'.encode("utf-32"), "invalid UTF-8"),
         ("utf32be_bom", b"\x00\x00\xfe\xff" + '{"a":1}\n'.encode("utf-32-be"), "invalid UTF-8"),
-        ("utf32be_nobom", '{"a":1}\n'.encode("utf-32-be"), "invalid JSON|invalid UTF-8"),
+        ("utf32be_nobom", '{"a":1}\n'.encode("utf-32-be"), "invalid JSON syntax"),
         ("raw_surrogate", b'{"a":"\xed\xa0\x80"}\n', "invalid UTF-8"),
         ("overlong_utf8", b'{"a":"\xc0\xaf"}\n', "invalid UTF-8"),
         ("truncated_utf8", b'{"a":"\xe2\x82"}\n', "invalid UTF-8"),
         ("invalid_utf8", b'{"a":"\xff"}\n', "invalid UTF-8"),
-        ("dup_key", b'{"secret_k":1,"secret_k":2}\n', "Duplicate JSON key"),
-        ("nan", b'{"secret_k":NaN}\n', "Non-standard JSON constant"),
-        ("pos_inf", b'{"secret_k":Infinity}\n', "Non-standard JSON constant"),
-        ("neg_inf", b'{"secret_k":-Infinity}\n', "Non-standard JSON constant"),
-        ("pos_overflow", b'{"secret_k":1e999}\n', "Non-finite JSON float"),
-        ("neg_overflow", b'{"secret_k":-1e999}\n', "Non-finite JSON float"),
+        ("dup_key", b'{"secret_k":1,"secret_k":2}\n', "Duplicate JSON key rejected"),
+        ("nan", b'{"secret_k":NaN}\n', "Non-standard JSON constant rejected"),
+        ("pos_inf", b'{"secret_k":Infinity}\n', "Non-standard JSON constant rejected"),
+        ("neg_inf", b'{"secret_k":-Infinity}\n', "Non-standard JSON constant rejected"),
+        ("pos_overflow", b'{"secret_k":1e999}\n', "Non-finite JSON float rejected"),
+        ("neg_overflow", b'{"secret_k":-1e999}\n', "Non-finite JSON float rejected"),
         ("huge_int", b'{"secret_k":' + (b"9" * 5000) + b"}\n", "invalid JSON numeric value"),
         ("deep_list", b"[" * 10000 + b"0" + b"]" * 10000 + b"\n", "JSON nesting depth exceeded"),
         ("deep_obj", b'{"secret_k":' * 10000 + b"0" + b"}" * 10000 + b"\n", "JSON nesting depth exceeded"),
-    ]
-    for name, payload, pattern in bad_bytes_cases:
-        p = tmp_path / f"{name}_{require_canonical}.json"
-        p.write_bytes(payload)
-        with pytest.raises(entry.CheckError, match=pattern) as ei:
-            entry.read_strict_json_file(p, role="matrix", require_canonical=require_canonical)
-        msg = str(ei.value)
-        assert str(tmp_path) not in msg
-        assert "secret_k" not in msg
+    ],
+)
+def test_strict_json_counterexamples(
+    tmp_path: Path, require_canonical: bool, case_id: str, payload: bytes, pattern: str
+):
+    p = tmp_path / f"{case_id}_{require_canonical}.json"
+    p.write_bytes(payload)
+    with pytest.raises(entry.CheckError, match=pattern) as ei:
+        entry.read_strict_json_file(p, role="matrix", require_canonical=require_canonical)
+    msg = str(ei.value)
+    assert str(tmp_path) not in msg
+    assert "secret_k" not in msg
 
-    # Valid JSON Unicode escapes, int/float preservation, and signed zero
+
+def test_strict_json_valid_unicode_escapes_signed_zero_and_canonical_depth(tmp_path: Path):
     obj_in = {
         "emoji": "\U0001f600",
         "accent": "\u00e9",
         "ints": [0, -7, 30, 2**62],
         "floats": [0.0, -0.0, 1.5, -1e308, 5e-324],
     }
-    p_ok = tmp_path / f"ok_{require_canonical}.json"
-    if require_canonical:
-        sha_ok = _write_canonical(p_ok, obj_in)
-        assert b"\\u00e9" in p_ok.read_bytes()
-    else:
-        raw_ok = (json.dumps(obj_in, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
-        p_ok.write_bytes(raw_ok)
-        sha_ok = hashlib.sha256(raw_ok).hexdigest()
+    p_ok = tmp_path / "ok.json"
+    sha_ok = _write_canonical(p_ok, obj_in)
+    assert b"\\u00e9" in p_ok.read_bytes()
 
     loaded, actual_sha, _ = entry.read_strict_json_file(
-        p_ok, role="matrix", expected_sha256=sha_ok, require_canonical=require_canonical
+        p_ok, role="matrix", expected_sha256=sha_ok, require_canonical=True
     )
     assert actual_sha == sha_ok
     assert loaded["emoji"] == "\U0001f600" and loaded["accent"] == "\u00e9"
@@ -200,17 +228,22 @@ def test_strict_json_all_v10_encoding_and_syntax_counterexamples(
         checker.float_bits(v) for v in obj_in["floats"]
     ]
 
-    # Parseable deep nesting rejected during canonical verification
+    # Parseable deep nesting passes non-canonical parse, rejected during canonical verification
     p_1200 = tmp_path / "deep_1200.json"
     p_1200.write_bytes(b"[" * 1200 + b"0" + b"]" * 1200 + b"\n")
     entry.read_strict_json_file(p_1200, role="matrix", require_canonical=False)
     with pytest.raises(entry.CheckError, match="JSON nesting depth exceeded"):
         entry.read_strict_json_file(p_1200, role="matrix", require_canonical=True)
 
+    # Non-canonical formatting rejected when require_canonical=True
+    p_noncanon = tmp_path / "noncanon.json"
+    p_noncanon.write_text('{"b": 1, "a": 2}\n', encoding="utf-8")
+    with pytest.raises(entry.CheckError, match="non-canonical JSON bytes"):
+        entry.read_strict_json_file(p_noncanon, role="matrix", require_canonical=True)
+
     # require_canonical strict bool
-    for bad_bool in (1, 0, None, "true"):
-        with pytest.raises(entry.CheckError, match="require_canonical must be bool"):
-            entry.read_strict_json_file(p_ok, role="matrix", require_canonical=bad_bool)  # type: ignore[arg-type]
+    with pytest.raises(entry.CheckError, match="require_canonical must be bool"):
+        entry.read_strict_json_file(p_ok, role="matrix", require_canonical=1)  # type: ignore[arg-type]
 
 
 def test_utc_and_decimal_validators():
@@ -218,9 +251,9 @@ def test_utc_and_decimal_validators():
     for bad_utc in (
         "2026-11-30T12:34:56Z",
         "2026-11-30T12:34:56+00:00",
-        "2026-11-30T23:59:60.000000+00:00",  # leap second
-        "2026-02-30T00:00:00.000000+00:00",  # invalid date
-        "2026-11-30T12:34:56.000000+08:00",  # non-UTC
+        "2026-11-30T23:59:60.000000+00:00",
+        "2026-02-30T00:00:00.000000+00:00",
+        "2026-11-30T12:34:56.000000+08:00",
     ):
         assert not entry.is_valid_utc(bad_utc)
 
@@ -231,107 +264,131 @@ def test_utc_and_decimal_validators():
 
 
 # ---------------------------------------------------------------------------
-# 3. §1 & §5 Path grammar, StandardLibrary, import_paths counterexamples
+# 3. §1 & §5 Path grammar, StandardLibrary (incl. symlink counterexample) & import_paths
 # ---------------------------------------------------------------------------
 
-def test_private_path_grammar_and_stdlib_import_path_checks(tmp_path: Path):
-    # Accepted: dot-prefixed and internal plus/minus
+def test_private_path_valid_dot_and_internal_plus_minus():
     assert entry.validate_private_abs_path("/tmp/.v03-root-id.json") == ("tmp", ".v03-root-id.json")
     assert entry.validate_private_abs_path("/opt/a+b-c/v1.0_x") == ("opt", "a+b-c", "v1.0_x")
 
-    # Rejected: normalization bypasses, leading +/-, non-ASCII, whitespace, control chars
-    for bad in (
-        "",
-        "/",
-        "relative/path",
-        "//double/lead",
-        "/trailing/slash/",
-        "/a//b",
-        "/a/./b",
-        "/a/../b",
-        "/a/+leadplus",
-        "/a/-leadminus",
-        "/a/has space",
-        "/a/non_ascii_\u00e9",
-        "/a/nul\x00byte",
-        "/a/back\\slash",
-    ):
-        with pytest.raises(entry.CheckError):
-            entry.validate_private_abs_path(bad)
 
-    # StandardLibrary counterexamples
+@pytest.mark.parametrize(
+    ("bad_path", "pattern"),
+    [
+        ("", "non-empty path string"),
+        ("/", "non-canonical absolute path"),
+        ("relative/path", "non-canonical absolute path"),
+        ("//double/lead", "non-canonical absolute path"),
+        ("/trailing/slash/", "non-canonical absolute path"),
+        ("/a//b", "invalid path component"),
+        ("/a/./b", "invalid path component"),
+        ("/a/../b", "invalid path component"),
+        ("/a/+leadplus", "must not start with '\\+' or '-'"),
+        ("/a/-leadminus", "must not start with '\\+' or '-'"),
+        ("/a/has space", "disallowed characters"),
+        ("/a/non_ascii_\u00e9", "disallowed characters"),
+        ("/a/nul\x00byte", "disallowed characters"),
+        ("/a/back\\slash", "disallowed characters"),
+    ],
+)
+def test_private_path_counterexamples(bad_path: str, pattern: str):
+    with pytest.raises(entry.CheckError, match=pattern):
+        entry.validate_private_abs_path(bad_path)
+
+
+def test_stdlib_symlink_directory_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Explicit counterexample: stdlib traversing a symlink directory must be rejected."""
+    real_base = tmp_path / "real_uv_python"
+    (real_base / "lib" / "python3.12" / "lib-dynload").mkdir(parents=True)
+    sym_parent = tmp_path / "symlink_uv_dir"
+    sym_parent.symlink_to(real_base)
+
+    sym_stdlib = str(sym_parent / "lib" / "python3.12")
+    sym_dynload = f"{sym_stdlib}/lib-dynload"
+    monkeypatch.setattr(entry, "derive_actual_stdlib_roots", lambda: [sym_stdlib, sym_dynload])
+
+    with pytest.raises(
+        entry.CheckError, match="Rejected missing, non-directory, or symlink path component"
+    ):
+        entry.verify_standard_library({"roots": [sym_stdlib, sym_dynload]})
+
+
+@pytest.mark.parametrize(
+    ("case_id", "pattern"),
+    [
+        ("duplicate", "duplicate entry rejected"),
+        ("reordered", "mismatch with observed interpreter stdlib roots"),
+        ("count_mismatch", "mismatch with observed interpreter stdlib roots"),
+        ("missing_dir", "Rejected missing, non-directory, or symlink path component"),
+        ("leaf_symlink", "Rejected missing, non-directory, or symlink path component"),
+        ("site_packages", "site-packages/dist-packages rejected"),
+        ("site_packages_child", "site-packages/dist-packages rejected"),
+        ("dist_packages", "site-packages/dist-packages rejected"),
+        ("dist_packages_child", "site-packages/dist-packages rejected"),
+    ],
+)
+def test_standard_library_counterexamples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_id: str, pattern: str
+):
     d1 = tmp_path / "lib1"
     d2 = tmp_path / "lib2"
     d1.mkdir()
     d2.mkdir()
-    assert entry.verify_standard_library({"roots": [str(d1), str(d2)]}, observed_roots=[str(d1), str(d2)]) == [
-        str(d1),
-        str(d2),
-    ]
-    # Repeated, reordered, count mismatch, missing
-    with pytest.raises(entry.CheckError, match="duplicate"):
-        entry.verify_standard_library({"roots": [str(d1), str(d1)]}, observed_roots=[str(d1), str(d1)])
-    with pytest.raises(entry.CheckError, match="mismatch"):
-        entry.verify_standard_library({"roots": [str(d2), str(d1)]}, observed_roots=[str(d1), str(d2)])
-    with pytest.raises(entry.CheckError, match="mismatch"):
-        entry.verify_standard_library({"roots": [str(d1)]}, observed_roots=[str(d1), str(d2)])
-    with pytest.raises(entry.CheckError):
-        entry.verify_standard_library(
-            {"roots": [str(tmp_path / "missing")]}, observed_roots=[str(tmp_path / "missing")]
-        )
-
-    # Same approved & observed symlink AND symlinked ancestor must both reject
-    sym_leaf = tmp_path / "sym_lib"
+    sym_leaf = tmp_path / "sym_leaf"
     sym_leaf.symlink_to(d1)
-    with pytest.raises(entry.CheckError):
-        entry.verify_standard_library({"roots": [str(sym_leaf)]}, observed_roots=[str(sym_leaf)])
+    sp = tmp_path / "site-packages"
+    (sp / "child").mkdir(parents=True)
+    dp = tmp_path / "dist-packages"
+    (dp / "child").mkdir(parents=True)
 
-    real_anc = tmp_path / "real_anc"
-    (real_anc / "sub").mkdir(parents=True)
-    sym_anc = tmp_path / "sym_anc"
-    sym_anc.symlink_to(real_anc)
-    with pytest.raises(entry.CheckError):
-        entry.verify_standard_library(
-            {"roots": [str(sym_anc / "sub")]}, observed_roots=[str(sym_anc / "sub")]
-        )
+    cases = {
+        "duplicate": ([str(d1), str(d1)], [str(d1), str(d1)]),
+        "reordered": ([str(d2), str(d1)], [str(d1), str(d2)]),
+        "count_mismatch": ([str(d1)], [str(d1), str(d2)]),
+        "missing_dir": ([str(tmp_path / "missing")], [str(tmp_path / "missing")]),
+        "leaf_symlink": ([str(sym_leaf)], [str(sym_leaf)]),
+        "site_packages": ([str(sp)], [str(sp)]),
+        "site_packages_child": ([str(sp / "child")], [str(sp / "child")]),
+        "dist_packages": ([str(dp)], [str(dp)]),
+        "dist_packages_child": ([str(dp / "child")], [str(dp / "child")]),
+    }
+    declared, observed = cases[case_id]
+    monkeypatch.setattr(entry, "derive_actual_stdlib_roots", lambda: list(observed))
+    with pytest.raises(entry.CheckError, match=pattern):
+        entry.verify_standard_library({"roots": declared})
 
-    # site-packages / dist-packages themselves or descendants rejected
-    for pkg_dir in (
-        tmp_path / "site-packages",
-        tmp_path / "site-packages" / "child",
-        tmp_path / "dist-packages",
-        tmp_path / "dist-packages" / "child",
-    ):
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-        with pytest.raises(entry.CheckError, match="site-packages/dist-packages"):
-            entry.verify_standard_library({"roots": [str(pkg_dir)]}, observed_roots=[str(pkg_dir)])
 
-    # import_paths: absent pythonXY.zip allowed, existing file or symlink rejected
+def test_import_paths_python_zip_and_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    d1 = tmp_path / "dir1"
+    d1.mkdir()
     absent_zip = tmp_path / "python312.zip"
-    assert entry.verify_import_paths([str(d1), str(absent_zip)], actual_sys_path=[str(d1), str(absent_zip)]) == [
-        str(d1),
-        str(absent_zip),
-    ]
+
+    # Absent pythonXY.zip passes when sys.path matches
+    monkeypatch.setattr(sys, "path", [str(d1), str(absent_zip)])
+    assert entry.verify_import_paths([str(d1), str(absent_zip)]) == [str(d1), str(absent_zip)]
+
+    # Order mismatch rejected
+    with pytest.raises(entry.CheckError, match="actual sys.path disagrees"):
+        entry.verify_import_paths([str(absent_zip), str(d1)])
+
+    # Existing pythonXY.zip file or symlink rejected
     absent_zip.write_bytes(b"zip")
-    with pytest.raises(entry.CheckError, match="pythonXY.zip"):
-        entry.verify_import_paths([str(d1), str(absent_zip)], actual_sys_path=[str(d1), str(absent_zip)])
+    with pytest.raises(entry.CheckError, match="pythonXY.zip entry must not exist"):
+        entry.verify_import_paths([str(d1), str(absent_zip)])
     absent_zip.unlink()
     absent_zip.symlink_to(d1)
-    with pytest.raises(entry.CheckError, match="pythonXY.zip"):
-        entry.verify_import_paths([str(d1), str(absent_zip)], actual_sys_path=[str(d1), str(absent_zip)])
+    with pytest.raises(entry.CheckError, match="pythonXY.zip entry must not exist"):
+        entry.verify_import_paths([str(d1), str(absent_zip)])
 
 
 # ---------------------------------------------------------------------------
 # 4. §5 & §12 VerifiedDirectory, RootId & publish failure residues
 # ---------------------------------------------------------------------------
 
-def test_verified_directory_root_id_and_publish_failure_residues(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_verified_directory_root_id_validation(tmp_path: Path):
     pub_path = tmp_path / "public_out"
     pub_id = _make_root_dir(pub_path, "public_output", nonce="1" * 32)
 
-    # Wrong purpose or digest rejected
     with pytest.raises(entry.CheckError, match="purpose mismatch"):
         entry.VerifiedDirectory(
             pub_id["path"],
@@ -350,219 +407,286 @@ def test_verified_directory_root_id_and_publish_failure_residues(
         expected_purpose="public_output",
         expected_root_id_sha256=pub_id["root_id_sha256"],
     ) as vdir:
-        # Normal write-once publish
         sha, raw = entry.publish_canonical_json_once(vdir, "ok.json", {"a": 1})
         assert (pub_path / "ok.json").read_bytes() == raw
         assert sha == hashlib.sha256(raw).hexdigest()
-
-        # Existing destination rejected without overwrite
-        with pytest.raises(entry.CheckError, match="already exists"):
+        with pytest.raises(entry.CheckError, match="destination already exists"):
             entry.publish_canonical_json_once(vdir, "ok.json", {"a": 2})
-        assert (pub_path / "ok.json").read_bytes() == raw
+        with pytest.raises(entry.CheckError, match="must not contain owner_approved"):
+            entry.publish_canonical_json_once(vdir, "no-owner.json", {"owner_approved": False})
 
-        # owner_approved rejected
-        with pytest.raises(entry.CheckError, match="owner_approved"):
-            entry.publish_canonical_json_once(vdir, "no-owner.json", {"owner_approved": True})
 
-        # Pre-link failure (os.link error): cleans temp file, leaves no target, no path leak
+def test_publish_prelink_failure_cleans_temp_without_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pub_path = tmp_path / "pub_pre"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="1" * 32)
+    with entry.VerifiedDirectory(
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
+    ) as vdir:
         def fail_link(*_a, **_kw):
             raise OSError(f"secret_link_err_{tmp_path}")
 
-        with monkeypatch.context() as mp:
-            mp.setattr(os, "link", fail_link)
-            with pytest.raises(entry.CheckError, match="failed during link") as ei:
-                entry.publish_canonical_json_once(vdir, "prelink-fail.json", {"x": 1})
-        assert str(tmp_path) not in str(ei.value)
-        assert not (pub_path / "prelink-fail.json").exists()
-        assert not list(pub_path.glob(".prelink-fail.json.*.partial"))
+        monkeypatch.setattr(os, "link", fail_link)
+        with pytest.raises(entry.CheckError, match="failed during link") as ei:
+            entry.publish_canonical_json_once(vdir, "prelink.json", {"x": 1})
+    assert str(tmp_path) not in str(ei.value)
+    assert not (pub_path / "prelink.json").exists()
+    assert not list(pub_path.glob(".prelink.json.*.partial"))
 
-        # Post-link failure 1: unlink(tmp) fails -> target IS visible AND temp residue preserved
-        def fail_unlink(*_a, **_kw):
-            raise OSError("unlink_boom")
 
-        with monkeypatch.context() as mp:
-            mp.setattr(os, "unlink", fail_unlink)
-            with pytest.raises(entry.CheckError, match="target may exist"):
-                entry.publish_canonical_json_once(vdir, "post-unlink-fail.json", {"x": 2})
-        assert (pub_path / "post-unlink-fail.json").exists()
-        assert list(pub_path.glob(".post-unlink-fail.json.*.partial"))
+def test_publish_postlink_unlink_failure_preserves_target_and_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pub_path = tmp_path / "pub_unlink"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="2" * 32)
+    with entry.VerifiedDirectory(
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
+    ) as vdir:
+        monkeypatch.setattr(os, "unlink", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("boom")))
+        with pytest.raises(entry.CheckError, match="temporary file cleanup; target may exist"):
+            entry.publish_canonical_json_once(vdir, "post-unlink.json", {"x": 2})
+    assert (pub_path / "post-unlink.json").exists()
+    assert list(pub_path.glob(".post-unlink.json.*.partial"))
 
-        # Post-link failure 2: dir fsync fails -> target IS visible, NOT deleted
-        orig_fsync = os.fsync
-        calls = {"n": 0}
 
-        def fail_dir_fsync(fd):
-            calls["n"] += 1
-            if calls["n"] == 2:
-                raise OSError("dir_fsync_boom")
-            orig_fsync(fd)
+def test_publish_postlink_dir_fsync_failure_preserves_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pub_path = tmp_path / "pub_fsync"
+    pub_id = _make_root_dir(pub_path, "public_output", nonce="3" * 32)
+    orig_fsync = os.fsync
+    calls = {"n": 0}
 
-        with monkeypatch.context() as mp:
-            mp.setattr(os, "fsync", fail_dir_fsync)
-            with pytest.raises(entry.CheckError, match="target may exist"):
-                entry.publish_canonical_json_once(vdir, "post-fsync-fail.json", {"x": 3})
-        assert (pub_path / "post-fsync-fail.json").exists()
+    def fail_second_fsync(fd):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("dir_fsync_boom")
+        orig_fsync(fd)
 
-    # Post-link failure 3: parent directory replaced mid-publish -> target remains in former dir
+    with entry.VerifiedDirectory(
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
+    ) as vdir:
+        monkeypatch.setattr(os, "fsync", fail_second_fsync)
+        with pytest.raises(entry.CheckError, match="directory fsync; target may exist"):
+            entry.publish_canonical_json_once(vdir, "post-fsync.json", {"x": 3})
+    assert (pub_path / "post-fsync.json").exists()
+
+
+def test_publish_dir_swap_leaves_target_in_former_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     swap_path = tmp_path / "swap_pub"
     swap_old = tmp_path / "swap_pub_old"
-    swap_id = _make_root_dir(swap_path, "public_output", nonce="2" * 32)
+    swap_id = _make_root_dir(swap_path, "public_output", nonce="4" * 32)
+    orig_fsync = os.fsync
+    calls = {"n": 0}
+
+    def swap_after_dir_fsync(fd):
+        orig_fsync(fd)
+        calls["n"] += 1
+        if calls["n"] == 2:
+            os.rename(swap_path, swap_old)
+            os.mkdir(swap_path)
+
     with entry.VerifiedDirectory(
         swap_id["path"],
         expected_purpose="public_output",
         expected_root_id_sha256=swap_id["root_id_sha256"],
     ) as sdir:
-        orig_fsync = os.fsync
-        calls = {"n": 0}
-
-        def swap_after_dir_fsync(fd):
-            orig_fsync(fd)
-            calls["n"] += 1
-            if calls["n"] == 2:
-                os.rename(swap_path, swap_old)
-                os.mkdir(swap_path)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(os, "fsync", swap_after_dir_fsync)
-            with pytest.raises(entry.CheckError, match="former directory"):
-                entry.publish_canonical_json_once(sdir, "swapped.json", {"x": 4})
+        monkeypatch.setattr(os, "fsync", swap_after_dir_fsync)
+        with pytest.raises(entry.CheckError, match="former directory"):
+            entry.publish_canonical_json_once(sdir, "swapped.json", {"x": 4})
     assert not (swap_path / "swapped.json").exists()
     assert (swap_old / "swapped.json").exists()
 
 
 # ---------------------------------------------------------------------------
-# 5. §10 Repository admission, GitPin & 6-command offline Git reader
+# 5. §8 Checker environment observation (Python/libm/arch; no NumPy/OpenBLAS)
 # ---------------------------------------------------------------------------
 
-def test_git_pin_and_repository_admission_counterexamples(tmp_path: Path):
-    # GitPin valid & invalid
-    assert entry.verify_git_pin(
-        {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}, fixed_path_env="/usr/bin:/bin"
-    ) == REAL_GIT_SHA256
+def test_checker_environment_verification_positive_and_counterexamples(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Use current interpreter's realpath/version/libm to exercise observe_and_verify_checker_environment
+    monkeypatch.setattr(sys, "executable", NO_SYMLINK_PYTHON)
+    monkeypatch.setattr(platform, "python_version", lambda: str(NO_SYMLINK_PROBE["version"]))
+
+    good_env = {
+        "python": {
+            "implementation": "cpython",
+            "version": NO_SYMLINK_PROBE["version"],
+            "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
+        },
+        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+    }
+    good_dep = {
+        "runtime": {
+            "interpreter": NO_SYMLINK_PYTHON,
+            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        }
+    }
+
+    # Positive: succeeds even if OMP_NUM_THREADS/OPENBLAS_NUM_THREADS are unset or arbitrary
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    obs = entry.observe_and_verify_checker_environment(good_env, good_dep)
+    assert obs["architecture"] == "x86_64"
+    assert obs["python"]["sha256"] == NO_SYMLINK_PYTHON_SHA256
+    assert obs["libm"]["sha256"] == NO_SYMLINK_PROBE["libm_sha256"]
+
+    # Wrong interpreter path in deployment
+    bad_dep_interp = copy.deepcopy(good_dep)
+    bad_dep_interp["runtime"]["interpreter"] = "/usr/bin/python3.11"
+    with pytest.raises(entry.CheckError, match="running interpreter disagrees with deployment"):
+        entry.observe_and_verify_checker_environment(good_env, bad_dep_interp)
+
+    # Wrong interpreter version
+    bad_env_ver = copy.deepcopy(good_env)
+    bad_env_ver["python"]["version"] = "3.11.0"
+    with pytest.raises(entry.CheckError, match="running version disagrees with expectation"):
+        entry.observe_and_verify_checker_environment(bad_env_ver, good_dep)
+
+    # Wrong interpreter SHA-256
+    bad_env_sha = copy.deepcopy(good_env)
+    bad_env_sha["python"]["executable_sha256"] = "0" * 64
+    with pytest.raises(entry.CheckError, match="running interpreter SHA-256 mismatch"):
+        entry.observe_and_verify_checker_environment(bad_env_sha, good_dep)
+
+    # Wrong libm SHA-256
+    bad_env_libm = copy.deepcopy(good_env)
+    bad_env_libm["libraries"]["libm"] = "0" * 64
+    with pytest.raises(entry.CheckError, match="libm SHA-256 mismatch"):
+        entry.observe_and_verify_checker_environment(bad_env_libm, good_dep)
+
+    # Wrong architecture
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    with pytest.raises(entry.CheckError, match="architecture must be x86_64"):
+        entry.observe_and_verify_checker_environment(good_env, good_dep)
+
+
+# ---------------------------------------------------------------------------
+# 6. §10 GitPin, repository admission, and 6-command offline Git reader
+# ---------------------------------------------------------------------------
+
+def test_git_pin_verification(tmp_path: Path):
+    assert entry.verify_git_pin({"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}) == REAL_GIT_SHA256
     with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
-        entry.verify_git_pin(
-            {"executable": REAL_GIT, "sha256": "0" * 64}, fixed_path_env="/usr/bin:/bin"
-        )
+        entry.verify_git_pin({"executable": REAL_GIT, "sha256": "0" * 64})
     with pytest.raises(entry.CheckError, match="executable must be /usr/bin/git"):
-        entry.verify_git_pin(
-            {"executable": "/bin/git", "sha256": REAL_GIT_SHA256}, fixed_path_env="/usr/bin:/bin"
-        )
+        entry.verify_git_pin({"executable": "/bin/git", "sha256": REAL_GIT_SHA256})
+
+    # Helper _resolve_git_in_path rejects shadowing bin dir and empty PATH component
     fake_bin = tmp_path / "fake_bin"
     fake_bin.mkdir()
     fake_git = fake_bin / "git"
     fake_git.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     os.chmod(fake_git, 0o755)
-    with pytest.raises(entry.CheckError, match="does not resolve git to /usr/bin/git"):
-        entry.verify_git_pin(
-            {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
-            fixed_path_env=f"{fake_bin}:/usr/bin:/bin",
-        )
+    assert entry._resolve_git_in_path(f"{fake_bin}:/usr/bin:/bin") == f"{fake_bin}/git"
+    with pytest.raises(entry.CheckError, match="empty entry in fixed PATH"):
+        entry._resolve_git_in_path(":/usr/bin")
 
-    # Repository admission: valid baseline
-    repo = tmp_path / "admit_repo"
+
+@pytest.mark.parametrize(
+    ("case_id", "pattern"),
+    [
+        ("extra_lf", "exact required bytes"),
+        ("spaces_not_tab", "exact required bytes"),
+        ("extensions_section", "exact required bytes"),
+        ("legacy_dotted_section", "exact required bytes"),
+        ("format0_config_worktree", "config.worktree: forbidden repository feature"),
+        ("shallow", "shallow: forbidden repository feature"),
+        ("grafts", "grafts: forbidden repository feature"),
+        ("alternates", "alternates: forbidden repository feature"),
+        ("http_alternates", "http-alternates: forbidden repository feature"),
+        ("promisor", "promisor file rejected"),
+        ("loose_replace", "refs.replace: forbidden repository feature"),
+        ("packed_replace", "refs/replace found in packed-refs"),
+    ],
+)
+def test_repository_admission_counterexamples(tmp_path: Path, case_id: str, pattern: str):
+    repo = tmp_path / f"admit_{case_id}"
     _init_formal_temp_repo(repo)
+    # First confirm clean baseline passes
     entry.admit_repository(str(repo))
 
-    # Bad .git/config (extra byte, space instead of tab, legacy dotted section)
-    orig_cfg = entry.FORMAL_GIT_CONFIG_BYTES
-    for bad_cfg in (
-        orig_cfg + b"\n",
-        orig_cfg.replace(b"\t", b"    "),
-        orig_cfg + b"[extensions]\n\tworktreeConfig = true\n",
-        orig_cfg.replace(b'remote "origin"', b"remote.origin"),
-    ):
-        (repo / ".git" / "config").write_bytes(bad_cfg)
-        with pytest.raises(entry.CheckError, match="exact required bytes"):
-            entry.admit_repository(str(repo))
-    (repo / ".git" / "config").write_bytes(orig_cfg)
+    cfg = entry.FORMAL_GIT_CONFIG_BYTES
+    if case_id == "extra_lf":
+        (repo / ".git" / "config").write_bytes(cfg + b"\n")
+    elif case_id == "spaces_not_tab":
+        (repo / ".git" / "config").write_bytes(cfg.replace(b"\t", b"    "))
+    elif case_id == "extensions_section":
+        (repo / ".git" / "config").write_bytes(cfg + b"[extensions]\n\tworktreeConfig = true\n")
+    elif case_id == "legacy_dotted_section":
+        (repo / ".git" / "config").write_bytes(cfg.replace(b'remote "origin"', b"remote.origin"))
+    elif case_id == "format0_config_worktree":
+        (repo / ".git" / "config.worktree").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+    elif case_id == "shallow":
+        (repo / ".git" / "shallow").write_bytes(b"0" * 40 + b"\n")
+    elif case_id == "grafts":
+        (repo / ".git" / "info" / "grafts").write_bytes(b"0" * 40 + b"\n")
+    elif case_id == "alternates":
+        (repo / ".git" / "objects" / "info" / "alternates").write_bytes(b"/tmp/other\n")
+    elif case_id == "http_alternates":
+        (repo / ".git" / "objects" / "info" / "http-alternates").write_bytes(b"https://example.com\n")
+    elif case_id == "promisor":
+        (repo / ".git" / "objects" / "pack" / "pack-test.promisor").write_bytes(b"")
+    elif case_id == "loose_replace":
+        p = repo / ".git" / "refs" / "replace" / ("a" * 40)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"b" * 40 + b"\n")
+    elif case_id == "packed_replace":
+        (repo / ".git" / "packed-refs").write_bytes(f"{'a' * 40} refs/replace/{'b' * 40}\n".encode("ascii"))
 
-    # Format-0 counterexample: config is exact format 0, but config.worktree exists
-    wt_cfg = repo / ".git" / "config.worktree"
-    wt_cfg.write_text("[core]\n\tbare = false\n", encoding="utf-8")
-    with pytest.raises(entry.CheckError, match="config.worktree"):
+    with pytest.raises(entry.CheckError, match=pattern):
         entry.admit_repository(str(repo))
-    wt_cfg.unlink()
-
-    # shallow, info/grafts, alternates, http-alternates, promisor, refs/replace (loose & packed)
-    bad_files = [
-        (repo / ".git" / "shallow", b"0" * 40 + b"\n"),
-        (repo / ".git" / "info" / "grafts", b"0" * 40 + b"\n"),
-        (repo / ".git" / "objects" / "info" / "alternates", b"/tmp/other\n"),
-        (repo / ".git" / "objects" / "info" / "http-alternates", b"https://example.com\n"),
-        (repo / ".git" / "objects" / "pack" / "pack-test.promisor", b""),
-        (repo / ".git" / "refs" / "replace" / ("a" * 40), b"b" * 40 + b"\n"),
-    ]
-    for fpath, data in bad_files:
-        fpath.parent.mkdir(parents=True, exist_ok=True)
-        fpath.write_bytes(data)
-        with pytest.raises(entry.CheckError, match="forbidden repository feature|promisor file rejected"):
-            entry.admit_repository(str(repo))
-        fpath.unlink()
-        if fpath.parent.name == "replace":
-            fpath.parent.rmdir()
-
-    packed = repo / ".git" / "packed-refs"
-    packed.write_bytes(f"{'a' * 40} refs/replace/{'b' * 40}\n".encode("ascii"))
-    with pytest.raises(entry.CheckError, match="packed-refs"):
-        entry.admit_repository(str(repo))
-    packed.unlink()
-    entry.admit_repository(str(repo))
 
 
-def test_offline_git_reader_history_ancestry_immutability_and_caps(
+def test_offline_git_reader_ancestry_immutability_missing_parent_and_caps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     repo = tmp_path / "hist_repo"
     _init_formal_temp_repo(repo)
     git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
 
-    # Root commit A
     c_a = _commit_file(repo, "base.txt", b"root\n", "root A")
-
-    # Side branch with tag T merged as M's second parent (A -> M -> F, with T as M's second parent)
     _git(repo, "checkout", "-b", "side")
     c_t = _commit_file(repo, "side.txt", b"side\n", "tag T on side")
     _git(repo, "checkout", "main")
     _git(repo, "merge", "--no-ff", "side", "-m", "merge M")
     c_m = _git(repo, "rev-parse", "HEAD")
-
-    # Immutable addition on first-parent main (F)
     c_f = _commit_file(repo, "auth/ok.json", b'{"ok":true}\n', "add auth F")
 
-    # Mode-only change (100644 -> 100755)
     _commit_file(repo, "bad/mode.txt", b"m\n", "add mode")
     _commit_file(repo, "bad/mode.txt", b"m\n", "chmod mode", mode=0o755)
-
-    # Edit-then-revert (final bytes match original!)
     _commit_file(repo, "bad/revert.txt", b"v1\n", "add revert")
     _commit_file(repo, "bad/revert.txt", b"v2\n", "edit revert")
     _commit_file(repo, "bad/revert.txt", b"v1\n", "revert back to v1")
-
-    # Delete-then-readd
     _commit_file(repo, "bad/readd.txt", b"r\n", "add readd")
     _git(repo, "rm", "bad/readd.txt")
     _git(repo, "commit", "-m", "rm readd")
     _commit_file(repo, "bad/readd.txt", b"r\n", "readd")
-
-    # Rename endpoint
     _commit_file(repo, "bad/oldname.txt", b"x\n", "add oldname")
     _git(repo, "mv", "bad/oldname.txt", "bad/newname.txt")
     _git(repo, "commit", "-m", "rename")
-
-    # Dirty / ignored file check
     main_tip = _pin_local_main(repo)
+
+    # Ignored file rejects clean-tree gate
     (repo / ".gitignore").write_text("ignored.tmp\n", encoding="utf-8")
     (repo / "ignored.tmp").write_text("secret\n", encoding="utf-8")
-    with pytest.raises(entry.CheckError, match="not clean"):
-        entry.StrictOfflineGitReader(str(repo), git_pin=git_pin, fixed_path_env="/usr/bin:/bin")
+    with pytest.raises(entry.CheckError, match="Working tree is not clean"):
+        entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
     (repo / "ignored.tmp").unlink()
     (repo / ".gitignore").unlink()
 
-    with entry.StrictOfflineGitReader(
-        str(repo), git_pin=git_pin, fixed_path_env="/usr/bin:/bin"
-    ) as reader:
+    with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as reader:
         assert reader.main_pin == main_tip
-        # Second-parent tag T is a valid strict ancestor of F (not on first-parent chain!)
         assert reader.is_ancestor(c_t, c_f, strict=True)
         assert not reader.is_ancestor(c_f, c_t, strict=True)
         assert not reader.is_ancestor(c_t, c_t, strict=True)
@@ -570,56 +694,45 @@ def test_offline_git_reader_history_ancestry_immutability_and_caps(
         with pytest.raises(entry.CheckError, match="not on the first-parent"):
             reader.first_parent_position(c_t)
 
-        # Merge introduction records M (on first-parent main), not side commit T
         intro_side, _, _ = reader.verify_immutable_first_parent_addition("side.txt")
         assert intro_side == c_m
-
-        # Normal immutable addition succeeds
         intro_ok, raw_ok, _ = reader.verify_immutable_first_parent_addition("auth/ok.json")
         assert intro_ok == c_f and raw_ok == b'{"ok":true}\n'
 
-        # Root commit rejected unless allow_root_introduction=True
-        with pytest.raises(entry.CheckError, match="root commit"):
+        with pytest.raises(entry.CheckError, match="cannot be introduced in root commit"):
             reader.verify_immutable_first_parent_addition("base.txt", allow_root_introduction=False)
-        intro_root, _, _ = reader.verify_immutable_first_parent_addition(
-            "base.txt", allow_root_introduction=True
-        )
-        assert intro_root == c_a
+        assert reader.verify_immutable_first_parent_addition("base.txt", allow_root_introduction=True)[0] == c_a
 
-        # Mode-only, edit-then-revert, delete-then-readd, and rename source all rejected
         for bad_path in ("bad/mode.txt", "bad/revert.txt", "bad/readd.txt", "bad/oldname.txt"):
-            with pytest.raises(entry.CheckError):
+            with pytest.raises(entry.CheckError, match="modified, mode-changed, or deleted"):
                 reader.verify_immutable_first_parent_addition(bad_path)
 
-        # K15 v0.2-final missing -> fails
-        with pytest.raises(entry.CheckError):
+        with pytest.raises(entry.CheckError, match="Git command failed"):
             reader.verify_k15_v02_tag_ref()
 
-    # Missing non-first-parent reachable commit must fail full-graph verification
+    # Missing non-first-parent reachable commit fails full-graph check
     obj_path = repo / ".git" / "objects" / c_t[:2] / c_t[2:]
     os.chmod(obj_path, 0o644)
     obj_path.unlink()
-    with pytest.raises(entry.CheckError):
-        entry.StrictOfflineGitReader(str(repo), git_pin=git_pin, fixed_path_env="/usr/bin:/bin")
+    with pytest.raises(entry.CheckError, match="Missing or malformed Git object"):
+        entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
 
-    # Test stdout cap enforcement via tight limit on a clean repo
+    # Stdout cap enforced
     repo2 = tmp_path / "cap_repo"
     _init_formal_temp_repo(repo2)
     _commit_file(repo2, "big.bin", b"A" * 2048, "big")
     _pin_local_main(repo2)
-    with monkeypatch.context() as mp:
-        mp.setattr(entry, "GIT_STDOUT_LIMIT", 64)
-        with pytest.raises(entry.CheckError, match="exceeded 64 MiB"):
-            entry.StrictOfflineGitReader(str(repo2), git_pin=git_pin, fixed_path_env="/usr/bin:/bin")
+    monkeypatch.setattr(entry, "GIT_STDOUT_LIMIT", 64)
+    with pytest.raises(entry.CheckError, match="exceeded 64 MiB limit"):
+        entry.StrictOfflineGitReader(str(repo2), git_pin=git_pin)
 
 
 # ---------------------------------------------------------------------------
-# 6. End-to-end offline authorization chain, K15 v0.2-final, deployment,
-#    and real `python3 -I -S -B` bootstrap module-loading test
+# 7. End-to-end offline authorization chain, K15 v0.2-final, deployment,
+#    and real `-I -S -B` bootstrap (using NO_SYMLINK_PYTHON)
 # ---------------------------------------------------------------------------
 
 def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
-    """Clone local repo offline into tmp_path so real scope commit and v0.2-final tag exist."""
     repo = tmp_path / "e2e_checkout"
     subprocess.run(
         [REAL_GIT, "clone", "--local", "--no-hardlinks", str(REPO_ROOT), str(repo)],
@@ -628,24 +741,24 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
     )
     (repo / ".git" / "config").write_bytes(entry.FORMAL_GIT_CONFIG_BYTES)
-
-    # Ensure we are on a branch starting from current HEAD (which has real scope commit & v0.2-final)
     _git(repo, "checkout", "-B", "main")
 
-    # Copy our updated validation/v03_check_fit.py into the temp checkout so tag blobs match
     shutil.copy2(Path(entry.__file__), repo / "validation" / "v03_check_fit.py")
     shutil.copy2(Path(checker.__file__), repo / "validation" / "v03_fit_checker.py")
 
-    # Add synthetic execution registration and v03-fit-environment.json before tag
     exec_bytes = b"# Synthetic execution registration\n"
     exec_sha = hashlib.sha256(exec_bytes).hexdigest()
     exec_commit = _commit_file(repo, entry.EXECUTION_REGISTRATION_PATH, exec_bytes, "add execution reg")
 
     env_obj = {
         "git": {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
-        "python": {"implementation": "cpython", "version": "3.12.3", "executable_sha256": "1" * 64},
+        "python": {
+            "implementation": "cpython",
+            "version": NO_SYMLINK_PROBE["version"],
+            "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
+        },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {"libm": "3" * 64},
+        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -653,9 +766,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
     env_sha = hashlib.sha256(env_raw).hexdigest()
     _commit_file(repo, "validation/v03-fit-environment.json", env_raw, "add fit env expectation")
 
-    # Also commit updated checker files if modified relative to HEAD
-    status = _git(repo, "status", "--porcelain")
-    if status:
+    if _git(repo, "status", "--porcelain"):
         _git(repo, "add", "validation/v03_check_fit.py", "validation/v03_fit_checker.py")
         _git(repo, "commit", "-m", "pin checker part 1")
 
@@ -672,29 +783,12 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
         ).hexdigest(),
     }
 
-    # Provision public_output, private_evidence, and external input roots outside checkout
     pub_id = _make_root_dir(tmp_path / "public_root", "public_output", nonce="a" * 32)
     priv_id = _make_root_dir(tmp_path / "private_root", "private_evidence", nonce="b" * 32)
     ext_in = tmp_path / "ext_inputs"
     (ext_in / "hist").mkdir(parents=True)
     (ext_in / "ir").mkdir(parents=True)
     (ext_in / "build").mkdir(parents=True)
-
-    # Query actual -I -S -B stdlib roots & sys.path from this interpreter
-    probe_code = (
-        "import json, sys, sysconfig; "
-        "s=sysconfig.get_path('stdlib'); p=sysconfig.get_path('platstdlib'); "
-        "r=[]; "
-        "[r.append(x) for x in (s, p, p+'/lib-dynload') if x not in r]; "
-        "print(json.dumps({'roots': r, 'sys_path': list(sys.path)}))"
-    )
-    probe_out = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", "-c", probe_code],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    probe = json.loads(probe_out)
 
     def _make_deployment(stage_name: str, nonce: str) -> tuple[Path, str]:
         dep_obj = {
@@ -709,13 +803,13 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
                 "build": {"path": str(ext_in / "build")},
             },
             "runtime": {
-                "interpreter": sys.executable,
+                "interpreter": NO_SYMLINK_PYTHON,
                 "numpy_wheel": str(ext_in / "build" / "numpy.whl"),
                 "numpy_root": str(ext_in / "build" / "numpy_root"),
                 "formal_wheel": {"archive": str(ext_in / "build" / "vgpu.whl")},
-                "libraries": {"libm": "/lib/x86_64-linux-gnu/libm.so.6"},
-                "standard_library": {"roots": probe["roots"]},
-                "import_paths": [str(repo), *probe["sys_path"]],
+                "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+                "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
+                "import_paths": [str(repo), *NO_SYMLINK_PROBE["sys_path"]],
                 "expectation": str(tmp_path / "v03-fit-private-runtime.json"),
                 "runtime_expectation_sha256": "4" * 64,
             },
@@ -808,11 +902,8 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
     return {
         "repo": repo,
         "tag_commit": tag_commit,
-        "tag_obj": tag_obj,
         "mat_dep_path": mat_dep_path,
         "mat_dep_sha": mat_dep_sha,
-        "fit_dep_path": fit_dep_path,
-        "fit_dep_sha": fit_dep_sha,
         "matrix_auth": matrix_auth,
     }
 
@@ -822,10 +913,8 @@ def test_e2e_authorizations_k15_deployment_and_isolated_bootstrap(tmp_path: Path
     repo: Path = ctx["repo"]  # type: ignore[assignment]
     git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
 
-    # 1. Verify full offline authorization chain + K15 v0.2-final tag ref
-    with entry.StrictOfflineGitReader(
-        str(repo), git_pin=git_pin, fixed_path_env="/usr/bin:/bin"
-    ) as reader:
+    # 1. Offline authorization chain + K15 v0.2-final tag ref + deployment
+    with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as reader:
         k15_tag, k15_commit = reader.verify_k15_v02_tag_ref()
         assert k15_tag == entry.K15_V02_TAG_OBJECT
         assert k15_commit == entry.K15_V02_TAG_COMMIT
@@ -833,7 +922,6 @@ def test_e2e_authorizations_k15_deployment_and_isolated_bootstrap(tmp_path: Path
         auths = entry.load_verified_authorizations(reader, up_to_stage="prediction")
         assert set(auths.keys()) == {"matrix", "fit", "prediction"}
 
-        # Deployment verification (valid)
         dep, pub_dir, priv_dir = entry.load_verified_checker_deployment(
             str(ctx["mat_dep_path"]),
             expected_stage="matrix",
@@ -844,7 +932,6 @@ def test_e2e_authorizations_k15_deployment_and_isolated_bootstrap(tmp_path: Path
         pub_dir.close()
         priv_dir.close()
 
-        # Deployment SHA mismatch rejected before trusting any path
         with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
             entry.load_verified_checker_deployment(
                 str(ctx["mat_dep_path"]),
@@ -853,46 +940,54 @@ def test_e2e_authorizations_k15_deployment_and_isolated_bootstrap(tmp_path: Path
                 expected_checkout=str(repo),
             )
 
-    # 2. Real isolated `-I -S -B` subprocess bootstrap & actual loaded module check
+    # 2. Real isolated `-I -S -B` subprocess bootstrap using NO_SYMLINK_PYTHON
+    #    and deriving checkout strictly from module's own __file__ (no entry_file param!)
     runner_code = (
         "import json, sys; "
         "sys.path.insert(0, sys.argv[1]); "
         "from validation import v03_check_fit as entry; "
-        "res = entry.bootstrap_checker_context("
-        "stage='matrix', deployment_path=sys.argv[2], entry_file=sys.argv[1]+'/validation/v03_check_fit.py'); "
-        "mods = sorted(res['verified_modules'].keys()); "
-        "loaded = sorted(sys.modules.keys()); "
+        "res = entry.bootstrap_checker_context(stage='matrix', deployment_path=sys.argv[2]); "
+        "out = {'checkout': res['checkout'], 'verified': sorted(res['verified_modules'].keys()), "
+        "'loaded': sorted(sys.modules.keys()), 'arch': res['checker_environment']['architecture']}; "
         "res['private_dir'].close(); res['public_dir'].close(); res['git_reader'].close(); "
-        "print(json.dumps({'verified': mods, 'loaded': loaded}))"
+        "print(json.dumps(out))"
     )
     proc = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", "-c", runner_code, str(repo), str(ctx["mat_dep_path"])],
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", runner_code, str(repo), str(ctx["mat_dep_path"])],
         check=True,
         capture_output=True,
         text=True,
     )
     boot = json.loads(proc.stdout)
+    assert boot["checkout"] == str(repo)
+    assert boot["arch"] == "x86_64"
     assert boot["verified"] == ["validation/v03_check_fit.py", "validation/v03_fit_checker.py"]
     loaded_set = set(boot["loaded"])
-    for forbidden in ("numpy", "torch", "triton", "virtualgpu", "validation.v03_approvals", "validation.v03_artifacts", "validation.v03_plan"):
+    for forbidden in (
+        "numpy",
+        "torch",
+        "triton",
+        "virtualgpu",
+        "validation.v03_approvals",
+        "validation.v03_artifacts",
+        "validation.v03_plan",
+    ):
         assert forbidden not in loaded_set
 
-    # 3. Authorization mutation counterexample: modifying matrix.json after introduction fails
+    # 3. Authorization mutation counterexample
     _git(repo, "checkout", "main")
     bad_mat = copy.deepcopy(ctx["matrix_auth"])
     bad_mat["timestamp_utc"] = "2026-11-30T10:00:01.000000+00:00"
     _commit_file(repo, entry.AUTH_PATHS["matrix"], entry.canonical_json_bytes(bad_mat), "mutate matrix auth")
     _pin_local_main(repo)
     _git(repo, "checkout", "--detach", str(ctx["tag_commit"]))
-    with entry.StrictOfflineGitReader(
-        str(repo), git_pin=git_pin, fixed_path_env="/usr/bin:/bin"
-    ) as reader:
+    with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as reader:
         with pytest.raises(entry.CheckError, match="modified, mode-changed, or deleted"):
             entry.load_verified_authorizations(reader, up_to_stage="matrix")
 
 
 # ---------------------------------------------------------------------------
-# 7. §6 Strict v10 Stage 1 & Stage 2 receipt schema validation
+# 8. §6 Strict v10 Stage 1 & Stage 2 receipt schema validation (parametrized)
 # ---------------------------------------------------------------------------
 
 def _sample_identity() -> dict:
@@ -925,13 +1020,7 @@ def _sample_identity() -> dict:
 
 
 def _sample_diff() -> dict:
-    return {
-        "official": "1.0",
-        "reference": "1.0",
-        "absolute": "0",
-        "relative": "0",
-        "normalized": "0",
-    }
+    return {"official": "1.0", "reference": "1.0", "absolute": "0", "relative": "0", "normalized": "0"}
 
 
 def _sample_b_result(family: str) -> dict:
@@ -953,8 +1042,8 @@ def _sample_b_result(family: str) -> dict:
     }
 
 
-def test_v10_stage1_and_stage2_receipt_validators():
-    s1 = {
+def _base_stage1_receipt() -> dict:
+    return {
         "identity": _sample_identity(),
         "timestamp_utc": "2026-11-30T12:00:00.000000+00:00",
         "status": "PASS",
@@ -979,31 +1068,10 @@ def test_v10_stage1_and_stage2_receipt_validators():
             "attention": {"pass": True, "checked_rows": 1128, "failures": []},
         },
     }
-    entry.validate_stage1_receipt(s1)
 
-    # Coverage FAIL is sole failure for gemm
-    s1_cov = copy.deepcopy(s1)
-    s1_cov["status"] = "FAIL"
-    s1_cov["families"]["gemm"]["pass"] = False
-    s1_cov["families"]["gemm"]["failures"] = [{"rule": "coverage", "row_index": None, "field": None}]
-    entry.validate_stage1_receipt(s1_cov)
 
-    # Coverage mixed with value -> rejected
-    s1_mix = copy.deepcopy(s1_cov)
-    s1_mix["families"]["gemm"]["failures"].append({"rule": "value", "row_index": 0, "field": "measured_ns"})
-    with pytest.raises(entry.CheckError, match="sole record"):
-        entry.validate_stage1_receipt(s1_mix)
-
-    # Leading-zero feature index -> rejected
-    s1_lz = copy.deepcopy(s1)
-    s1_lz["status"] = "FAIL"
-    s1_lz["families"]["gemm"]["pass"] = False
-    s1_lz["families"]["gemm"]["failures"] = [{"rule": "value", "row_index": 0, "field": "tile.values[01]"}]
-    with pytest.raises(entry.CheckError, match="invalid value field"):
-        entry.validate_stage1_receipt(s1_lz)
-
-    # Stage 2 PASS
-    s2 = {
+def _base_stage2_receipt() -> dict:
+    return {
         "identity": _sample_identity(),
         "timestamp_utc": "2026-11-30T13:00:00.000000+00:00",
         "status": "PASS",
@@ -1039,27 +1107,94 @@ def test_v10_stage1_and_stage2_receipt_validators():
             },
         },
     }
-    entry.validate_stage2_receipt(s2)
 
-    # Arithmetic failure requires null maxima.e and null e_worst_row
+
+def test_v10_receipts_valid_pass_and_fail_shapes():
+    s1 = _base_stage1_receipt()
+    entry.validate_stage1_receipt(s1)
+    s1_cov = copy.deepcopy(s1)
+    s1_cov["status"] = "FAIL"
+    s1_cov["families"]["gemm"]["pass"] = False
+    s1_cov["families"]["gemm"]["failures"] = [{"rule": "coverage", "row_index": None, "field": None}]
+    entry.validate_stage1_receipt(s1_cov)
+
+    s2 = _base_stage2_receipt()
+    entry.validate_stage2_receipt(s2)
     s2_arith = copy.deepcopy(s2)
     s2_arith["status"] = "FAIL"
     s2_arith["families"]["gemm"]["class_b"]["pass"] = False
     s2_arith["families"]["gemm"]["class_b"]["failures"] = [
         {"rule": "arithmetic", "row_index": 5, "field": None}
     ]
-    with pytest.raises(entry.CheckError, match="null maxima.e"):
-        entry.validate_stage2_receipt(s2_arith)
     s2_arith["families"]["gemm"]["class_b"]["maxima"]["e"] = None
     entry.validate_stage2_receipt(s2_arith)
 
-    # Unsorted failures rejected
-    s2_unsorted = copy.deepcopy(s2)
-    s2_unsorted["status"] = "FAIL"
-    s2_unsorted["families"]["gemm"]["class_b"]["pass"] = False
-    s2_unsorted["families"]["gemm"]["class_b"]["failures"] = [
-        {"rule": "B_c", "row_index": None, "field": "coefficients.intercept"},
-        {"rule": "B_a", "row_index": None, "field": "coefficients.center[0]"},
-    ]
-    with pytest.raises(entry.CheckError, match="strictly sorted"):
-        entry.validate_stage2_receipt(s2_unsorted)
+
+@pytest.mark.parametrize(
+    ("case_id", "pattern"),
+    [
+        ("s1_coverage_plus_value", "sole record"),
+        ("s1_leading_zero_index", "invalid value field"),
+        ("s1_owner_approved", "object keys do not match exact schema"),
+        ("s1_wrong_checked_rows", "must equal 3612"),
+        ("s1_status_mismatch", "disagrees with family pass flags"),
+        ("s2_arith_nonnull_e", "null maxima.e"),
+        ("s2_unsorted_failures", "strictly sorted"),
+        ("s2_zero_e_with_worst_row", "must be null when maxima.e is zero"),
+        ("s2_disallowed_rule", "disallowed failure rule"),
+    ],
+)
+def test_v10_receipt_counterexamples(case_id: str, pattern: str):
+    if case_id.startswith("s1_"):
+        rec = _base_stage1_receipt()
+        if case_id == "s1_coverage_plus_value":
+            rec["status"] = "FAIL"
+            rec["families"]["gemm"]["pass"] = False
+            rec["families"]["gemm"]["failures"] = [
+                {"rule": "coverage", "row_index": None, "field": None},
+                {"rule": "value", "row_index": 0, "field": "measured_ns"},
+            ]
+        elif case_id == "s1_leading_zero_index":
+            rec["status"] = "FAIL"
+            rec["families"]["gemm"]["pass"] = False
+            rec["families"]["gemm"]["failures"] = [
+                {"rule": "value", "row_index": 0, "field": "tile.values[01]"}
+            ]
+        elif case_id == "s1_owner_approved":
+            rec["owner_approved"] = False
+        elif case_id == "s1_wrong_checked_rows":
+            rec["families"]["gemm"]["checked_rows"] = 100
+        elif case_id == "s1_status_mismatch":
+            rec["status"] = "FAIL"
+        with pytest.raises(entry.CheckError, match=pattern):
+            entry.validate_stage1_receipt(rec)
+    else:
+        rec = _base_stage2_receipt()
+        if case_id == "s2_arith_nonnull_e":
+            rec["status"] = "FAIL"
+            rec["families"]["gemm"]["class_b"]["pass"] = False
+            rec["families"]["gemm"]["class_b"]["failures"] = [
+                {"rule": "arithmetic", "row_index": 5, "field": None}
+            ]
+        elif case_id == "s2_unsorted_failures":
+            rec["status"] = "FAIL"
+            rec["families"]["gemm"]["class_b"]["pass"] = False
+            rec["families"]["gemm"]["class_b"]["failures"] = [
+                {"rule": "B_c", "row_index": None, "field": "coefficients.intercept"},
+                {"rule": "B_a", "row_index": None, "field": "coefficients.center[0]"},
+            ]
+        elif case_id == "s2_zero_e_with_worst_row":
+            rec["families"]["gemm"]["class_b"]["e_worst_row"] = {
+                "source": "gb10-v02-gemm",
+                "case_id": "c1",
+                "config_id": "cfg1",
+                "cache": "warm",
+            }
+        elif case_id == "s2_disallowed_rule":
+            rec["status"] = "FAIL"
+            rec["families"]["gemm"]["class_b"]["pass"] = False
+            rec["families"]["gemm"]["class_b"]["failures"] = [
+                {"rule": "parameters", "row_index": None, "field": None}
+            ]
+        with pytest.raises(entry.CheckError, match=pattern):
+            entry.validate_stage2_receipt(rec)

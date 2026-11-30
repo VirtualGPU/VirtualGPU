@@ -36,6 +36,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import selectors
@@ -57,6 +58,7 @@ class CheckError(ValueError):
 # ---------------------------------------------------------------------------
 
 FORMAL_GIT_EXECUTABLE = "/usr/bin/git"
+FORMAL_GIT_PATH = "/usr/bin:/bin"
 FORMAL_REMOTE_URL = "https://github.com/VirtualGPU/VirtualGPU.git"
 FORMAL_GIT_CONFIG_BYTES = (
     "[core]\n"
@@ -394,6 +396,7 @@ def _open_dir_nofollow_parts(parts: tuple[str, ...]) -> tuple[int, tuple[int, in
     except OSError as exc:
         raise CheckError("Cannot open root directory safely") from exc
 
+    succeeded = False
     try:
         for comp in parts:
             try:
@@ -402,16 +405,17 @@ def _open_dir_nofollow_parts(parts: tuple[str, ...]) -> tuple[int, tuple[int, in
                 raise CheckError("Rejected missing, non-directory, or symlink path component") from exc
             os.close(dir_fd)
             dir_fd = next_fd
-        st = os.fstat(dir_fd)
+        try:
+            st = os.fstat(dir_fd)
+        except OSError as exc:
+            raise CheckError("Cannot inspect opened directory") from exc
         if not stat.S_ISDIR(st.st_mode):
             raise CheckError("Target path is not a directory")
+        succeeded = True
         return dir_fd, (st.st_dev, st.st_ino)
-    except CheckError:
-        os.close(dir_fd)
-        raise
-    except OSError as exc:
-        os.close(dir_fd)
-        raise CheckError("Cannot inspect opened directory") from exc
+    finally:
+        if not succeeded:
+            os.close(dir_fd)
 
 
 def _read_regular_at(dir_fd: int, filename: str, *, role: str) -> tuple[bytes, str]:
@@ -517,11 +521,13 @@ class VerifiedDirectory:
         self._label = label
         self._root_id_obj: dict[str, Any] | None = None
         if expected_purpose is not None:
+            ok = False
             try:
                 self._root_id_obj = self._verify_root_id_on_fd(dir_fd)
-            except CheckError:
-                self.close()
-                raise
+                ok = True
+            finally:
+                if not ok:
+                    self.close()
 
     @property
     def abs_path(self) -> str:
@@ -651,9 +657,13 @@ def publish_canonical_json_once(
         raise CheckError(f"{role}: publication failed during temporary file creation") from exc
 
     linked = False
+    succeeded = False
+    fd_owned_by_stream = False
     try:
         try:
-            with os.fdopen(tmp_fd, "wb") as stream:
+            stream = os.fdopen(tmp_fd, "wb")
+            fd_owned_by_stream = True
+            with stream:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -688,13 +698,18 @@ def publish_canonical_json_once(
             raise CheckError(
                 f"{role}: publication interrupted during post-publish directory recheck; target may remain in former directory"
             ) from exc
-    except CheckError:
-        if not linked:
+        succeeded = True
+    finally:
+        if not fd_owned_by_stream:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if not succeeded and not linked:
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
-        raise
 
     return digest, raw
 
@@ -713,12 +728,9 @@ def verify_isolated_startup_flags() -> None:
         raise CheckError("Interpreter must be started with -I -S -B")
 
 
-def verify_no_forbidden_preauth_modules(loaded_modules: Any = None) -> None:
+def verify_no_forbidden_preauth_modules() -> None:
     """Verify no producer/numerical/third-party modules are loaded before authorization."""
-    mods = sys.modules if loaded_modules is None else loaded_modules
-    if not isinstance(mods, dict):
-        raise CheckError("loaded_modules must be a mapping")
-    for name in mods:
+    for name in sys.modules:
         if type(name) is not str:
             continue
         top = name.split(".", 1)[0]
@@ -726,25 +738,10 @@ def verify_no_forbidden_preauth_modules(loaded_modules: Any = None) -> None:
             raise CheckError(f"Forbidden pre-authorization module loaded: {name}")
 
 
-def verify_git_pin(git_pin: Any, *, fixed_path_env: str) -> str:
-    """Verify GitPin schema, /usr/bin/git real-file SHA-256, and PATH resolution."""
-    pin = _require_exact_keys(git_pin, frozenset({"executable", "sha256"}), label="git_pin")
-    if pin["executable"] != FORMAL_GIT_EXECUTABLE:
-        raise CheckError("git_pin: executable must be /usr/bin/git")
-    if not is_sha256_hex(pin["sha256"]):
-        raise CheckError("git_pin: invalid sha256")
-    if type(fixed_path_env) is not str or not fixed_path_env:
+def _resolve_git_in_path(path_env: str) -> str | None:
+    if type(path_env) is not str or not path_env:
         raise CheckError("git_pin: fixed PATH must be a non-empty string")
-
-    _, actual_sha = read_regular_bytes(FORMAL_GIT_EXECUTABLE, role="git_executable")
-    if actual_sha != pin["sha256"]:
-        raise CheckError(
-            f"git_pin: /usr/bin/git SHA-256 mismatch (expected {pin['sha256']}, got {actual_sha})"
-        )
-
-    # Verify fixed PATH resolves 'git' to /usr/bin/git without following symlinks on parent dirs
-    resolved: str | None = None
-    for entry in fixed_path_env.split(":"):
+    for entry in path_env.split(":"):
         if not entry:
             raise CheckError("git_pin: empty entry in fixed PATH rejected")
         dir_parts = validate_private_abs_path(entry, label="git_pin.PATH")
@@ -758,14 +755,124 @@ def verify_git_pin(git_pin: Any, *, fixed_path_env: str) -> str:
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111):
-                resolved = f"{entry}/git"
-                break
+                return f"{entry}/git"
         finally:
             os.close(dir_fd)
+    return None
 
-    if resolved != FORMAL_GIT_EXECUTABLE:
+
+def verify_git_pin(git_pin: Any) -> str:
+    """Verify GitPin schema, /usr/bin/git real-file SHA-256, and FORMAL_GIT_PATH resolution."""
+    pin = _require_exact_keys(git_pin, frozenset({"executable", "sha256"}), label="git_pin")
+    if pin["executable"] != FORMAL_GIT_EXECUTABLE:
+        raise CheckError("git_pin: executable must be /usr/bin/git")
+    if not is_sha256_hex(pin["sha256"]):
+        raise CheckError("git_pin: invalid sha256")
+
+    _, actual_sha = read_regular_bytes(FORMAL_GIT_EXECUTABLE, role="git_executable")
+    if actual_sha != pin["sha256"]:
+        raise CheckError(
+            f"git_pin: /usr/bin/git SHA-256 mismatch (expected {pin['sha256']}, got {actual_sha})"
+        )
+
+    if _resolve_git_in_path(FORMAL_GIT_PATH) != FORMAL_GIT_EXECUTABLE:
         raise CheckError("git_pin: fixed PATH does not resolve git to /usr/bin/git")
     return actual_sha
+
+
+def _mapped_libm_paths() -> set[str]:
+    """Return unique mapped libm.so* file paths from /proc/self/maps."""
+    try:
+        raw = Path("/proc/self/maps").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CheckError("checker_env: cannot read /proc/self/maps for libm observation") from exc
+    paths: set[str] = set()
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 6:
+            continue
+        mapped = parts[5]
+        if mapped.startswith("/") and os.path.basename(mapped).startswith("libm.so"):
+            paths.add(mapped)
+    return paths
+
+
+def observe_and_verify_checker_environment(
+    env_expectation: Any,
+    deployment: dict[str, Any],
+) -> dict[str, Any]:
+    """Observe and verify checker-applicable CPython, libm, and x86_64 pins per §8.
+
+    Does NOT load NumPy or OpenBLAS and does NOT require producer-only fields
+    such as OPENBLAS_NUM_THREADS or OMP_NUM_THREADS.
+    """
+    if type(env_expectation) is not dict:
+        raise CheckError("checker_env: environment expectation must be a JSON object")
+    py_exp = _require_exact_keys(
+        env_expectation.get("python"),
+        frozenset({"implementation", "version", "executable_sha256"}),
+        label="checker_env.python",
+    )
+    if py_exp["implementation"] != "cpython":
+        raise CheckError("checker_env.python.implementation: must be 'cpython'")
+    if type(py_exp["version"]) is not str or not py_exp["version"]:
+        raise CheckError("checker_env.python.version: expected non-empty str")
+    if not is_sha256_hex(py_exp["executable_sha256"]):
+        raise CheckError("checker_env.python.executable_sha256: invalid sha256")
+
+    libs_exp = env_expectation.get("libraries")
+    if type(libs_exp) is not dict or "libm" not in libs_exp or not is_sha256_hex(libs_exp["libm"]):
+        raise CheckError("checker_env.libraries.libm: invalid sha256")
+    expected_libm_sha = libs_exp["libm"]
+
+    dep_rt = deployment["runtime"]
+    dep_interp = dep_rt["interpreter"]
+    dep_libs = dep_rt["libraries"]
+    if "libm" not in dep_libs:
+        raise CheckError("checker_env: deployment runtime.libraries missing libm")
+    dep_libm = dep_libs["libm"]
+
+    # 1. Architecture
+    arch = platform.machine()
+    if arch != "x86_64":
+        raise CheckError("checker_env: architecture must be x86_64")
+
+    # 2. Actual running interpreter path, implementation, version, and real-file SHA-256
+    actual_exe = sys.executable
+    validate_private_abs_path(actual_exe, label="checker_env.python.path")
+    if actual_exe != dep_interp:
+        raise CheckError("checker_env.python.path: running interpreter disagrees with deployment")
+    if sys.implementation.name != "cpython":
+        raise CheckError("checker_env.python.implementation: running interpreter is not cpython")
+    actual_ver = platform.python_version()
+    if actual_ver != py_exp["version"]:
+        raise CheckError("checker_env.python.version: running version disagrees with expectation")
+    _, actual_py_sha = read_regular_bytes(actual_exe, role="checker_env.python")
+    if actual_py_sha != py_exp["executable_sha256"]:
+        raise CheckError("checker_env.python.sha256: running interpreter SHA-256 mismatch")
+
+    # 3. Actual mapped libm path and real-file SHA-256
+    validate_private_abs_path(dep_libm, label="checker_env.libm.path")
+    mapped_libm = _mapped_libm_paths()
+    if mapped_libm != {dep_libm}:
+        raise CheckError("checker_env.libm: mapped libm path disagrees with approved deployment")
+    _, actual_libm_sha = read_regular_bytes(dep_libm, role="checker_env.libm")
+    if actual_libm_sha != expected_libm_sha:
+        raise CheckError("checker_env.libm.sha256: libm SHA-256 mismatch")
+
+    return {
+        "python": {
+            "path": actual_exe,
+            "implementation": "cpython",
+            "version": actual_ver,
+            "sha256": actual_py_sha,
+        },
+        "libm": {
+            "path": dep_libm,
+            "sha256": actual_libm_sha,
+        },
+        "architecture": "x86_64",
+    }
 
 
 def derive_actual_stdlib_roots() -> list[str]:
@@ -782,11 +889,7 @@ def derive_actual_stdlib_roots() -> list[str]:
     return deduped
 
 
-def verify_standard_library(
-    declared: Any,
-    *,
-    observed_roots: list[str] | None = None,
-) -> list[str]:
+def verify_standard_library(declared: Any) -> list[str]:
     """Verify StandardLibrary roots for canonical real directories, order, and equality."""
     obj = _require_exact_keys(declared, frozenset({"roots"}), label="standard_library")
     roots = obj["roots"]
@@ -804,7 +907,7 @@ def verify_standard_library(
         dir_fd, _ = _open_dir_nofollow_parts(parts)
         os.close(dir_fd)
 
-    actual = derive_actual_stdlib_roots() if observed_roots is None else observed_roots
+    actual = derive_actual_stdlib_roots()
     if type(actual) is not list or not actual:
         raise CheckError("standard_library: observed roots must be a non-empty list")
     for root in actual:
@@ -819,11 +922,7 @@ def verify_standard_library(
     return list(roots)
 
 
-def verify_import_paths(
-    declared_import_paths: Any,
-    *,
-    actual_sys_path: list[str] | None = None,
-) -> list[str]:
+def verify_import_paths(declared_import_paths: Any) -> list[str]:
     """Verify sys.path item-by-item against approved import_paths per §5."""
     if type(declared_import_paths) is not list or not declared_import_paths:
         raise CheckError("import_paths: expected non-empty list")
@@ -846,8 +945,7 @@ def verify_import_paths(
             dir_fd, _ = _open_dir_nofollow_parts(parts)
             os.close(dir_fd)
 
-    observed = list(sys.path) if actual_sys_path is None else actual_sys_path
-    if observed != declared_import_paths:
+    if list(sys.path) != declared_import_paths:
         raise CheckError("import_paths: actual sys.path disagrees with approved import_paths")
     return list(declared_import_paths)
 
@@ -857,15 +955,13 @@ def verify_loaded_checker_modules(
     checkout: str,
     comparison_code_sha256: dict[str, str],
     tag_blobs_by_path: dict[str, bytes],
-    loaded_modules: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Verify loaded local repository modules belong to checkout and match tagged blobs."""
     checkout_parts = validate_private_abs_path(checkout, label="checkout")
-    mods = sys.modules if loaded_modules is None else loaded_modules
     prefix = checkout + "/"
 
     verified_paths: dict[str, str] = {}
-    for mod_name, mod in list(mods.items()):
+    for mod_name, mod in list(sys.modules.items()):
         if mod is None:
             continue
         mod_file = getattr(mod, "__file__", None)
@@ -1020,9 +1116,7 @@ def admit_repository(checkout: str) -> None:
         os.close(git_fd)
 
 
-def _strict_git_env(fixed_path_env: str) -> dict[str, str]:
-    if type(fixed_path_env) is not str or not fixed_path_env:
-        raise CheckError("fixed_path_env must be a non-empty string")
+def _strict_git_env() -> dict[str, str]:
     return {
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -1032,16 +1126,11 @@ def _strict_git_env(fixed_path_env: str) -> dict[str, str]:
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_OPTIONAL_LOCKS": "0",
         "LC_ALL": "C",
-        "PATH": fixed_path_env,
+        "PATH": FORMAL_GIT_PATH,
     }
 
 
-def _run_capped_git(
-    checkout: str,
-    git_args: list[str],
-    *,
-    fixed_path_env: str,
-) -> bytes:
+def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
     """Run one allowed offline Git command with strict env and 64 MiB / 64 KiB I/O caps."""
     argv = [
         FORMAL_GIT_EXECUTABLE,
@@ -1057,7 +1146,7 @@ def _run_capped_git(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=_strict_git_env(fixed_path_env),
+        env=_strict_git_env(),
         close_fds=True,
     )
     assert proc.stdout is not None and proc.stderr is not None
@@ -1069,6 +1158,7 @@ def _run_capped_git(
     out_chunks: list[bytes] = []
     out_total = 0
     err_total = 0
+    rc: int | None = None
     try:
         while sel.get_map():
             for key, _ in sel.select():
@@ -1079,19 +1169,18 @@ def _run_capped_git(
                 if key.data == "stdout":
                     out_total += len(chunk)
                     if out_total > GIT_STDOUT_LIMIT:
-                        proc.kill()
-                        proc.wait()
                         raise CheckError("Git stdout exceeded 64 MiB limit")
                     out_chunks.append(chunk)
                 else:
                     err_total += len(chunk)
                     if err_total > GIT_STDERR_LIMIT:
-                        proc.kill()
-                        proc.wait()
                         raise CheckError("Git stderr exceeded 64 KiB limit")
         rc = proc.wait()
     finally:
         sel.close()
+        if rc is None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
         proc.stdout.close()
         proc.stderr.close()
 
@@ -1103,7 +1192,7 @@ def _run_capped_git(
 class _CatFileBatch:
     """Single persistent ``git cat-file --batch`` process with cumulative I/O caps and SHA-1 check."""
 
-    def __init__(self, checkout: str, *, fixed_path_env: str) -> None:
+    def __init__(self, checkout: str) -> None:
         argv = [
             FORMAL_GIT_EXECUTABLE,
             "--no-pager",
@@ -1119,7 +1208,7 @@ class _CatFileBatch:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=_strict_git_env(fixed_path_env),
+            env=_strict_git_env(),
             close_fds=True,
         )
         self._stdout_total = 0
@@ -1347,27 +1436,19 @@ def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
 class StrictOfflineGitReader:
     """Offline 6-command strict Git reader per SCHEMAS-v10 §10 (never invokes ls-remote)."""
 
-    def __init__(
-        self,
-        checkout: str,
-        *,
-        git_pin: dict[str, str],
-        fixed_path_env: str,
-    ) -> None:
+    def __init__(self, checkout: str, *, git_pin: dict[str, str]) -> None:
         validate_private_abs_path(checkout, label="checkout")
-        verify_git_pin(git_pin, fixed_path_env=fixed_path_env)
+        verify_git_pin(git_pin)
         admit_repository(checkout)
 
         self._checkout = checkout
-        self._fixed_path_env = fixed_path_env
-        self._batch = _CatFileBatch(checkout, fixed_path_env=fixed_path_env)
+        self._batch = _CatFileBatch(checkout)
         self._tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
 
-        # Command 1: rev-parse --is-shallow-repository
+        initialized = False
         try:
-            shallow = _run_capped_git(
-                checkout, ["rev-parse", "--is-shallow-repository"], fixed_path_env=fixed_path_env
-            )
+            # Command 1: rev-parse --is-shallow-repository
+            shallow = _run_capped_git(checkout, ["rev-parse", "--is-shallow-repository"])
             if shallow != b"false\n":
                 raise CheckError("Shallow repository rejected")
 
@@ -1375,7 +1456,7 @@ class StrictOfflineGitReader:
             self._main_pin = self._rev_parse_ref(LOCAL_MAIN_PIN_REF)
 
             # Command 3: rev-parse HEAD
-            head_out = _run_capped_git(checkout, ["rev-parse", "HEAD"], fixed_path_env=fixed_path_env)
+            head_out = _run_capped_git(checkout, ["rev-parse", "HEAD"])
             head_hex = head_out.decode("ascii", errors="strict").rstrip("\n")
             if head_out != head_hex.encode("ascii") + b"\n" or not is_commit_hex(head_hex):
                 raise CheckError("Invalid HEAD revision")
@@ -1385,17 +1466,12 @@ class StrictOfflineGitReader:
             status_out = _run_capped_git(
                 checkout,
                 ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"],
-                fixed_path_env=fixed_path_env,
             )
             if status_out != b"":
                 raise CheckError("Working tree is not clean (modified, untracked, or ignored files present)")
 
             # Command 5: rev-list --first-parent <pinned_main>
-            rev_out = _run_capped_git(
-                checkout,
-                ["rev-list", "--first-parent", self._main_pin],
-                fixed_path_env=fixed_path_env,
-            )
+            rev_out = _run_capped_git(checkout, ["rev-list", "--first-parent", self._main_pin])
             chain = [line.decode("ascii", errors="strict") for line in rev_out.splitlines()]
             if not chain or chain[0] != self._main_pin:
                 raise CheckError("First-parent history does not start at pinned main")
@@ -1409,9 +1485,10 @@ class StrictOfflineGitReader:
             self._commits: dict[str, tuple[str, tuple[str, ...]]] = {}
             self._load_full_reachable_graph(self._main_pin)
             self._verify_first_parent_chain()
-        except CheckError:
-            self.close()
-            raise
+            initialized = True
+        finally:
+            if not initialized:
+                self.close()
 
     @property
     def checkout(self) -> str:
@@ -1432,11 +1509,7 @@ class StrictOfflineGitReader:
     def _rev_parse_ref(self, ref_name: str) -> str:
         if ref_name not in (LOCAL_MAIN_PIN_REF, V03_TAG_REF, K15_V02_TAG_REF):
             raise CheckError("Disallowed ref for rev-parse --verify")
-        out = _run_capped_git(
-            self._checkout,
-            ["rev-parse", "--verify", ref_name],
-            fixed_path_env=self._fixed_path_env,
-        )
+        out = _run_capped_git(self._checkout, ["rev-parse", "--verify", ref_name])
         hex_id = out.decode("ascii", errors="strict").rstrip("\n")
         if out != hex_id.encode("ascii") + b"\n" or not is_commit_hex(hex_id):
             raise CheckError("Invalid object ID returned by rev-parse --verify")
@@ -2120,6 +2193,7 @@ def load_verified_checker_deployment(
         expected_root_id_sha256=out_id["root_id_sha256"],
         label="public_output_root",
     )
+    ok = False
     try:
         private_dir = VerifiedDirectory(
             priv_id["path"],
@@ -2127,9 +2201,10 @@ def load_verified_checker_deployment(
             expected_root_id_sha256=priv_id["root_id_sha256"],
             label="private_evidence_root",
         )
-    except CheckError:
-        public_dir.close()
-        raise
+        ok = True
+    finally:
+        if not ok:
+            public_dir.close()
 
     return rec, public_dir, private_dir
 
@@ -2138,21 +2213,22 @@ def bootstrap_checker_context(
     *,
     stage: str,
     deployment_path: str,
-    entry_file: str,
-    fixed_path_env: str = "/usr/bin:/bin",
 ) -> dict[str, Any]:
     """Execute the §10 offline checker bootstrap sequence in strict order.
 
     1. Verify ``-I -S -B`` flags and absence of forbidden pre-auth modules.
-    2. Derive running checkout root from ``entry_file``.
+    2. Derive running checkout root strictly from this module's own ``__file__``
+       (no caller-supplied checkout/entry override).
     3. Read untrusted ``validation/v03-fit-environment.json`` strictly and extract ``git`` pin.
-    4. Verify ``/usr/bin/git`` SHA-256 and fixed ``PATH`` resolution.
+    4. Verify ``/usr/bin/git`` SHA-256 and ``FORMAL_GIT_PATH`` resolution.
     5. Admit repository metadata (exact ``.git/config`` and format-0 feature rejections).
     6. Open 6-command offline ``StrictOfflineGitReader`` (local ``refs/remotes/origin/main``).
     7. Load and verify post-tag authorizations in strict order and authenticate the
        bootstrap expectation against the matrix authorization and tagged Git blob.
     8. Hash-verify and load the private deployment and its public/private ``RootId`` dirs.
-    9. Verify ``StandardLibrary``, ``import_paths``, and loaded local modules against tag blobs.
+    9. Verify checker environment (running CPython path/version/SHA-256, mapped libm
+       path/SHA-256, x86_64 architecture), ``StandardLibrary``, ``import_paths``, and
+       all loaded local modules against tagged blobs.
 
     Does NOT write any formal receipt. Caller must close ``git_reader``, ``public_dir``,
     and ``private_dir``.
@@ -2162,11 +2238,12 @@ def bootstrap_checker_context(
     verify_isolated_startup_flags()
     verify_no_forbidden_preauth_modules()
 
-    validate_private_abs_path(entry_file, label="bootstrap.entry_file")
+    module_file = __file__
+    validate_private_abs_path(module_file, label="bootstrap.module_file")
     suffix = "/validation/v03_check_fit.py"
-    if not entry_file.endswith(suffix) or len(entry_file) <= len(suffix):
-        raise CheckError("bootstrap.entry_file: must end with /validation/v03_check_fit.py")
-    running_checkout = entry_file[:-len(suffix)]
+    if not module_file.endswith(suffix) or len(module_file) <= len(suffix):
+        raise CheckError("bootstrap.module_file: must reside at <checkout>/validation/v03_check_fit.py")
+    running_checkout = module_file[:-len(suffix)]
     validate_private_abs_path(running_checkout, label="bootstrap.running_checkout")
 
     # Step 3: read initially untrusted bootstrap expectation and extract only 'git'
@@ -2179,11 +2256,10 @@ def bootstrap_checker_context(
     git_pin = env_obj["git"]
 
     # Steps 4-6: verify git pin, admit repository, open offline 6-command Git reader
-    git_reader = StrictOfflineGitReader(
-        running_checkout, git_pin=git_pin, fixed_path_env=fixed_path_env
-    )
+    git_reader = StrictOfflineGitReader(running_checkout, git_pin=git_pin)
     public_dir: VerifiedDirectory | None = None
     private_dir: VerifiedDirectory | None = None
+    succeeded = False
     try:
         # Step 7: verify post-tag authorizations and authenticate bootstrap expectation
         auths = load_verified_authorizations(git_reader, up_to_stage=stage)
@@ -2206,7 +2282,8 @@ def bootstrap_checker_context(
             expected_checkout=running_checkout,
         )
 
-        # Step 9: verify StandardLibrary, import_paths, and loaded local modules
+        # Step 9: verify checker interpreter/libm/arch, StandardLibrary, import_paths & loaded modules
+        checker_env = observe_and_verify_checker_environment(env_obj, deployment)
         verify_standard_library(deployment["runtime"]["standard_library"])
         verify_import_paths(deployment["runtime"]["import_paths"])
         cmp_map = matrix_auth["comparison_code_sha256"]
@@ -2220,13 +2297,14 @@ def bootstrap_checker_context(
             tag_blobs_by_path=tag_blobs,
         )
         verify_no_forbidden_preauth_modules()
-    except CheckError:
-        if private_dir is not None:
-            private_dir.close()
-        if public_dir is not None:
-            public_dir.close()
-        git_reader.close()
-        raise
+        succeeded = True
+    finally:
+        if not succeeded:
+            if private_dir is not None:
+                private_dir.close()
+            if public_dir is not None:
+                public_dir.close()
+            git_reader.close()
 
     return {
         "checkout": running_checkout,
@@ -2235,6 +2313,7 @@ def bootstrap_checker_context(
         "deployment": deployment,
         "public_dir": public_dir,
         "private_dir": private_dir,
+        "checker_environment": checker_env,
         "verified_modules": verified_modules,
     }
 
