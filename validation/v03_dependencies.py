@@ -1,0 +1,200 @@
+"""Find the tracked Python import closure without importing project modules."""
+
+import ast
+from dataclasses import dataclass
+from importlib.util import resolve_name
+from pathlib import PurePosixPath
+
+from validation.holdout import sha256
+
+
+@dataclass(frozen=True)
+class DynamicSite:
+    path: str
+    source_sha256: str
+    owner: tuple[str, ...]
+    position: tuple[int, int]
+    expression: str
+
+
+_COMPILER_PATH = "python/virtualgpu/frontend/compiler.py"
+_COMPILER_SHA256 = "aedb1b1bd4eb98edcc39c3a20ef0687f0af1baca0b5ae537e7c30c82ddb3d76e"
+_WORKLOAD_MODULES = ("validation.runner", "validation.attention")
+
+
+def _compiler_site(owner, line, col, expression):
+    call = ast.parse(expression, mode="eval").body
+    return DynamicSite(
+        _COMPILER_PATH,
+        _COMPILER_SHA256,
+        (owner,),
+        (line, col),
+        ast.dump(call, include_attributes=False),
+    )
+
+
+# These pins describe reachable code, including batch functions excluded
+# from v0.3 execution. They do not restrict the general compiler at runtime.
+APPROVED_SITES = {
+    DynamicSite(
+        "validation/v03_ptxas.py",
+        "c820967564c47b3aa827e8fabe4aed7090f4c0c0d08da4857005a33374a98a0a",
+        ("PtxasPin", "probe_version"),
+        (44, 14),
+        ast.dump(
+            ast.parse(
+                'subprocess.check_output([os.fspath(self.path), "--version"], stderr=subprocess.STDOUT)',
+                mode="eval",
+            ).body,
+            include_attributes=False,
+        ),
+    ): (),
+    _compiler_site(
+        "_can_import_kernel", 604, 14, "importlib.import_module(mod_name)"
+    ): _WORKLOAD_MODULES,
+    _compiler_site("_aot_worker", 645, 14, "importlib.import_module(mod_name)"): _WORKLOAD_MODULES,
+    _compiler_site(
+        "get_ptxas_version",
+        244,
+        10,
+        'subprocess.check_output([ptxas_path, "--version"], text=True, stderr=subprocess.STDOUT)',
+    ): (),
+    _compiler_site(
+        "run_ptxas_verbose",
+        359,
+        15,
+        'subprocess.run([ptxas_path, *flags, ptx_file, "-o", cubin_file], '
+        "capture_output=True, text=True, check=False)",
+    ): (),
+}
+
+
+def module_index(paths):
+    modules = {}
+    for path in paths:
+        if not path.endswith(".py"):
+            continue
+        name = path.removeprefix("python/")
+        name = name.removesuffix("/__init__.py") if name.endswith("/__init__.py") else name[:-3]
+        name = name.replace("/", ".")
+        if name in modules:
+            raise ValueError(f"Ambiguous tracked module: {name}")
+        modules[name] = path
+    return modules
+
+
+def _imported_modules(node, package):
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom):
+        base = node.module or ""
+        if node.level:
+            base = resolve_name("." * node.level + base, package)
+        return [base, *(f"{base}.{alias.name}" for alias in node.names)]
+    return []
+
+
+class _Calls(ast.NodeVisitor):
+    def __init__(self, path, source, tree):
+        self.path = path
+        self.digest = sha256(source)
+        self.owners = []
+        self.sites = []
+        self.aliases = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        self.aliases[alias.asname] = alias.name
+            if isinstance(node, ast.ImportFrom) and not node.level:
+                for alias in node.names:
+                    self.aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def visit_FunctionDef(self, node):
+        self.owners.append(node.name)
+        self.generic_visit(node)
+        self.owners.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_ClassDef = visit_FunctionDef
+
+    def visit_Call(self, node):
+        target = ast.unparse(node.func)
+        head, dot, tail = target.partition(".")
+        target = self.aliases.get(head, head) + dot + tail
+        dynamic = target in {
+            "exec",
+            "eval",
+            "__import__",
+            "builtins.exec",
+            "builtins.eval",
+            "builtins.__import__",
+            "importlib.import_module",
+            "importlib.util.spec_from_file_location",
+            "runpy.run_module",
+            "runpy.run_path",
+        }
+        launcher = target in {
+            "subprocess.Popen",
+            "subprocess.run",
+            "subprocess.check_call",
+            "subprocess.check_output",
+            "subprocess.call",
+            "os.system",
+        }
+        if dynamic or (launcher and not _literal_git(node)):
+            self.sites.append(
+                DynamicSite(
+                    self.path,
+                    self.digest,
+                    tuple(self.owners),
+                    (node.lineno, node.col_offset),
+                    ast.dump(node, include_attributes=False),
+                )
+            )
+        self.generic_visit(node)
+
+
+def _literal_git(node):
+    return (
+        bool(node.args)
+        and isinstance(node.args[0], (ast.List, ast.Tuple))
+        and bool(node.args[0].elts)
+        and isinstance(node.args[0].elts[0], ast.Constant)
+        and node.args[0].elts[0].value == "git"
+        and not any(keyword.arg == "shell" for keyword in node.keywords)
+    )
+
+
+def import_closure(root, root_modules, tracked, approved_sites):
+    """Return source paths and reject dynamic sites outside reviewed source pins."""
+    modules = module_index(tracked)
+    pending = list(root_modules)
+    visited = set()
+    while pending:
+        module = pending.pop()
+        path = modules[module]
+        if path in visited:
+            continue
+        visited.add(path)
+        source = (root / PurePosixPath(path)).read_bytes()
+        tree = ast.parse(source, filename=path)
+        package = module if path.endswith("/__init__.py") else module.rpartition(".")[0]
+        imports = {module}
+        for node in ast.walk(tree):
+            imports.update(_imported_modules(node, package))
+        calls = _Calls(path, source, tree)
+        calls.visit(tree)
+        for site in calls.sites:
+            if site not in approved_sites:
+                raise ValueError(
+                    f"Unreviewed dynamic call in {path}:{site.position[0]} ({'.'.join(site.owner)})"
+                )
+            imports.update(approved_sites[site])
+        for name in imports:
+            parts = name.split(".")
+            for end in range(1, len(parts) + 1):
+                parent = ".".join(parts[:end])
+                if parent in modules and modules[parent] not in visited:
+                    pending.append(parent)
+    return visited
