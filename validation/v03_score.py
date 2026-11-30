@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from validation.holdout import sha256
-from validation.provenance import REPO_ROOT, require_formal_build
+from validation.provenance import COMMIT_SHA, REPO_ROOT, require_formal_build
 from validation.v02_score import (
     aggregate,
     check_predictions,
@@ -248,6 +248,11 @@ def prepare_collection(freeze, inputs, root, aot_directory, archive, capture_pro
             if set(effective) != {1, 2, 3}:
                 raise ValueError(f"{name}/{key}: all three valid sessions are required")
             first = effective[1][1]
+            # Scoring compares every parsed report with this commit after the attempt marker.
+            commit = first.get("source_commit")
+            if (not isinstance(commit, str) or not COMMIT_SHA.fullmatch(commit)
+                    or any(row.get("source_commit") != commit for _, row in effective.values())):
+                raise ValueError(f"{name}/{key}: effective sessions need one valid source commit")
             entries[key] = {
                 "case": case, "reports": effective, "failed": failed, "forecasts": forecast,
                 "capture_sha256": artifact["sha256"], "capture_profile_sha256": first["profile_sha256"],

@@ -565,3 +565,150 @@ def test_produced_bundle_with_changed_identity_or_reference_is_rejected(
     with pytest.raises(ValueError):
         publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
     assert not destination.exists()
+
+
+SOURCE = "4" * 40
+OTHER_SOURCE = "5" * 40
+
+
+@pytest.fixture
+def sealed_collection(tmp_path, monkeypatch, frozen_archives):
+    """Add synthetic receipts and empty sealed files for every registered case-session."""
+    inputs, release, freeze, _, write = frozen_archives
+    aot_directory = tmp_path / "aot"
+    aot_directory.mkdir()
+    members = json.dumps({"tile": {"status": "resource_exceeded", "exceeded": ["fixture"]}})
+    (aot_directory / "fixture.json").write_bytes(members.encode())
+    aot_sha = sha256(members.encode())
+    names = sorted(f"{device}-{family}" for device in DEVICES for family in FAMILIES)
+    inputs["aot"] = {
+        "manifests": dict.fromkeys(FAMILIES, DIGEST),
+        "cohorts": {
+            name: {"cases": {"fixture": {"aot_file": "fixture.json", "aot_sha256": aot_sha}}}
+            for name in names
+        },
+    }
+    seals = {}
+    for name in names:
+        device, family = name.split("-")
+        seals[name] = {
+            "device": device,
+            "family": family,
+            "release_sha256": DIGEST,
+            "pending": [],
+            "failures": {},
+            "reports": {
+                f"fixture-session-{session}.json": {
+                    "case_id": "fixture",
+                    "session": session,
+                    "attempt": 1,
+                    "status": "complete",
+                    "sha256": DIGEST,
+                    "aot_sha256": aot_sha,
+                    "manifest_sha256": DIGEST,
+                    "release_sha256": DIGEST,
+                    "profile_sha256": DIGEST,
+                    "kernel_key": "fixture",
+                    "source_commit": SOURCE,
+                }
+                for session in (1, 2, 3)
+            },
+        }
+
+    def write_seals():
+        write()
+        for name, seal in seals.items():
+            sealed = tmp_path / name / "sealed"
+            sealed.mkdir(parents=True)
+            for filename, row in (seal["reports"] | seal["failures"]).items():
+                if "sha256" in row:
+                    (sealed / filename).touch()
+            path = tmp_path / f"{name}-seal.json"
+            path.write_bytes(raw := json.dumps(seal).encode())
+            freeze["seals"][name] = {"path": path.name, "sha256": sha256(raw)}
+
+    monkeypatch.setattr(v03_score, "verify_published_seals", lambda *_: None)
+    return inputs, release, freeze, seals, aot_directory, write_seals
+
+
+def _retry_third_session(seal, source):
+    reports = seal["reports"]
+    failed = {**reports.pop("fixture-session-3.json"), "status": "protocol_failed"}
+    failed["source_commit"] = OTHER_SOURCE
+    seal["failures"]["fixture-session-3.json"] = failed
+    reports["fixture-session-3-attempt-2.json"] = {
+        **failed,
+        "attempt": 2,
+        "status": "complete",
+        "source_commit": source,
+    }
+
+
+@pytest.mark.parametrize("retried", (False, True))
+def test_sessions_from_one_source_commit_reach_scoring(
+    tmp_path, monkeypatch, sealed_collection, retried
+):
+    inputs, release, freeze, seals, aot_directory, write_seals = sealed_collection
+    if retried:
+        # The failed first attempt used another commit. Only the effective retry is compared.
+        _retry_third_session(seals["gb10-gemm"], SOURCE)
+    write_seals()
+    marker = tmp_path / f".v03-score-{DIGEST}.started.json"
+    verified = []
+
+    def verify(collection):
+        assert not marker.exists()
+        entry = collection["gb10-gemm"]["fixture"]
+        assert entry["capture"]["source"]["commit"] == SOURCE
+        assert len(entry["failed"]) == retried
+        verified.append(collection)
+        return {}
+
+    def score(collection, _snapshots):
+        assert marker.is_file()
+        return {name: {"pass": True, "cases": {}} for name in collection}
+
+    monkeypatch.setattr(v03_score, "verify_collection_reports", verify)
+    monkeypatch.setattr(v03_score, "score_collection", score)
+    result = tmp_path / "result.json"
+    v03_score.run_scoring(
+        "main", tmp_path, aot_directory, result, freeze, DIGEST, DIGEST, release, inputs
+    )
+    assert len(verified) == 1 and result.is_file()
+
+
+@pytest.mark.parametrize(
+    "change", ("different", "missing", "abbreviated", "not-text", "retry-different")
+)
+def test_mixed_source_commits_stop_before_marker_and_reports(
+    tmp_path, monkeypatch, sealed_collection, change
+):
+    inputs, release, freeze, seals, aot_directory, write_seals = sealed_collection
+    seal = seals["rtx4070-attention"]
+    row = seal["reports"]["fixture-session-2.json"]
+    if change == "different":
+        row["source_commit"] = OTHER_SOURCE
+    if change == "missing":
+        del row["source_commit"]
+    if change == "abbreviated":
+        for report in seal["reports"].values():
+            report["source_commit"] = SOURCE[:12]
+    if change == "not-text":
+        for report in seal["reports"].values():
+            report["source_commit"] = 4
+    if change == "retry-different":
+        _retry_third_session(seal, OTHER_SOURCE)
+    write_seals()
+
+    def opened(*args):
+        pytest.fail("A sealed report was read after inconsistent receipts")
+
+    monkeypatch.setattr(v03_score, "verify_reports", opened)
+    monkeypatch.setattr(v03_score, "report_timings", opened)
+    result = tmp_path / "result.json"
+    with pytest.raises(ValueError, match="one valid source commit"):
+        v03_score.run_scoring(
+            "main", tmp_path, aot_directory, result, freeze, DIGEST, DIGEST, release, inputs
+        )
+    assert not list(tmp_path.glob(".v03-score-*")) and not result.exists()
+    assert not list(tmp_path.glob("v03-control-*"))
