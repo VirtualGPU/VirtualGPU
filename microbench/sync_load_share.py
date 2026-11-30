@@ -28,6 +28,8 @@ REUSE_POINTS = set(product(("l2", "dram"), (1,), ("disjoint",), LOADS)) | set(
     product(("l2", "dram"), (2,), ("disjoint", "shared"), LOADS)
 )
 ARCHITECTURES = ("sm_89", "sm_121", "sm_121a")
+# SHARED reported for both selected sync-load kernel pairs in the sm_121 measurement build.
+SM121_SYNC_LOAD_REPORTED_SHARED_BYTES = 1024
 
 
 def smem_request(ctas):
@@ -105,8 +107,7 @@ def binary_receipt(binary, output, mode, arch, cuobjdump="cuobjdump"):
     if sha256(binary.read_bytes()).hexdigest() != digest:
         raise ValueError("The binary changed during disassembly.")
     result = sass_check(sass, mode)
-    # The registered sm_121 build reports this baseline for both sync-load modes.
-    expected_shared = RESERVED if arch == "sm_121" else 0
+    expected_shared = SM121_SYNC_LOAD_REPORTED_SHARED_BYTES if arch == "sm_121" else 0
     for _, branch, info in symbols:
         usage = {name: int(value) for name, value in re.findall(r"(\w+):(\d+)", info)}
         result["instances"][LOADS[int(branch)]]["resources"] = usage
