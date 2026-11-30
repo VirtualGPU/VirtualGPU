@@ -177,16 +177,27 @@ _PATH_START = re.compile(
 _UNQUOTED_END = re.compile(r"[\s\"'`:;,()\[\]{}<>|=*?]")
 
 
-def public_reason(reason):
+_SAFE_COMPONENT = "[A-Za-z0-9._+-]"
+_SAFE_PATH = re.compile(rf"(?:/{_SAFE_COMPONENT}+)+")
+_SAFE_REST = re.compile(rf"(?:/{_SAFE_COMPONENT}+)*/?")
+
+
+def public_reason(reason, approved_paths=()):
     """Replace each absolute POSIX path in a failure reason and keep all other text.
 
     A path directly after a quotation mark runs to the matching mark on the same line.
+    A path that starts with an approved path, on a component boundary, covers that path
+    and the unambiguous components after it. The longest approved path wins.
     Any other path ends at whitespace or at one of the characters ``"'`:;,()[]{}<>|=*?``,
     so the rest of an unquoted path that contains one of them stays in the text.
     Relative paths, home-relative paths and Windows paths are left unchanged.
+    This is not a complete privacy guarantee.
     """
     if not isinstance(reason, str):
         raise ValueError("Expected a text failure reason")
+    approved = sorted(set(approved_paths), key=lambda path: len(str(path)), reverse=True)
+    if any(not isinstance(path, str) or not _SAFE_PATH.fullmatch(path) for path in approved):
+        raise ValueError("Approved paths must be absolute and use unambiguous characters")
     parts, position = [], 0
     while match := _PATH_START.search(reason, position):
         start = match.start()
@@ -195,6 +206,8 @@ def public_reason(reason):
         line_end = len(reason) if line_end == -1 else line_end
         end = reason.find(quote, start, line_end) if quote else -1
         if end == -1:
+            end = _approved_end(reason, start, approved)
+        if end == -1:
             stop = _UNQUOTED_END.search(reason, start)
             end = stop.start() if stop else len(reason)
             if reason[end - 1] == "." and end - start > 2:
@@ -202,3 +215,17 @@ def public_reason(reason):
         parts += [reason[position:start], PATH_PLACEHOLDER]
         position = end
     return "".join((*parts, reason[position:]))
+
+
+def _approved_end(reason, start, approved):
+    for path in approved:
+        end = start + len(path)
+        if reason.startswith(path, start) and not re.match(_SAFE_COMPONENT, reason[end : end + 1]):
+            longest = _SAFE_REST.match(reason, end).end()
+            # A final dot before a space or the end of the text closes a sentence.
+            if longest > end and reason[longest - 1] == "." and not reason[longest:].strip(" \n"):
+                longest -= 1
+            elif longest > end and reason[longest - 1] == "." and reason[longest : longest + 1] in " \n":
+                longest -= 1
+            return longest
+    return -1

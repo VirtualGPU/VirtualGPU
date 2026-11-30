@@ -430,3 +430,48 @@ def test_public_reason_cases_that_need_a_decision():
     assert public_reason("see //server/share/x") == "see //server/share/x"
     with pytest.raises(ValueError):
         public_reason(["registers_per_thread"])
+
+
+APPROVED = ("/srv/run", "/srv/run/cache", "/opt/tools/bin/ptxas", "/srv")
+
+
+@pytest.mark.parametrize(
+    ("reason", "public"),
+    (
+        ("cannot write /srv/run/cache/k.ptx now", "cannot write <path> now"),
+        ("cannot write /srv/run/cache/a/b/c.json, retry", "cannot write <path>, retry"),
+        ("at /srv/run/cache.", "at <path>."),
+        ("at /srv/run/cache/k.ptx. Next sentence", "at <path>. Next sentence"),
+        ("root /srv/run/ only", "root <path> only"),
+        ("/srv/run:/srv/run/cache:/usr/bin", "<path>:<path>:<path>"),
+        ("tool /opt/tools/bin/ptxas failed", "tool <path> failed"),
+        ("tool /opt/tools/bin/ptxas-extra failed", "tool <path> failed"),
+        ("near /srv/running/x and /srvx/y", "near <path> and <path>"),
+        ("file:///srv/run/k.ptx", "file://<path>"),
+        ("'/srv/run/my dir/k.ptx' missing", "'<path>' missing"),
+        ("open /srv/run/k.ptx中文 failed", "open <path>中文 failed"),
+        ("open /srv/run/k.ptx(1) failed", "open <path>(1) failed"),
+        ("ratio 3/4 under /srv", "ratio 3/4 under <path>"),
+        ("see srv/run/cache and run/cache", "see srv/run/cache and run/cache"),
+        ("prefix-/srv/run/x", "prefix-/srv/run/x"),
+    ),
+)
+def test_public_reason_ends_approved_paths_on_component_boundaries(reason, public):
+    from validation.v03_forecast_rows import public_reason
+
+    assert public_reason(reason, APPROVED) == public
+    assert public_reason(reason, reversed(APPROVED)) == public
+
+
+def test_public_reason_with_approved_paths_still_has_known_gaps():
+    from validation.v03_forecast_rows import public_reason
+
+    # A tool created a name with a space below an approved directory, without quotes.
+    assert public_reason("open /srv/run/my dir/k.ptx", APPROVED) == "open <path> dir/k.ptx"
+    # A path that was never bound and holds a comma.
+    assert public_reason("open /var/a,b/k.ptx", APPROVED) == "open <path>,b/k.ptx"
+    # Other text that follows an unbound path without a delimiter is swallowed.
+    assert public_reason("open /var/k.ptx中文 failed", APPROVED) == "open <path> failed"
+    for invalid in ("relative/run", "/srv/my dir", "/srv/a,b", "/srv/中", "/srv//run", "/srv/run/"):
+        with pytest.raises(ValueError, match="Approved paths"):
+            public_reason("text", (invalid,))
