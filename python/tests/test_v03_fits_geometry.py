@@ -102,6 +102,70 @@ def test_single_explicit_fit_and_published_reference(tmp_path, fit_bundle):
 
 
 @pytest.mark.parametrize(
+    ("token", "message"),
+    [
+        pytest.param(b"1e999", "Non-finite JSON number", id="positive-overflow"),
+        pytest.param(b"-1e999", "Non-finite JSON number", id="negative-overflow"),
+        pytest.param(b"NaN", "Non-finite JSON number", id="nan"),
+        pytest.param(b"0, \"intercept\": 0", "Duplicate JSON field", id="duplicate-field"),
+        pytest.param(b"9" * 10_000, "Invalid JSON", id="integer-digit-limit"),
+        pytest.param(b"[" * 10_000 + b"0" + b"]" * 10_000, "Invalid JSON", id="nesting-limit"),
+    ],
+)
+def test_bound_fit_rejects_invalid_json(tmp_path, fit_bundle, token, message):
+    identity, bundle = fit_bundle
+    raw = json.dumps(bundle).encode().replace(b'"intercept": 0', b'"intercept": ' + token, 1)
+    path = "fit.json"
+    (tmp_path / path).write_bytes(raw)
+    digest = sha256(raw)
+    with pytest.raises(ValueError, match=message):
+        load_bound_fit(
+            tmp_path, path, digest, expected_binding={"path": path, "sha256": digest}, **identity
+        )
+
+
+@pytest.mark.parametrize(
+    "encoding",
+    ["utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"],
+)
+def test_bound_fit_rejects_non_utf8_json(tmp_path, fit_bundle, encoding):
+    identity, bundle = fit_bundle
+    raw = json.dumps(bundle).encode(encoding)
+    path = tmp_path / "fit.json"
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="^Invalid JSON$"):
+        load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
+
+
+@pytest.mark.parametrize(
+    "invalid_utf8",
+    [
+        pytest.param(b"\xed\xa0\x80", id="surrogate"),
+        pytest.param(b"\xc0\xaf", id="overlong"),
+        pytest.param(b"\xe2\x82", id="truncated"),
+    ],
+)
+def test_bound_fit_rejects_invalid_utf8_bytes(tmp_path, fit_bundle, invalid_utf8):
+    identity, bundle = fit_bundle
+    raw = json.dumps(bundle).encode().replace(b'"fixture"', b'"' + invalid_utf8 + b'"', 1)
+    path = tmp_path / "fit.json"
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="^Invalid JSON$"):
+        load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
+
+
+@pytest.mark.parametrize(("text", "ensure_ascii"), [("\u03bb", False), ("\ud800", True)])
+def test_bound_fit_accepts_utf8_and_json_escapes(tmp_path, fit_bundle, text, ensure_ascii):
+    identity, bundle = fit_bundle
+    bundle["runtime"]["numpy"] = text
+    raw = json.dumps(bundle, ensure_ascii=ensure_ascii).encode("utf-8")
+    path = tmp_path / "fit.json"
+    path.write_bytes(raw)
+    fits = load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
+    assert {family: len(fit.weights) for family, fit in fits.items()} == FEATURE_WIDTHS
+
+
+@pytest.mark.parametrize(
     "mutation",
     [
         "training_profile",
