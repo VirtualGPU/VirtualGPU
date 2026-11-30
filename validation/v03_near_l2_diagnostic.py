@@ -20,7 +20,9 @@ from validation.v03_geometry import (
     LOW_BYTES,
     NEAR_L2_29,
     RESIDENT_WAVE,
+    UNCOMPUTABLE_REASON,
     diagnostic_source_digests,
+    official_ir_unavailable,
     verify_geometry,
 )
 from validation.v03_ldmatrix import canonical_ir
@@ -41,7 +43,6 @@ from validation.v03_score import (
     verify_score_approval,
 )
 
-UNCOMPUTABLE_REASON = "L2 geometry requires inline strided access maps"
 U64_MAX = (1 << 64) - 1
 
 
@@ -176,30 +177,6 @@ def verify_official_archive_bindings(official, checkout, inputs, release_inputs)
     checked_ir_bindings(ir_index, _inventory(inputs))
 
 
-def _format_reason(reason):
-    if isinstance(reason, str):
-        text = reason.strip()
-        if text:
-            return text
-        raise ValueError("Unavailable geometry reason must be non-empty")
-    if isinstance(reason, (list, dict)) and reason:
-        return json.dumps(reason, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    raise ValueError("Unavailable geometry reason must be a non-empty string or structure")
-
-
-def _unavailable_from_ir_record(ir_record):
-    status = ir_record.get("status")
-    if status == "unsupported":
-        return {"status": "unsupported", "reason": _format_reason(ir_record.get("reason"))}
-    if status == "failed":
-        stage = ir_record.get("stage")
-        reason = _format_reason(ir_record.get("reason"))
-        if isinstance(stage, str) and stage.strip():
-            return {"status": "missing", "reason": f"official IR missing ({stage}): {reason}"}
-        return {"status": "missing", "reason": f"official IR missing: {reason}"}
-    raise ValueError(f"Unsupported official IR status for geometry: {status!r}")
-
-
 def _validate_diagnostic_output(result, expected_cache):
     if not isinstance(result, dict):
         raise ValueError("Diagnostic entry point must return a dict")
@@ -272,7 +249,6 @@ def build_geometry_artifact(
     triplet = _resident_wave_summary(inputs)
     rows = {}
     hits = []
-    seen_ir = {}
 
     for family in FAMILIES:
         cohort = f"gb10-{family}"
@@ -284,18 +260,13 @@ def build_geometry_artifact(
             for config_id in sorted(case["config_ids"]):
                 ir_record = official_case_ir[config_id]
                 if ir_record["status"] != "ok":
-                    unavailable = _unavailable_from_ir_record(ir_record)
+                    unavailable = official_ir_unavailable(ir_record)
                     config_rows = {
                         cache: {"w1": dict(unavailable), "w2": dict(unavailable)}
                         for cache in CACHES
                     }
                 else:
-                    digest = ir_record["sha256"]
-                    ir_text = read_canonical_ir_file(root, digest)
-                    previous = seen_ir.get(digest)
-                    if previous is not None and previous != ir_text:
-                        raise ValueError(f"ir/{digest}.json changed during diagnostic run")
-                    seen_ir[digest] = ir_text
+                    ir_text = read_canonical_ir_file(root, ir_record["sha256"])
                     config_rows = {}
                     for cache in CACHES:
                         raw_result = diagnose_fn(ir_text, profile_text, cache)
@@ -344,7 +315,14 @@ def build_geometry_artifact(
 
 
 def write_geometry_artifact(destination, artifact):
-    """Durably publish one verified geometry artifact without overwriting an existing file."""
+    """Write a JSON payload once via hard-link without overwriting an existing destination.
+
+    This low-level helper does not validate the artifact, check authorization,
+    write an attempt marker, enforce a fixed output root, reject parent
+    symlinks, or update any run index. Callers must verify the artifact before
+    writing; the formal publication flow is deferred until the shared schemas
+    are finalized.
+    """
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError(destination)

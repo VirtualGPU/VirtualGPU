@@ -18,6 +18,8 @@ from validation.v03_geometry import (
     LOW_BYTES,
     NEAR_L2_29,
     RESIDENT_WAVE,
+    UNCOMPUTABLE_REASON,
+    official_ir_unavailable,
     verify_geometry,
     verify_geometry_before_release,
 )
@@ -770,3 +772,223 @@ def test_diagnostic_module_closure_and_scoring_prediction_closures():
     # Existing scoring and prediction closures remain bound and pass unchanged.
     v03_score.verify_scoring_dependencies()
     v03_predict.verify_prediction_dependencies()
+
+
+@pytest.mark.parametrize(
+    "bad_stage",
+    [None, "", "   ", 123, ["capture_aot"], " capture_aot ", "unknown_stage", "capture_aot): x"],
+)
+def test_failed_official_ir_requires_valid_registered_stage(tmp_path, bad_stage):
+    fx = _build_fixture(tmp_path)
+    official = deepcopy(fx["official"])
+    record = {"status": "failed", "reason": "ptxas error"}
+    if bad_stage is not None:
+        record["stage"] = bad_stage
+    official["ir"]["gb10-attention"]["attn-case-1"]["aot_failed"] = record
+    with pytest.raises(ValueError, match="registered failure stage"):
+        diag.build_geometry_artifact(
+            fx["root"],
+            official,
+            sha256(canonical_ir(official)),
+            fx["inputs"],
+            fx["release_inputs"],
+            fx["checkout"],
+            fx["diagnose"],
+        )
+
+
+def test_failed_stage_and_reason_encoding_is_injective():
+    stages = ("capture_aot", "frozen_frontend", "artifact_match")
+    reasons = (
+        "error",
+        " error ",
+        "a): b",
+        "frozen_frontend): error",
+        "official IR missing (capture_aot): nested",
+    )
+    encoded = [
+        official_ir_unavailable({"status": "failed", "stage": stage, "reason": reason})["reason"]
+        for stage in stages
+        for reason in reasons
+    ]
+    assert len(encoded) == len(set(encoded))
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "ok_whole_case_missing",
+        "failed_to_uncomputable",
+        "failed_to_unsupported",
+        "failed_reason_tampered",
+        "unsupported_to_missing",
+        "unsupported_reason_tampered",
+        "ok_w1_w2_split",
+        "uncomputable_to_unsupported",
+        "unsupported_to_uncomputable",
+    ],
+)
+def test_verify_geometry_rejects_status_relabeling_even_after_rehash(tmp_path, mutation):
+    fx = _build_fixture(tmp_path)
+    artifact = diag.build_geometry_artifact(
+        fx["root"],
+        fx["official"],
+        fx["official_sha"],
+        fx["inputs"],
+        fx["release_inputs"],
+        fx["checkout"],
+        fx["diagnose"],
+    )
+    tampered = deepcopy(artifact)
+    gemm_rows = tampered["rows"]["gemm"]["gemm-case-1"]
+    attn_rows = tampered["rows"]["attention"]["attn-case-1"]
+
+    if mutation == "ok_whole_case_missing":
+        for cfg in gemm_rows:
+            gemm_rows[cfg] = {
+                cache: {
+                    metric: {"status": "missing", "reason": "forged"} for metric in ("w1", "w2")
+                }
+                for cache in ("warm", "cold")
+            }
+        tampered["w1_w2_hits"] = [h for h in tampered["w1_w2_hits"] if h["family"] != "gemm"]
+    elif mutation == "failed_to_uncomputable":
+        attn_rows["aot_failed"]["warm"] = {
+            metric: {"status": "uncomputable", "reason": UNCOMPUTABLE_REASON}
+            for metric in ("w1", "w2")
+        }
+    elif mutation == "failed_to_unsupported":
+        attn_rows["aot_failed"]["warm"] = {
+            metric: {"status": "unsupported", "reason": "ptxas error"} for metric in ("w1", "w2")
+        }
+    elif mutation == "failed_reason_tampered":
+        attn_rows["aot_failed"]["cold"] = {
+            metric: {
+                "status": "missing",
+                "reason": "official IR missing (frozen_frontend): ptxas error",
+            }
+            for metric in ("w1", "w2")
+        }
+    elif mutation == "unsupported_to_missing":
+        attn_rows["aot_unsupported"]["warm"] = {
+            metric: {"status": "missing", "reason": '["smem_limit"]'} for metric in ("w1", "w2")
+        }
+    elif mutation == "unsupported_reason_tampered":
+        attn_rows["aot_unsupported"]["warm"] = {
+            metric: {"status": "unsupported", "reason": '["other_limit"]'}
+            for metric in ("w1", "w2")
+        }
+    elif mutation == "ok_w1_w2_split":
+        gemm_rows["low_m1"]["warm"]["w1"] = {
+            "status": "unsupported",
+            "reason": "Occupancy(TooMuchSharedMemory { bytes: 1, max: 0 })",
+        }
+    elif mutation == "uncomputable_to_unsupported":
+        attn_rows["uncomputable"]["warm"] = {
+            metric: {"status": "unsupported", "reason": UNCOMPUTABLE_REASON}
+            for metric in ("w1", "w2")
+        }
+    elif mutation == "unsupported_to_uncomputable":
+        attn_rows["core_unsupported"]["warm"] = {
+            metric: {
+                "status": "uncomputable",
+                "reason": "Occupancy(TooMuchSharedMemory { bytes: 163840, max: 101376 })",
+            }
+            for metric in ("w1", "w2")
+        }
+
+    tampered["result_sha256"] = sha256(canonical_ir(tampered["rows"]))
+    freeze_view = {
+        "revision": REVISION,
+        "profiles": fx["checkout"]["profiles"],
+        "predictions": {"sha256": fx["official_sha"]},
+    }
+    with pytest.raises(ValueError):
+        verify_geometry(
+            tampered,
+            freeze_view,
+            fx["inputs"],
+            fx["release_inputs"],
+            fx["official"],
+            fx["checkout"]["diagnostic_sources_sha256"],
+        )
+
+
+def test_uncomputable_reason_matches_rust_python_rs_source_and_guard():
+    python_rs = (v03_plan.REPO_ROOT / "crates/vgpu-core/src/python.rs").read_text(encoding="utf-8")
+    quoted = f'"{UNCOMPUTABLE_REASON}"'
+    # Exact wording must appear once in python.rs.
+    assert python_rs.count(quoted) == 1
+
+    start = python_rs.index("fn diagnose_l2_geometry")
+    end = python_rs.index("#[pyfunction]", start)
+    fn_body = python_rs[start:end]
+    normalized_lines = [line.strip() for line in fn_body.splitlines() if line.strip()]
+    expected_guard = [
+        "if !IrL2::geometry_supported(&ir) {",
+        'd.set_item("status", "unsupported")?;',
+        f'd.set_item("reason", {quoted})?;',
+        "return Ok(d);",
+        "}",
+    ]
+    matches = [
+        i
+        for i in range(len(normalized_lines) - len(expected_guard) + 1)
+        if normalized_lines[i : i + len(expected_guard)] == expected_guard
+    ]
+    assert len(matches) == 1
+    assert 'd.set_item("reason", format!("{error:?}"))?;' in normalized_lines
+
+
+@pytest.mark.parametrize("exc_type", [ValueError, RuntimeError, KeyError])
+def test_mid_run_diagnostic_exception_aborts_without_artifact(tmp_path, exc_type):
+    fx = _build_fixture(tmp_path)
+    calls = 0
+
+    def failing_mid_run(ir_text: str, profile_text: str, l2_state: str = "cold"):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise exc_type("injected failure")
+        return fx["diagnose"](ir_text, profile_text, l2_state)
+
+    out_path = fx["root"] / "never-written.json"
+    with pytest.raises(exc_type):
+        artifact = diag.build_geometry_artifact(
+            fx["root"],
+            fx["official"],
+            fx["official_sha"],
+            fx["inputs"],
+            fx["release_inputs"],
+            fx["checkout"],
+            failing_mid_run,
+        )
+        diag.write_geometry_artifact(out_path, artifact)
+    assert calls == 3
+    assert not out_path.exists()
+
+
+def test_all_ok_rows_unsupported_still_builds_descriptive_artifact(tmp_path):
+    fx = _build_fixture(tmp_path)
+
+    def all_unsupported(ir_text: str, profile_text: str, l2_state: str = "cold"):
+        return {
+            "l2_state": l2_state,
+            "status": "unsupported",
+            "reason": "Occupancy(TooMuchSharedMemory { bytes: 200000, max: 101376 })",
+        }
+
+    artifact = diag.build_geometry_artifact(
+        fx["root"],
+        fx["official"],
+        fx["official_sha"],
+        fx["inputs"],
+        fx["release_inputs"],
+        fx["checkout"],
+        all_unsupported,
+    )
+    assert artifact["w1_w2_hits"] == []
+    assert artifact["rows"]["gemm"]["gemm-case-1"]["low_exact"]["warm"]["w1"] == {
+        "status": "unsupported",
+        "reason": "Occupancy(TooMuchSharedMemory { bytes: 200000, max: 101376 })",
+    }
