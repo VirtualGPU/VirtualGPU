@@ -83,14 +83,22 @@ def _constant(_name):
 
 
 def strict_json(raw):
-    """Parse JSON, rejecting duplicate fields and every number that is not finite.
+    """Parse UTF-8 JSON bytes, rejecting duplicate fields and every number that is not finite.
 
-    Number literals such as 1e999 overflow to infinity in the standard parser.
-    The errors never quote the input. Callers check their own schema and bytes.
+    Number literals such as 1e999 overflow to infinity in the standard parser, which
+    also detects UTF-16 and UTF-32 and decodes lone surrogate bytes when given bytes.
+    Decode strictly first. A byte order mark is rejected. An escape such as \\ud800 is
+    valid JSON text and is kept. The errors never quote the input. Callers check their
+    own schema and bytes.
     """
     try:
+        if type(raw) is not bytes:
+            raise ValueError
         return json.loads(
-            raw, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_constant
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_unique,
+            parse_float=_finite,
+            parse_constant=_constant,
         )
     except _Rejected as error:
         raise ValueError(str(error)) from None
