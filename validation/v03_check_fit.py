@@ -175,18 +175,22 @@ def read_strict_json_file(
         raise CheckError(f"{role}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise CheckError(f"{role}: invalid JSON syntax") from exc
+    except RecursionError as exc:
+        raise CheckError(f"{role}: JSON nesting depth exceeded") from exc
     except ValueError as exc:
         raise CheckError(f"{role}: invalid JSON numeric value") from exc
 
     if require_canonical:
         try:
             canon = checker.canonical_json_bytes(obj)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise CheckError(f"{role}: object is not canonically JSON-serializable") from exc
         if raw != canon:
             raise CheckError(f"{role}: non-canonical JSON bytes")
         try:
             checker.verify_json_float_roundtrip(obj)
+        except RecursionError as exc:
+            raise CheckError(f"{role}: JSON nesting depth exceeded during canonical verification") from exc
         except ValueError as exc:
             raise CheckError(f"{role}: float round-trip verification failed") from exc
 

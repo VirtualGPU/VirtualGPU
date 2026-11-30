@@ -43,6 +43,10 @@ def test_entry_point_stdlib_only_no_solver_or_numpy_imports():
                 assert alias.name not in forbidden
             if node.module != "validation":
                 assert node.module.split(".")[0] in sys.stdlib_module_names
+        elif isinstance(node, ast.ExceptHandler):
+            assert node.type is not None
+            exc_text = ast.unparse(node.type)
+            assert "Exception" not in exc_text and "BaseException" not in exc_text
 
 
 def test_strict_json_reader_canonical_duplicates_nan_sha_symlinks_and_no_path_leak(tmp_path: Path):
@@ -141,6 +145,46 @@ def test_strict_json_rejects_overflow_floats_huge_ints_constants_and_duplicates_
     assert [checker.float_bits(v) for v in loaded["floats"]] == [
         checker.float_bits(v) for v in normal_obj["floats"]
     ]
+
+
+@pytest.mark.parametrize("require_canonical", [True, False])
+def test_strict_json_rejects_deep_nesting_lists_and_objects(
+    tmp_path: Path, require_canonical: bool
+):
+    deep_cases = [
+        ("open_list_100k", b"[" * 100000, None),
+        ("open_dict_100k", b'{"secret_k":' * 100000, "secret_k"),
+        ("closed_list_10k", b"[" * 10000 + b"0" + b"]" * 10000 + b"\n", None),
+        ("closed_dict_10k", b'{"secret_k":' * 10000 + b"0" + b"}" * 10000 + b"\n", "secret_k"),
+    ]
+    for name, payload, secret in deep_cases:
+        p = tmp_path / f"{name}_{require_canonical}.json"
+        p.write_bytes(payload)
+        with pytest.raises(entry.CheckError, match="JSON nesting depth exceeded") as ei:
+            entry.read_strict_json_file(p, role="matrix", require_canonical=require_canonical)
+        msg = str(ei.value)
+        assert str(tmp_path) not in msg
+        if secret is not None:
+            assert secret not in msg
+
+
+def test_strict_json_rejects_parseable_deep_nesting_during_canonical_verification(tmp_path: Path):
+    # Depth 1200 list parses via C json.loads, then triggers RecursionError in canonical float round-trip
+    p_list = tmp_path / "deep_list_1200.json"
+    p_list.write_bytes(b"[" * 1200 + b"0" + b"]" * 1200 + b"\n")
+    loaded, _, _ = entry.read_strict_json_file(p_list, role="matrix", require_canonical=False)
+    assert isinstance(loaded, list)
+    with pytest.raises(entry.CheckError, match="JSON nesting depth exceeded") as ei:
+        entry.read_strict_json_file(p_list, role="matrix", require_canonical=True)
+    assert str(tmp_path) not in str(ei.value)
+
+    # Depth 1200 dict also rejected cleanly with no path/content leak
+    p_dict = tmp_path / "deep_dict_1200.json"
+    p_dict.write_bytes(b'{"secret_k":' * 1200 + b"0" + b"}" * 1200 + b"\n")
+    with pytest.raises(entry.CheckError, match="JSON nesting depth exceeded") as ei_d:
+        entry.read_strict_json_file(p_dict, role="matrix", require_canonical=True)
+    assert str(tmp_path) not in str(ei_d.value)
+    assert "secret_k" not in str(ei_d.value)
 
 
 def test_entry_validation_launch_ns_nonnegative_and_sample_count_30(tmp_path: Path):
