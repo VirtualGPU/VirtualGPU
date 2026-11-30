@@ -5,21 +5,31 @@ Strictly stdlib-only plus ``validation.v03_fit_checker`` (whose numerical rules
 are never modified). Does NOT import ``v03_approvals``, ``v03_artifacts``,
 ``v03_plan``, ``numpy``, or any producer/solver/legacy-reader module.
 
-Implemented in Part 1 (per SCHEMAS-v10 §§1, 2, 4, 5, 6, 10, 12):
+Implemented in Part 1 (per SCHEMAS-v10 §§1, 2, 4, 5, 6, 8, 10, 12,
+DECISIONS-11/11A, and DECISIONS-16):
   - Strict UTF-8 / JSON decoding, canonical JSON bytes, and binary64 round-trip
-  - Lexical private-path and repo-relative path validation, no-follow fd I/O
+  - Lexical private-path (raw str only, no Path pre-normalization) and
+    repo-relative path validation, no-follow fd I/O
   - Verified directory handles, ``.v03-root-id.json`` verification, and
     write-once canonical publication obeying the unified §12 failure semantics
-  - Bootstrap checks (``-I -S -B``, forbidden pre-auth modules, ``/usr/bin/git``
-    SHA-256 and PATH resolution, ``StandardLibrary``/``import_paths``, loaded
-    module binding against tagged blobs)
-  - Offline repository admission (exact ``.git/config`` bytes plus format-0
+  - Bootstrap checks (``-I -S -B``, full loaded-module whitelist rejecting
+    ``-c``/unlisted/producer modules, ``/usr/bin/git`` SHA-256 and fixed
+    ``PATH=/usr/bin:/bin``, checker-applicable CPython/libm/arch verification
+    with ``/proc/self/maps`` & ``/proc/self/exe`` ``(dev, ino)`` checks,
+    ``StandardLibrary``, and DECISIONS-16 A2 checker ``sys.path`` derivation)
+  - Offline repository admission (exact ``.git/config`` bytes, DECISIONS-16 A1
+    ``commondir``/``gitdir`` and fixed-ref symlink rejections, plus format-0
     extension/worktree/alternates/shallow/grafts/promisor/replace rejections)
-  - Six-command offline strict Git reader with 64 MiB stdout / 64 KiB stderr
-    caps, SHA-1 object verification, full-parent reachability graph,
-    first-parent single-addition immutability, and K15 ``v0.2-final`` tag check
-  - Common ``Identity``, three public authorizations, private deployment checks
-  - Strict v10 Stage 1 and Stage 2 receipt schema validators
+  - Six-command offline strict Git reader with multiplexed stdout/stderr I/O
+    and cumulative 64 MiB / 64 KiB caps, trailing-stdout rejection, permanent
+    invalidation on failure/close, SHA-1 object verification, full-parent
+    reachability graph, first-parent single-addition immutability (including
+    DECISIONS-11A N5 pending-owner-approval rename-into-path rule), and K15
+    ``v0.2-final`` tag check
+  - Common ``Identity``, matrix/fit post-tag authorizations (both code maps
+    checked against tagged blobs), and private deployment checks
+  - Strict v10 Stage 1 and Stage 2 receipt schema validators (shape/semantic
+    checks only; does not replace full comparison or v9 cross-checks)
 
 Formal Stage 1/2 comparison entry points and historical source R/K & R04/R05
 checks are intentionally NOT exposed in Part 1.
@@ -35,7 +45,6 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import re
 import secrets
@@ -54,7 +63,7 @@ class CheckError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# Fixed v10 constants (no test-override hooks in production code)
+# Fixed v10 / DECISIONS-11 / DECISIONS-16 constants
 # ---------------------------------------------------------------------------
 
 FORMAL_GIT_EXECUTABLE = "/usr/bin/git"
@@ -110,7 +119,6 @@ AUTH_PATHS: dict[str, str] = {
 AUTH_STATUSES: dict[str, str] = {
     "matrix": "matrix_approved",
     "fit": "fit_approved",
-    "prediction": "prediction_approved",
 }
 
 STAGE_OUTPUT_NAMES: dict[str, list[str]] = {
@@ -125,19 +133,9 @@ STAGE_OUTPUT_NAMES: dict[str, list[str]] = {
         "v03-fit-environment-receipt.json",
         "v03-fit-run.json",
     ],
-    "forecast": [
-        "v03-forecast-run.json",
-        "v03-ldmatrix-control.json",
-        "v03-prediction-toolchain-receipt.json",
-        "v03-predictions.json",
-        "v03-sensitivity.json",
-    ],
-    "geometry": [
-        "v03-geometry-run.json",
-        "v03-near-l2-geometry.json",
-    ],
 }
 
+PRIVATE_RUNTIME_FILENAME = "v03-fit-private-runtime.json"
 ROOT_ID_FILENAME = ".v03-root-id.json"
 ROOT_ID_SCHEMA = "v03-root-id-v1"
 ALLOWED_ROOT_PURPOSES = frozenset({"public_output", "private_evidence"})
@@ -147,6 +145,7 @@ FAMILY_ROW_COUNTS: dict[str, int] = {"gemm": 3612, "attention": 1128}
 FAMILY_FEATURE_WIDTH: dict[str, int] = {"gemm": 13, "attention": 14}
 FORMAL_SAMPLE_COUNT = 30
 FORMAL_EPSILON_STR = "0.000001"
+FORMAL_EPSILON_DEC = Decimal(FORMAL_EPSILON_STR)
 FORMAL_PENALTY_STR = "1.0"
 
 SOURCE_EXPECTED_META: dict[str, tuple[str, str, str]] = {
@@ -172,6 +171,29 @@ FORBIDDEN_PREAUTH_MODULES = frozenset(
         "validation.v03_approvals",
         "validation.v03_artifacts",
         "validation.v03_plan",
+        "validation.v03_historical_fit",
+        "validation.v03_fit_historical",
+        "validation.v03_fit_environment",
+        "validation.v03_historical_features",
+        "validation.v03_fits",
+        "validation.v03_predict",
+        "validation.v03_geometry",
+        "validation.v03_archives",
+        "validation.v03_score",
+        "validation.neusight",
+        "validation.baseline",
+        "validation.attention_baseline",
+        "validation.holdout",
+        "validation.score",
+        "validation.runner",
+    }
+)
+
+FIT_REQUIRED_CODE_PATHS = frozenset(
+    {
+        "validation/v03_historical_fit.py",
+        "validation/v03_fit_historical.py",
+        "validation/v03_fit_environment.py",
     }
 )
 
@@ -190,6 +212,7 @@ UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0
 PATH_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 PYTHON_ZIP_RE = re.compile(r"^python[0-9]+\.zip$")
 INDEX_TOKEN_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+HEX_DEV_RE = re.compile(r"^[0-9a-fA-F]+:[0-9a-fA-F]+$")
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 
@@ -283,6 +306,14 @@ def validate_repo_relative_path(path: Any, *, label: str = "relative_path") -> t
     if os.path.normpath(path) != path:
         raise CheckError(f"{label}: relative path failed normpath equality")
     return tuple(parts)
+
+
+def _is_test_path(rel_path: str) -> bool:
+    parts = rel_path.split("/")
+    if "tests" in parts:
+        return True
+    leaf = parts[-1]
+    return leaf.startswith("test_") or leaf.endswith("_test.py")
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -415,11 +446,14 @@ def _open_dir_nofollow_parts(parts: tuple[str, ...]) -> tuple[int, tuple[int, in
         return dir_fd, (st.st_dev, st.st_ino)
     finally:
         if not succeeded:
-            os.close(dir_fd)
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
-def _read_regular_at(dir_fd: int, filename: str, *, role: str) -> tuple[bytes, str]:
-    """Read a regular non-symlink file directly inside an opened dir_fd."""
+def _read_regular_at_with_stat(dir_fd: int, filename: str, *, role: str) -> tuple[bytes, str, os.stat_result]:
+    """Read a regular non-symlink file inside dir_fd and return (bytes, sha256, fstat)."""
     _validate_path_component(filename, label=role)
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
@@ -427,43 +461,65 @@ def _read_regular_at(dir_fd: int, filename: str, *, role: str) -> tuple[bytes, s
     except OSError as exc:
         raise CheckError(f"{role}: cannot open regular file without following symlinks") from exc
 
+    fd_owned = False
     try:
-        st = os.fstat(fd)
-    except OSError as exc:
-        os.close(fd)
-        raise CheckError(f"{role}: cannot inspect opened file") from exc
-    if not stat.S_ISREG(st.st_mode):
-        os.close(fd)
-        raise CheckError(f"{role}: path is not a regular file")
-
-    try:
-        with os.fdopen(fd, "rb") as stream:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise CheckError(f"{role}: cannot inspect opened file") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise CheckError(f"{role}: path is not a regular file")
+        stream = os.fdopen(fd, "rb")
+        fd_owned = True
+        with stream:
             raw = stream.read()
     except OSError as exc:
         raise CheckError(f"{role}: failed reading regular file") from exc
+    finally:
+        if not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
-    return raw, hashlib.sha256(raw).hexdigest()
+    return raw, hashlib.sha256(raw).hexdigest(), st
 
 
-def read_regular_bytes(path: str | Path, *, role: str = "input") -> tuple[bytes, str]:
-    """Read raw bytes and SHA-256 from a canonical absolute regular, non-symlink file."""
-    raw_str = os.fspath(path) if isinstance(path, Path) else path
-    parts = validate_private_abs_path(raw_str, label=role)
+def _read_regular_at(dir_fd: int, filename: str, *, role: str) -> tuple[bytes, str]:
+    raw, digest, _ = _read_regular_at_with_stat(dir_fd, filename, role=role)
+    return raw, digest
+
+
+def _read_regular_bytes_with_stat(path: str, *, role: str = "input") -> tuple[bytes, str, os.stat_result]:
+    parts = validate_private_abs_path(path, label=role)
     dir_fd, _ = _open_dir_nofollow_parts(parts[:-1])
     try:
-        return _read_regular_at(dir_fd, parts[-1], role=role)
+        return _read_regular_at_with_stat(dir_fd, parts[-1], role=role)
     finally:
-        os.close(dir_fd)
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def read_regular_bytes(path: str, *, role: str = "input") -> tuple[bytes, str]:
+    """Read raw bytes and SHA-256 from a canonical absolute regular, non-symlink file (raw str only)."""
+    if type(path) is not str:
+        raise CheckError(f"{role}: file path must be a raw str")
+    raw, digest, _ = _read_regular_bytes_with_stat(path, role=role)
+    return raw, digest
 
 
 def read_strict_json_file(
-    path: str | Path,
+    path: str,
     *,
     role: str = "input",
     expected_sha256: str | None = None,
     require_canonical: bool = True,
 ) -> tuple[Any, str, bytes]:
-    """Read and strictly validate a JSON file from a single no-follow fd."""
+    """Read and strictly validate a JSON file from a single no-follow fd (raw str path only)."""
+    if type(path) is not str:
+        raise CheckError(f"{role}: file path must be a raw str")
     if type(role) is not str or not role:
         raise CheckError("role must be a non-empty str")
     if type(require_canonical) is not bool:
@@ -569,7 +625,10 @@ class VerifiedDirectory:
                 self._verify_root_id_on_fd(fd)
                 self._verify_root_id_on_fd(recheck_fd)
         finally:
-            os.close(recheck_fd)
+            try:
+                os.close(recheck_fd)
+            except OSError:
+                pass
 
     def read_regular_file(self, filename: str, *, role: str = "file") -> tuple[bytes, str]:
         return _read_regular_at(self.dir_fd, filename, role=role)
@@ -595,7 +654,10 @@ class VerifiedDirectory:
         if self._dir_fd is not None:
             fd = self._dir_fd
             self._dir_fd = None
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def __enter__(self) -> VerifiedDirectory:
         return self
@@ -632,7 +694,6 @@ def publish_canonical_json_once(
         raise CheckError(f"{role}: payload failed float round-trip check") from exc
     digest = hashlib.sha256(raw).hexdigest()
 
-    # Recheck directory identity and root-id before publication
     directory.recheck()
     dir_fd = directory.dir_fd
 
@@ -671,7 +732,7 @@ def publish_canonical_json_once(
             raise CheckError(f"{role}: publication failed during temporary file sync") from exc
 
         try:
-            os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
             linked = True
         except FileExistsError as exc:
             raise CheckError(f"{role}: destination already exists") from exc
@@ -715,7 +776,7 @@ def publish_canonical_json_once(
 
 
 # ---------------------------------------------------------------------------
-# §5 & §10 Bootstrap, Git pin, StandardLibrary, import_paths & loaded modules
+# §5, §8, §10 Bootstrap, Git pin, environment, stdlib, sys.path & module whitelist
 # ---------------------------------------------------------------------------
 
 def _has_site_or_dist_packages(parts: tuple[str, ...]) -> bool:
@@ -729,8 +790,8 @@ def verify_isolated_startup_flags() -> None:
 
 
 def verify_no_forbidden_preauth_modules() -> None:
-    """Verify no producer/numerical/third-party modules are loaded before authorization."""
-    for name in sys.modules:
+    """Verify no known producer/numerical/third-party modules are loaded before authorization."""
+    for name in list(sys.modules):
         if type(name) is not str:
             continue
         top = name.split(".", 1)[0]
@@ -739,6 +800,7 @@ def verify_no_forbidden_preauth_modules() -> None:
 
 
 def _resolve_git_in_path(path_env: str) -> str | None:
+    """Resolve 'git' along path_env; reject shadowing symlinks or empty PATH segments (N-1)."""
     if type(path_env) is not str or not path_env:
         raise CheckError("git_pin: fixed PATH must be a non-empty string")
     for entry in path_env.split(":"):
@@ -751,13 +813,20 @@ def _resolve_git_in_path(path_env: str) -> str | None:
             continue
         try:
             try:
-                st = os.stat("git", dir_fd=dir_fd, follow_symlinks=False)
-            except OSError:
+                st = os.lstat("git", dir_fd=dir_fd)
+            except FileNotFoundError:
                 continue
+            except OSError as exc:
+                raise CheckError("git_pin: failed inspecting git entry in PATH") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise CheckError("git_pin: symlink git entry in PATH rejected")
             if stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111):
                 return f"{entry}/git"
         finally:
-            os.close(dir_fd)
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
     return None
 
 
@@ -785,64 +854,134 @@ def verify_git_pin(git_pin: Any) -> str:
     return actual_sha
 
 
-def _mapped_libm_paths() -> set[str]:
-    """Return unique mapped libm.so* file paths from /proc/self/maps."""
-    try:
-        raw = Path("/proc/self/maps").read_text(encoding="utf-8")
-    except OSError as exc:
-        raise CheckError("checker_env: cannot read /proc/self/maps for libm observation") from exc
-    paths: set[str] = set()
-    for line in raw.splitlines():
-        parts = line.split()
+def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
+    """Validate complete SCHEMAS-v10 §8 schema of validation/v03-fit-environment.json."""
+    rec = _require_exact_keys(
+        obj,
+        frozenset({"python", "git", "numpy", "libraries", "openblas_version", "threads"}),
+        label="environment_expectation",
+    )
+    py_exp = _require_exact_keys(
+        rec["python"],
+        frozenset({"implementation", "version", "executable_sha256"}),
+        label="environment_expectation.python",
+    )
+    if py_exp["implementation"] != "cpython":
+        raise CheckError("environment_expectation.python.implementation: must be 'cpython'")
+    if type(py_exp["version"]) is not str or not py_exp["version"]:
+        raise CheckError("environment_expectation.python.version: expected non-empty str")
+    if not is_sha256_hex(py_exp["executable_sha256"]):
+        raise CheckError("environment_expectation.python.executable_sha256: invalid sha256")
+
+    git_pin = _require_exact_keys(
+        rec["git"], frozenset({"executable", "sha256"}), label="environment_expectation.git"
+    )
+    if git_pin["executable"] != FORMAL_GIT_EXECUTABLE or not is_sha256_hex(git_pin["sha256"]):
+        raise CheckError("environment_expectation.git: invalid GitPin")
+
+    np_exp = _require_exact_keys(
+        rec["numpy"],
+        frozenset({"version", "wheel_sha256"}),
+        label="environment_expectation.numpy",
+    )
+    if type(np_exp["version"]) is not str or not np_exp["version"]:
+        raise CheckError("environment_expectation.numpy.version: expected non-empty str")
+    if not is_sha256_hex(np_exp["wheel_sha256"]):
+        raise CheckError("environment_expectation.numpy.wheel_sha256: invalid sha256")
+
+    libs = rec["libraries"]
+    if type(libs) is not dict or "libm" not in libs:
+        raise CheckError("environment_expectation.libraries: must be object containing 'libm'")
+    if not is_sha256_hex(libs["libm"]):
+        raise CheckError("environment_expectation.libraries.libm: invalid sha256")
+    for role_name, role_val in libs.items():
+        if type(role_name) is not str or not role_name:
+            raise CheckError("environment_expectation.libraries: invalid role key")
+        if role_name == "libm":
+            continue
+        wr = _require_exact_keys(
+            role_val,
+            frozenset({"distribution", "member", "sha256"}),
+            label=f"environment_expectation.libraries.{role_name}",
+        )
+        if type(wr["distribution"]) is not str or not wr["distribution"]:
+            raise CheckError(f"environment_expectation.libraries.{role_name}.distribution: invalid")
+        validate_repo_relative_path(
+            wr["member"], label=f"environment_expectation.libraries.{role_name}.member"
+        )
+        if not is_sha256_hex(wr["sha256"]):
+            raise CheckError(f"environment_expectation.libraries.{role_name}.sha256: invalid")
+
+    if type(rec["openblas_version"]) is not str or not rec["openblas_version"]:
+        raise CheckError("environment_expectation.openblas_version: expected non-empty str")
+
+    threads = _require_exact_keys(
+        rec["threads"],
+        frozenset({"openblas", "omp_num_threads_env"}),
+        label="environment_expectation.threads",
+    )
+    if not is_exact_int(threads["openblas"]) or threads["openblas"] != 1:
+        raise CheckError("environment_expectation.threads.openblas: must be exact int 1")
+    if threads["omp_num_threads_env"] != "1":
+        raise CheckError("environment_expectation.threads.omp_num_threads_env: must be '1'")
+
+    return rec
+
+
+def _parse_proc_maps_libm(maps_text: str) -> list[tuple[str, int, int, int]]:
+    """Parse /proc/self/maps lines mentioning libm.so*, preserving full path (incl. ' (deleted)').
+
+    Returns list of ``(full_pathname, dev_major, dev_minor, inode)``.
+    """
+    entries: list[tuple[str, int, int, int]] = []
+    for line in maps_text.splitlines():
+        parts = line.split(None, 5)
         if len(parts) < 6:
             continue
-        mapped = parts[5]
-        if mapped.startswith("/") and os.path.basename(mapped).startswith("libm.so"):
-            paths.add(mapped)
-    return paths
+        dev_str = parts[3]
+        ino_str = parts[4]
+        pathname = parts[5].strip()
+        if not pathname.startswith("/"):
+            continue
+        # Match any mapping whose path basename (before any ' (deleted)') starts with libm.so
+        base_candidate = os.path.basename(pathname.split(" ", 1)[0])
+        if not base_candidate.startswith("libm.so"):
+            continue
+        if HEX_DEV_RE.fullmatch(dev_str) is None or INDEX_TOKEN_RE.fullmatch(ino_str) is None:
+            raise CheckError("checker_env.libm: malformed device/inode in /proc/self/maps")
+        maj_hex, min_hex = dev_str.split(":", 1)
+        entries.append((pathname, int(maj_hex, 16), int(min_hex, 16), int(ino_str)))
+    return entries
 
 
 def observe_and_verify_checker_environment(
     env_expectation: Any,
     deployment: dict[str, Any],
 ) -> dict[str, Any]:
-    """Observe and verify checker-applicable CPython, libm, and x86_64 pins per §8.
+    """Observe and verify checker-applicable CPython, libm, and x86_64 pins per §8 & DECISIONS-16 B-6.
 
-    Does NOT load NumPy or OpenBLAS and does NOT require producer-only fields
-    such as OPENBLAS_NUM_THREADS or OMP_NUM_THREADS.
+    Validates full ``v03-fit-environment.json`` schema and exact library role set equality
+    with deployment, verifies ``/proc/self/exe`` and ``/proc/self/maps`` ``(dev, ino)``
+    without skipping mismatches, and rejects `` (deleted)`` mappings.
+    Does NOT load NumPy or OpenBLAS and does NOT require producer-only thread env vars.
     """
-    if type(env_expectation) is not dict:
-        raise CheckError("checker_env: environment expectation must be a JSON object")
-    py_exp = _require_exact_keys(
-        env_expectation.get("python"),
-        frozenset({"implementation", "version", "executable_sha256"}),
-        label="checker_env.python",
-    )
-    if py_exp["implementation"] != "cpython":
-        raise CheckError("checker_env.python.implementation: must be 'cpython'")
-    if type(py_exp["version"]) is not str or not py_exp["version"]:
-        raise CheckError("checker_env.python.version: expected non-empty str")
-    if not is_sha256_hex(py_exp["executable_sha256"]):
-        raise CheckError("checker_env.python.executable_sha256: invalid sha256")
-
-    libs_exp = env_expectation.get("libraries")
-    if type(libs_exp) is not dict or "libm" not in libs_exp or not is_sha256_hex(libs_exp["libm"]):
-        raise CheckError("checker_env.libraries.libm: invalid sha256")
+    env_rec = validate_fit_environment_expectation(env_expectation)
+    py_exp = env_rec["python"]
+    libs_exp = env_rec["libraries"]
     expected_libm_sha = libs_exp["libm"]
 
     dep_rt = deployment["runtime"]
     dep_interp = dep_rt["interpreter"]
     dep_libs = dep_rt["libraries"]
-    if "libm" not in dep_libs:
-        raise CheckError("checker_env: deployment runtime.libraries missing libm")
+    if set(libs_exp.keys()) != set(dep_libs.keys()):
+        raise CheckError("checker_env: deployment library role set disagrees with environment expectation")
     dep_libm = dep_libs["libm"]
 
     # 1. Architecture
-    arch = platform.machine()
-    if arch != "x86_64":
+    if platform.machine() != "x86_64":
         raise CheckError("checker_env: architecture must be x86_64")
 
-    # 2. Actual running interpreter path, implementation, version, and real-file SHA-256
+    # 2. Actual running interpreter path, /proc/self/exe identity, implementation, version, SHA-256
     actual_exe = sys.executable
     validate_private_abs_path(actual_exe, label="checker_env.python.path")
     if actual_exe != dep_interp:
@@ -852,16 +991,44 @@ def observe_and_verify_checker_environment(
     actual_ver = platform.python_version()
     if actual_ver != py_exp["version"]:
         raise CheckError("checker_env.python.version: running version disagrees with expectation")
-    _, actual_py_sha = read_regular_bytes(actual_exe, role="checker_env.python")
+
+    _, actual_py_sha, exe_st = _read_regular_bytes_with_stat(actual_exe, role="checker_env.python")
     if actual_py_sha != py_exp["executable_sha256"]:
         raise CheckError("checker_env.python.sha256: running interpreter SHA-256 mismatch")
 
-    # 3. Actual mapped libm path and real-file SHA-256
+    try:
+        proc_exe_link = os.readlink("/proc/self/exe")
+        proc_exe_st = os.stat("/proc/self/exe")
+    except OSError as exc:
+        raise CheckError("checker_env.python: cannot inspect /proc/self/exe") from exc
+    if proc_exe_link != actual_exe or (proc_exe_st.st_dev, proc_exe_st.st_ino) != (
+        exe_st.st_dev,
+        exe_st.st_ino,
+    ):
+        raise CheckError("checker_env.python: /proc/self/exe disagrees with opened interpreter binary")
+
+    # 3. Actual mapped libm path (full field incl. '(deleted)'), (dev, ino), and real-file SHA-256
     validate_private_abs_path(dep_libm, label="checker_env.libm.path")
-    mapped_libm = _mapped_libm_paths()
-    if mapped_libm != {dep_libm}:
-        raise CheckError("checker_env.libm: mapped libm path disagrees with approved deployment")
-    _, actual_libm_sha = read_regular_bytes(dep_libm, role="checker_env.libm")
+    try:
+        maps_text = open("/proc/self/maps", "r", encoding="utf-8").read()
+    except OSError as exc:
+        raise CheckError("checker_env.libm: cannot read /proc/self/maps") from exc
+
+    libm_entries = _parse_proc_maps_libm(maps_text)
+    if not libm_entries:
+        raise CheckError("checker_env.libm: no libm mapping observed in /proc/self/maps")
+
+    _, actual_libm_sha, libm_st = _read_regular_bytes_with_stat(dep_libm, role="checker_env.libm")
+    expected_dev_maj = os.major(libm_st.st_dev)
+    expected_dev_min = os.minor(libm_st.st_dev)
+    expected_ino = libm_st.st_ino
+
+    for pathname, maj, min_, ino in libm_entries:
+        if pathname != dep_libm:
+            raise CheckError("checker_env.libm: mapped libm path disagrees or is marked deleted")
+        if (maj, min_, ino) != (expected_dev_maj, expected_dev_min, expected_ino):
+            raise CheckError("checker_env.libm: mapped libm device/inode disagrees with opened file")
+
     if actual_libm_sha != expected_libm_sha:
         raise CheckError("checker_env.libm.sha256: libm SHA-256 mismatch")
 
@@ -894,48 +1061,81 @@ def derive_actual_stdlib_roots() -> list[str]:
     return deduped
 
 
-def verify_standard_library(declared: Any) -> list[str]:
-    """Verify StandardLibrary roots for canonical real directories, order, and equality."""
-    obj = _require_exact_keys(declared, frozenset({"roots"}), label="standard_library")
-    roots = obj["roots"]
+def _validate_real_stdlib_roots_list(roots: list[str], *, label: str) -> list[str]:
     if type(roots) is not list or not roots:
-        raise CheckError("standard_library.roots: expected non-empty list")
-
+        raise CheckError(f"{label}: expected non-empty list")
     seen: set[str] = set()
     for root in roots:
-        parts = validate_private_abs_path(root, label="standard_library.roots")
+        parts = validate_private_abs_path(root, label=label)
         if root in seen:
-            raise CheckError("standard_library.roots: duplicate entry rejected")
+            raise CheckError(f"{label}: duplicate entry rejected")
         seen.add(root)
         if _has_site_or_dist_packages(parts):
-            raise CheckError("standard_library.roots: site-packages/dist-packages rejected")
+            raise CheckError(f"{label}: site-packages/dist-packages rejected")
         dir_fd, _ = _open_dir_nofollow_parts(parts)
-        os.close(dir_fd)
-
-    actual = derive_actual_stdlib_roots()
-    if type(actual) is not list or not actual:
-        raise CheckError("standard_library: observed roots must be a non-empty list")
-    for root in actual:
-        parts = validate_private_abs_path(root, label="standard_library.observed")
-        if _has_site_or_dist_packages(parts):
-            raise CheckError("standard_library.observed: site-packages/dist-packages rejected")
-        dir_fd, _ = _open_dir_nofollow_parts(parts)
-        os.close(dir_fd)
-
-    if roots != actual:
-        raise CheckError("standard_library.roots: mismatch with observed interpreter stdlib roots")
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
     return list(roots)
 
 
-def verify_import_paths(declared_import_paths: Any) -> list[str]:
-    """Verify sys.path item-by-item against approved import_paths per §5."""
+def verify_standard_library(declared: Any) -> list[str]:
+    """Verify StandardLibrary roots for canonical real directories, order, and equality."""
+    obj = _require_exact_keys(declared, frozenset({"roots"}), label="standard_library")
+    roots = _validate_real_stdlib_roots_list(obj["roots"], label="standard_library.roots")
+    actual = _validate_real_stdlib_roots_list(
+        derive_actual_stdlib_roots(), label="standard_library.observed"
+    )
+    if roots != actual:
+        raise CheckError("standard_library.roots: mismatch with observed interpreter stdlib roots")
+    return roots
+
+
+def verify_checker_import_paths(
+    declared_import_paths: Any,
+    *,
+    numpy_root: str,
+    formal_wheel_root: str,
+) -> list[str]:
+    """Verify checker sys.path per DECISIONS-16 A2.
+
+    Requires ``numpy_root`` and ``formal_wheel_root`` to be distinct paths each occurring
+    exactly once in ``declared_import_paths``. Removes ONLY those two entries while
+    preserving all remaining strings and order, rejects duplicates and
+    site-packages/dist-packages, verifies absent pythonXY.zip or real no-follow dirs,
+    and requires exact equality to ``list(sys.path)``.
+    """
+    validate_private_abs_path(numpy_root, label="import_paths.numpy_root")
+    validate_private_abs_path(formal_wheel_root, label="import_paths.formal_wheel_root")
+    if numpy_root == formal_wheel_root:
+        raise CheckError("import_paths: numpy_root and formal_wheel.root must be distinct")
+
     if type(declared_import_paths) is not list or not declared_import_paths:
         raise CheckError("import_paths: expected non-empty list")
+
+    seen: set[str] = set()
     for item in declared_import_paths:
         parts = validate_private_abs_path(item, label="import_paths")
+        if item in seen:
+            raise CheckError("import_paths: duplicate entry rejected")
+        seen.add(item)
+        if _has_site_or_dist_packages(parts):
+            raise CheckError("import_paths: site-packages/dist-packages rejected")
+
+    if declared_import_paths.count(numpy_root) != 1:
+        raise CheckError("import_paths: numpy_root must appear exactly once")
+    if declared_import_paths.count(formal_wheel_root) != 1:
+        raise CheckError("import_paths: formal_wheel.root must appear exactly once")
+
+    expected_checker_paths = [
+        item for item in declared_import_paths if item not in (numpy_root, formal_wheel_root)
+    ]
+
+    for item in expected_checker_paths:
+        parts = validate_private_abs_path(item, label="import_paths.checker")
         leaf = parts[-1]
         if PYTHON_ZIP_RE.fullmatch(leaf) is not None:
-            # Conventional absent pythonXY.zip permitted ONLY when absent
             parent_fd, _ = _open_dir_nofollow_parts(parts[:-1])
             try:
                 try:
@@ -945,14 +1145,182 @@ def verify_import_paths(declared_import_paths: Any) -> list[str]:
                 else:
                     raise CheckError("import_paths: pythonXY.zip entry must not exist")
             finally:
-                os.close(parent_fd)
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    pass
         else:
             dir_fd, _ = _open_dir_nofollow_parts(parts)
-            os.close(dir_fd)
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
-    if list(sys.path) != declared_import_paths:
-        raise CheckError("import_paths: actual sys.path disagrees with approved import_paths")
-    return list(declared_import_paths)
+    if list(sys.path) != expected_checker_paths:
+        raise CheckError("import_paths: actual sys.path disagrees with derived checker import_paths")
+    return expected_checker_paths
+
+
+def _path_within_any_root(path: str, roots: list[str]) -> bool:
+    for root in roots:
+        if path == root or path.startswith(root + "/"):
+            return True
+    return False
+
+
+def _verify_module_whitelist(
+    *,
+    checkout: str,
+    stdlib_roots: list[str],
+    allowed_checkout_paths: frozenset[str] | set[str],
+    comparison_code_sha256: dict[str, str] | None,
+    tag_blobs_by_path: dict[str, bytes] | None,
+    require_all_checker_roots: bool,
+) -> dict[str, str]:
+    """Full whitelist audit of sys.modules per DECISIONS-16 B-5."""
+    checkout_parts = validate_private_abs_path(checkout, label="checkout")
+    validated_stdlib = _validate_real_stdlib_roots_list(stdlib_roots, label="stdlib_roots")
+    prefix = checkout + "/"
+
+    main_mod = sys.modules.get("__main__")
+    if main_mod is None:
+        raise CheckError("Loaded module audit: __main__ is absent")
+    main_file = getattr(main_mod, "__file__", None)
+    if type(main_file) is not str or not main_file:
+        raise CheckError("Loaded module audit: __main__ must be a real file (rejecting -c)")
+
+    verified_paths: dict[str, str] = {}
+
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        if type(mod_name) is not str or not mod_name:
+            raise CheckError("Loaded module audit: invalid module name in sys.modules")
+
+        top = mod_name.split(".", 1)[0]
+        if mod_name in FORBIDDEN_PREAUTH_MODULES or top in FORBIDDEN_PREAUTH_MODULES:
+            raise CheckError(f"Forbidden module loaded: {mod_name}")
+
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file is not None:
+            if type(mod_file) is not str or not mod_file:
+                raise CheckError(f"Loaded module has non-string __file__: {mod_name}")
+            parts = validate_private_abs_path(mod_file, label="loaded_module")
+            if _has_site_or_dist_packages(parts):
+                raise CheckError(f"Loaded module from site-packages/dist-packages rejected: {mod_name}")
+
+            if mod_file.startswith(prefix):
+                rel = mod_file[len(prefix):]
+                validate_repo_relative_path(rel, label="loaded_module")
+                if rel not in allowed_checkout_paths:
+                    raise CheckError(f"Loaded local module not in approved whitelist: {rel}")
+                raw, actual_sha = read_regular_bytes(mod_file, role="loaded_module")
+                if comparison_code_sha256 is not None:
+                    if rel not in comparison_code_sha256 or actual_sha != comparison_code_sha256[rel]:
+                        raise CheckError(f"Loaded module SHA-256 mismatch for {rel}")
+                if tag_blobs_by_path is not None:
+                    if rel not in tag_blobs_by_path or tag_blobs_by_path[rel] != raw:
+                        raise CheckError(f"Loaded module bytes differ from tagged Git blob for {rel}")
+                verified_paths[rel] = actual_sha
+            elif _path_within_any_root(mod_file, validated_stdlib):
+                if mod_name == "__main__":
+                    raise CheckError("Loaded module audit: __main__ must reside inside approved checkout")
+                # Confirm stdlib file is a real no-follow regular file (does not hash all stdlib)
+                dir_fd, _ = _open_dir_nofollow_parts(parts[:-1])
+                try:
+                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise CheckError(f"Loaded stdlib module is not a regular file: {mod_name}")
+                    finally:
+                        os.close(fd)
+                except OSError as exc:
+                    raise CheckError(f"Loaded stdlib module failed no-follow check: {mod_name}") from exc
+                finally:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
+            else:
+                raise CheckError(f"Loaded module outside approved checkout and stdlib: {mod_name}")
+        else:
+            if mod_name == "__main__":
+                raise CheckError("Loaded module audit: __main__ must have a real __file__")
+            spec = getattr(mod, "__spec__", None)
+            if spec is None:
+                if mod_name in ("typing.io", "typing.re"):
+                    parent_typing = sys.modules.get("typing")
+                    attr = mod_name.split(".", 1)[1]
+                    if (
+                        parent_typing is not None
+                        and type(getattr(parent_typing, "__file__", None)) is str
+                        and _path_within_any_root(parent_typing.__file__, validated_stdlib)
+                        and getattr(parent_typing, attr, None) is mod
+                    ):
+                        continue
+                raise CheckError(f"Loaded module without __file__ or __spec__ rejected: {mod_name}")
+            origin = getattr(spec, "origin", None)
+            if origin in ("built-in", "frozen"):
+                continue
+            search_locs = getattr(spec, "submodule_search_locations", None)
+            mod_path = getattr(mod, "__path__", None)
+            if origin is None and search_locs is not None and mod_path is not None:
+                path_list = list(mod_path)
+                if not path_list:
+                    raise CheckError(f"Namespace package has empty __path__: {mod_name}")
+                expected_repo_pkg_dir = f"{checkout}/{'/'.join(mod_name.split('.'))}"
+                for p_item in path_list:
+                    p_parts = validate_private_abs_path(p_item, label="namespace_package.__path__")
+                    if _has_site_or_dist_packages(p_parts):
+                        raise CheckError(f"Namespace package points into site/dist-packages: {mod_name}")
+                    dir_fd, _ = _open_dir_nofollow_parts(p_parts)
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
+                    if p_item == expected_repo_pkg_dir:
+                        continue
+                    if _path_within_any_root(p_item, validated_stdlib):
+                        continue
+                    raise CheckError(f"Namespace package __path__ outside allowed directories: {mod_name}")
+            else:
+                raise CheckError(f"Loaded module without approved classification rejected: {mod_name}")
+
+    if require_all_checker_roots:
+        for req_path in CHECKER_REQUIRED_CODE_PATHS:
+            if req_path not in verified_paths:
+                raise CheckError(f"Required checker root module not loaded: {req_path}")
+
+    fd, _ = _open_dir_nofollow_parts(checkout_parts)
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return verified_paths
+
+
+def verify_preauth_loaded_modules(checkout: str) -> dict[str, str]:
+    """Whitelist audit of sys.modules before authorization using derived interpreter stdlib."""
+    actual_stdlib = derive_actual_stdlib_roots()
+    # Allow __main__ to be either a checker root or a file under checkout/validation before auth
+    # (post-auth verify_loaded_checker_modules enforces exact comparison_code_sha256 & tag blobs).
+    allowed = set(CHECKER_REQUIRED_CODE_PATHS)
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None) if main_mod is not None else None
+    prefix = checkout + "/"
+    if type(main_file) is str and main_file.startswith(prefix):
+        rel = main_file[len(prefix):]
+        validate_repo_relative_path(rel, label="preauth.__main__")
+        allowed.add(rel)
+    return _verify_module_whitelist(
+        checkout=checkout,
+        stdlib_roots=actual_stdlib,
+        allowed_checkout_paths=allowed,
+        comparison_code_sha256=None,
+        tag_blobs_by_path=None,
+        require_all_checker_roots=True,
+    )
 
 
 def verify_loaded_checker_modules(
@@ -960,43 +1328,24 @@ def verify_loaded_checker_modules(
     checkout: str,
     comparison_code_sha256: dict[str, str],
     tag_blobs_by_path: dict[str, bytes],
+    stdlib_roots: list[str],
 ) -> dict[str, str]:
-    """Verify loaded local repository modules belong to checkout and match tagged blobs."""
-    checkout_parts = validate_private_abs_path(checkout, label="checkout")
-    prefix = checkout + "/"
-
-    verified_paths: dict[str, str] = {}
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None:
-            continue
-        mod_file = getattr(mod, "__file__", None)
-        if type(mod_file) is not str or not mod_file:
-            continue
-        if mod_name == "__main__" or mod_file.startswith(prefix) or mod_name == "validation" or mod_name.startswith("validation."):
-            if not mod_file.startswith(prefix):
-                raise CheckError(f"Loaded local module outside approved checkout: {mod_name}")
-            rel = mod_file[len(prefix):]
-            validate_repo_relative_path(rel, label="loaded_module")
-            if rel not in comparison_code_sha256:
-                raise CheckError(f"Loaded local module not in approved comparison_code_sha256: {rel}")
-            raw, actual_sha = read_regular_bytes(mod_file, role="loaded_module")
-            if actual_sha != comparison_code_sha256[rel]:
-                raise CheckError(f"Loaded module SHA-256 mismatch for {rel}")
-            if rel not in tag_blobs_by_path or tag_blobs_by_path[rel] != raw:
-                raise CheckError(f"Loaded module bytes differ from tagged Git blob for {rel}")
-            verified_paths[rel] = actual_sha
-
+    """Full post-authorization whitelist audit of sys.modules against tag blobs and stdlib."""
     for req_path in CHECKER_REQUIRED_CODE_PATHS:
         if req_path not in comparison_code_sha256:
             raise CheckError(f"comparison_code_sha256 missing required checker root: {req_path}")
-    # Also ensure checkout_parts is still a real directory
-    fd, _ = _open_dir_nofollow_parts(checkout_parts)
-    os.close(fd)
-    return verified_paths
+    return _verify_module_whitelist(
+        checkout=checkout,
+        stdlib_roots=stdlib_roots,
+        allowed_checkout_paths=set(comparison_code_sha256.keys()),
+        comparison_code_sha256=comparison_code_sha256,
+        tag_blobs_by_path=tag_blobs_by_path,
+        require_all_checker_roots=True,
+    )
 
 
 # ---------------------------------------------------------------------------
-# §10 Repository admission & strict 6-command offline Git reader
+# §10 & DECISIONS-16 A1 Repository admission & 6-command offline Git reader
 # ---------------------------------------------------------------------------
 
 def _check_no_entry(dir_fd: int, name: str, *, label: str) -> None:
@@ -1007,6 +1356,56 @@ def _check_no_entry(dir_fd: int, name: str, *, label: str) -> None:
     except OSError as exc:
         raise CheckError(f"{label}: failed inspecting forbidden repository entry") from exc
     raise CheckError(f"{label}: forbidden repository feature present")
+
+
+def _check_optional_real_dir(parent_fd: int, name: str, *, label: str) -> int | None:
+    """If name exists under parent_fd, require it to be a real non-symlink dir and return its fd."""
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise CheckError(f"{label}: cannot stat directory") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise CheckError(f"{label}: must be a real non-symlink directory")
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        raise CheckError(f"{label}: failed opening directory no-follow") from exc
+
+
+def _check_optional_real_ref_chain(refs_fd: int, parts: tuple[str, ...], *, label: str) -> None:
+    """Validate optional loose ref chain under .git/refs: every existing component is non-symlink."""
+    cur_fd = refs_fd
+    opened_fds: list[int] = []
+    try:
+        for idx, comp in enumerate(parts):
+            try:
+                st = os.lstat(comp, dir_fd=cur_fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise CheckError(f"{label}: cannot inspect ref path component") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise CheckError(f"{label}: symlink along fixed ref path rejected")
+            if idx + 1 < len(parts):
+                if not stat.S_ISDIR(st.st_mode):
+                    raise CheckError(f"{label}: ref parent is not a directory")
+                try:
+                    nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise CheckError(f"{label}: cannot open ref parent no-follow") from exc
+                opened_fds.append(nxt)
+                cur_fd = nxt
+            else:
+                if not stat.S_ISREG(st.st_mode):
+                    raise CheckError(f"{label}: loose ref entry is not a regular file")
+    finally:
+        for fd in reversed(opened_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _scan_dir_for_promisor(dir_fd: int, *, depth: int = 0) -> None:
@@ -1026,81 +1425,128 @@ def _scan_dir_for_promisor(dir_fd: int, *, depth: int = 0) -> None:
         if name.endswith(".promisor"):
             raise CheckError("repo_admission: promisor file rejected")
         if stat.S_ISDIR(st.st_mode):
-            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            try:
+                sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as exc:
+                raise CheckError("repo_admission: cannot open objects subdirectory no-follow") from exc
             try:
                 _scan_dir_for_promisor(sub_fd, depth=depth + 1)
             finally:
-                os.close(sub_fd)
+                try:
+                    os.close(sub_fd)
+                except OSError:
+                    pass
 
 
-def admit_repository(checkout: str) -> None:
-    """Admit .git directory, exact .git/config bytes, and reject disallowed features before Git."""
+def admit_repository(checkout: str) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Admit .git directory, exact .git/config bytes, and DECISIONS-16 A1 checks before Git.
+
+    Returns ``((checkout_dev, checkout_ino), (git_dev, git_ino))``.
+    Note (N-3): Python cannot eliminate the kernel TOCTOU window between admission/recheck
+    and subprocess execve on a compromised host.
+    """
     parts = validate_private_abs_path(checkout, label="checkout")
-    checkout_fd, _ = _open_dir_nofollow_parts(parts)
+    checkout_fd, checkout_id = _open_dir_nofollow_parts(parts)
     try:
         try:
             git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=checkout_fd)
         except OSError as exc:
             raise CheckError("repo_admission: .git must be a real non-symlink directory") from exc
     finally:
-        os.close(checkout_fd)
+        try:
+            os.close(checkout_fd)
+        except OSError:
+            pass
 
     try:
-        # 1. Exact byte equality for .git/config
+        try:
+            git_st = os.fstat(git_fd)
+        except OSError as exc:
+            raise CheckError("repo_admission: cannot inspect .git directory") from exc
+        git_id = (git_st.st_dev, git_st.st_ino)
+
+        # Required regular files: HEAD and exact .git/config
+        _read_regular_at(git_fd, "HEAD", role="repo_admission.HEAD")
         cfg_bytes, _ = _read_regular_at(git_fd, "config", role="repo_admission.config")
         if cfg_bytes != FORMAL_GIT_CONFIG_BYTES:
             raise CheckError("repo_admission: .git/config does not match exact required bytes")
 
-        # 2. Separate format-0 / disallowed repository feature checks
+        # Forbidden control files (including DECISIONS-16 A1 commondir & gitdir)
+        _check_no_entry(git_fd, "commondir", label="repo_admission.commondir")
+        _check_no_entry(git_fd, "gitdir", label="repo_admission.gitdir")
         _check_no_entry(git_fd, "config.worktree", label="repo_admission.config.worktree")
         _check_no_entry(git_fd, "shallow", label="repo_admission.shallow")
 
-        # info/grafts
-        try:
-            info_fd = os.open("info", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=git_fd)
-        except FileNotFoundError:
-            info_fd = -1
-        except OSError as exc:
-            raise CheckError("repo_admission: invalid .git/info directory") from exc
-        if info_fd >= 0:
+        # Optional .git/info and forbidden info/grafts
+        info_fd = _check_optional_real_dir(git_fd, "info", label="repo_admission.info")
+        if info_fd is not None:
             try:
                 _check_no_entry(info_fd, "grafts", label="repo_admission.grafts")
             finally:
-                os.close(info_fd)
+                try:
+                    os.close(info_fd)
+                except OSError:
+                    pass
 
-        # objects/info/alternates, objects/info/http-alternates, and *.promisor
+        # Required .git/objects, optional objects/info & objects/pack, alternates & *.promisor
         try:
             obj_fd = os.open("objects", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=git_fd)
         except OSError as exc:
-            raise CheckError("repo_admission: invalid .git/objects directory") from exc
+            raise CheckError("repo_admission: .git/objects must be a real non-symlink directory") from exc
         try:
-            try:
-                obj_info_fd = os.open("info", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=obj_fd)
-            except FileNotFoundError:
-                obj_info_fd = -1
-            except OSError as exc:
-                raise CheckError("repo_admission: invalid .git/objects/info") from exc
-            if obj_info_fd >= 0:
+            obj_info_fd = _check_optional_real_dir(obj_fd, "info", label="repo_admission.objects.info")
+            if obj_info_fd is not None:
                 try:
                     _check_no_entry(obj_info_fd, "alternates", label="repo_admission.alternates")
                     _check_no_entry(obj_info_fd, "http-alternates", label="repo_admission.http-alternates")
                 finally:
-                    os.close(obj_info_fd)
+                    try:
+                        os.close(obj_info_fd)
+                    except OSError:
+                        pass
+            obj_pack_fd = _check_optional_real_dir(obj_fd, "pack", label="repo_admission.objects.pack")
+            if obj_pack_fd is not None:
+                try:
+                    os.close(obj_pack_fd)
+                except OSError:
+                    pass
             _scan_dir_for_promisor(obj_fd)
         finally:
-            os.close(obj_fd)
+            try:
+                os.close(obj_fd)
+            except OSError:
+                pass
 
-        # refs/replace (loose)
+        # Required .git/refs, optional heads/remotes/tags, fixed ref chains, forbidden refs/replace
         try:
             refs_fd = os.open("refs", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=git_fd)
         except OSError as exc:
-            raise CheckError("repo_admission: invalid .git/refs directory") from exc
+            raise CheckError("repo_admission: .git/refs must be a real non-symlink directory") from exc
         try:
             _check_no_entry(refs_fd, "replace", label="repo_admission.refs.replace")
+            for sub in ("heads", "remotes", "tags"):
+                sub_fd = _check_optional_real_dir(refs_fd, sub, label=f"repo_admission.refs.{sub}")
+                if sub_fd is not None:
+                    try:
+                        os.close(sub_fd)
+                    except OSError:
+                        pass
+            _check_optional_real_ref_chain(
+                refs_fd, ("remotes", "origin", "main"), label="repo_admission.refs.origin.main"
+            )
+            _check_optional_real_ref_chain(
+                refs_fd, ("tags", "v0.3-final"), label="repo_admission.refs.tags.v03"
+            )
+            _check_optional_real_ref_chain(
+                refs_fd, ("tags", "v0.2-final"), label="repo_admission.refs.tags.v02"
+            )
         finally:
-            os.close(refs_fd)
+            try:
+                os.close(refs_fd)
+            except OSError:
+                pass
 
-        # refs/replace (packed-refs)
+        # Optional .git/packed-refs (real non-symlink file, no refs/replace/)
         try:
             st_packed = os.lstat("packed-refs", dir_fd=git_fd)
         except FileNotFoundError:
@@ -1108,8 +1554,8 @@ def admit_repository(checkout: str) -> None:
         except OSError as exc:
             raise CheckError("repo_admission: cannot inspect packed-refs") from exc
         if st_packed is not None:
-            if not stat.S_ISREG(st_packed.st_mode):
-                raise CheckError("repo_admission: packed-refs must be a regular file")
+            if stat.S_ISLNK(st_packed.st_mode) or not stat.S_ISREG(st_packed.st_mode):
+                raise CheckError("repo_admission: packed-refs must be a real non-symlink regular file")
             packed_bytes, _ = _read_regular_at(git_fd, "packed-refs", role="repo_admission.packed-refs")
             for line in packed_bytes.splitlines():
                 if line.startswith(b"#") or line.startswith(b"^") or not line:
@@ -1118,7 +1564,12 @@ def admit_repository(checkout: str) -> None:
                 if len(parts_line) == 2 and parts_line[1].startswith(b"refs/replace/"):
                     raise CheckError("repo_admission: refs/replace found in packed-refs")
     finally:
-        os.close(git_fd)
+        try:
+            os.close(git_fd)
+        except OSError:
+            pass
+
+    return checkout_id, git_id
 
 
 def _strict_git_env() -> dict[str, str]:
@@ -1135,6 +1586,14 @@ def _strict_git_env() -> dict[str, str]:
     }
 
 
+def _safe_close_pipe(pipe: Any) -> None:
+    if pipe is not None:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
 def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
     """Run one allowed offline Git command with strict env and 64 MiB / 64 KiB I/O caps."""
     proc = subprocess.Popen(
@@ -1147,6 +1606,7 @@ def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
             "core.commitGraph=false",
             *git_args,
         ],
+        bufsize=0,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1181,12 +1641,21 @@ def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
                         raise CheckError("Git stderr exceeded 64 KiB limit")
         rc = proc.wait()
     finally:
-        sel.close()
+        try:
+            sel.close()
+        except OSError:
+            pass
         if rc is None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
-        proc.stderr.close()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait()
+            except OSError:
+                pass
+        _safe_close_pipe(proc.stdout)
+        _safe_close_pipe(proc.stderr)
 
     if rc != 0:
         raise CheckError(f"Git command failed with exit status {rc}")
@@ -1194,7 +1663,7 @@ def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
 
 
 class _CatFileBatch:
-    """Single persistent ``git cat-file --batch`` process with cumulative I/O caps and SHA-1 check."""
+    """Single persistent ``git cat-file --batch`` process with multiplexed I/O caps and SHA-1 check."""
 
     def __init__(self, checkout: str) -> None:
         self._proc = subprocess.Popen(
@@ -1208,6 +1677,7 @@ class _CatFileBatch:
                 "cat-file",
                 "--batch",
             ],
+            bufsize=0,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1216,159 +1686,229 @@ class _CatFileBatch:
         )
         self._stdout_total = 0
         self._stderr_total = 0
+        self._stdout_eof = False
+        self._stderr_eof = False
+        self._buf = bytearray()
         self._cache: dict[str, tuple[str, bytes]] = {}
         self._closed = False
+        self._failed = False
 
-    def _check_stderr_nonblocking(self) -> None:
-        assert self._proc.stderr is not None
+    def _fail(self, message: str) -> None:
+        self._abort()
+        raise CheckError(message)
+
+    def _pump_until(self, predicate: Any, *, eof_error: str) -> None:
+        """Multiplex stdout and stderr simultaneously until predicate() is True."""
+        assert self._proc.stdout is not None and self._proc.stderr is not None
         sel = selectors.DefaultSelector()
         try:
-            sel.register(self._proc.stderr, selectors.EVENT_READ)
-            while sel.select(timeout=0):
-                chunk = os.read(self._proc.stderr.fileno(), 4096)
-                if not chunk:
-                    break
-                self._stderr_total += len(chunk)
-                if self._stderr_total > GIT_STDERR_LIMIT:
-                    self._abort()
-                    raise CheckError("Git cat-file stderr exceeded 64 KiB limit")
+            if not self._stdout_eof:
+                sel.register(self._proc.stdout, selectors.EVENT_READ, data="stdout")
+            if not self._stderr_eof:
+                sel.register(self._proc.stderr, selectors.EVENT_READ, data="stderr")
+            while not predicate():
+                if self._stdout_eof:
+                    self._fail(eof_error)
+                if not sel.get_map():
+                    self._fail(eof_error)
+                for key, _ in sel.select():
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except OSError:
+                        self._fail("I/O error reading from git cat-file --batch")
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        if key.data == "stdout":
+                            self._stdout_eof = True
+                        else:
+                            self._stderr_eof = True
+                        continue
+                    if key.data == "stdout":
+                        self._stdout_total += len(chunk)
+                        if self._stdout_total > GIT_STDOUT_LIMIT:
+                            self._fail("Git cat-file cumulative stdout exceeded 64 MiB limit")
+                        self._buf.extend(chunk)
+                    else:
+                        self._stderr_total += len(chunk)
+                        if self._stderr_total > GIT_STDERR_LIMIT:
+                            self._fail("Git cat-file stderr exceeded 64 KiB limit")
         finally:
-            sel.close()
+            try:
+                sel.close()
+            except OSError:
+                pass
 
-    def _read_exact(self, n: int) -> bytes:
-        assert self._proc.stdout is not None
-        if self._stdout_total + n > GIT_STDOUT_LIMIT:
-            self._abort()
-            raise CheckError("Git cat-file cumulative stdout exceeded 64 MiB limit")
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self._proc.stdout.read(n - len(buf))
-            if not chunk:
-                self._abort()
-                raise CheckError("Truncated output from git cat-file --batch")
-            self._stdout_total += len(chunk)
-            if self._stdout_total > GIT_STDOUT_LIMIT:
-                self._abort()
-                raise CheckError("Git cat-file cumulative stdout exceeded 64 MiB limit")
-            buf.extend(chunk)
-        return bytes(buf)
+    def _read_header_line(self) -> bytes:
+        def _has_nl() -> bool:
+            idx = self._buf.find(b"\n")
+            if idx >= 0:
+                return True
+            if len(self._buf) > 4096:
+                self._fail("Malformed oversized header from git cat-file --batch")
+            return False
 
-    def _readline_capped(self) -> bytes:
-        assert self._proc.stdout is not None
-        remaining = GIT_STDOUT_LIMIT - self._stdout_total
-        if remaining <= 0:
-            self._abort()
-            raise CheckError("Git cat-file cumulative stdout exceeded 64 MiB limit")
-        line = self._proc.stdout.readline(min(remaining + 1, 4096))
-        if not line or not line.endswith(b"\n"):
-            self._abort()
-            raise CheckError("Invalid or truncated header from git cat-file --batch")
-        self._stdout_total += len(line)
-        if self._stdout_total > GIT_STDOUT_LIMIT:
-            self._abort()
-            raise CheckError("Git cat-file cumulative stdout exceeded 64 MiB limit")
+        self._pump_until(_has_nl, eof_error="Invalid or truncated header from git cat-file --batch")
+        nl = self._buf.find(b"\n")
+        line = bytes(self._buf[:nl + 1])
+        del self._buf[:nl + 1]
         return line
 
+    def _read_exact(self, n: int) -> bytes:
+        if self._stdout_total - len(self._buf) + n > GIT_STDOUT_LIMIT:
+            self._fail("Git cat-file cumulative stdout exceeded 64 MiB limit")
+        self._pump_until(
+            lambda: len(self._buf) >= n,
+            eof_error="Truncated output from git cat-file --batch",
+        )
+        data = bytes(self._buf[:n])
+        del self._buf[:n]
+        return data
+
     def read_object(self, oid: str, *, expected_type: str | None = None) -> tuple[str, bytes]:
+        if self._closed or self._failed:
+            raise CheckError("cat-file --batch process is closed or failed")
         if not is_commit_hex(oid):
-            raise CheckError("cat-file request requires validated 40 lowercase hex OID")
+            self._fail("cat-file request requires validated 40 lowercase hex OID")
         if oid in self._cache:
             obj_type, payload = self._cache[oid]
             if expected_type is not None and obj_type != expected_type:
-                raise CheckError(f"Unexpected Git object type (expected {expected_type})")
+                self._fail(f"Unexpected Git object type (expected {expected_type})")
             return obj_type, payload
 
-        if self._closed or self._proc.stdin is None or self._proc.stdout is None:
-            raise CheckError("cat-file --batch process is closed")
+        if self._proc.stdin is None or self._proc.stdout is None:
+            self._fail("cat-file --batch pipes unavailable")
 
-        self._check_stderr_nonblocking()
         try:
             self._proc.stdin.write(oid.encode("ascii") + b"\n")
             self._proc.stdin.flush()
-        except OSError as exc:
-            self._abort()
-            raise CheckError("Failed writing request to git cat-file --batch") from exc
+        except OSError:
+            self._fail("Failed writing request to git cat-file --batch")
 
-        header = self._readline_capped()
+        header = self._read_header_line()
         parts = header[:-1].split(b" ")
         if len(parts) != 3:
-            self._abort()
-            raise CheckError("Missing or malformed Git object in cat-file --batch")
-        resp_oid = parts[0].decode("ascii", errors="strict")
-        obj_type = parts[1].decode("ascii", errors="strict")
-        if resp_oid != oid or obj_type not in ("blob", "tree", "commit", "tag"):
-            self._abort()
-            raise CheckError("Mismatched OID or unknown object type from cat-file --batch")
+            self._fail("Missing or malformed Git object in cat-file --batch")
+
         try:
-            size = int(parts[2].decode("ascii", errors="strict"))
-        except ValueError as exc:
-            self._abort()
-            raise CheckError("Invalid object size from cat-file --batch") from exc
-        if size < 0:
-            self._abort()
-            raise CheckError("Negative object size from cat-file --batch")
+            resp_oid = parts[0].decode("ascii", errors="strict")
+            obj_type = parts[1].decode("ascii", errors="strict")
+            size_str = parts[2].decode("ascii", errors="strict")
+        except UnicodeDecodeError:
+            self._fail("Non-ASCII header from git cat-file --batch")
+
+        if resp_oid != oid or obj_type not in ("blob", "tree", "commit", "tag"):
+            self._fail("Mismatched OID or unknown object type from cat-file --batch")
+        if INDEX_TOKEN_RE.fullmatch(size_str) is None:
+            self._fail("Invalid object size token from cat-file --batch")
+        size = int(size_str)
 
         payload = self._read_exact(size)
         trailer = self._read_exact(1)
         if trailer != b"\n":
-            self._abort()
-            raise CheckError("Missing trailing LF after Git object payload")
+            self._fail("Missing trailing LF after Git object payload")
 
-        self._check_stderr_nonblocking()
-
-        # Recompute Git SHA-1 over "<type> <size>\0<payload>"
         git_header = f"{obj_type} {size}\0".encode("ascii")
         actual_oid = hashlib.sha1(git_header + payload).hexdigest()
         if actual_oid != oid:
-            self._abort()
-            raise CheckError("Git object SHA-1 verification failed")
+            self._fail("Git object SHA-1 verification failed")
 
         self._cache[oid] = (obj_type, payload)
         if expected_type is not None and obj_type != expected_type:
-            raise CheckError(f"Unexpected Git object type (expected {expected_type})")
+            self._fail(f"Unexpected Git object type (expected {expected_type})")
         return obj_type, payload
 
     def _abort(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._proc.kill()
-            self._proc.wait()
-            for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                if pipe is not None:
-                    pipe.close()
+        self._closed = True
+        self._failed = True
+        self._cache.clear()
+        self._buf.clear()
+        if self._proc.poll() is None:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
+            try:
+                self._proc.wait()
+            except OSError:
+                pass
+        _safe_close_pipe(self._proc.stdin)
+        _safe_close_pipe(self._proc.stdout)
+        _safe_close_pipe(self._proc.stderr)
 
     def close(self) -> None:
+        if self._failed:
+            raise CheckError("cat-file --batch previously failed")
         if self._closed:
             return
         self._closed = True
-        assert self._proc.stdin is not None and self._proc.stdout is not None and self._proc.stderr is not None
+        self._cache.clear()
+        extra_buf = bytes(self._buf)
+        self._buf.clear()
+
+        sel = selectors.DefaultSelector()
+        rc: int | None = None
         try:
-            self._proc.stdin.close()
-        except OSError:
-            pass
-        # Drain remaining stderr under cap
-        while True:
-            chunk = self._proc.stderr.read(4096)
-            if not chunk:
-                break
-            self._stderr_total += len(chunk)
-            if self._stderr_total > GIT_STDERR_LIMIT:
-                self._proc.kill()
-                self._proc.wait()
-                self._proc.stdout.close()
-                self._proc.stderr.close()
-                raise CheckError("Git cat-file stderr exceeded 64 KiB limit")
-        rc = self._proc.wait()
-        self._proc.stdout.close()
-        self._proc.stderr.close()
-        if rc != 0:
-            raise CheckError(f"git cat-file --batch exited with status {rc}")
+            _safe_close_pipe(self._proc.stdin)
+            if extra_buf:
+                self._fail("Unexpected trailing stdout from git cat-file --batch")
+
+            assert self._proc.stdout is not None and self._proc.stderr is not None
+            if not self._stdout_eof:
+                sel.register(self._proc.stdout, selectors.EVENT_READ, data="stdout")
+            if not self._stderr_eof:
+                sel.register(self._proc.stderr, selectors.EVENT_READ, data="stderr")
+
+            while sel.get_map():
+                for key, _ in sel.select():
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except OSError:
+                        self._fail("I/O error draining git cat-file --batch")
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        if key.data == "stdout":
+                            self._stdout_eof = True
+                        else:
+                            self._stderr_eof = True
+                        continue
+                    if key.data == "stdout":
+                        self._stdout_total += len(chunk)
+                        self._fail("Unexpected trailing stdout from git cat-file --batch")
+                    else:
+                        self._stderr_total += len(chunk)
+                        if self._stderr_total > GIT_STDERR_LIMIT:
+                            self._fail("Git cat-file stderr exceeded 64 KiB limit")
+
+            rc = self._proc.wait()
+            if rc != 0:
+                self._failed = True
+                raise CheckError(f"git cat-file --batch exited with status {rc}")
+        finally:
+            try:
+                sel.close()
+            except OSError:
+                pass
+            if rc is None and self._proc.poll() is None:
+                try:
+                    self._proc.kill()
+                except OSError:
+                    pass
+                try:
+                    self._proc.wait()
+                except OSError:
+                    pass
+            _safe_close_pipe(self._proc.stdin)
+            _safe_close_pipe(self._proc.stdout)
+            _safe_close_pipe(self._proc.stderr)
 
     def __enter__(self) -> _CatFileBatch:
         return self
 
-    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        if exc_type is not None:
+            self._abort()
+        else:
+            self.close()
 
 
 def _parse_commit_object(payload: bytes) -> tuple[str, tuple[str, ...]]:
@@ -1381,12 +1921,18 @@ def _parse_commit_object(payload: bytes) -> tuple[str, tuple[str, ...]]:
         if line.startswith(b"tree "):
             if tree_oid is not None:
                 raise CheckError("Commit object has duplicate tree header")
-            cand = line[5:].decode("ascii", errors="strict")
+            try:
+                cand = line[5:].decode("ascii", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise CheckError("Non-ASCII tree OID in commit object") from exc
             if not is_commit_hex(cand):
                 raise CheckError("Invalid tree OID in commit object")
             tree_oid = cand
         elif line.startswith(b"parent "):
-            cand = line[7:].decode("ascii", errors="strict")
+            try:
+                cand = line[7:].decode("ascii", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise CheckError("Non-ASCII parent OID in commit object") from exc
             if not is_commit_hex(cand):
                 raise CheckError("Invalid parent OID in commit object")
             parents.append(cand)
@@ -1404,11 +1950,26 @@ def _parse_tag_object(payload: bytes) -> tuple[str, str, str]:
     tag_name: str | None = None
     for line in header_bytes.split(b"\n"):
         if line.startswith(b"object "):
-            target_oid = line[7:].decode("ascii", errors="strict")
+            if target_oid is not None:
+                raise CheckError("Duplicate object header in annotated tag object")
+            try:
+                target_oid = line[7:].decode("ascii", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise CheckError("Non-ASCII object header in annotated tag object") from exc
         elif line.startswith(b"type "):
-            target_type = line[5:].decode("ascii", errors="strict")
+            if target_type is not None:
+                raise CheckError("Duplicate type header in annotated tag object")
+            try:
+                target_type = line[5:].decode("ascii", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise CheckError("Non-ASCII type header in annotated tag object") from exc
         elif line.startswith(b"tag "):
-            tag_name = line[4:].decode("utf-8", errors="strict")
+            if tag_name is not None:
+                raise CheckError("Duplicate tag header in annotated tag object")
+            try:
+                tag_name = line[4:].decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise CheckError("Invalid UTF-8 tag header in annotated tag object") from exc
     if target_oid is None or not is_commit_hex(target_oid) or not target_type or not tag_name:
         raise CheckError("Malformed annotated tag object")
     return target_oid, target_type, tag_name
@@ -1423,11 +1984,17 @@ def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
         sp = payload.find(b" ", i)
         if sp < 0:
             raise CheckError("Malformed Git tree entry (missing space)")
-        mode = payload[i:sp].decode("ascii", errors="strict")
+        try:
+            mode = payload[i:sp].decode("ascii", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise CheckError("Non-ASCII mode in Git tree entry") from exc
         nul = payload.find(b"\0", sp + 1)
         if nul < 0 or nul + 21 > n:
             raise CheckError("Malformed Git tree entry (truncated)")
-        name = payload[sp + 1:nul].decode("utf-8", errors="strict")
+        try:
+            name = payload[sp + 1:nul].decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise CheckError("Invalid UTF-8 entry name in Git tree") from exc
         oid = payload[nul + 1:nul + 21].hex()
         if name in entries:
             raise CheckError("Duplicate entry name in Git tree")
@@ -1437,21 +2004,35 @@ def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
 
 
 class StrictOfflineGitReader:
-    """Offline 6-command strict Git reader per SCHEMAS-v10 §10 (never invokes ls-remote)."""
+    """Offline 6-command strict Git reader per SCHEMAS-v10 §10 & DECISIONS-16.
+
+    Re-checks repository admission and /usr/bin/git SHA-256 before subprocess launches
+    and on clean close (N-3), permanently invalidates all state/caches on any failure
+    or close (B-2), and never invokes ls-remote.
+    """
 
     def __init__(self, checkout: str, *, git_pin: dict[str, str]) -> None:
         validate_private_abs_path(checkout, label="checkout")
         verify_git_pin(git_pin)
-        admit_repository(checkout)
+        checkout_id, git_id = admit_repository(checkout)
 
         self._checkout = checkout
-        self._batch = _CatFileBatch(checkout)
+        self._git_pin = dict(git_pin)
+        self._checkout_id = checkout_id
+        self._git_id = git_id
+        self._closed = False
+        self._failed = False
         self._tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
+        self._commits: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self._first_parent_chain: tuple[str, ...] = ()
+        self._first_parent_index: dict[str, int] = {}
+        self._v03_tag_cache: tuple[str, str] | None = None
+        self._batch = _CatFileBatch(checkout)
 
         initialized = False
         try:
             # Command 1: rev-parse --is-shallow-repository
-            shallow = _run_capped_git(checkout, ["rev-parse", "--is-shallow-repository"])
+            shallow = self._run_git(["rev-parse", "--is-shallow-repository"])
             if shallow != b"false\n":
                 raise CheckError("Shallow repository rejected")
 
@@ -1459,23 +2040,28 @@ class StrictOfflineGitReader:
             self._main_pin = self._rev_parse_ref(LOCAL_MAIN_PIN_REF)
 
             # Command 3: rev-parse HEAD
-            head_out = _run_capped_git(checkout, ["rev-parse", "HEAD"])
-            head_hex = head_out.decode("ascii", errors="strict").rstrip("\n")
+            head_out = self._run_git(["rev-parse", "HEAD"])
+            try:
+                head_hex = head_out.decode("ascii", errors="strict").rstrip("\n")
+            except UnicodeDecodeError as exc:
+                raise CheckError("Non-ASCII HEAD revision") from exc
             if head_out != head_hex.encode("ascii") + b"\n" or not is_commit_hex(head_hex):
                 raise CheckError("Invalid HEAD revision")
             self._head_commit = head_hex
 
             # Command 4: status --porcelain=v1 -z --untracked-files=all --ignored=matching
-            status_out = _run_capped_git(
-                checkout,
-                ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"],
+            status_out = self._run_git(
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"]
             )
             if status_out != b"":
                 raise CheckError("Working tree is not clean (modified, untracked, or ignored files present)")
 
             # Command 5: rev-list --first-parent <pinned_main>
-            rev_out = _run_capped_git(checkout, ["rev-list", "--first-parent", self._main_pin])
-            chain = [line.decode("ascii", errors="strict") for line in rev_out.splitlines()]
+            rev_out = self._run_git(["rev-list", "--first-parent", self._main_pin])
+            try:
+                chain = [line.decode("ascii", errors="strict") for line in rev_out.splitlines()]
+            except UnicodeDecodeError as exc:
+                raise CheckError("Non-ASCII commit ID in first-parent history") from exc
             if not chain or chain[0] != self._main_pin:
                 raise CheckError("First-parent history does not start at pinned main")
             for cid in chain:
@@ -1485,36 +2071,70 @@ class StrictOfflineGitReader:
             self._first_parent_index = {cid: idx for idx, cid in enumerate(chain)}
 
             # Command 6 (cat-file --batch): build full reachable parent graph & verify first-parent chain
-            self._commits: dict[str, tuple[str, tuple[str, ...]]] = {}
             self._load_full_reachable_graph(self._main_pin)
             self._verify_first_parent_chain()
             initialized = True
         finally:
             if not initialized:
-                self.close()
+                self._abort()
+
+    def _ensure_usable(self) -> None:
+        if self._closed or self._failed or self._batch._closed or self._batch._failed:
+            self._abort()
+            raise CheckError("StrictOfflineGitReader is closed or failed")
+
+    def _recheck_repo_and_git(self) -> None:
+        verify_git_pin(self._git_pin)
+        cur_checkout_id, cur_git_id = admit_repository(self._checkout)
+        if cur_checkout_id != self._checkout_id or cur_git_id != self._git_id:
+            raise CheckError("Repository checkout or .git directory was replaced during operation")
+
+    def _run_git(self, git_args: list[str]) -> bytes:
+        try:
+            self._recheck_repo_and_git()
+            return _run_capped_git(self._checkout, git_args)
+        except CheckError:
+            self._abort()
+            raise
+
+    def _read_batch_object(self, oid: str, *, expected_type: str | None = None) -> tuple[str, bytes]:
+        try:
+            return self._batch.read_object(oid, expected_type=expected_type)
+        except CheckError:
+            self._abort()
+            raise
 
     @property
     def checkout(self) -> str:
+        self._ensure_usable()
         return self._checkout
 
     @property
     def main_pin(self) -> str:
+        self._ensure_usable()
         return self._main_pin
 
     @property
     def head_commit(self) -> str:
+        self._ensure_usable()
         return self._head_commit
 
     @property
     def first_parent_chain(self) -> tuple[str, ...]:
+        self._ensure_usable()
         return self._first_parent_chain
 
     def _rev_parse_ref(self, ref_name: str) -> str:
         if ref_name not in (LOCAL_MAIN_PIN_REF, V03_TAG_REF, K15_V02_TAG_REF):
             raise CheckError("Disallowed ref for rev-parse --verify")
-        out = _run_capped_git(self._checkout, ["rev-parse", "--verify", ref_name])
-        hex_id = out.decode("ascii", errors="strict").rstrip("\n")
+        out = self._run_git(["rev-parse", "--verify", ref_name])
+        try:
+            hex_id = out.decode("ascii", errors="strict").rstrip("\n")
+        except UnicodeDecodeError as exc:
+            self._abort()
+            raise CheckError("Non-ASCII object ID returned by rev-parse --verify") from exc
         if out != hex_id.encode("ascii") + b"\n" or not is_commit_hex(hex_id):
+            self._abort()
             raise CheckError("Invalid object ID returned by rev-parse --verify")
         return hex_id
 
@@ -1524,7 +2144,7 @@ class StrictOfflineGitReader:
             cid = queue.popleft()
             if cid in self._commits:
                 continue
-            _, payload = self._batch.read_object(cid, expected_type="commit")
+            _, payload = self._read_batch_object(cid, expected_type="commit")
             tree_oid, parents = _parse_commit_object(payload)
             self._commits[cid] = (tree_oid, parents)
             for parent in parents:
@@ -1544,38 +2164,51 @@ class StrictOfflineGitReader:
 
     def resolve_v03_tag(self) -> tuple[str, str]:
         """Resolve refs/tags/v0.3-final into (tag_object_oid, target_commit_oid)."""
+        self._ensure_usable()
+        if self._v03_tag_cache is not None:
+            return self._v03_tag_cache
         ref_oid = self._rev_parse_ref(V03_TAG_REF)
-        obj_type, payload = self._batch.read_object(ref_oid)
+        obj_type, payload = self._read_batch_object(ref_oid)
         if obj_type == "tag":
-            target_oid, target_type, _ = _parse_tag_object(payload)
-            if target_type != "commit":
-                raise CheckError("v0.3 tag object does not point to a commit")
+            target_oid, target_type, tag_name = _parse_tag_object(payload)
+            if target_type != "commit" or tag_name != "v0.3-final":
+                self._abort()
+                raise CheckError("v0.3 tag object does not point to v0.3-final commit")
             commit_oid = target_oid
         elif obj_type == "commit":
             commit_oid = ref_oid
         else:
+            self._abort()
             raise CheckError("v0.3 tag ref must resolve to a tag or commit")
         if commit_oid not in self._commits:
+            self._abort()
             raise CheckError("v0.3 tag commit is not reachable from pinned main")
         if self._head_commit != commit_oid:
+            self._abort()
             raise CheckError("HEAD must equal the v0.3 tag commit")
-        return ref_oid, commit_oid
+        self._v03_tag_cache = (ref_oid, commit_oid)
+        return self._v03_tag_cache
 
     def verify_k15_v02_tag_ref(self) -> tuple[str, str]:
         """Verify K15 fixed refs/tags/v0.2-final annotated tag and ancestry in main graph."""
+        self._ensure_usable()
         ref_oid = self._rev_parse_ref(K15_V02_TAG_REF)
         if ref_oid != K15_V02_TAG_OBJECT:
+            self._abort()
             raise CheckError("K15: refs/tags/v0.2-final does not resolve to pinned annotated tag object")
-        _, payload = self._batch.read_object(ref_oid, expected_type="tag")
-        target_oid, target_type, _ = _parse_tag_object(payload)
-        if target_type != "commit" or target_oid != K15_V02_TAG_COMMIT:
+        _, payload = self._read_batch_object(ref_oid, expected_type="tag")
+        target_oid, target_type, tag_name = _parse_tag_object(payload)
+        if target_type != "commit" or target_oid != K15_V02_TAG_COMMIT or tag_name != "v0.2-final":
+            self._abort()
             raise CheckError("K15: v0.2-final tag object does not point to pinned commit")
         if target_oid not in self._commits:
+            self._abort()
             raise CheckError("K15: v0.2-final commit is not reachable from pinned main")
         return ref_oid, target_oid
 
     def is_ancestor(self, ancestor: str, descendant: str, *, strict: bool = False) -> bool:
         """Check ancestry via reachability on the verified full-parent commit graph."""
+        self._ensure_usable()
         if ancestor not in self._commits or descendant not in self._commits:
             return False
         if ancestor == descendant:
@@ -1595,6 +2228,7 @@ class StrictOfflineGitReader:
 
     def first_parent_position(self, commit_oid: str) -> int:
         """Return 0-based index from main_pin (0 = newest) along first-parent chain."""
+        self._ensure_usable()
         if commit_oid not in self._first_parent_index:
             raise CheckError("Commit is not on the first-parent main chain")
         return self._first_parent_index[commit_oid]
@@ -1603,13 +2237,14 @@ class StrictOfflineGitReader:
         cached = self._tree_cache.get(tree_oid)
         if cached is not None:
             return cached
-        _, payload = self._batch.read_object(tree_oid, expected_type="tree")
+        _, payload = self._read_batch_object(tree_oid, expected_type="tree")
         parsed = _parse_tree_entries(payload)
         self._tree_cache[tree_oid] = parsed
         return parsed
 
     def tree_entry_at_commit(self, commit_oid: str, rel_path: str) -> tuple[str, str] | None:
         """Return (mode, oid) for exact repo-relative path at commit, or None if absent."""
+        self._ensure_usable()
         parts = validate_repo_relative_path(rel_path, label="git_path")
         if commit_oid not in self._commits:
             raise CheckError("Commit not present in verified reachable graph")
@@ -1631,13 +2266,14 @@ class StrictOfflineGitReader:
 
     def read_blob_at_commit(self, commit_oid: str, rel_path: str) -> tuple[bytes, str]:
         """Read regular-file blob bytes and SHA-256 at commit_oid."""
+        self._ensure_usable()
         entry = self.tree_entry_at_commit(commit_oid, rel_path)
         if entry is None:
             raise CheckError(f"Path absent at commit: {rel_path}")
         mode, oid = entry
         if mode not in ("100644", "100755"):
             raise CheckError(f"Path is not a regular file at commit: {rel_path}")
-        _, payload = self._batch.read_object(oid, expected_type="blob")
+        _, payload = self._read_batch_object(oid, expected_type="blob")
         return payload, hashlib.sha256(payload).hexdigest()
 
     def verify_immutable_first_parent_addition(
@@ -1659,8 +2295,8 @@ class StrictOfflineGitReader:
         similarity/rename detection, so renaming another file into the fixed path counts as
         one addition; moving away, moving back, or modifying afterward is rejected.
         """
+        self._ensure_usable()
         validate_repo_relative_path(rel_path, label="immutable_path")
-        # Walk from oldest (root) to newest (main_pin) along first-parent chain
         chain_oldest_first = list(reversed(self._first_parent_chain))
         prev_entry: tuple[str, str] | None = None
         intro_commit: str | None = None
@@ -1687,28 +2323,55 @@ class StrictOfflineGitReader:
             raise CheckError(f"{rel_path}: never introduced on first-parent main")
 
         _, blob_oid = intro_entry
-        _, payload = self._batch.read_object(blob_oid, expected_type="blob")
+        _, payload = self._read_batch_object(blob_oid, expected_type="blob")
         return intro_commit, payload, hashlib.sha256(payload).hexdigest()
 
+    def _clear_state(self) -> None:
+        self._commits.clear()
+        self._tree_cache.clear()
+        self._first_parent_chain = ()
+        self._first_parent_index.clear()
+        self._v03_tag_cache = None
+
+    def _abort(self) -> None:
+        self._closed = True
+        self._failed = True
+        self._clear_state()
+        self._batch._abort()
+
     def close(self) -> None:
-        self._batch.close()
+        if self._failed:
+            raise CheckError("StrictOfflineGitReader previously failed")
+        if self._closed:
+            return
+        self._closed = True
+        self._clear_state()
+        try:
+            self._recheck_repo_and_git()
+            self._batch.close()
+        except CheckError:
+            self._failed = True
+            self._batch._abort()
+            raise
 
     def __enter__(self) -> StrictOfflineGitReader:
         return self
 
-    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        if exc_type is not None:
+            self._abort()
+        else:
+            self.close()
 
 
 # ---------------------------------------------------------------------------
-# §2, §4, §5 Identity, three public authorizations, and private deployments
+# §2, §4, §5 Identity, matrix/fit authorizations, and private deployments
 # ---------------------------------------------------------------------------
 
 def validate_ref(obj: Any, *, expected_path: str | None = None, label: str = "ref") -> dict[str, str]:
     rec = _require_exact_keys(obj, frozenset({"path", "sha256"}), label=label)
     path = rec["path"]
-    if type(path) is not str or not path:
-        raise CheckError(f"{label}.path: expected non-empty str")
+    validate_repo_relative_path(path, label=f"{label}.path")
     if expected_path is not None and path != expected_path:
         raise CheckError(f"{label}.path: expected {expected_path}")
     if not is_sha256_hex(rec["sha256"]):
@@ -1724,8 +2387,7 @@ def validate_authorization_ref(
 ) -> dict[str, str]:
     rec = _require_exact_keys(obj, frozenset({"path", "commit", "sha256"}), label=label)
     path = rec["path"]
-    if type(path) is not str or not path:
-        raise CheckError(f"{label}.path: expected non-empty str")
+    validate_repo_relative_path(path, label=f"{label}.path")
     if expected_path is not None and path != expected_path:
         raise CheckError(f"{label}.path: expected {expected_path}")
     if not is_commit_hex(rec["commit"]):
@@ -1735,15 +2397,26 @@ def validate_authorization_ref(
     return {"path": path, "commit": rec["commit"], "sha256": rec["sha256"]}
 
 
-def validate_code_sha_map(obj: Any, *, label: str) -> dict[str, str]:
+def validate_code_sha_map(
+    obj: Any,
+    *,
+    label: str,
+    required_paths: frozenset[str] | None = None,
+) -> dict[str, str]:
     if type(obj) is not dict or not obj:
         raise CheckError(f"{label}: expected non-empty path-to-sha map")
     out: dict[str, str] = {}
     for k, v in obj.items():
         validate_repo_relative_path(k, label=f"{label}.key")
+        if _is_test_path(k):
+            raise CheckError(f"{label}: test path excluded from runtime code map")
         if not is_sha256_hex(v):
             raise CheckError(f"{label}: invalid sha256 value")
         out[k] = v
+    if required_paths is not None:
+        for req in required_paths:
+            if req not in out:
+                raise CheckError(f"{label}: missing required code root {req}")
     return out
 
 
@@ -1848,19 +2521,8 @@ def _validate_auth_schema(stage: str, obj: Any) -> dict[str, Any]:
             "stage1_receipt",
             "deployment_sha256",
         }
-    elif stage == "prediction":
-        extra = {
-            "outputs",
-            "release_sha256",
-            "score_approval_sha256",
-            "fit_run",
-            "fits",
-            "stage2_receipt",
-            "toolchain_expectation_sha256",
-            "deployments",
-        }
     else:
-        raise CheckError("Unknown authorization stage")
+        raise CheckError("Offline checker supports only 'matrix' and 'fit' authorizations")
 
     rec = _require_exact_keys(obj, frozenset(common | extra), label=f"auth.{stage}")
     if rec["status"] != AUTH_STATUSES[stage]:
@@ -1874,13 +2536,16 @@ def _validate_auth_schema(stage: str, obj: Any) -> dict[str, Any]:
             raise CheckError("auth.matrix.output_names: must match fixed sorted matrix outputs")
         if rec["historical_inputs_sha256"] != HISTORICAL_INPUTS_SHA256:
             raise CheckError("auth.matrix.historical_inputs_sha256: mismatch")
-        fit_map = validate_code_sha_map(rec["fit_code_sha256"], label="auth.matrix.fit_code_sha256")
-        cmp_map = validate_code_sha_map(
-            rec["comparison_code_sha256"], label="auth.matrix.comparison_code_sha256"
+        fit_map = validate_code_sha_map(
+            rec["fit_code_sha256"],
+            label="auth.matrix.fit_code_sha256",
+            required_paths=FIT_REQUIRED_CODE_PATHS,
         )
-        for req_path in CHECKER_REQUIRED_CODE_PATHS:
-            if req_path not in cmp_map:
-                raise CheckError(f"auth.matrix.comparison_code_sha256: missing {req_path}")
+        cmp_map = validate_code_sha_map(
+            rec["comparison_code_sha256"],
+            label="auth.matrix.comparison_code_sha256",
+            required_paths=CHECKER_REQUIRED_CODE_PATHS,
+        )
         for shared_path in set(fit_map) & set(cmp_map):
             if fit_map[shared_path] != cmp_map[shared_path]:
                 raise CheckError("auth.matrix: shared code path has differing SHA-256 across maps")
@@ -1913,31 +2578,6 @@ def _validate_auth_schema(stage: str, obj: Any) -> dict[str, Any]:
         )
         if not is_sha256_hex(rec["deployment_sha256"]):
             raise CheckError("auth.fit.deployment_sha256: invalid sha256")
-    elif stage == "prediction":
-        outputs = _require_exact_keys(
-            rec["outputs"], frozenset({"forecast", "geometry"}), label="auth.prediction.outputs"
-        )
-        if outputs["forecast"] != STAGE_OUTPUT_NAMES["forecast"]:
-            raise CheckError("auth.prediction.outputs.forecast: mismatch")
-        if outputs["geometry"] != STAGE_OUTPUT_NAMES["geometry"]:
-            raise CheckError("auth.prediction.outputs.geometry: mismatch")
-        for key in ("release_sha256", "score_approval_sha256", "toolchain_expectation_sha256"):
-            if not is_sha256_hex(rec[key]):
-                raise CheckError(f"auth.prediction.{key}: invalid sha256")
-        validate_ref(rec["fit_run"], expected_path="v03-fit-run.json", label="auth.prediction.fit_run")
-        validate_ref(rec["fits"], expected_path="v03-fit-bundle.json", label="auth.prediction.fits")
-        validate_ref(
-            rec["stage2_receipt"],
-            expected_path="v03-fit-stage2-receipt.json",
-            label="auth.prediction.stage2_receipt",
-        )
-        deps = _require_exact_keys(
-            rec["deployments"],
-            frozenset({"forecast", "geometry"}),
-            label="auth.prediction.deployments",
-        )
-        if not is_sha256_hex(deps["forecast"]) or not is_sha256_hex(deps["geometry"]):
-            raise CheckError("auth.prediction.deployments: invalid sha256")
 
     return rec
 
@@ -1947,22 +2587,26 @@ def load_verified_authorizations(
     *,
     up_to_stage: str,
 ) -> dict[str, tuple[dict[str, Any], dict[str, str]]]:
-    """Load and verify post-tag authorizations in strict order (matrix -> fit -> prediction).
+    """Load and verify post-tag authorizations for offline checker ('matrix' or 'fit').
 
-    Returns ``{stage: (auth_payload, authorization_ref)}`` after verifying:
+    Verifies:
       - ``refs/tags/v0.3-final`` matches ``HEAD``, ``revision``, and ``tag_object``
+      - All three stage authorization paths are absent from the tag tree (DECISIONS-16 A1)
       - Both registrations are immutable first-parent additions and byte-identical in tag
-      - Both approved profiles and matrix environment_expectation match tagged blobs
-      - Each authorization is an immutable post-tag first-parent addition strictly after tag
-      - Strict ordering matrix < fit < prediction and identical Identity across all stages
+      - Both approved profiles, matrix environment_expectation, AND every entry in both
+        ``fit_code_sha256`` and ``comparison_code_sha256`` match tagged Git blobs
+      - Strict ordering matrix < fit and identical Identity across stages
     """
-    if up_to_stage not in ("matrix", "fit", "prediction"):
-        raise CheckError("up_to_stage must be 'matrix', 'fit', or 'prediction'")
+    if up_to_stage not in ("matrix", "fit"):
+        raise CheckError("Offline checker supports only 'matrix' or 'fit' authorizations")
 
-    stages = ("matrix",) if up_to_stage == "matrix" else (
-        ("matrix", "fit") if up_to_stage == "fit" else ("matrix", "fit", "prediction")
-    )
+    stages = ("matrix",) if up_to_stage == "matrix" else ("matrix", "fit")
     tag_obj_oid, tag_commit_oid = git_reader.resolve_v03_tag()
+
+    # DECISIONS-16 A1: all three post-tag authorization paths must be absent in tag tree
+    for auth_stage, auth_rel_path in AUTH_PATHS.items():
+        if git_reader.tree_entry_at_commit(tag_commit_oid, auth_rel_path) is not None:
+            raise CheckError(f"auth.{auth_stage}: authorization path must not exist in v0.3 tag tree")
 
     results: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
     ref_identity: dict[str, Any] | None = None
@@ -1977,7 +2621,6 @@ def load_verified_authorizations(
             raise CheckError(f"auth.{stage}: introduction commit is not strictly after tag")
 
         pos = git_reader.first_parent_position(intro_commit)
-        # On first-parent list from main_pin (0 = newest), later stage must have smaller index
         if prev_pos is not None and not (pos < prev_pos):
             raise CheckError(f"auth.{stage}: stage authorization order violated")
         prev_pos = pos
@@ -1993,7 +2636,6 @@ def load_verified_authorizations(
 
         if ref_identity is None:
             ref_identity = ident
-            # Verify registrations on first-parent main AND byte-identical in tag
             for reg_key in ("scope", "execution"):
                 reg = ident["registrations"][reg_key]
                 r_intro, r_bytes, r_sha = git_reader.verify_immutable_first_parent_addition(
@@ -2005,23 +2647,22 @@ def load_verified_authorizations(
                 if tag_sha != reg["sha256"] or tag_bytes != r_bytes:
                     raise CheckError(f"registrations.{reg_key}: tag blob disagrees with main addition")
 
-            # Verify approved profiles in tag
             for dev, (p_path, p_sha) in APPROVED_PROFILES.items():
                 _, actual_p_sha = git_reader.read_blob_at_commit(tag_commit_oid, p_path)
                 if actual_p_sha != p_sha:
                     raise CheckError(f"profiles.{dev}: tagged blob SHA-256 mismatch")
 
-            # Verify matrix environment_expectation in tag
             env_ref = auth_obj["environment_expectation"]
             _, actual_env_sha = git_reader.read_blob_at_commit(tag_commit_oid, env_ref["path"])
             if actual_env_sha != env_ref["sha256"]:
                 raise CheckError("auth.matrix.environment_expectation: tagged blob SHA-256 mismatch")
 
-            # Verify comparison_code_sha256 paths against tagged blobs
-            for code_path, code_sha in auth_obj["comparison_code_sha256"].items():
-                _, actual_c_sha = git_reader.read_blob_at_commit(tag_commit_oid, code_path)
-                if actual_c_sha != code_sha:
-                    raise CheckError(f"comparison_code_sha256: tagged blob mismatch for {code_path}")
+            # Verify BOTH fit_code_sha256 and comparison_code_sha256 against tagged blobs
+            for map_name in ("fit_code_sha256", "comparison_code_sha256"):
+                for code_path, code_sha in auth_obj[map_name].items():
+                    _, actual_c_sha = git_reader.read_blob_at_commit(tag_commit_oid, code_path)
+                    if actual_c_sha != code_sha:
+                        raise CheckError(f"{map_name}: tagged blob mismatch for {code_path}")
         else:
             if ident != ref_identity:
                 raise CheckError(f"auth.{stage}: identity disagrees with upstream matrix authorization")
@@ -2040,6 +2681,10 @@ def _paths_overlap(path_a: str, path_b: str) -> bool:
     )
 
 
+def _is_strictly_under(child: str, parent: str) -> bool:
+    return child.startswith(parent + "/")
+
+
 def _validate_directory_identity(obj: Any, *, label: str) -> dict[str, str]:
     rec = _require_exact_keys(obj, frozenset({"path", "root_id_sha256"}), label=label)
     validate_private_abs_path(rec["path"], label=f"{label}.path")
@@ -2052,6 +2697,37 @@ def _validate_source_root(obj: Any, *, label: str) -> dict[str, str]:
     rec = _require_exact_keys(obj, frozenset({"path"}), label=label)
     validate_private_abs_path(rec["path"], label=f"{label}.path")
     return {"path": rec["path"]}
+
+
+def _validate_private_core_wheel(obj: Any, *, label: str) -> dict[str, Any]:
+    """Validate PrivateCoreWheel per SCHEMAS-v10 §9 (1607-1609)."""
+    rec = _require_exact_keys(
+        obj,
+        frozenset({"distribution", "version", "archive", "root", "modules"}),
+        label=label,
+    )
+    if type(rec["distribution"]) is not str or not rec["distribution"]:
+        raise CheckError(f"{label}.distribution: expected non-empty str")
+    if type(rec["version"]) is not str or not rec["version"]:
+        raise CheckError(f"{label}.version: expected non-empty str")
+    validate_private_abs_path(rec["archive"], label=f"{label}.archive")
+    validate_private_abs_path(rec["root"], label=f"{label}.root")
+
+    mods = rec["modules"]
+    if type(mods) is not list or not mods:
+        raise CheckError(f"{label}.modules: expected non-empty list of [import_name, relative_file]")
+    prev_name: str | None = None
+    for idx, pair in enumerate(mods):
+        if type(pair) is not list or len(pair) != 2:
+            raise CheckError(f"{label}.modules[{idx}]: expected 2-element list")
+        imp_name, rel_file = pair
+        if type(imp_name) is not str or not imp_name:
+            raise CheckError(f"{label}.modules[{idx}][0]: expected non-empty import name")
+        validate_repo_relative_path(rel_file, label=f"{label}.modules[{idx}][1]")
+        if prev_name is not None and not (prev_name < imp_name):
+            raise CheckError(f"{label}.modules: must be strictly sorted by unique import_name")
+        prev_name = imp_name
+    return rec
 
 
 def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
@@ -2074,22 +2750,16 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
     )
     for key in ("interpreter", "numpy_wheel", "numpy_root", "expectation"):
         validate_private_abs_path(rec[key], label=f"{label}.{key}")
+    if os.path.basename(rec["expectation"]) != PRIVATE_RUNTIME_FILENAME:
+        raise CheckError(f"{label}.expectation: basename must be {PRIVATE_RUNTIME_FILENAME}")
     if not is_sha256_hex(rec["runtime_expectation_sha256"]):
         raise CheckError(f"{label}.runtime_expectation_sha256: invalid sha256")
 
-    # formal_wheel: validate string paths inside PrivateCoreWheel object
-    fw = rec["formal_wheel"]
-    if type(fw) is not dict or not fw:
-        raise CheckError(f"{label}.formal_wheel: expected non-empty object")
-    for k, v in fw.items():
-        if type(k) is not str or not k:
-            raise CheckError(f"{label}.formal_wheel: invalid key")
-        if type(v) is str and v.startswith("/"):
-            validate_private_abs_path(v, label=f"{label}.formal_wheel.{k}")
+    fw = _validate_private_core_wheel(rec["formal_wheel"], label=f"{label}.formal_wheel")
 
     libs = rec["libraries"]
-    if type(libs) is not dict or not libs:
-        raise CheckError(f"{label}.libraries: expected non-empty object")
+    if type(libs) is not dict or "libm" not in libs:
+        raise CheckError(f"{label}.libraries: expected object containing 'libm'")
     for k, v in libs.items():
         if type(k) is not str or not k:
             raise CheckError(f"{label}.libraries: invalid key")
@@ -2100,16 +2770,31 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
     )
     if type(stdlib["roots"]) is not list or not stdlib["roots"]:
         raise CheckError(f"{label}.standard_library.roots: expected non-empty list")
+    seen_std: set[str] = set()
     for root in stdlib["roots"]:
         parts = validate_private_abs_path(root, label=f"{label}.standard_library.roots")
+        if root in seen_std:
+            raise CheckError(f"{label}.standard_library.roots: duplicate entry rejected")
+        seen_std.add(root)
         if _has_site_or_dist_packages(parts):
             raise CheckError(f"{label}.standard_library.roots: site-packages/dist-packages rejected")
 
     imp = rec["import_paths"]
     if type(imp) is not list or not imp:
         raise CheckError(f"{label}.import_paths: expected non-empty list")
+    seen_imp: set[str] = set()
     for item in imp:
-        validate_private_abs_path(item, label=f"{label}.import_paths")
+        parts = validate_private_abs_path(item, label=f"{label}.import_paths")
+        if item in seen_imp:
+            raise CheckError(f"{label}.import_paths: duplicate entry rejected")
+        seen_imp.add(item)
+        if _has_site_or_dist_packages(parts):
+            raise CheckError(f"{label}.import_paths: site-packages/dist-packages rejected")
+
+    if rec["numpy_root"] == fw["root"]:
+        raise CheckError(f"{label}: numpy_root and formal_wheel.root must be distinct")
+    if imp.count(rec["numpy_root"]) != 1 or imp.count(fw["root"]) != 1:
+        raise CheckError(f"{label}.import_paths: must contain numpy_root and formal_wheel.root once each")
 
     return rec
 
@@ -2124,8 +2809,8 @@ def load_verified_checker_deployment(
     """Safely read, hash-verify, and validate a matrix/fit deployment and its root-ids.
 
     Hash equality against ``expected_deployment_sha256`` is verified before any
-    embedded path is inspected or opened. Returns ``(deployment, public_dir, private_dir)``.
-    Caller is responsible for closing both ``VerifiedDirectory`` handles.
+    embedded path is inspected or opened. Enforces only directory isolation rules
+    grounded in SCHEMAS-v10 §§5, 8, 12.
     """
     if expected_stage not in ("matrix", "fit"):
         raise CheckError("Checker deployment stage must be 'matrix' or 'fit'")
@@ -2138,7 +2823,6 @@ def load_verified_checker_deployment(
     if parts[-1] != expected_filename:
         raise CheckError(f"deployment_path: basename must be {expected_filename}")
 
-    # Hash and strict-canonical parse BEFORE trusting any embedded path
     obj, _, _ = read_strict_json_file(
         deployment_path,
         role=f"deployment.{expected_stage}",
@@ -2177,6 +2861,7 @@ def load_verified_checker_deployment(
         rec["private_evidence_root"], label=f"deployment.{expected_stage}.private_evidence_root"
     )
 
+    # §5 L824-826, L830, L856, L867-868: output_root, private_evidence_root, deployment outside checkout & disjoint
     if _paths_overlap(out_id["path"], expected_checkout):
         raise CheckError("deployment: output_root must be outside checkout")
     if _paths_overlap(priv_id["path"], expected_checkout):
@@ -2193,10 +2878,43 @@ def load_verified_checker_deployment(
     )
     for role_name in ("historical_inputs", "historical_ir", "build"):
         sr = _validate_source_root(in_roots[role_name], label=f"deployment.input_roots.{role_name}")
+        if _paths_overlap(sr["path"], expected_checkout):
+            raise CheckError(f"deployment.input_roots.{role_name}: must be outside checkout")
         if _paths_overlap(sr["path"], out_id["path"]):
             raise CheckError(f"deployment.input_roots.{role_name}: must not overlap output_root")
+        if _paths_overlap(sr["path"], priv_id["path"]):
+            raise CheckError(f"deployment.input_roots.{role_name}: must not overlap private_evidence_root")
 
-    _validate_fit_runtime_paths(rec["runtime"], label=f"deployment.{expected_stage}.runtime")
+    rt = _validate_fit_runtime_paths(rec["runtime"], label=f"deployment.{expected_stage}.runtime")
+
+    # §5 L824-826: interpreter env & unpacked wheels outside checkout and output_root
+    for rt_path_name, rt_path_val in (
+        ("interpreter", rt["interpreter"]),
+        ("numpy_wheel", rt["numpy_wheel"]),
+        ("numpy_root", rt["numpy_root"]),
+        ("formal_wheel.archive", rt["formal_wheel"]["archive"]),
+        ("formal_wheel.root", rt["formal_wheel"]["root"]),
+    ):
+        if _paths_overlap(rt_path_val, expected_checkout):
+            raise CheckError(f"deployment.runtime.{rt_path_name}: must be outside checkout")
+        if _paths_overlap(rt_path_val, out_id["path"]):
+            raise CheckError(f"deployment.runtime.{rt_path_name}: must be outside output_root")
+
+    # §5 L883-884: formal wheel archive resolves under approved build root
+    build_root = in_roots["build"]["path"]
+    if not _is_strictly_under(rt["formal_wheel"]["archive"], build_root):
+        raise CheckError("deployment.runtime.formal_wheel.archive: must reside under input_roots.build")
+
+    # §8 L1312-1313: runtime.expectation outside Git, public root, and private evidence root
+    exp_path = rt["expectation"]
+    if (
+        _paths_overlap(exp_path, expected_checkout)
+        or _paths_overlap(exp_path, out_id["path"])
+        or _paths_overlap(exp_path, priv_id["path"])
+    ):
+        raise CheckError(
+            "deployment.runtime.expectation: must be outside checkout, output_root, and private_evidence_root"
+        )
 
     public_dir = VerifiedDirectory(
         out_id["path"],
@@ -2225,24 +2943,23 @@ def bootstrap_checker_context(
     stage: str,
     deployment_path: str,
 ) -> dict[str, Any]:
-    """Execute the §10 offline checker bootstrap sequence in strict order.
+    """Execute the §10 / DECISIONS-11A / DECISIONS-16 offline checker bootstrap in strict order.
 
-    1. Verify ``-I -S -B`` flags and absence of forbidden pre-auth modules.
-    2. Derive running checkout root strictly from this module's own ``__file__``
-       (no caller-supplied checkout/entry override).
+    1. Verify ``-I -S -B`` flags and pre-authorization loaded-module whitelist (rejecting
+       ``-c``, unlisted external modules, producer modules, and polluted namespace packages).
+    2. Derive running checkout strictly from this module's own ``__file__``.
     3. Read untrusted ``validation/v03-fit-environment.json`` strictly and extract ``git`` pin.
-    4. Verify ``/usr/bin/git`` SHA-256 and ``FORMAL_GIT_PATH`` resolution.
-    5. Admit repository metadata (exact ``.git/config`` and format-0 feature rejections).
-    6. Open 6-command offline ``StrictOfflineGitReader`` (local ``refs/remotes/origin/main``).
-    7. Load and verify post-tag authorizations in strict order and authenticate the
-       bootstrap expectation against the matrix authorization and tagged Git blob.
-    8. Hash-verify and load the private deployment and its public/private ``RootId`` dirs.
-    9. Verify checker environment (running CPython path/version/SHA-256, mapped libm
-       path/SHA-256, x86_64 architecture), ``StandardLibrary``, ``import_paths``, and
-       all loaded local modules against tagged blobs.
+    4. Verify ``/usr/bin/git`` SHA-256 and ``FORMAL_GIT_PATH`` resolution (DECISIONS-11A N1).
+    5. Admit repository metadata (DECISIONS-16 A1 + format-0 rejections) and open offline Git reader.
+    6. Load and verify post-tag authorizations (matrix/fit) and authenticate the bootstrap
+       expectation against matrix authorization and tagged Git blob (DECISIONS-11A N2).
+    7. Hash-verify and load the private deployment and its public/private ``RootId`` dirs.
+    8. Verify full checker environment (CPython/libm/arch with ``/proc/self/maps`` &
+       ``/proc/self/exe``), ``StandardLibrary``, DECISIONS-16 A2 checker ``sys.path``, and
+       post-auth full loaded-module whitelist against tagged blobs.
+    9. Cleanly close the Git batch process before returning verified artifacts/handles (B-1).
 
-    Does NOT write any formal receipt. Caller must close ``git_reader``, ``public_dir``,
-    and ``private_dir``.
+    Does NOT write any formal receipt. Caller must close ``public_dir`` and ``private_dir``.
     """
     if stage not in ("matrix", "fit"):
         raise CheckError("bootstrap: stage must be 'matrix' or 'fit'")
@@ -2256,6 +2973,8 @@ def bootstrap_checker_context(
         raise CheckError("bootstrap.module_file: must reside at <checkout>/validation/v03_check_fit.py")
     running_checkout = module_file[:-len(suffix)]
     validate_private_abs_path(running_checkout, label="bootstrap.running_checkout")
+
+    verify_preauth_loaded_modules(running_checkout)
 
     # Step 3: read initially untrusted bootstrap expectation and extract only 'git'
     env_path = f"{running_checkout}/validation/v03-fit-environment.json"
@@ -2272,7 +2991,6 @@ def bootstrap_checker_context(
     private_dir: VerifiedDirectory | None = None
     succeeded = False
     try:
-        # Step 7: verify post-tag authorizations and authenticate bootstrap expectation
         auths = load_verified_authorizations(git_reader, up_to_stage=stage)
         matrix_auth, _ = auths["matrix"]
         stage_auth, _ = auths[stage]
@@ -2285,7 +3003,6 @@ def bootstrap_checker_context(
         if tag_env_sha != env_sha or tag_env_bytes != env_raw:
             raise CheckError("bootstrap.environment_expectation: checkout bytes differ from tagged blob")
 
-        # Step 8: hash-verify and open deployment & root-id directories
         deployment, public_dir, private_dir = load_verified_checker_deployment(
             deployment_path,
             expected_stage=stage,
@@ -2293,21 +3010,31 @@ def bootstrap_checker_context(
             expected_checkout=running_checkout,
         )
 
-        # Step 9: verify checker interpreter/libm/arch, StandardLibrary, import_paths & loaded modules
         checker_env = observe_and_verify_checker_environment(env_obj, deployment)
-        verify_standard_library(deployment["runtime"]["standard_library"])
-        verify_import_paths(deployment["runtime"]["import_paths"])
+        stdlib_roots = verify_standard_library(deployment["runtime"]["standard_library"])
+        checker_sys_path = verify_checker_import_paths(
+            deployment["runtime"]["import_paths"],
+            numpy_root=deployment["runtime"]["numpy_root"],
+            formal_wheel_root=deployment["runtime"]["formal_wheel"]["root"],
+        )
+
         cmp_map = matrix_auth["comparison_code_sha256"]
         tag_blobs: dict[str, bytes] = {}
         for rel_path in cmp_map:
             blob_bytes, _ = git_reader.read_blob_at_commit(tag_commit, rel_path)
             tag_blobs[rel_path] = blob_bytes
+
+        # Close batch cleanly and run final repo/git recheck BEFORE returning verified result
+        main_pin = git_reader.main_pin
+        head_commit = git_reader.head_commit
+        git_reader.close()
+
         verified_modules = verify_loaded_checker_modules(
             checkout=running_checkout,
             comparison_code_sha256=cmp_map,
             tag_blobs_by_path=tag_blobs,
+            stdlib_roots=stdlib_roots,
         )
-        verify_no_forbidden_preauth_modules()
         succeeded = True
     finally:
         if not succeeded:
@@ -2315,22 +3042,24 @@ def bootstrap_checker_context(
                 private_dir.close()
             if public_dir is not None:
                 public_dir.close()
-            git_reader.close()
+            git_reader._abort()
 
     return {
         "checkout": running_checkout,
-        "git_reader": git_reader,
+        "main_pin": main_pin,
+        "head_commit": head_commit,
         "authorizations": auths,
         "deployment": deployment,
         "public_dir": public_dir,
         "private_dir": private_dir,
         "checker_environment": checker_env,
+        "checker_sys_path": checker_sys_path,
         "verified_modules": verified_modules,
     }
 
 
 # ---------------------------------------------------------------------------
-# §6 Strict v10 Stage 1 & Stage 2 receipt schema validators
+# §6 & DECISIONS-16 B-9 Strict v10 Stage 1 & Stage 2 receipt schema validators
 # ---------------------------------------------------------------------------
 
 _VALUE_SCALAR_FIELDS = frozenset(
@@ -2366,6 +3095,15 @@ def _failure_sort_key(rec: dict[str, Any]) -> tuple[str, int, int, int, str]:
         0 if field is None else 1,
         "" if field is None else field,
     )
+
+
+def _require_nonnegative_decimal(value: Any, *, label: str) -> Decimal:
+    if not is_valid_decimal_str(value):
+        raise CheckError(f"{label}: invalid decimal string")
+    dec = Decimal(value)
+    if dec < 0:
+        raise CheckError(f"{label}: value must be nonnegative")
+    return dec
 
 
 def _validate_failure_list(
@@ -2458,19 +3196,25 @@ def _validate_difference(obj: Any, *, label: str) -> dict[str, Any]:
         frozenset({"official", "reference", "absolute", "relative", "normalized"}),
         label=label,
     )
-    for k in ("official", "reference", "absolute", "normalized"):
-        if not is_valid_decimal_str(rec[k]):
-            raise CheckError(f"{label}.{k}: invalid decimal string")
-    if rec["relative"] is not None and not is_valid_decimal_str(rec["relative"]):
-        raise CheckError(f"{label}.relative: must be decimal string or null")
+    if not is_valid_decimal_str(rec["official"]):
+        raise CheckError(f"{label}.official: invalid decimal string")
+    if not is_valid_decimal_str(rec["reference"]):
+        raise CheckError(f"{label}.reference: invalid decimal string")
+    _require_nonnegative_decimal(rec["absolute"], label=f"{label}.absolute")
+    _require_nonnegative_decimal(rec["normalized"], label=f"{label}.normalized")
+    if rec["relative"] is not None:
+        _require_nonnegative_decimal(rec["relative"], label=f"{label}.relative")
     return rec
 
 
-def _validate_row_key(obj: Any, *, label: str) -> dict[str, str]:
+def _validate_row_key(obj: Any, *, family: str, label: str) -> dict[str, str]:
     rec = _require_exact_keys(
         obj, frozenset({"source", "case_id", "config_id", "cache"}), label=label
     )
-    for k in ("source", "case_id", "config_id"):
+    src = rec["source"]
+    if type(src) is not str or src not in SOURCE_EXPECTED_META or SOURCE_EXPECTED_META[src][0] != family:
+        raise CheckError(f"{label}.source: unregistered source or family mismatch")
+    for k in ("case_id", "config_id"):
         if type(rec[k]) is not str or not rec[k]:
             raise CheckError(f"{label}.{k}: expected non-empty str")
     if rec["cache"] not in ("warm", "cold"):
@@ -2497,28 +3241,39 @@ def _validate_b_result(obj: Any, *, family: str, label: str) -> dict[str, Any]:
     if rec["pass"] != (len(failures) == 0):
         raise CheckError(f"{label}.pass: must equal (len(failures) == 0)")
 
+    # Same row cannot carry both B_e and arithmetic
+    be_rows = {f["row_index"] for f in failures if f["rule"] == "B_e"}
+    arith_rows = {f["row_index"] for f in failures if f["rule"] == "arithmetic"}
+    if be_rows & arith_rows:
+        raise CheckError(f"{label}.failures: same row cannot have both B_e and arithmetic")
+
     maxima = _require_exact_keys(
         rec["maxima"], frozenset({"a", "b", "c", "d", "e"}), label=f"{label}.maxima"
     )
-    for k in ("a", "b", "c", "d"):
-        if not is_valid_decimal_str(maxima[k]):
-            raise CheckError(f"{label}.maxima.{k}: invalid decimal string")
+    for k, rule_name in (("a", "B_a"), ("b", "B_b"), ("c", "B_c"), ("d", "B_d")):
+        val_dec = _require_nonnegative_decimal(maxima[k], label=f"{label}.maxima.{k}")
+        has_rule = any(f["rule"] == rule_name for f in failures)
+        if has_rule != (val_dec > FORMAL_EPSILON_DEC):
+            raise CheckError(
+                f"{label}.maxima.{k}: {rule_name} failures must match (maxima.{k} > epsilon)"
+            )
 
-    has_arith = any(f["rule"] == "arithmetic" for f in failures)
+    has_arith = bool(arith_rows)
     if has_arith:
         if maxima["e"] is not None or rec["e_worst_row"] is not None:
             raise CheckError(f"{label}: arithmetic failure requires null maxima.e and e_worst_row")
     else:
-        if not is_valid_decimal_str(maxima["e"]):
-            raise CheckError(f"{label}.maxima.e: expected decimal string when all rows valid")
-        e_dec = Decimal(maxima["e"])
-        if e_dec < 0:
-            raise CheckError(f"{label}.maxima.e: cannot be negative")
+        if maxima["e"] is None:
+            raise CheckError(f"{label}.maxima.e: null maxima.e requires at least one arithmetic failure")
+        e_dec = _require_nonnegative_decimal(maxima["e"], label=f"{label}.maxima.e")
+        has_be = bool(be_rows)
+        if has_be != (e_dec > FORMAL_EPSILON_DEC):
+            raise CheckError(f"{label}.maxima.e: B_e failures must match (maxima.e > epsilon)")
         if e_dec == 0:
             if rec["e_worst_row"] is not None:
                 raise CheckError(f"{label}.e_worst_row: must be null when maxima.e is zero")
         else:
-            _validate_row_key(rec["e_worst_row"], label=f"{label}.e_worst_row")
+            _validate_row_key(rec["e_worst_row"], family=family, label=f"{label}.e_worst_row")
 
     width = FAMILY_FEATURE_WIDTH[family]
     diag = _require_exact_keys(
@@ -2533,15 +3288,16 @@ def _validate_b_result(obj: Any, *, family: str, label: str) -> dict[str, Any]:
         for i, item in enumerate(arr):
             _validate_difference(item, label=f"{label}.diagnostics.{arr_key}[{i}]")
     _validate_difference(diag["intercept"], label=f"{label}.diagnostics.intercept")
-    if not is_valid_decimal_str(diag["kappa_inf"]):
-        raise CheckError(f"{label}.diagnostics.kappa_inf: invalid decimal string")
-    if diag["residual_l2_approx"] is not None and not is_valid_decimal_str(diag["residual_l2_approx"]):
-        raise CheckError(f"{label}.diagnostics.residual_l2_approx: must be decimal string or null")
+    _require_nonnegative_decimal(diag["kappa_inf"], label=f"{label}.diagnostics.kappa_inf")
+    if diag["residual_l2_approx"] is not None:
+        _require_nonnegative_decimal(
+            diag["residual_l2_approx"], label=f"{label}.diagnostics.residual_l2_approx"
+        )
     return rec
 
 
 def validate_stage1_receipt(obj: Any) -> dict[str, Any]:
-    """Validate v10 Stage 1 comparison receipt schema per §6."""
+    """Validate v10 Stage 1 comparison receipt schema per §6 & DECISIONS-16 B-9."""
     rec = _require_exact_keys(
         obj,
         frozenset(
@@ -2573,7 +3329,11 @@ def validate_stage1_receipt(obj: Any) -> dict[str, Any]:
     )
     if not is_sha256_hex(rec["deployment_sha256"]):
         raise CheckError("stage1_receipt.deployment_sha256: invalid sha256")
-    validate_code_sha_map(rec["comparison_code_sha256"], label="stage1_receipt.comparison_code_sha256")
+    validate_code_sha_map(
+        rec["comparison_code_sha256"],
+        label="stage1_receipt.comparison_code_sha256",
+        required_paths=CHECKER_REQUIRED_CODE_PATHS,
+    )
     if not is_sha256_hex(rec["private_environment_sha256"]):
         raise CheckError("stage1_receipt.private_environment_sha256: invalid sha256")
     if not is_exact_int(rec["stage"]) or rec["stage"] != 1:
@@ -2604,7 +3364,7 @@ def validate_stage1_receipt(obj: Any) -> dict[str, Any]:
 
 
 def validate_stage2_receipt(obj: Any) -> dict[str, Any]:
-    """Validate v10 Stage 2 comparison receipt schema per §6."""
+    """Validate v10 Stage 2 comparison receipt schema per §6 & DECISIONS-16 B-9."""
     rec = _require_exact_keys(
         obj,
         frozenset(
@@ -2641,7 +3401,11 @@ def validate_stage2_receipt(obj: Any) -> dict[str, Any]:
     )
     if not is_sha256_hex(rec["deployment_sha256"]):
         raise CheckError("stage2_receipt.deployment_sha256: invalid sha256")
-    validate_code_sha_map(rec["comparison_code_sha256"], label="stage2_receipt.comparison_code_sha256")
+    validate_code_sha_map(
+        rec["comparison_code_sha256"],
+        label="stage2_receipt.comparison_code_sha256",
+        required_paths=CHECKER_REQUIRED_CODE_PATHS,
+    )
     if not is_sha256_hex(rec["private_environment_sha256"]):
         raise CheckError("stage2_receipt.private_environment_sha256: invalid sha256")
     if not is_exact_int(rec["stage"]) or rec["stage"] != 2:
@@ -2753,7 +3517,7 @@ def attach_stage2_targets(stage1_rows: Any, targets: Any) -> list[dict[str, Any]
             raise CheckError(f"Stage 1 row {idx} must be a dict")
         if "target" in row:
             raise CheckError(f"Stage 1 row {idx} unexpectedly already contains 'target'")
-        if type(tval) is not float or not math.isfinite(tval):
-            raise CheckError(f"Candidate target[{idx}] must be a finite float")
+        if type(tval) is not float or not math.isfinite(tval) or tval < 0.0:
+            raise CheckError(f"Candidate target[{idx}] must be a finite nonnegative float")
         row["target"] = tval
     return out
