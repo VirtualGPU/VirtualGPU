@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import re
@@ -12,11 +13,12 @@ from hashlib import sha256
 from pathlib import Path
 from statistics import median, quantiles
 
-from microbench import long_launch, sync_load_share
+from microbench import long_capture, long_launch, sync_load_share
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILE_SHA256 = "f5fa8ecccc7900bf409a2c06f6119fd57c1c915c5d97d537d152335612ab0006"
 APPROVAL_PATH = "validation/r1-gb10-approval.json"
+MANIFEST_PATH = "docs/results/analysis/v0.3-r1-gb10-freeze/manifest.json"
 CAPTURE_INPUTS = {"binary", "schedule", "schedule_record", "sass_receipt", "sass", "resources"}
 POINTS = {"/".join(map(str, key)): key for key in sorted(sync_load_share.POINTS_BY_TARGET[121])}
 JUDGED_DEFAULT = {
@@ -30,6 +32,69 @@ def _positive_number(value):
     if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
         raise ValueError("Expected finite positive nanoseconds")
     return Fraction(str(value))
+
+
+def validate_pilot_design(design):
+    """Accept only the registered geometry and step counts, with no timings."""
+    fields = set(long_launch.DESIGN_FIELDS[sync_load_share.MODE]["points"])
+    if not isinstance(design, list) or len(design) != len(POINTS):
+        raise ValueError("Expected the full pilot design inventory")
+    actual = []
+    for row in design:
+        if not isinstance(row, dict) or row.keys() != fields | {"steps"}:
+            raise ValueError("Pilot design contains fields outside the timing-free allowlist")
+        if type(row["steps"]) is not int or row["steps"] < 2:
+            raise ValueError("Expected an integer length for each pilot point")
+        for field in ("ctas_per_sm", "dynamic_smem_bytes", "region_bytes"):
+            if type(row[field]) is not int or row[field] <= 0:
+                raise ValueError(f"Invalid pilot design field: {field}")
+        key = _point_key(row)
+        if key not in POINTS or any(
+            row[field] != value
+            for field, value in zip(sync_load_share.KEY_FIELDS, POINTS[key], strict=True)
+        ):
+            raise ValueError("Unexpected pilot design geometry")
+        actual.append(key)
+    if set(actual) != POINTS.keys():
+        raise ValueError("Duplicate pilot design point")
+
+
+def export_pilot(pilot_bytes):
+    """Export design separately from the pilot original and its private checks."""
+    pilot = json.loads(pilot_bytes)
+    if (pilot["compute_capability"], pilot["sm_count"], pilot["samples"], pilot["warmup"]) != (
+        121,
+        48,
+        3,
+        1,
+    ):
+        raise ValueError("Unexpected pilot device or sample geometry")
+    if any("sizing_trials" not in point for point in pilot["points"]):
+        raise ValueError("The pilot is missing its sizing trials")
+    placement = sync_load_share.point_checks(pilot)["points"]
+    schedule, frozen = long_launch.freeze(sync_load_share.MODE, pilot)
+    design = [
+        {name: value for name, value in entry["point"].items() if name != "field"}
+        | {"steps": entry["steps"]}
+        for entry in frozen["points"]
+    ]
+    validate_pilot_design(design)
+    exported = (json.dumps(design, sort_keys=True, indent=2) + "\n").encode()
+    return exported, {
+        "pilot_sha256": sha256(pilot_bytes).hexdigest(),
+        "design_sha256": sha256(exported).hexdigest(),
+        "schedule_sha256": sha256(schedule.encode()).hexdigest(),
+        "placement": placement,
+    }
+
+
+def startup_gates(binary, run_dir, device):
+    """Use the long-launch thermal and host gates before each GB10 process."""
+    if device.get("integrated") is not True or device.get("sm_count") != 48:
+        raise ValueError("Expected the integrated GB10 device before startup gates")
+    return long_capture.round_gates(
+        binary, run_dir, {"device": device}, long_capture.WARMUP_SECONDS
+    )()
 
 
 def prediction_slopes(profile_bytes, point_irs, predict_batch):
@@ -81,11 +146,12 @@ def prediction_slopes(profile_bytes, point_irs, predict_batch):
     return predictions
 
 
-def reduce_processes(schedule_record, runs, *, quartile_method):
-    """Reduce formal processes with an explicit quartile definition for rule 1."""
+def reduce_processes(schedule_record, runs):
+    """Use inclusive rule 1 for qualification and report both algorithms."""
     flags = {key: [] for key in POINTS}
     medians = {key: [] for key in POINTS}
     host_voids = []
+    rule1_counts = {}
     try:
         if schedule_record["mode"] != sync_load_share.MODE:
             raise ValueError("Expected a sync-load-share schedule")
@@ -115,10 +181,14 @@ def reduce_processes(schedule_record, runs, *, quartile_method):
             ):
                 raise ValueError("Unexpected device, sample count or warmup count")
             placement = sync_load_share.point_checks(raw)["points"]
+            counts = {
+                tier: {"evaluated": 0, "inclusive": 0, "exclusive": 0} for tier in ("l2", "dram")
+            }
+            rule1_counts[index] = counts
             for key, expected, point, check in zip(
                 frozen_keys, frozen, raw["points"], placement, strict=True
             ):
-                point_flags, value = _process_point(expected, point, check, quartile_method)
+                point_flags, value = _process_point(expected, point, check, counts[POINTS[key][0]])
                 flags[key].extend({"process": index, "reason": reason} for reason in point_flags)
                 if value is not None:
                     medians[key].append(value)
@@ -130,6 +200,7 @@ def reduce_processes(schedule_record, runs, *, quartile_method):
             "reason": str(exc),
             "flags": flags,
             "host_voids": host_voids,
+            "rule1_counts": rule1_counts,
             "process_medians": {key: list(map(float, values)) for key, values in medians.items()},
         }
     measured = {}
@@ -145,6 +216,7 @@ def reduce_processes(schedule_record, runs, *, quartile_method):
         else "qualified",
         "flags": flags,
         "host_voids": host_voids,
+        "rule1_counts": rule1_counts,
         "process_medians": {key: list(map(float, values)) for key, values in medians.items()},
         "measured": measured,
     }
@@ -154,7 +226,7 @@ def _point_key(point):
     return "/".join(str(point[name]) for name in sync_load_share.KEY_FIELDS)
 
 
-def _process_point(expected, point, placement, quartile_method):
+def _process_point(expected, point, placement, counts):
     flags = list(placement["errors"])
     mode = sync_load_share.MODE
     if long_launch.identity(mode, ("points",), point) != expected["point"]:
@@ -176,11 +248,15 @@ def _process_point(expected, point, placement, quartile_method):
         except ValueError:
             flags.append(f"invalid {name}")
     center = median(samples)
-    q1, _, q3 = quantiles(samples, n=4, method=quartile_method)
+    counts["evaluated"] += 1
+    for method in ("inclusive", "exclusive"):
+        q1, _, q3 = quantiles(samples, n=4, method=method)
+        if (q3 - q1) / center > Fraction(1, 10):
+            counts[method] += 1
+            if method == "inclusive":
+                flags.append("rule 1")
     if min(samples) < long_launch.CAPTURE_MIN_NS:
         flags.append("below launch floor")
-    if (q3 - q1) / center > Fraction(1, 10):
-        flags.append("rule 1")
     if max(samples) / min(samples) > Fraction(3, 2):
         flags.append("rule 2")
     return flags, center / point["steps"]
@@ -239,7 +315,11 @@ def approved_freeze(frozen_path, expected_sha256, capture_inputs):
         ["git", "show", f"refs/remotes/origin/main:{APPROVAL_PATH}"], cwd=ROOT
     )
     approval = json.loads(published)
-    if approval.get("status") != "approved" or approval.get("freeze_sha256") != expected_sha256:
+    if (
+        approval.get("status") != "approved"
+        or approval.get("manifest") != MANIFEST_PATH
+        or approval.get("freeze_sha256") != expected_sha256
+    ):
         raise ValueError("The prediction freeze is not approved on main")
     path = Path(frozen_path)
     if path.is_symlink() or not path.is_file():
@@ -271,3 +351,23 @@ def approved_freeze(frozen_path, expected_sha256, capture_inputs):
     ):
         raise ValueError("The SASS receipt does not qualify the bound GB10 binary")
     return bundle
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Export a timing-free GB10 R1 pilot design.")
+    parser.add_argument("pilot", type=Path)
+    parser.add_argument("design", type=Path)
+    parser.add_argument("receipt", type=Path)
+    args = parser.parse_args()
+    if args.design == args.receipt or args.design.exists() or args.receipt.exists():
+        parser.error("Use two different new output paths")
+    design, receipt = export_pilot(args.pilot.read_bytes())
+    with args.design.open("xb") as stream:
+        stream.write(design)
+    with args.receipt.open("x") as stream:
+        json.dump(receipt, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
+if __name__ == "__main__":
+    main()

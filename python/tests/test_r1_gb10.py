@@ -81,18 +81,12 @@ def captures():
 def test_one_host_void_is_replaced_but_two_are_not(captures):
     schedule, runs = captures
     void = {"host_check": {"status": "failed"}, "raw": {}}
-    report = r1.reduce_processes(schedule, [void, *runs], quartile_method="inclusive")
+    report = r1.reduce_processes(schedule, [void, *runs])
     assert report["status"] == "qualified"
     assert report["host_voids"] == [0]
     assert set(report["measured"].values()) == {1000}
-    assert (
-        r1.reduce_processes(schedule, [void, void, *runs], quartile_method="inclusive")["status"]
-        == "not decided"
-    )
-    assert (
-        r1.reduce_processes(schedule, [*runs, void], quartile_method="inclusive")["status"]
-        == "not decided"
-    )
+    assert r1.reduce_processes(schedule, [void, void, *runs])["status"] == "not decided"
+    assert r1.reduce_processes(schedule, [*runs, void])["status"] == "not decided"
 
 
 @pytest.mark.parametrize("level, status", [("dram", "qualified"), ("l2", "not decided")])
@@ -100,7 +94,7 @@ def test_any_launch_placement_violation_is_retained(captures, level, status):
     schedule, runs = captures
     row = next(p for p in runs[1]["raw"]["points"] if p["level"] == level)
     row["smids_by_launch"][0][0] = 1
-    report = r1.reduce_processes(schedule, runs, quartile_method="inclusive")
+    report = r1.reduce_processes(schedule, runs)
     assert report["status"] == status
     key = "/".join(str(row[field]) for field in sync_load_share.KEY_FIELDS)
     assert report["flags"][key] == [
@@ -112,17 +106,72 @@ def test_strict_capture_thresholds(captures):
     schedule, runs = captures
     row = next(p for p in runs[2]["raw"]["points"] if p["level"] == "l2")
     row["launch_ns_samples"] = [1_500_000] * 7 + [1_650_000] * 7 + [2_250_000]
-    assert r1.reduce_processes(schedule, runs, quartile_method="inclusive")["status"] == "qualified"
+    assert r1.reduce_processes(schedule, runs)["status"] == "qualified"
     row["launch_ns_samples"][-1] += 1
-    report = r1.reduce_processes(schedule, runs, quartile_method="inclusive")
+    report = r1.reduce_processes(schedule, runs)
     assert report["status"] == "not decided"
     key = "/".join(str(row[field]) for field in sync_load_share.KEY_FIELDS)
     assert {"process": 2, "reason": "rule 2"} in report["flags"][key]
     row["launch_ns_samples"] = [1_650_000] * 15
-    assert r1.reduce_processes(schedule, runs, quartile_method="inclusive")["status"] == "qualified"
+    assert r1.reduce_processes(schedule, runs)["status"] == "qualified"
     row["launch_ns_samples"] = [1_650_001] * 15
-    report = r1.reduce_processes(schedule, runs, quartile_method="inclusive")
+    report = r1.reduce_processes(schedule, runs)
     assert {"process": None, "reason": "rule 3"} in report["flags"][key]
+
+
+def test_exclusive_rule1_flags_are_reported_without_voiding_l2(captures):
+    schedule, runs = captures
+    row = next(p for p in runs[0]["raw"]["points"] if p["level"] == "l2")
+    row["launch_ns_samples"] = [1_320_000] * 4 + [1_500_000] * 11
+    report = r1.reduce_processes(schedule, runs)
+    assert report["status"] == "qualified"
+    assert report["rule1_counts"][0]["l2"] == {"evaluated": 20, "inclusive": 0, "exclusive": 1}
+    row["launch_ns_samples"] = [1_320_000] * 5 + [1_500_000] * 10
+    report = r1.reduce_processes(schedule, runs)
+    assert report["status"] == "not decided"
+    assert report["rule1_counts"][0]["l2"] == {"evaluated": 20, "inclusive": 1, "exclusive": 1}
+
+
+def test_export_is_timing_free_and_rejects_leaked_fields(captures):
+    _, runs = captures
+    pilot = runs[0]["raw"]
+    pilot.update(samples=3, warmup=1)
+    for point in pilot["points"]:
+        point["launch_ns_samples"] = point["launch_ns_samples"][:3]
+        point["smids_by_launch"] = point["smids_by_launch"][:4]
+        point["sizing_trials"] = [{"launch_ns_samples": point["launch_ns_samples"]}]
+    original = json.dumps(pilot).encode()
+    export, receipt = r1.export_pilot(original)
+    design = json.loads(export)
+    assert len(design) == 24
+    assert receipt["pilot_sha256"] == sha256(original).hexdigest()
+    assert receipt["design_sha256"] == sha256(export).hexdigest()
+    assert b"launch_ns_samples" not in export and b"1500000" not in export
+    design[0]["launch_ns_samples"] = [1_500_000] * 3
+    with pytest.raises(ValueError, match="timing-free allowlist"):
+        r1.validate_pilot_design(design)
+    del design[0]["launch_ns_samples"]
+    design[0]["steps"] = {"launch_ns_samples": [1_500_000]}
+    with pytest.raises(ValueError, match="integer length"):
+        r1.validate_pilot_design(design)
+
+
+def test_startup_requires_integrated_gb10_and_propagates_gate_failure(tmp_path, monkeypatch):
+    def thermal(binary, report, warmup):
+        assert binary == tmp_path / "binary"
+        assert report == tmp_path / "thermal-timeout.json"
+        assert warmup == r1.long_capture.WARMUP_SECONDS
+        raise RuntimeError("thermal gate did not pass")
+
+    def unexpected_host(*_args):
+        pytest.fail("host gate must follow a passed thermal gate")
+
+    monkeypatch.setattr(r1.long_capture, "thermal_gate", thermal)
+    monkeypatch.setattr(r1.long_capture.host_quiet, "wait_for_quiet_host", unexpected_host)
+    with pytest.raises(ValueError, match="integrated"):
+        r1.startup_gates(tmp_path / "binary", tmp_path, {"sm_count": 48})
+    with pytest.raises(RuntimeError, match="thermal gate"):
+        r1.startup_gates(tmp_path / "binary", tmp_path, {"sm_count": 48, "integrated": True})
 
 
 def test_decision_order_and_all_cg_controls():
@@ -193,7 +242,9 @@ def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypa
 
     def published(command, **_kwargs):
         assert command[-1] == f"refs/remotes/origin/main:{r1.APPROVAL_PATH}"
-        return json.dumps({"status": "approved", "freeze_sha256": digest}).encode()
+        return json.dumps(
+            {"status": "approved", "manifest": r1.MANIFEST_PATH, "freeze_sha256": digest}
+        ).encode()
 
     monkeypatch.setattr(r1.subprocess, "check_output", published)
     assert r1.approved_freeze(bundle, digest, bindings) == json.loads(raw)
