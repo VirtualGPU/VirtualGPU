@@ -284,15 +284,11 @@ EXPECTATION = "validation/v03-prediction-toolchain.json"
 EXPECTATION_STATUS = "prediction_toolchain_expected"
 RECEIPT_STATUS = "prediction_toolchain_observed"
 STARTUP_FLAGS = {"isolated": True, "no_site": True, "dont_write_bytecode": True}
-# Fixed values keep the receipt free of locale, time zone and directory names.
-PUBLIC_ENVIRONMENT = {
-    "CUDA_VISIBLE_DEVICES": "",
-    "LANG": "C.UTF-8",
-    "LC_ALL": "C.UTF-8",
-    "TRITON_BACKENDS_IN_TREE": "1",
-    "TZ": "UTC",
-}
-PRIVATE_ENVIRONMENT = ENVIRONMENT_KEYS - PUBLIC_ENVIRONMENT.keys()
+# The expectation publishes these values. Directory-valued keys stay in the private binding.
+PUBLIC_ENVIRONMENT = frozenset(
+    {"CUDA_VISIBLE_DEVICES", "LANG", "LC_ALL", "TRITON_BACKENDS_IN_TREE", "TZ"}
+)
+PRIVATE_ENVIRONMENT = ENVIRONMENT_KEYS - PUBLIC_ENVIRONMENT
 OBSERVED_FIELDS = ("python", "startup_flags", "wheels", "assemblers", "native_files", "environment")
 RECEIPT_SCOPE = "Public projection. Private paths were verified only by the forecast process."
 BOUNDARY_CHECKS = {"before": "matched", "after": "matched"}
@@ -339,11 +335,17 @@ def load_expectation(raw):
     """Parse the tagged public expectation. It names no path, host or processor."""
     fields = ("status", *OBSERVED_FIELDS)
     record = _json_object(raw, fields, "Toolchain expectation")
-    python = record["python"]
+    python, environment = record["python"], record["environment"]
+    if (
+        not isinstance(environment, dict)
+        or environment.keys() != PUBLIC_ENVIRONMENT
+        or not all(isinstance(value, str) for value in environment.values())
+    ):
+        raise ValueError("Toolchain expectation: unexpected public environment")
+    verify_environment(environment, environment)
     if (
         record["status"] != EXPECTATION_STATUS
         or record["startup_flags"] != STARTUP_FLAGS
-        or record["environment"] != PUBLIC_ENVIRONMENT
         or not isinstance(python, dict)
         or python.keys() != {"implementation", "version"}
         or any(not isinstance(value, str) or not value for value in python.values())
@@ -458,7 +460,7 @@ def load_private_binding(raw, expectation):
         tuple(assemblers),
         tuple(natives.values()),
         natives["interpreter"].path,
-        {**PUBLIC_ENVIRONMENT, **environment},
+        {**expectation["environment"], **environment},
     )
 
 
