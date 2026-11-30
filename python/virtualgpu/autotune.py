@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import os
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -19,6 +20,11 @@ from virtualgpu.frontend.triton_gemm import extract_gemm_kernel_ir_batch
 
 DEFAULT_ONLINE_WARMUP = 50
 DEFAULT_ONLINE_REP = 200
+
+# Successive-halving plan for tiered prediction: (fraction of the menu kept,
+# draws for that tier). ``None`` means the caller's full ``draws`` count.
+# The final tier always keeps at least ``top_k`` configs at full draws.
+_TIER_PLAN: tuple[tuple[float, int | None], ...] = ((1.0, 0), (0.25, 8), (0.05, None))
 
 
 def _unwrap_kernel_and_configs(
@@ -151,6 +157,302 @@ class AutotuneReport:
         return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Analytic prefilter: closed-form capacity classification for GEMM menus.
+#
+# Runs before AOT compilation. A config whose *single-stage* pipeline buffers
+# exceed the per-block shared-memory maximum cannot compile at any stage count
+# (the pipeliner never emits less than one stage buffer), so compiling it is
+# wasted work: today it compiles fine and is rejected later by the core's
+# occupancy check (``TooMuchSharedMemory``). Those configs are reported as not
+# feasible and skip compilation entirely. A config whose *requested-stage*
+# buffers exceed the limit but whose single-stage floor fits is kept with a
+# ``smem_stage_clamp_risk`` warning: the compiler may silently clamp the stage
+# count (see ``docs/components/frontend.md``), so the outcome is uncertain and
+# the config must still be compiled and simulated. Accumulator register
+# pressure causes spills, never a compile failure, so it only warns.
+# The classifier is deliberately conservative: it only reports
+# ``feasible=False`` when failure is guaranteed regardless of compiler
+# behavior.
+
+DTYPE_ELEM_BYTES: dict[str, int] = {
+    "f16": 2,
+    "fp16": 2,
+    "half": 2,
+    "bf16": 2,
+    "f32": 4,
+    "fp32": 4,
+    "float": 4,
+    "f8": 1,
+    "fp8": 1,
+    "int8": 1,
+    "i8": 1,
+}
+
+_BM_KEYS = ("BM", "BLOCK_M", "BLOCK_SIZE_M")
+_BN_KEYS = ("BN", "BLOCK_N", "BLOCK_SIZE_N")
+_BK_KEYS = ("BK", "BLOCK_K", "BLOCK_SIZE_K")
+
+
+def dtype_elem_bytes(dtype: str) -> int | None:
+    """Element width in bytes for a dtype name, or None if unknown."""
+    return DTYPE_ELEM_BYTES.get(dtype.strip().lower())
+
+
+def min_pipeline_smem_bytes(bm: int, bn: int, bk: int, elem_bytes: int) -> int:
+    """Lower bound on shared memory: one pipeline stage buffer pair (A and B)."""
+    return (bm + bn) * bk * elem_bytes
+
+
+def pipeline_smem_bytes(bm: int, bn: int, bk: int, elem_bytes: int, num_stages: int) -> int:
+    """Requested-stage pipeline buffers: what the pipeliner aims to allocate."""
+    return int(num_stages) * (bm + bn) * bk * elem_bytes
+
+
+def accumulator_regs_per_thread(bm: int, bn: int, num_warps: int, warp_size: int = 32) -> float:
+    """fp32 accumulator registers per thread: one register holds one fp32 value."""
+    threads = max(1, int(num_warps) * int(warp_size))
+    return (bm * bn) / threads
+
+
+def _limits(specs: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize raw profile ``specs`` into the prefilter's capacity limits."""
+    max_smem = specs.get("max_shared_mem_per_block_bytes")
+    if max_smem is None:
+        max_smem = specs.get("shared_mem_per_sm_bytes")
+    return {
+        "max_smem_per_block": max_smem,
+        "max_regs_per_thread": specs.get("max_registers_per_thread", 255),
+        "warp_size": specs.get("warp_size", 32),
+    }
+
+
+def prefilter_specs_from_profile(profile_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Pull the capacity limits the prefilter needs out of a parsed profile."""
+    specs = profile_data.get("specs", {}) if isinstance(profile_data, Mapping) else {}
+    return _limits(specs)
+
+
+def _first(cfg: Mapping[str, Any], *names: str) -> int | None:
+    for name in names:
+        value = cfg.get(name)
+        if isinstance(value, (int, bool)):
+            return int(value)
+    return None
+
+
+@dataclass(frozen=True)
+class ConfigVerdict:
+    """Classification of one menu config by the analytic prefilter."""
+
+    config_id: str
+    config: Mapping[str, Any]
+    feasible: bool
+    reason: str | None
+    warnings: tuple[str, ...]
+
+
+def classify_gemm_config(
+    config_id: str,
+    config: Mapping[str, Any],
+    *,
+    specs: Mapping[str, Any],
+    elem_bytes: int | None = 2,
+    warp_size: int | None = None,
+) -> ConfigVerdict:
+    """Classify one flat config dict (as produced by ``_config_to_dict``).
+
+    ``specs`` is the profile's raw ``specs`` mapping; capacity limits are
+    normalized internally. ``elem_bytes=None`` (unknown dtype) disables the
+    shared-memory arithmetic instead of guessing.
+    """
+    limits = _limits(specs)
+    max_smem = limits.get("max_smem_per_block")
+    max_regs = limits.get("max_regs_per_thread", 255)
+    if warp_size is None:
+        warp_size = int(limits.get("warp_size", 32))
+    bm = _first(config, *_BM_KEYS)
+    bn = _first(config, *_BN_KEYS)
+    bk = _first(config, *_BK_KEYS)
+    num_warps = _first(config, "num_warps")
+    num_stages = _first(config, "num_stages")
+
+    warnings: list[str] = []
+    if bm is None or bn is None or bk is None or num_warps is None or num_stages is None:
+        warnings.append("prefilter_incomplete")
+    if elem_bytes is None:
+        warnings.append("prefilter_dtype_unknown")
+
+    if (
+        bm is not None
+        and bn is not None
+        and bk is not None
+        and elem_bytes is not None
+        and max_smem is not None
+    ):
+        floor = min_pipeline_smem_bytes(bm, bn, bk, elem_bytes)
+        if floor > max_smem:
+            return ConfigVerdict(
+                config_id=config_id,
+                config=config,
+                feasible=False,
+                reason=(
+                    f"smem_overflow: single-stage pipeline buffers need {floor} B, "
+                    f"limit is {max_smem} B"
+                ),
+                warnings=tuple(warnings),
+            )
+        if num_stages is not None:
+            requested = pipeline_smem_bytes(bm, bn, bk, elem_bytes, num_stages)
+            if requested > max_smem:
+                warnings.append("smem_stage_clamp_risk")
+
+    if (
+        bm is not None
+        and bn is not None
+        and num_warps is not None
+        and max_regs is not None
+        and accumulator_regs_per_thread(bm, bn, num_warps, warp_size) > max_regs
+    ):
+        warnings.append("register_spill_risk")
+
+    return ConfigVerdict(
+        config_id=config_id,
+        config=config,
+        feasible=True,
+        reason=None,
+        warnings=tuple(warnings),
+    )
+
+
+def classify_gemm_configs(
+    configs: Sequence[tuple[str, Mapping[str, Any]]],
+    *,
+    specs: Mapping[str, Any],
+    elem_bytes: int | None = 2,
+    warp_size: int | None = None,
+) -> list[ConfigVerdict]:
+    """Classify a whole menu: list of (config_id, flat config dict) pairs."""
+    return [
+        classify_gemm_config(cid, cfg, specs=specs, elem_bytes=elem_bytes, warp_size=warp_size)
+        for cid, cfg in configs
+    ]
+
+
+def _format_predict_record(
+    raw: Mapping[str, Any], *, l2_state: str, draws_requested: int
+) -> dict[str, Any]:
+    """Normalize one core predict/predict_batch record into report form."""
+    d = dict(raw)
+    status = d.pop("status")
+    rec: dict[str, Any] = {
+        "status": status,
+        "assumptions": {
+            "l2_state": d.pop("l2_state", l2_state),
+            "dispatch_policy": d.pop("dispatch_policy", "round_robin"),
+        },
+    }
+    if status == "ok":
+        rec["nominal_latency_ns"] = float(d.pop("time_ns"))
+        raw_draws = d.pop("draws", None)
+        if draws_requested > 0 and isinstance(raw_draws, Mapping) and "0" in raw_draws:
+            rec["draws"] = {str(k): float(v) for k, v in raw_draws.items()}
+        rec["diagnostics"] = d
+    else:
+        rec["reason"] = d.pop("reason", "unsupported")
+    return rec
+
+
+def _run_tiered_predictions(
+    ready_items: list[tuple[str, dict[str, int], dict[str, Any], str]],
+    *,
+    profile_text: str,
+    l2_state: str,
+    draws: int,
+    seed: int,
+    top_k: int,
+    core_module: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Successive-halving prediction: rank on nominal, promote survivors.
+
+    Tiers run every surviving config at an increasing draw count, pruning the
+    tail between tiers by nominal latency. Pruned configs keep their last
+    tier's record (annotated with ``tier_draws``); survivors of the final tier
+    are predicted at the caller's full ``draws`` so shortlist verdicts carry
+    the same uncertainty machinery as a full run. The 32 worlds themselves are
+    shared: they depend only on (profile, draws, seed), never on the configs,
+    so pruned-at-tier-2 and never-tier-2 configs still live in the same
+    universe. Menus too small to prune meaningfully collapse into a single
+    full-draws pass identical to the untiered path.
+
+    Returns records aligned with ``ready_items`` plus a tier log for
+    provenance.
+    """
+    n = len(ready_items)
+    if n == 0:
+        return [], []
+    # Tiering only pays off when the menu is big enough to prune meaningfully
+    # and there are draws worth rationing.
+    if draws <= 0 or n <= max(2 * top_k, 8):
+        batch = core_module.predict_batch(
+            [item[3] for item in ready_items],
+            profile_text,
+            l2_state=l2_state,
+            draws=draws,
+            seed=seed,
+        )
+        records = [
+            _format_predict_record(raw, l2_state=l2_state, draws_requested=draws) for raw in batch
+        ]
+        for rec in records:
+            rec["tier_draws"] = draws
+        return records, [{"tier": 0, "draws": draws, "configs": n}]
+
+    # Per-tier survivor counts, non-increasing, final at least top_k.
+    keeps: list[int] = []
+    for tier_idx, (frac, _d) in enumerate(_TIER_PLAN):
+        if frac >= 1.0:
+            keep = n
+        else:
+            keep = max(1, math.ceil(n * frac))
+            if tier_idx == len(_TIER_PLAN) - 1:
+                keep = max(top_k, keep)
+            keep = min(keep, n)
+        keeps.append(keep)
+    draw_levels = [draws if d is None else min(d, draws) for (_f, d) in _TIER_PLAN]
+    # Merge adjacent tiers with identical survivor counts: keep the higher
+    # draw count (predicting 5 configs at 8 draws and again at 32 is waste).
+    plan: list[tuple[int, int]] = []
+    for keep, d_eff in zip(keeps, draw_levels):
+        if plan and plan[-1][0] == keep:
+            plan[-1] = (keep, max(plan[-1][1], d_eff))
+        else:
+            plan.append((keep, d_eff))
+
+    order = sorted(range(n), key=lambda i: ready_items[i][0])
+    nominal: dict[int, float] = {}
+    records: list[dict[str, Any] | None] = [None] * n
+    tier_log: list[dict[str, Any]] = []
+    for tier_idx, (keep, d_eff) in enumerate(plan):
+        order = order[:keep]
+        ir_jsons = [ready_items[i][3] for i in order]
+        batch = core_module.predict_batch(
+            ir_jsons,
+            profile_text,
+            l2_state=l2_state,
+            draws=d_eff,
+            seed=seed,
+        )
+        for i, raw in zip(order, batch):
+            rec = _format_predict_record(raw, l2_state=l2_state, draws_requested=d_eff)
+            rec["tier_draws"] = d_eff
+            records[i] = rec
+            nominal[i] = rec.get("nominal_latency_ns", float("inf"))
+        order.sort(key=lambda i: (nominal[i], ready_items[i][0]))
+        tier_log.append({"tier": tier_idx, "draws": d_eff, "configs": len(order)})
+    return records, tier_log
+
+
 def _rank_configs(
     fn: Any,
     configs: Sequence[Any],
@@ -170,6 +472,8 @@ def _rank_configs(
     use_cache: bool,
     core_module: Any,
     hw_bench_params: dict[str, int] | None = None,
+    prefilter: bool = True,
+    tiered: bool = False,
 ) -> AutotuneReport:
     if top_k < 1:
         raise ValueError(f"top_k must be >= 1, got {top_k}")
@@ -196,12 +500,51 @@ def _rank_configs(
         cids.append(cid)
         flat_configs.append(flat_cfg)
 
+    ok_entries: list[dict[str, Any]] = []
+    bad_entries: list[dict[str, Any]] = []
+    toolchain_sample: dict[str, Any] = {}
+
+    # Analytic prefilter: skip configs whose capacity math guarantees failure.
+    # They would compile fine and only be rejected at predict time by the
+    # occupancy check, so the end state is identical while the compile cost
+    # is saved. Risky-but-feasible configs stay in the menu, annotated.
+    prefilter_rejected: dict[int, Any] = {}
+    prefilter_warn_map: dict[str, tuple[str, ...]] = {}
+    compile_cids: list[str] = cids
+    compile_flats: list[dict[str, int]] = flat_configs
+    if prefilter:
+        verdicts = classify_gemm_configs(
+            list(zip(cids, flat_configs)),
+            specs=profile_data.get("specs", {}),
+            elem_bytes=dtype_elem_bytes(dtype),
+        )
+        compile_cids = []
+        compile_flats = []
+        for idx, (cid, flat_cfg, verdict) in enumerate(zip(cids, flat_configs, verdicts)):
+            if verdict.feasible:
+                if verdict.warnings:
+                    prefilter_warn_map[cid] = verdict.warnings
+                compile_cids.append(cid)
+                compile_flats.append(flat_cfg)
+            else:
+                prefilter_rejected[idx] = verdict
+        for idx, verdict in prefilter_rejected.items():
+            bad_entries.append(
+                {
+                    "config_id": cids[idx],
+                    "config": flat_configs[idx],
+                    "status": "unsupported",
+                    "reason": f"prefilter: {verdict.reason}",
+                    "prefilter_warnings": list(verdict.warnings),
+                }
+            )
+
     extracted_batch = extract_gemm_kernel_ir_batch(
         fn,
         M=M,
         N=N,
         K=K,
-        configs=flat_configs,
+        configs=compile_flats,
         target_arch=target_arch,
         dtype=dtype,
         call_args=call_args,
@@ -209,12 +552,8 @@ def _rank_configs(
         use_cache=use_cache,
     )
 
-    ok_entries: list[dict[str, Any]] = []
-    bad_entries: list[dict[str, Any]] = []
-    toolchain_sample: dict[str, Any] = {}
-
     ready_items: list[tuple[str, dict[str, int], dict[str, Any], str]] = []
-    for cid, flat_cfg, item in zip(cids, flat_configs, extracted_batch):
+    for cid, flat_cfg, item in zip(compile_cids, compile_flats, extracted_batch):
         if isinstance(item, Exception):
             bad_entries.append(
                 {
@@ -231,9 +570,28 @@ def _rank_configs(
         ready_items.append((cid, flat_cfg, ir, ir_json))
 
     # Use core.predict_batch when available so profile parsing and draw sampling happen once.
+    # Tiered mode rations draws across successive-halving tiers when the menu
+    # is large enough to prune meaningfully.
+    tier_eligible = (
+        tiered
+        and draws > 0
+        and len(ready_items) > max(2 * top_k, 8)
+        and hasattr(core_module, "predict_batch")
+    )
     raw_preds: list[dict[str, Any]] = []
+    tier_log: list[dict[str, Any]] | None = None
     if ready_items:
-        if hasattr(core_module, "predict_batch"):
+        if tier_eligible:
+            raw_preds, tier_log = _run_tiered_predictions(
+                ready_items,
+                profile_text=profile_text,
+                l2_state=l2_state,
+                draws=draws,
+                seed=seed,
+                top_k=top_k,
+                core_module=core_module,
+            )
+        elif hasattr(core_module, "predict_batch"):
             ir_jsons = [item[3] for item in ready_items]
             batch_raw = core_module.predict_batch(
                 ir_jsons,
@@ -242,25 +600,10 @@ def _rank_configs(
                 draws=draws,
                 seed=seed,
             )
-            for raw_item in batch_raw:
-                d = dict(raw_item)
-                status = d.pop("status")
-                rec: dict[str, Any] = {
-                    "status": status,
-                    "assumptions": {
-                        "l2_state": d.pop("l2_state", l2_state),
-                        "dispatch_policy": d.pop("dispatch_policy", "round_robin"),
-                    },
-                }
-                if status == "ok":
-                    rec["nominal_latency_ns"] = float(d.pop("time_ns"))
-                    raw_draws = d.pop("draws", None)
-                    if draws > 0 and isinstance(raw_draws, Mapping) and "0" in raw_draws:
-                        rec["draws"] = {str(k): float(v) for k, v in raw_draws.items()}
-                    rec["diagnostics"] = d
-                else:
-                    rec["reason"] = d.pop("reason", "unsupported")
-                raw_preds.append(rec)
+            raw_preds = [
+                _format_predict_record(raw_item, l2_state=l2_state, draws_requested=draws)
+                for raw_item in batch_raw
+            ]
         else:
             for cid, _flat_cfg, _ir, ir_json in ready_items:
                 raw_preds.append(
@@ -312,6 +655,10 @@ def _rank_configs(
         }
         if "draws" in pred:
             entry["draws"] = pred["draws"]
+        if "tier_draws" in pred:
+            entry["tier_draws"] = pred["tier_draws"]
+        if cid in prefilter_warn_map:
+            entry["prefilter_warnings"] = list(prefilter_warn_map[cid])
         ok_entries.append(entry)
 
     ok_entries.sort(key=lambda e: (e["nominal_latency_ns"], e["config_id"]))
@@ -382,6 +729,12 @@ def _rank_configs(
         "artifact_hash_version": ARTIFACT_HASH_VERSION,
         "kernel_source_sha256": kernel_source_sha256,
         "hardware_bench": hw_bench_params,
+        "prefilter": {
+            "enabled": bool(prefilter),
+            "skipped": len(prefilter_rejected),
+            "warned": len(prefilter_warn_map),
+        },
+        "tiered": {"enabled": tier_log is not None, "tiers": tier_log or []},
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -414,12 +767,20 @@ def autotune_offline(
     use_cache: bool = True,
     strict: bool = False,
     core_module: Any = None,
+    prefilter: bool = True,
+    tiered: bool = False,
 ) -> AutotuneReport:
     """Rank a Triton kernel's autotune configs completely offline on CPU (no GPU/driver needed).
 
     Accepts either a kernel already decorated with `@triton.autotune` (reads its
     public `fn` and `configs` attributes) or a raw `@triton.jit` function plus
     an explicit `configs` sequence.
+
+    With ``prefilter`` (default on), configs whose capacity math guarantees a
+    compile failure are skipped before AOT compilation. With ``tiered``
+    (default off), draws are rationed across successive-halving tiers: all
+    configs are ranked on nominal values first, and only survivors are
+    promoted to the full draw count.
     """
     profile_text, profile_data = _load_profile(profile)
     fn, resolved_configs = _unwrap_kernel_and_configs(kernel, configs)
@@ -450,6 +811,8 @@ def autotune_offline(
         cache_dir=cache_dir,
         use_cache=use_cache,
         core_module=core_module,
+        prefilter=prefilter,
+        tiered=tiered,
     )
     if strict and report.status != "ok":
         raise RuntimeError(f"VirtualGPU could not model any candidate config: {report.advice}")
