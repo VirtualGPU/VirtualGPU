@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Independent stdlib-only file I/O and receipt layer for v0.3 fit checking.
+"""Independent stdlib-only file I/O and receipt primitives for v0.3 fit checking.
 
 Strictly stdlib-only: NO numpy, NO imports from solver, neusight, baseline,
 or historical feature adapter modules. Wraps validation.v03_fit_checker without
 modifying its numerical rules or validation semantics.
 
-Scope implemented ahead of SCHEMAS-v1 alignment:
-  - Symlink-free regular-file reading via O_NOFOLLOW + fstat(S_ISREG)
+Current scope (pre-integration primitives; final CLI, authorization, deployment,
+comparison_code closure, timestamps, and fixed output-root bindings await the
+finalized integration schema specification):
+  - Canonical path validation (rejecting NUL, empty segments, '.', '..', and all
+    ancestor or leaf symlinks) and regular-file reading via pinned dir_fd + O_NOFOLLOW
   - SHA-256 verification from the same opened file descriptor
-  - Strict JSON parsing rejecting duplicate keys and non-finite constants (NaN/Infinity)
+  - Strict JSON parsing rejecting duplicate keys, non-standard constants (NaN/Infinity),
+    non-finite overflow floats (e.g. 1e999), oversized integers, and RecursionError
   - Canonical JSON byte and binary64 round-trip verification
-  - Entry-level checks outside v03_fit_checker: launch_ns >= 0.0, sample_count == 30,
-    and registered (family, source, device, original_split) consistency
+  - Entry-level checks outside v03_fit_checker: launch_ns >= 0.0 (allowing +0.0 and -0.0;
+    Class A still distinguishes them bitwise), sample_count == 30, and registered
+    (family, source, device, original_split) consistency
   - Stage 2 target attachment onto deep copies without mutating inputs or coercing types
-  - Write-once receipt publication (temp file + fsync + os.link + dir fsync) for both
-    PASS and FAIL after valid comparisons; no receipt written on invalid input/SHA/JSON;
+  - Directory-descriptor-pinned write-once receipt publication (temp file + fsync +
+    os.link + unlink + dir fsync + post-publish directory identity recheck) for valid
+    PASS/FAIL comparisons; no receipt written on invalid input/SHA/JSON/structure;
     receipts never include an owner_approved field and never leak private paths.
 """
 
@@ -27,9 +33,9 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
-import tempfile
 from typing import Any
 
 from validation import v03_fit_checker as checker
@@ -37,6 +43,8 @@ from validation import v03_fit_checker as checker
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_FAMILIES = ("gemm", "attention")
 FORMAL_SAMPLE_COUNT = 30
+STAGE1_BOUND_INPUT_KEYS = frozenset({"matrix_sha256", "inventory_sha256"})
+STAGE2_BOUND_INPUT_KEYS = frozenset({"matrix_sha256", "inventory_sha256", "fit_bundle_sha256"})
 
 SOURCE_EXPECTED_META: dict[str, tuple[str, str, str]] = {
     "gb10-phase2-primary": ("gemm", "gb10", "development"),
@@ -84,51 +92,73 @@ def _parse_finite_float(token: str) -> float:
     return val
 
 
-def _open_regular_nofollow(path: Path) -> int:
-    """Open a regular file without following any symlink component along the path."""
+def _split_canonical_path(path: Any) -> tuple[bool, tuple[str, ...]]:
+    """Validate canonical POSIX path spelling: no NUL, no empty segments, no '.' or '..'."""
     if not isinstance(path, Path):
         raise CheckError("File path must be a Path")
-    if "\0" in str(path):
-        raise CheckError("File path contains NUL byte")
-    parts = path.parts
-    if not parts:
-        raise CheckError("Empty file path")
+    raw = os.fspath(path)
+    if type(raw) is not str or not raw or "\0" in raw or "\\" in raw:
+        raise CheckError("Invalid file path")
+    if raw.endswith("/"):
+        raise CheckError("Non-canonical path with trailing slash rejected")
+    is_abs = raw.startswith("/")
+    body = raw[1:] if is_abs else raw
+    if not body:
+        raise CheckError("Path must identify a file, not root directory")
+    segments = body.split("/")
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            raise CheckError("Non-canonical path segment rejected")
+    return is_abs, tuple(segments)
 
+
+def _open_dir_nofollow(is_abs: bool, dir_parts: tuple[str, ...]) -> tuple[int, tuple[int, int]]:
+    """Open a directory component-by-component with O_NOFOLLOW and return (dir_fd, (dev, ino))."""
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    if path.is_absolute():
-        dir_fd = os.open("/", dir_flags)
-        rel_parts = parts[1:]
-    else:
-        dir_fd = os.open(".", dir_flags)
-        rel_parts = parts
-
-    if not rel_parts:
-        os.close(dir_fd)
-        raise CheckError("Input path points to a directory, not a regular file")
+    try:
+        dir_fd = os.open("/" if is_abs else ".", dir_flags)
+    except OSError as exc:
+        raise CheckError("Cannot open base directory safely") from exc
 
     try:
-        for comp in rel_parts[:-1]:
-            if comp in ("", "."):
-                continue
+        for comp in dir_parts:
             try:
                 next_fd = os.open(comp, dir_flags, dir_fd=dir_fd)
             except OSError as exc:
-                raise CheckError(f"Rejected non-directory or symlink path component: {exc.strerror}") from exc
+                raise CheckError("Rejected non-directory or symlink path component") from exc
             os.close(dir_fd)
             dir_fd = next_fd
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise CheckError("Parent path is not a directory")
+        return dir_fd, (st.st_dev, st.st_ino)
+    except CheckError:
+        os.close(dir_fd)
+        raise
+    except OSError as exc:
+        os.close(dir_fd)
+        raise CheckError("Cannot inspect parent directory") from exc
 
-        leaf = rel_parts[-1]
-        if leaf in ("", ".", ".."):
-            raise CheckError("Invalid file name component")
-        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+def _open_regular_nofollow(path: Any) -> int:
+    """Open a regular file without following any symlink component along the path."""
+    is_abs, segments = _split_canonical_path(path)
+    dir_fd, _ = _open_dir_nofollow(is_abs, segments[:-1])
+    leaf = segments[-1]
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
         try:
             fd = os.open(leaf, file_flags, dir_fd=dir_fd)
         except OSError as exc:
-            raise CheckError(f"Cannot open regular file without following symlinks: {exc.strerror}") from exc
+            raise CheckError("Cannot open regular file without following symlinks") from exc
     finally:
         os.close(dir_fd)
 
-    st = os.fstat(fd)
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise CheckError("Cannot inspect opened file") from exc
     if not stat.S_ISREG(st.st_mode):
         os.close(fd)
         raise CheckError("Input path is not a regular file")
@@ -152,6 +182,10 @@ def read_strict_json_file(
     require_canonical: bool = True,
 ) -> tuple[Any, str, bytes]:
     """Read and strictly validate a JSON file from a single opened fd without leaking private paths."""
+    if type(role) is not str or not role:
+        raise CheckError("role must be a non-empty str")
+    if type(require_canonical) is not bool:
+        raise CheckError(f"{role}: require_canonical must be bool")
     if expected_sha256 is not None and not is_sha256_hex(expected_sha256):
         raise CheckError(f"{role}: expected SHA-256 must be 64 lowercase hex characters")
 
@@ -197,97 +231,148 @@ def read_strict_json_file(
     return obj, actual_sha, raw
 
 
-def _sync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def publish_receipt_once(destination: Path, receipt: dict[str, Any]) -> tuple[str, bytes]:
-    """Write a canonical JSON receipt once via temp file + fsync + os.link + dir fsync."""
-    if not isinstance(destination, Path) or not destination.name:
-        raise CheckError("Receipt destination must be a valid file path")
+    """Write a canonical JSON receipt once via pinned dir_fd + O_EXCL temp + fsync + os.link + dir recheck."""
+    if type(receipt) is not dict:
+        raise CheckError("Receipt must be a JSON object")
     if "owner_approved" in receipt:
         raise CheckError("Receipt must not contain an owner_approved field")
-    parent = destination.parent
-    if not parent.exists() or parent.is_symlink() or not parent.is_dir():
-        raise CheckError("Receipt destination parent must be an existing non-symlink directory")
-    if destination.exists() or destination.is_symlink():
-        raise CheckError("Receipt destination already exists")
 
-    raw = checker.canonical_json_bytes(receipt)
+    is_abs, segments = _split_canonical_path(destination)
+    dir_parts = segments[:-1]
+    leaf = segments[-1]
+
+    try:
+        raw = checker.canonical_json_bytes(receipt)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise CheckError("Receipt is not canonically JSON-serializable") from exc
     digest = hashlib.sha256(raw).hexdigest()
 
-    tmp_path: Path | None = None
+    dir_fd, orig_dir_id = _open_dir_nofollow(is_abs, dir_parts)
+    tmp_name: str | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            dir=parent,
-            prefix=f".{destination.name}.",
-            suffix=".partial",
-            delete=False,
-        ) as stream:
-            tmp_path = Path(stream.name)
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(tmp_path, destination)
-        os.unlink(tmp_path)
-        tmp_path = None
-        _sync_directory(parent)
-    except OSError as exc:
-        if tmp_path is not None:
+        try:
+            os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise CheckError("Receipt destination inspection failed") from exc
+        else:
+            raise CheckError("Receipt destination already exists")
+
+        tmp_name = f".{leaf}.{secrets.token_hex(8)}.partial"
+        try:
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o444,
+                dir_fd=dir_fd,
+            )
+        except OSError as exc:
+            tmp_name = None
+            raise CheckError("Receipt publication failed during temporary file creation") from exc
+
+        try:
+            with os.fdopen(tmp_fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError as exc:
+            raise CheckError("Receipt publication failed during temporary file sync") from exc
+
+        try:
+            os.link(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except FileExistsError as exc:
+            raise CheckError("Receipt destination already exists") from exc
+        except OSError as exc:
+            raise CheckError("Receipt publication failed during link") from exc
+
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+            tmp_name = None
+        except OSError as exc:
+            raise CheckError("Receipt publication failed during temporary file cleanup") from exc
+
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            raise CheckError("Receipt publication failed during directory fsync") from exc
+
+        recheck_fd, new_dir_id = _open_dir_nofollow(is_abs, dir_parts)
+        os.close(recheck_fd)
+        if new_dir_id != orig_dir_id:
+            raise CheckError("Receipt parent directory was replaced during publication")
+    except CheckError:
+        if tmp_name is not None:
             try:
-                os.unlink(tmp_path)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
-        raise CheckError(f"Failed to publish receipt atomically: {exc.strerror or exc}") from exc
+        raise
+    finally:
+        os.close(dir_fd)
 
     return digest, raw
 
 
-def validate_entry_rows(rows: Any, *, family: str, label: str) -> list[str]:
-    """Entry-level checks beyond v03_fit_checker: launch_ns >= 0, sample_count == 30, metadata."""
-    errors: list[str] = []
+def validate_entry_rows(rows: Any, *, family: Any, label: str) -> list[str]:
+    """Standalone entry-level checks: family/source/device/split, sample_count == 30, launch_ns >= 0.0."""
+    if type(family) is not str or family not in checker.ALLOWED_FAMILIES:
+        return [f"{label}: invalid family"]
     if type(rows) is not list or len(rows) == 0:
         return [f"{label}: expected non-empty list"]
+
+    errors: list[str] = []
     for idx, row in enumerate(rows):
         if len(errors) >= 20:
             break
         if type(row) is not dict:
             errors.append(f"{label}[{idx}]: expected dict")
             continue
+
         src = row.get("source")
         dev = row.get("device")
         spl = row.get("original_split")
-        if type(src) is str and src in SOURCE_EXPECTED_META:
+        if type(src) is not str or src not in SOURCE_EXPECTED_META:
+            errors.append(f"{label}[{idx}].source: unregistered or invalid source")
+        else:
             exp_fam, exp_dev, exp_spl = SOURCE_EXPECTED_META[src]
             if exp_fam != family:
-                errors.append(f"{label}[{idx}]: source {src!r} does not belong to family {family!r}")
-            if dev != exp_dev:
-                errors.append(f"{label}[{idx}]: device {dev!r} != expected {exp_dev!r} for {src!r}")
-            if spl != exp_spl:
-                errors.append(f"{label}[{idx}]: original_split {spl!r} != expected {exp_spl!r} for {src!r}")
+                errors.append(f"{label}[{idx}].source: source does not belong to family")
+            if type(dev) is not str or dev != exp_dev:
+                errors.append(f"{label}[{idx}].device: device mismatch for source")
+            if type(spl) is not str or spl != exp_spl:
+                errors.append(f"{label}[{idx}].original_split: split mismatch for source")
+
         sc = row.get("sample_count")
         if type(sc) is not int or sc != FORMAL_SAMPLE_COUNT:
             errors.append(f"{label}[{idx}].sample_count: expected int == {FORMAL_SAMPLE_COUNT}")
+
         tile = row.get("tile")
-        if type(tile) is dict and "launch_ns" in tile:
+        if type(tile) is not dict:
+            errors.append(f"{label}[{idx}].tile: expected dict")
+        elif "launch_ns" not in tile:
+            errors.append(f"{label}[{idx}].tile.launch_ns: missing field")
+        else:
             launch = tile["launch_ns"]
+            # -0.0 satisfies launch >= 0.0; Class A still compares +0.0 vs -0.0 bitwise.
             if type(launch) is not float or not math.isfinite(launch) or launch < 0.0:
                 errors.append(f"{label}[{idx}].tile.launch_ns: expected finite float >= 0.0")
     return errors
 
 
-def attach_stage2_targets(stage1_rows: list[dict[str, Any]], targets: Any) -> list[dict[str, Any]]:
+def attach_stage2_targets(stage1_rows: Any, targets: Any) -> list[dict[str, Any]]:
     """Return a deep copy of stage1_rows with candidate targets attached by position (no coercion)."""
+    if type(stage1_rows) is not list:
+        raise CheckError("Stage 1 rows must be a list")
     if type(targets) is not list:
         raise CheckError("Candidate target array must be a list")
     if len(targets) != len(stage1_rows):
         raise CheckError(f"Candidate target length {len(targets)} != matrix row count {len(stage1_rows)}")
     out = copy.deepcopy(stage1_rows)
     for idx, (row, tval) in enumerate(zip(out, targets)):
+        if type(row) is not dict:
+            raise CheckError(f"Stage 1 row {idx} must be a dict")
         if "target" in row:
             raise CheckError(f"Stage 1 row {idx} unexpectedly already contains 'target'")
         if type(tval) is not float or not math.isfinite(tval):
@@ -299,8 +384,29 @@ def attach_stage2_targets(stage1_rows: list[dict[str, Any]], targets: Any) -> li
 def _attach_reference_targets(ref_stage1_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = copy.deepcopy(ref_stage1_rows)
     for row in out:
-        row["target"] = checker.compute_target(row["measured_ns"], row["tile"])
+        try:
+            row["target"] = checker.compute_target(row["measured_ns"], row["tile"])
+        except ValueError as exc:
+            raise CheckError("Reference target computation failed") from exc
     return out
+
+
+def _validate_family_mapping(mapping: Any, *, name: str) -> dict[str, Any]:
+    if type(mapping) is not dict or set(mapping.keys()) != set(EXPECTED_FAMILIES):
+        raise CheckError(f"{name}: expected dict with exact family keys {{'gemm', 'attention'}}")
+    return mapping
+
+
+def _validate_bound_inputs(bound_inputs: Any, *, expected_keys: frozenset[str]) -> dict[str, str]:
+    if type(bound_inputs) is not dict or set(bound_inputs.keys()) != expected_keys:
+        raise CheckError(f"bound_inputs: expected dict with exact keys {sorted(expected_keys)}")
+    validated: dict[str, str] = {}
+    for k in sorted(expected_keys):
+        v = bound_inputs[k]
+        if not is_sha256_hex(v):
+            raise CheckError(f"bound_inputs.{k}: expected 64 lowercase hex SHA-256")
+        validated[k] = v
+    return validated
 
 
 def module_sha256(mod: Any) -> str:
@@ -310,23 +416,25 @@ def module_sha256(mod: Any) -> str:
 
 def evaluate_and_publish_stage1(
     *,
-    cand_matrices: dict[str, list[dict[str, Any]]],
-    ref_matrices: dict[str, list[dict[str, Any]]],
-    bound_inputs: dict[str, str],
+    cand_matrices: Any,
+    ref_matrices: Any,
+    bound_inputs: Any,
     output_path: Path,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Run Stage 1 comparison after upfront structure/entry validation and write PASS or FAIL receipt once."""
-    if set(cand_matrices.keys()) != set(EXPECTED_FAMILIES) or set(ref_matrices.keys()) != set(EXPECTED_FAMILIES):
-        raise CheckError("Stage 1 matrices must contain exact family keys {'gemm', 'attention'}")
+    """Validate all Stage 1 inputs upfront; run comparison and publish PASS or FAIL receipt once."""
+    cand_map = _validate_family_mapping(cand_matrices, name="cand_matrices")
+    ref_map = _validate_family_mapping(ref_matrices, name="ref_matrices")
+    safe_inputs = _validate_bound_inputs(bound_inputs, expected_keys=STAGE1_BOUND_INPUT_KEYS)
+
     for fam in EXPECTED_FAMILIES:
         c_struct, _ = checker.validate_rows_structure(
-            cand_matrices[fam], label=f"cand.{fam}", family=fam, require_target=False, check_target_computable=True
+            cand_map[fam], label=f"cand.{fam}", family=fam, require_target=False, check_target_computable=True
         )
         r_struct, _ = checker.validate_rows_structure(
-            ref_matrices[fam], label=f"ref.{fam}", family=fam, require_target=False, check_target_computable=True
+            ref_map[fam], label=f"ref.{fam}", family=fam, require_target=False, check_target_computable=True
         )
-        c_entry = validate_entry_rows(cand_matrices[fam], family=fam, label=f"cand.{fam}")
-        r_entry = validate_entry_rows(ref_matrices[fam], family=fam, label=f"ref.{fam}")
+        c_entry = validate_entry_rows(cand_map[fam], family=fam, label=f"cand.{fam}")
+        r_entry = validate_entry_rows(ref_map[fam], family=fam, label=f"ref.{fam}")
         invalid = c_struct + r_struct + c_entry + r_entry
         if invalid:
             raise CheckError("; ".join(invalid[:20]))
@@ -335,7 +443,7 @@ def evaluate_and_publish_stage1(
     all_pass = True
     for fam in EXPECTED_FAMILIES:
         cmp_res = checker.compare_feature_matrices(
-            cand_matrices[fam], ref_matrices[fam], family=fam, require_target=False
+            cand_map[fam], ref_map[fam], family=fam, require_target=False
         )
         if not cmp_res["pass"]:
             all_pass = False
@@ -354,7 +462,7 @@ def evaluate_and_publish_stage1(
         "entry_sha256": module_sha256(sys.modules[__name__]),
         "epsilon": checker.CANDIDATE_EPS_STR,
         "penalty": checker.RIDGE_PENALTY_STR,
-        "inputs": dict(bound_inputs),
+        "inputs": safe_inputs,
         "families": families_report,
     }
     receipt_sha, _ = publish_receipt_once(output_path, receipt)
@@ -363,39 +471,43 @@ def evaluate_and_publish_stage1(
 
 def evaluate_and_publish_stage2(
     *,
-    cand_stage1_matrices: dict[str, list[dict[str, Any]]],
-    ref_stage1_matrices: dict[str, list[dict[str, Any]]],
-    cand_targets: dict[str, list[float]],
-    cand_parameters: dict[str, dict[str, Any]],
-    bound_inputs: dict[str, str],
+    cand_stage1_matrices: Any,
+    ref_stage1_matrices: Any,
+    cand_targets: Any,
+    cand_parameters: Any,
+    bound_inputs: Any,
     output_path: Path,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Run Stage 2 comparison after upfront validation and write PASS or FAIL receipt once."""
-    for name, mapping in (
-        ("cand_stage1_matrices", cand_stage1_matrices),
-        ("ref_stage1_matrices", ref_stage1_matrices),
-        ("cand_targets", cand_targets),
-        ("cand_parameters", cand_parameters),
-    ):
-        if set(mapping.keys()) != set(EXPECTED_FAMILIES):
-            raise CheckError(f"{name} must contain exact family keys {{'gemm', 'attention'}}")
+    """Validate all Stage 2 inputs upfront; run comparison and publish PASS or FAIL receipt once."""
+    cand_s1_map = _validate_family_mapping(cand_stage1_matrices, name="cand_stage1_matrices")
+    ref_s1_map = _validate_family_mapping(ref_stage1_matrices, name="ref_stage1_matrices")
+    targets_map = _validate_family_mapping(cand_targets, name="cand_targets")
+    params_map = _validate_family_mapping(cand_parameters, name="cand_parameters")
+    safe_inputs = _validate_bound_inputs(bound_inputs, expected_keys=STAGE2_BOUND_INPUT_KEYS)
 
     cand_s2_map: dict[str, list[dict[str, Any]]] = {}
     ref_s2_map: dict[str, list[dict[str, Any]]] = {}
+    ref_fits: dict[str, dict[str, Any]] = {}
     for fam in EXPECTED_FAMILIES:
         c_struct, _ = checker.validate_rows_structure(
-            cand_stage1_matrices[fam], label=f"cand.{fam}", family=fam, require_target=False, check_target_computable=True
+            cand_s1_map[fam], label=f"cand.{fam}", family=fam, require_target=False, check_target_computable=True
         )
         r_struct, _ = checker.validate_rows_structure(
-            ref_stage1_matrices[fam], label=f"ref.{fam}", family=fam, require_target=False, check_target_computable=True
+            ref_s1_map[fam], label=f"ref.{fam}", family=fam, require_target=False, check_target_computable=True
         )
-        c_entry = validate_entry_rows(cand_stage1_matrices[fam], family=fam, label=f"cand.{fam}")
-        r_entry = validate_entry_rows(ref_stage1_matrices[fam], family=fam, label=f"ref.{fam}")
-        invalid = c_struct + r_struct + c_entry + r_entry
+        c_entry = validate_entry_rows(cand_s1_map[fam], family=fam, label=f"cand.{fam}")
+        r_entry = validate_entry_rows(ref_s1_map[fam], family=fam, label=f"ref.{fam}")
+        p_errs = checker.validate_candidate_fit(params_map[fam], checker.FAMILY_DIM[fam])
+        invalid = c_struct + r_struct + c_entry + r_entry + p_errs
         if invalid:
             raise CheckError("; ".join(invalid[:20]))
-        cand_s2_map[fam] = attach_stage2_targets(cand_stage1_matrices[fam], cand_targets[fam])
-        ref_s2_map[fam] = _attach_reference_targets(ref_stage1_matrices[fam])
+
+        cand_s2_map[fam] = attach_stage2_targets(cand_s1_map[fam], targets_map[fam])
+        ref_s2_map[fam] = _attach_reference_targets(ref_s1_map[fam])
+        try:
+            ref_fits[fam] = checker.solve_reference_decimal(ref_s2_map[fam])
+        except ValueError as exc:
+            raise CheckError(f"{fam}: reference solver rejected training rows") from exc
 
     families_report: dict[str, Any] = {}
     all_pass = True
@@ -403,8 +515,7 @@ def evaluate_and_publish_stage2(
         cmp_res = checker.compare_feature_matrices(
             cand_s2_map[fam], ref_s2_map[fam], family=fam, require_target=True
         )
-        ref_fit = checker.solve_reference_decimal(ref_s2_map[fam])
-        ev_res = checker.evaluate_candidate_fit(cand_parameters[fam], ref_fit)
+        ev_res = checker.evaluate_candidate_fit(params_map[fam], ref_fits[fam])
         fam_ok = cmp_res["pass"] and ev_res["pass"]
         if not fam_ok:
             all_pass = False
@@ -424,7 +535,7 @@ def evaluate_and_publish_stage2(
         "entry_sha256": module_sha256(sys.modules[__name__]),
         "epsilon": checker.CANDIDATE_EPS_STR,
         "penalty": checker.RIDGE_PENALTY_STR,
-        "inputs": dict(bound_inputs),
+        "inputs": safe_inputs,
         "families": families_report,
     }
     receipt_sha, _ = publish_receipt_once(output_path, receipt)
