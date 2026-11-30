@@ -15,6 +15,7 @@ from pathlib import Path
 from statistics import median, quantiles
 
 from microbench import long_launch, sync_load_share
+from validation.r1_gb10_sources import source_paths
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILE_SHA256 = "f5fa8ecccc7900bf409a2c06f6119fd57c1c915c5d97d537d152335612ab0006"
@@ -33,22 +34,55 @@ REGISTRATIONS = tuple(
         "v0.3-r1-gb10-scoring-amendment",
     )
 ) + ("docs/components/long-launch-capture.md", f"{ANALYSIS_DIR}/v0.3-r1-speed-ir-sha256.tsv")
+SCHEMAS = ("schemas/kernel_ir.schema.json", "schemas/gpu_profile.schema.json")
 SOURCES = (
-    "validation/r1_gb10.py",
-    "microbench/r1_gb10_capture.py",
-    "microbench/diagnostic_capture.py",
+    "microbench/build.py",
+    "microbench/capture_exceptions.py",
     "microbench/capture_posthoc.py",
+    "microbench/collect_profile.py",
+    "microbench/diagnostic_capture.py",
     "microbench/dram_reference.py",
     "microbench/host_quiet.py",
     "microbench/long_capture.py",
     "microbench/long_launch.py",
+    "microbench/profile_launch.py",
+    "microbench/r1_gb10_capture.py",
     "microbench/repeat_mlp.py",
-    "microbench/sync_load_share.py",
-    "microbench/src/sync_load_share.cuh",
-    "microbench/src/sync_load_reuse.cuh",
+    "microbench/src/barrier_pipeline.cuh",
+    "microbench/src/barrier_step.cuh",
+    "microbench/src/decode_closed_loop.cuh",
+    "microbench/src/local_bw.cuh",
     "microbench/src/long_read.cuh",
+    "microbench/src/m2_kernels.cuh",
+    "microbench/src/narrow_kernels.cuh",
+    "microbench/src/narrow_validate.cuh",
+    "microbench/src/posthoc_gb10_kernels.cuh",
+    "microbench/src/posthoc_gb10_probe.cuh",
+    "microbench/src/spill_l1_chase.cuh",
+    "microbench/src/spill_l1_diagnostic.cuh",
+    "microbench/src/spill_l1_local.cuh",
+    "microbench/src/sync_load_reuse.cuh",
+    "microbench/src/sync_load_share.cuh",
     "microbench/src/vgpu_bench.cu",
+    "microbench/sync_load_share.py",
+    "pyproject.toml",
+    "python/virtualgpu/__init__.py",
+    "python/virtualgpu/api.py",
+    "python/virtualgpu/autotune.py",
+    "python/virtualgpu/frontend/__init__.py",
+    "python/virtualgpu/frontend/ascend_compiler.py",
+    "python/virtualgpu/frontend/compiler.py",
+    "python/virtualgpu/frontend/hivm.py",
+    "python/virtualgpu/frontend/scalar_eval.py",
+    "python/virtualgpu/frontend/triton_ascend_attention.py",
+    "python/virtualgpu/frontend/triton_ascend_gemm.py",
+    "python/virtualgpu/frontend/triton_attention.py",
+    "python/virtualgpu/frontend/triton_gemm.py",
+    "python/virtualgpu/frontend/ttgir.py",
+    "python/virtualgpu/profile.py",
     "scripts/recheck_mechanisms.py",
+    "validation/r1_gb10.py",
+    "validation/r1_gb10_sources.py",
 )
 POINTS = {"/".join(map(str, key)): key for key in sorted(sync_load_share.POINTS_BY_TARGET[121])}
 JUDGED_DEFAULT = {
@@ -437,6 +471,9 @@ def registration_bindings():
 
 
 def source_bindings():
+    discovered = source_paths(ROOT)
+    if discovered != set(SOURCES):
+        raise ValueError(f"Workflow source inventory changed: {sorted(discovered ^ set(SOURCES))}")
     return {name: sha256((ROOT / name).read_bytes()).hexdigest() for name in SOURCES}
 
 
@@ -447,11 +484,23 @@ def published_source_bindings():
     return sources
 
 
+def schema_bindings():
+    return {name: sha256_checked_published(name) for name in SCHEMAS}
+
+
+def sha256_checked_published(name):
+    raw = (ROOT / name).read_bytes()
+    if raw != published_bytes(name):
+        raise ValueError(f"Local input differs from published main: {name}")
+    return sha256(raw).hexdigest()
+
+
 def check_pilot_provenance(receipt, registrations, sources, capture_inputs):
     document = json.loads(receipt)
     fields = {
         "binary_sha256",
         "design_sha256",
+        "device_record_sha256",
         "pilot_release_sha256",
         "pilot_sha256",
         "placement",
@@ -462,7 +511,10 @@ def check_pilot_provenance(receipt, registrations, sources, capture_inputs):
     }
     if (
         document.keys() != fields
-        or re.fullmatch(r"[0-9a-f]{64}", document["pilot_release_sha256"]) is None
+        or any(
+            re.fullmatch(r"[0-9a-f]{64}", document[name]) is None
+            for name in ("pilot_release_sha256", "device_record_sha256")
+        )
         or document.get("registrations") != registrations
         or document.get("sources") != sources
         or document.get("static_inputs")
@@ -484,6 +536,15 @@ def build_binding(core, builder, wheel):
     with zipfile.ZipFile(wheel) as archive:
         if archive.read(f"virtualgpu/{module.name}") != module.read_bytes():
             raise ValueError("The loaded core does not match the frozen wheel")
+        for source in SOURCES:
+            if source.startswith("python/virtualgpu/"):
+                relative = source.removeprefix("python/")
+                loaded = module.parent.parent / relative
+                if (
+                    archive.read(relative) != loaded.read_bytes()
+                    or loaded.read_bytes() != (ROOT / source).read_bytes()
+                ):
+                    raise ValueError(f"The loaded prediction dependency differs: {relative}")
     return {
         "build": build,
         "compiled_source_sha256": builder.compiled_source_sha(ROOT, head),
@@ -558,6 +619,7 @@ def freeze_to_directory(design, receipt, capture_inputs, wheel, output):
         "core": core,
         "registrations": registrations,
         "sources": sources,
+        "schemas": schema_bindings(),
         "capture_inputs": capture_hashes,
         "pilot_sha256": json.loads(receipt)["pilot_sha256"],
         "public_artifacts": {name: sha256(raw).hexdigest() for name, raw in files.items()},
@@ -612,12 +674,13 @@ def approved_freeze(frozen_path, expected_sha256, capture_inputs):
         raise ValueError("The approved freeze lacks the clean formal core identity")
     if (
         bundle.get("registrations") != registration_bindings()
-        or bundle.get("sources") != source_bindings()
+        or bundle.get("sources") != published_source_bindings()
+        or bundle.get("schemas") != schema_bindings()
     ):
         raise ValueError("Local registration or code differs from the approved freeze")
     if (
         bundle.get("profile") != PROFILE_PATH
-        or sha256((ROOT / PROFILE_PATH).read_bytes()).hexdigest() != PROFILE_SHA256
+        or sha256_checked_published(PROFILE_PATH) != PROFILE_SHA256
     ):
         raise ValueError("The local profile differs from the approved freeze")
     artifacts = bundle["public_artifacts"]
@@ -706,7 +769,7 @@ def export_command(args):
     write_new(args.receipt, json_bytes(receipt))
 
 
-def archive_runs(run_dir):
+def archive_runs(run_dir, uuid):
     runs = []
     hashes = {}
     started = set(run_dir.glob("attempt-*/started"))
@@ -731,6 +794,16 @@ def archive_runs(run_dir):
             or not {"thermal_stability", "host_quiet"} <= report["gates"].keys()
         ):
             raise ValueError("Missing passed startup gates for a measured process")
+        for name in ("device-before-gates.json", "device-before-timing.json"):
+            query = (attempt_dir / name).read_bytes()
+            check = json.loads(query)
+            if (
+                check["status"] != "passed"
+                or check["environment"]
+                or check["returncode"] != 0
+                or json.loads(check["stdout"])["uuid"] != uuid
+            ):
+                raise ValueError("A measured process lacks the pilot device identity")
         original = (attempt_dir / "raw.json").read_bytes()
         trace = (attempt_dir / "trace.json").read_bytes()
         if (
@@ -759,7 +832,13 @@ def score_archive(bundle, run_dir, freeze_sha256, schedule_record):
         or header.get("capture_inputs") != bundle["capture_inputs"]
     ):
         raise ValueError("Capture archive is not bound to the approved freeze")
-    runs, hashes = archive_runs(run_dir)
+    receipt_bytes = (run_dir.parent / "export-receipt.json").read_bytes()
+    if sha256(receipt_bytes).hexdigest() != bundle["public_artifacts"]["pilot-export-receipt.json"]:
+        raise ValueError("The score archive is missing its approved pilot receipt")
+    device_bytes = (run_dir.parent / "device.json").read_bytes()
+    if sha256(device_bytes).hexdigest() != json.loads(receipt_bytes)["device_record_sha256"]:
+        raise ValueError("The score archive is missing its approved private device record")
+    runs, hashes = archive_runs(run_dir, json.loads(device_bytes)["device"]["uuid"])
     reduced = reduce_processes(schedule_record, runs)
     if reduced["status"] == "qualified":
         judgement = score_predictions(bundle["predictions"], reduced["measured"], reduced["status"])

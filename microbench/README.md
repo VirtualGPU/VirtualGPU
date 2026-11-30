@@ -181,7 +181,9 @@ The GB10 campaign has separate entry points. For their arguments use
    receipt to run `pilot` under the inherited GPU lock. Keep the raw
    pilot in the private archive. The command exports a timing-free
    design, its receipt, the schedule and a separate timing-free
-   schedule record.
+   schedule record. The pilot sizes the points and checks startup
+   conditions. Its in-process host check is retained as telemetry.
+   Only a formal in-process host failure voids a whole process.
 2. Use `freeze` on a CPU with the clean formal core wheel. Pass the
    export, receipt, schedule, binary and matching SASS evidence
    explicitly. The bundle contains both lengths of every point's IR
@@ -189,10 +191,10 @@ The GB10 campaign has separate entry points. For their arguments use
    review before asking for capture approval.
 3. After the independently reviewed manifest SHA is approved on main
    and formal capture is released, run `formal` under the inherited GPU
-   lock with the exact approved manifest, SHA and bound inputs. Keep
-   every startup receipt and timed process. An explicitly released
-   restart after a failed startup can use `--resume`; a process that
-   may already have timed is never silently replaced.
+   lock with the exact approved manifest, SHA, static inputs and
+   original pilot directory. The schedule comes from that directory.
+   Keep every startup receipt and timed process. A startup failure
+   requires a new release before `--resume`.
 4. Use `score` with the approved freeze and the private formal
    archive. It verifies the input bindings, reduces the formal
    processes and reports only the GB10 decision.
@@ -220,3 +222,53 @@ or gate. Both commands check the queried device geometry before
 starting a gate or a timed process. The export receipt carries hashes
 of the release, timing-free design, schedule and private original.
 Keep the release bytes and their private path in the pilot archive.
+
+### Device identity and formal reservation
+
+The same binary queries CUDA device 0 and counts the devices its
+runtime can see. Timing explicitly selects CUDA device 0. The wrapper
+requires exactly one CUDA device and rejects visibility or ordering
+overrides. The pilot's private device record contains the UUID, a
+random nonce and the original directory's resolved path, filesystem
+device and inode. The export contains only the SHA-256 of the entire
+private record. Keep UUIDs and per-query receipts private. The
+formal runner checks the same UUID before the gates and again before
+timing each process, including after a restart.
+
+The only formal output path is `formal/` under that exact pilot
+directory. Preflight verifies all required private pilot artifacts
+against the approved freeze. Copied or aliased pilot paths cannot
+reserve the session. The runner creates a persistent
+`formal-reservation.json` in the bound pilot directory before
+creating the formal directory, and always creates both exclusively.
+These controls apply to the official entry point. They cannot
+establish that someone did not bypass the entry point or remove
+local state.
+
+A recorded startup gate failure can be resumed in the same directory
+when the coordinator supplies `--resume-release` and the approved
+`--resume-sha256` with `--resume`. The private release is a JSON
+object with `status: approved`, `phase: formal-resume`, the exact
+fields from `formal/capture.json`, `state_sha256` for
+`formal/state.json`, and `failure_sha256` for the referenced attempt's
+`startup.json`. A consumed release stays in that attempt's
+`resume-used.json`. An identity failure stops before timing, and a
+process with a start marker can never be replaced after interruption.
+
+### Source and schema bindings
+
+`validation/r1_gb10_sources.py` checks the repository dependency
+inventory by walking Python import syntax, including function-local
+and relative imports, and C++ include directives starting from the
+measurement translation unit. Known path additions are explicit.
+The unrelated Triton workers' dynamic module loads are mapped to no
+R1 runtime imports and their reviewed source bytes are pinned.
+New unresolved imports or includes stop the workflow. The build
+driver and project build configuration enter the inventory alongside
+the Python and CUDA source files. The compiler, toolkit and build
+command belong in the separate static build evidence. Cargo inputs
+and the core tree are bound through the clean formal wheel and
+compiled-source digest. The manifest binds schemas, profile and
+registration separately. Formal capture and scoring compare the
+specific approved files against published and local bytes, so an
+unrelated change to main has no effect.

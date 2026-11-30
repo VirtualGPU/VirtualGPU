@@ -2,6 +2,8 @@
 
 import json
 import math
+import shutil
+import subprocess
 from fractions import Fraction
 from hashlib import sha256
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ import pytest
 
 from microbench import long_launch, r1_gb10_capture, sync_load_share
 from validation import r1_gb10 as r1
+from validation import r1_gb10_sources
 
 
 def test_prediction_uses_the_same_ir_and_profile_for_both_forms(monkeypatch):
@@ -210,6 +213,7 @@ def test_freeze_checks_receipts_and_exact_barrier_control(pilot_raw, monkeypatch
     sources = {"workflow.py": "b" * 64}
     receipt.update(
         pilot_release_sha256="c" * 64,
+        device_record_sha256="d" * 64,
         registrations=registrations,
         sources=sources,
         static_inputs={name: sha256(inputs[name]).hexdigest() for name in r1.STATIC_INPUTS},
@@ -384,7 +388,9 @@ def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypa
     monkeypatch.setattr(r1, "ROOT", tmp_path)
     monkeypatch.setattr(r1, "PROFILE_SHA256", sha256(profile).hexdigest())
     monkeypatch.setattr(r1, "registration_bindings", lambda: {"a.md": "sha"})
-    monkeypatch.setattr(r1, "source_bindings", lambda: {"a.py": "sha"})
+    monkeypatch.setattr(r1, "published_source_bindings", lambda: {"a.py": "sha"})
+    monkeypatch.setattr(r1, "schema_bindings", lambda: {})
+    monkeypatch.setattr(r1, "sha256_checked_published", lambda _name: r1.PROFILE_SHA256)
     schedule, record = r1.frozen_schedule(pilot_raw)
     bindings = {
         "binary": b"synthetic binary",
@@ -411,6 +417,7 @@ def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypa
             "profile_sha256": r1.PROFILE_SHA256,
             "registrations": {"a.md": "sha"},
             "sources": {"a.py": "sha"},
+            "schemas": {},
             "core": {
                 "build": {"commit": "a" * 40, "dirty": False, "result_class": "formal"},
                 "compiled_source_sha256": "b" * 64,
@@ -497,12 +504,12 @@ def test_formal_rejects_unapproved_freeze_before_any_device_operation(tmp_path, 
 
     monkeypatch.setattr(r1, "capture_files", lambda _args: {})
     monkeypatch.setattr(r1, "approved_freeze", unapproved)
-    monkeypatch.setattr(r1_gb10_capture.long_capture, "query", unexpected)
+    monkeypatch.setattr(r1_gb10_capture, "_device_check", unexpected)
     monkeypatch.setattr(r1_gb10_capture, "startup_gates", unexpected)
-    args = SimpleNamespace(manifest=None, freeze_sha256="0" * 64, run_dir=tmp_path / "formal")
+    args = SimpleNamespace(manifest=None, freeze_sha256="0" * 64, pilot_dir=tmp_path / "pilot")
     with pytest.raises(ValueError, match="Freeze not approved"):
         r1_gb10_capture.formal(args)
-    assert not args.run_dir.exists()
+    assert not (args.pilot_dir / "formal").exists()
 
 
 @pytest.mark.parametrize(
@@ -565,7 +572,7 @@ def test_pilot_requires_bound_release_before_query(tmp_path, monkeypatch, fault)
         raise QueryReached
 
     monkeypatch.setattr(r1_gb10_capture.long_capture.dram_reference, "require_lock", lambda: None)
-    monkeypatch.setattr(r1_gb10_capture.long_capture, "query", query)
+    monkeypatch.setattr(r1_gb10_capture, "_device_check", query)
     if fault is None:
         with pytest.raises(QueryReached):
             r1_gb10_capture.pilot(args)
@@ -576,9 +583,11 @@ def test_pilot_requires_bound_release_before_query(tmp_path, monkeypatch, fault)
         assert not args.run_dir.exists()
 
 
-def test_query_rejects_unregistered_device_before_gates(monkeypatch):
-    caller = r1_gb10_capture.long_capture
-    device = {
+def valid_device():
+    return {
+        "device": 0,
+        "visible_devices": 1,
+        "uuid": "ab" * 16,
         "major": 12,
         "minor": 1,
         "integrated": True,
@@ -589,28 +598,133 @@ def test_query_rejects_unregistered_device_before_gates(monkeypatch):
         "reserved_shared_mem_per_cta_bytes": 1024,
         "max_shared_mem_per_block_optin_bytes": 101376,
     }
-    monkeypatch.setattr(caller, "query", lambda _binary: device)
-    assert r1_gb10_capture._query("binary") == device
-    device["max_shared_mem_per_block_optin_bytes"] = 101375
-    with pytest.raises(ValueError, match="registered GB10 geometry"):
-        r1_gb10_capture._query("binary")
 
 
-@pytest.mark.parametrize("l2_failure", [False, True])
-def test_formal_preserves_host_void_and_scores_three_processes(
-    tmp_path, monkeypatch, captures, l2_failure
-):
-    record, runs = captures
+def test_pilot_host_check_is_telemetry_and_uuid_stays_private(tmp_path, monkeypatch, pilot_raw):
+    directory = tmp_path / "pilot"
     binary = tmp_path / "binary"
     binary.write_bytes(b"binary")
-    schedule = tmp_path / "schedule"
-    schedule.write_bytes(b"schedule")
-    binding = {
-        "binary": sha256(binary.read_bytes()).hexdigest(),
-        "schedule": sha256(schedule.read_bytes()).hexdigest(),
+    monkeypatch.setattr(
+        r1_gb10_capture,
+        "verify_pilot_release",
+        lambda _args: (
+            {
+                "static_inputs": {"binary": sha256(binary.read_bytes()).hexdigest()},
+                "registrations": {},
+                "sources": {},
+            },
+            b"release",
+        ),
+    )
+    monkeypatch.setattr(r1_gb10_capture.long_capture.dram_reference, "require_lock", lambda: None)
+    monkeypatch.setattr(r1_gb10_capture, "_device_check", lambda *_args: valid_device())
+    monkeypatch.setattr(r1_gb10_capture, "startup_gates", lambda *_args: {})
+    monkeypatch.setattr(
+        r1_gb10_capture.long_capture.host_quiet,
+        "run_traced",
+        lambda _cmd: {"stdout": json.dumps(pilot_raw), "host_check": {"status": "failed"}},
+    )
+    r1_gb10_capture.pilot(
+        SimpleNamespace(run_dir=directory, binary=binary, release_sha256="b" * 64)
+    )
+    receipt = (directory / "export-receipt.json").read_bytes()
+    device = (directory / "device.json").read_bytes()
+    uuid = valid_device()["uuid"].encode()
+    assert uuid in device and uuid not in receipt
+    assert sha256(uuid).hexdigest().encode() not in receipt
+    assert json.loads(receipt)["device_record_sha256"] == sha256(device).hexdigest()
+    trace = json.loads((directory / "pilot" / "trace.json").read_bytes())
+    assert trace["host_check"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("fault", ["uuid", "missing", "device", "visible", "geometry", None])
+def test_private_query_binds_the_actual_binary_and_device(tmp_path, monkeypatch, fault):
+    for key in r1_gb10_capture.DEVICE_ENV:
+        monkeypatch.delenv(key, raising=False)
+    device = valid_device()
+    if fault == "uuid":
+        device["uuid"] = "ac" * 16
+    elif fault == "missing":
+        del device["uuid"]
+    elif fault == "device":
+        device["device"] = 1
+    elif fault == "visible":
+        device["visible_devices"] = 2
+    elif fault == "geometry":
+        device["max_shared_mem_per_block_optin_bytes"] = 101375
+
+    def query(command, **_kwargs):
+        assert command == ["binary", "--mode", "r1-device-identity", "--device", "0"]
+        return SimpleNamespace(stdout=json.dumps(device), stderr="", returncode=0)
+
+    monkeypatch.setattr(r1_gb10_capture.subprocess, "run", query)
+    receipt = tmp_path / "private-query.json"
+    if fault:
+        with pytest.raises(ValueError, match="UUID|registered GB10"):
+            r1_gb10_capture._device_check("binary", receipt, "ab" * 16)
+        assert json.loads(receipt.read_bytes())["status"] == "failed"
+    else:
+        assert r1_gb10_capture._device_check("binary", receipt, "ab" * 16) == device
+        assert json.loads(receipt.read_bytes())["status"] == "passed"
+
+
+@pytest.mark.parametrize("variable", r1_gb10_capture.DEVICE_ENV)
+def test_device_environment_overrides_refuse_before_query(tmp_path, monkeypatch, variable):
+    monkeypatch.setenv(variable, "")
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("CUDA query ran despite an ambiguous environment")
+
+    monkeypatch.setattr(r1_gb10_capture.subprocess, "run", unexpected)
+    receipt = tmp_path / "private-query.json"
+    with pytest.raises(ValueError, match="visibility or order"):
+        r1_gb10_capture._device_check("binary", receipt)
+    assert variable in json.loads(receipt.read_bytes())["environment"]
+
+
+@pytest.fixture
+def formal_inputs(tmp_path, monkeypatch):
+    pilot_dir = tmp_path / "original-pilot"
+    pilot_dir.mkdir()
+    (pilot_dir / "pilot").mkdir()
+    files = {
+        "pilot-release.json": r1.json_bytes({"run_dir": str(pilot_dir)}),
+        "pilot/raw.json": b"original",
+        "design.json": b"design",
+        "schedule": b"schedule",
+        "schedule-record.json": b"schedule record",
+        "device.json": r1.json_bytes(
+            {
+                "nonce": "c" * 64,
+                "archive": r1_gb10_capture._directory_identity(pilot_dir),
+                "device": valid_device(),
+            }
+        ),
     }
+    for name, raw in files.items():
+        (pilot_dir / name).write_bytes(raw)
+    receipt = {
+        key: sha256(files[name]).hexdigest()
+        for key, name in (
+            ("pilot_release_sha256", "pilot-release.json"),
+            ("pilot_sha256", "pilot/raw.json"),
+            ("device_record_sha256", "device.json"),
+        )
+    }
+    receipt_bytes = r1.json_bytes(receipt)
+    (pilot_dir / "export-receipt.json").write_bytes(receipt_bytes)
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"binary")
     bundle = {
-        "capture_inputs": binding,
+        "capture_inputs": {
+            "binary": sha256(binary.read_bytes()).hexdigest(),
+            "schedule": sha256(files["schedule"]).hexdigest(),
+            "schedule_record": sha256(files["schedule-record.json"]).hexdigest(),
+        },
+        "public_artifacts": {
+            "pilot-export-receipt.json": sha256(receipt_bytes).hexdigest(),
+            "pilot-design.json": sha256(files["design.json"]).hexdigest(),
+        },
         "predictions": {
             key: {
                 "base": {"ns_per_step": 1200},
@@ -619,10 +733,139 @@ def test_formal_preserves_host_void_and_scores_three_processes(
             for key in r1.POINTS
         },
     }
-    monkeypatch.setattr(r1, "capture_files", lambda args: {})
+    monkeypatch.setattr(r1, "capture_files", lambda _args: {})
     monkeypatch.setattr(r1, "approved_freeze", lambda *_args: bundle)
     monkeypatch.setattr(r1_gb10_capture.long_capture.dram_reference, "require_lock", lambda: None)
-    monkeypatch.setattr(r1_gb10_capture, "_query", lambda _binary: {})
+    args = SimpleNamespace(
+        manifest=None,
+        freeze_sha256="1" * 64,
+        pilot_dir=pilot_dir,
+        binary=binary,
+        resume=False,
+        resume_release=None,
+        resume_sha256=None,
+    )
+    return args, bundle
+
+
+def approve_resume(args, tmp_path):
+    directory = args.pilot_dir / "formal"
+    state_bytes = (directory / "state.json").read_bytes()
+    attempt = json.loads(state_bytes)["attempt"]
+    failure = (directory / attempt / "startup.json").read_bytes()
+    release = {
+        "status": "approved",
+        "phase": "formal-resume",
+        **json.loads((directory / "capture.json").read_bytes()),
+        "state_sha256": sha256(state_bytes).hexdigest(),
+        "failure_sha256": sha256(failure).hexdigest(),
+    }
+    args.resume_release = tmp_path / "resume.json"
+    args.resume_release.write_bytes(r1.json_bytes(release))
+    args.resume_sha256 = sha256(args.resume_release.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("location", ["other directory", "recreated same path", "alias"])
+def test_formal_rejects_other_copied_and_symlink_pilot_paths(
+    tmp_path, formal_inputs, monkeypatch, location
+):
+    args, _ = formal_inputs
+    original = args.pilot_dir
+    if location == "alias":
+        args.pilot_dir = tmp_path / "alias"
+        args.pilot_dir.symlink_to(original, target_is_directory=True)
+    elif location == "other directory":
+        args.pilot_dir = tmp_path / "copy"
+        shutil.copytree(original, args.pilot_dir)
+    else:
+        saved = original.rename(tmp_path / "renamed")
+        shutil.copytree(saved, original)
+
+    def unexpected(*_args):
+        pytest.fail("Unbound pilot reached a device operation")
+
+    monkeypatch.setattr(r1_gb10_capture, "_device_check", unexpected)
+    with pytest.raises(ValueError, match="copy|aliases"):
+        r1_gb10_capture.formal(args)
+    assert not (args.pilot_dir / "formal").exists()
+
+
+@pytest.mark.parametrize("at", ["device-before-gates.json", "device-before-timing.json"])
+def test_formal_device_change_stops_before_timing_without_resume(
+    tmp_path, formal_inputs, monkeypatch, at
+):
+    args, _ = formal_inputs
+
+    def device_check(_binary, output, expected):
+        assert expected == valid_device()["uuid"]
+        r1.write_new(output, r1.json_bytes({"status": "failed" if output.name == at else "passed"}))
+        if output.name == at:
+            raise ValueError("changed UUID")
+        return valid_device()
+
+    def gates(*_args):
+        assert at == "device-before-timing.json"
+        return {}
+
+    def unexpected(*_args):
+        pytest.fail("Changed GPU reached timing")
+
+    monkeypatch.setattr(r1_gb10_capture, "_device_check", device_check)
+    monkeypatch.setattr(r1_gb10_capture, "startup_gates", gates)
+    monkeypatch.setattr(r1_gb10_capture.long_capture.host_quiet, "run_traced", unexpected)
+    with pytest.raises(ValueError, match="changed UUID"):
+        r1_gb10_capture.formal(args)
+    directory = args.pilot_dir / "formal"
+    assert not list(directory.glob("attempt-*/started"))
+    assert (directory / "attempt-00-00" / at).exists()
+    args.resume = True
+    args.resume_release = tmp_path / "unused"
+    args.resume_sha256 = "0" * 64
+    with pytest.raises(ValueError, match="startup failure"):
+        r1_gb10_capture.formal(args)
+
+
+def stable_device_check(_binary, output, expected):
+    device = valid_device()
+    assert expected == device["uuid"]
+    r1.write_new(
+        output,
+        r1.json_bytes(
+            {
+                "status": "passed",
+                "environment": {},
+                "stdout": json.dumps(device),
+                "returncode": 0,
+            }
+        ),
+    )
+    return device
+
+
+def test_started_process_cannot_be_replaced(formal_inputs, monkeypatch):
+    args, _ = formal_inputs
+    monkeypatch.setattr(r1_gb10_capture, "_device_check", stable_device_check)
+    monkeypatch.setattr(r1_gb10_capture, "startup_gates", lambda *_args: {})
+
+    def interrupted(*_args):
+        raise subprocess.CalledProcessError(1, "binary")
+
+    monkeypatch.setattr(r1_gb10_capture.long_capture.host_quiet, "run_traced", interrupted)
+    with pytest.raises(subprocess.CalledProcessError):
+        r1_gb10_capture.formal(args)
+    args.resume = True
+    with pytest.raises(ValueError, match="unrecorded process"):
+        r1_gb10_capture.formal(args)
+
+
+@pytest.mark.parametrize("l2_failure", [False, True])
+def test_formal_preserves_host_void_and_scores_three_processes(
+    tmp_path, monkeypatch, captures, formal_inputs, l2_failure
+):
+    record, runs = captures
+    args, bundle = formal_inputs
+    directory = args.pilot_dir / "formal"
+    monkeypatch.setattr(r1_gb10_capture, "_device_check", stable_device_check)
     gate_attempts = 0
 
     def gates(*_args):
@@ -650,37 +893,123 @@ def test_formal_preserves_host_void_and_scores_three_processes(
     processes = iter([first, *runs])
 
     def traced(cmd):
-        assert cmd[-1] == "--clock-probe"
+        assert cmd[-3:] == ["--clock-probe", "--device", "0"]
         run = next(processes)
         return {"stdout": json.dumps(run["raw"]), "host_check": run["host_check"]}
 
     monkeypatch.setattr(r1_gb10_capture.long_capture.host_quiet, "run_traced", traced)
-    args = SimpleNamespace(
-        manifest=None,
-        freeze_sha256="1" * 64,
-        run_dir=tmp_path / "formal",
-        binary=binary,
-        schedule=schedule,
-        resume=False,
-    )
     with pytest.raises(RuntimeError, match="no thermal stability"):
         r1_gb10_capture.formal(args)
-    assert list(args.run_dir.glob("process-*.json")) == []
+    assert list(directory.glob("process-*.json")) == []
+    with pytest.raises(FileExistsError):
+        r1_gb10_capture.formal(args)
     args.resume = True
+    with pytest.raises(ValueError, match="separately approved"):
+        r1_gb10_capture.formal(args)
+    approve_resume(args, tmp_path)
+    approved = args.resume_sha256
+    args.resume_sha256 = "0" * 64
+    with pytest.raises(ValueError, match="exact failed startup"):
+        r1_gb10_capture.formal(args)
+    args.resume_sha256 = approved
+    # A consumed release cannot replay, even if the failure state is unchanged.
+    header = json.loads((directory / "capture.json").read_bytes())
+    r1_gb10_capture._consume_resume(args, directory, header)
+    with pytest.raises(FileExistsError):
+        r1_gb10_capture.formal(args)
+    used = directory / "attempt-00-00" / "resume-used.json"
+    assert used.read_bytes() == args.resume_release.read_bytes()
+    # The remainder of this synthetic case models an unused release.
+    used.unlink()
     r1_gb10_capture.formal(args)
-    report = r1.score_archive(bundle, args.run_dir, args.freeze_sha256, record)
+    assert used.is_file()
+    report = r1.score_archive(bundle, directory, args.freeze_sha256, record)
     assert report["judgement"]["verdict"] == ("not decided" if l2_failure else "adopt on GB10")
     assert report["judgement"]["joint_verdict"] == "incomplete"
     assert report["reduction"]["host_voids"] == [0]
     assert gate_attempts == 5
-    extra_attempt = args.run_dir / "attempt-04-00"
+    with pytest.raises(ValueError, match="already finished"):
+        r1_gb10_capture.formal(args)
+    extra_attempt = directory / "attempt-04-00"
     extra_attempt.mkdir()
     marker = extra_attempt / "started"
     marker.touch()
     with pytest.raises(ValueError, match="unrecorded process"):
-        r1.score_archive(bundle, args.run_dir, args.freeze_sha256, record)
+        r1.score_archive(bundle, directory, args.freeze_sha256, record)
     marker.unlink()
-    path = args.run_dir / "attempt-01-00" / "raw.json"
+    path = directory / "attempt-01-00" / "raw.json"
     path.write_bytes(path.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="raw timing or host evidence"):
-        r1.score_archive(bundle, args.run_dir, args.freeze_sha256, record)
+        r1.score_archive(bundle, directory, args.freeze_sha256, record)
+
+
+def test_every_dependency_is_bound_and_unrelated_main_changes_are_ignored(monkeypatch):
+    inventory = r1.source_bindings()
+    assert inventory.keys() == set(r1.SOURCES)
+    assert {
+        "python/virtualgpu/__init__.py",
+        "microbench/collect_profile.py",
+        "python/virtualgpu/frontend/compiler.py",
+        "microbench/src/spill_l1_local.cuh",
+        "microbench/build.py",
+        "pyproject.toml",
+    } <= inventory.keys()
+    contents = {name: (r1.ROOT / name).read_bytes() for name in inventory}
+    monkeypatch.setattr(r1, "source_bindings", lambda: inventory)
+    monkeypatch.setattr(r1, "published_bytes", contents.__getitem__)
+    contents["unrelated.md"] = b"updated main"
+    assert r1.published_source_bindings() == inventory
+    for name, raw in tuple(contents.items()):
+        if name not in inventory:
+            continue
+        contents[name] = raw + b"\n"
+        with pytest.raises(ValueError, match="differs from published main"):
+            r1.published_source_bindings()
+        contents[name] = raw
+
+
+@pytest.mark.parametrize("name", (*r1.SCHEMAS, *r1.REGISTRATIONS, r1.PROFILE_PATH))
+def test_changed_public_schema_registration_and_profile_stop(monkeypatch, name):
+    monkeypatch.setattr(r1, "published_bytes", lambda _path: b"different")
+    with pytest.raises(ValueError, match="differs from published main"):
+        r1.sha256_checked_published(name)
+
+
+def test_ast_detects_packages_relative_lazy_imports_and_rejects_unknown_dynamics(
+    tmp_path, monkeypatch
+):
+    package = tmp_path / "study"
+    package.mkdir()
+    (package / "__init__.py").write_text("from . import helpers\n")
+    (package / "helpers.py").touch()
+    (package / "extra.py").touch()
+    entry = package / "entry.py"
+    entry.write_text("def run():\n    from .extra import fn\n")
+    monkeypatch.setattr(r1_gb10_sources, "PYTHON_ROOTS", ("study/entry.py",))
+    assert r1_gb10_sources.python_sources(tmp_path) == {
+        "study/__init__.py",
+        "study/helpers.py",
+        "study/entry.py",
+        "study/extra.py",
+    }
+    entry.write_text("import importlib\ndef run(name):\n    return importlib.import_module(name)\n")
+    with pytest.raises(ValueError, match="unmapped dynamic import"):
+        r1_gb10_sources.python_sources(tmp_path)
+    entry.write_text("import sys\nsys.path[:] = load_paths()\n")
+    with pytest.raises(ValueError, match="unmapped sys.path"):
+        r1_gb10_sources.python_sources(tmp_path)
+
+
+def test_cuda_source_inventory_discovery_follows_nested_includes(tmp_path, monkeypatch):
+    monkeypatch.setattr(r1_gb10_sources, "CUDA_ROOT", "bench.cu")
+    (tmp_path / "bench.cu").write_text('#include "direct.cuh"\n')
+    (tmp_path / "direct.cuh").write_text('#include "nested.cuh"\n')
+    nested = tmp_path / "nested.cuh"
+    nested.touch()
+    assert r1_gb10_sources.cuda_sources(tmp_path) == {"bench.cu", "direct.cuh", "nested.cuh"}
+    nested.write_text("#include MOVING_HEADER\n")
+    with pytest.raises(ValueError, match="unmapped include"):
+        r1_gb10_sources.cuda_sources(tmp_path)
+    nested.write_text("#include <unexpected.cuh>\n")
+    with pytest.raises(ValueError, match="unmapped external include"):
+        r1_gb10_sources.cuda_sources(tmp_path)

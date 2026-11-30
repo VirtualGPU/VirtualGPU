@@ -166,7 +166,7 @@ static void print_json_escaped(const char* s) {
   std::putchar('"');
 }
 
-static int run_query(int device) {
+static int run_query(int device, bool identity = false) {
   cudaDeviceProp prop{};
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
@@ -188,6 +188,13 @@ static int run_query(int device) {
 
   std::printf("{\n");
   std::printf("  \"device\": %d,\n", device);
+  if (identity) {
+    int visible = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&visible));
+    std::printf("  \"visible_devices\": %d,\n  \"uuid\": \"", visible);
+    for (unsigned char byte : prop.uuid.bytes) std::printf("%02x", static_cast<unsigned int>(byte));
+    std::printf("\",\n");
+  }
   std::printf("  \"name\": ");
   print_json_escaped(prop.name);
   std::printf(",\n");
@@ -653,6 +660,9 @@ int main(int argc, char** argv) {
   }
   if (mode == "query") {
     return run_query(device);
+  }
+  if (mode == "r1-device-identity") {
+    return run_query(device, true);
   }
   if (mode == "read-soak") {
     return run_read_soak(device);
