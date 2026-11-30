@@ -13,7 +13,7 @@ from validation.v03_coverage import freeze_coverage
 from validation.v03_forecast_rows import SENSITIVITY_SCENARIOS
 from validation.v03_ldmatrix import transform_sha256
 from validation.v03_plan import DEVICES, FAMILIES
-from validation.v03_toolchain import PUBLIC_ENVIRONMENT, STARTUP_FLAGS, toolchain_receipt
+from validation.v03_toolchain import PUBLIC_ENVIRONMENT, toolchain_receipt
 
 REVISION = "1" * 40
 CODE = "2" * 40
@@ -22,7 +22,7 @@ EXPECTATION = json.dumps(
     {
         "status": "prediction_toolchain_expected",
         "python": {"implementation": "cpython", "version": "3.12.3"},
-        "startup_flags": STARTUP_FLAGS,
+        "startup_flags": {"isolated": True, "no_site": True, "dont_write_bytecode": True},
         "wheels": [{"distribution": "triton", "version": "3.9.0", "sha256": DIGEST}],
         "assemblers": [
             {
@@ -233,9 +233,10 @@ def test_invalid_archives_stop_before_first_report_open(
     if change == "toolchain_alias":
         freeze["toolchain"] = freeze["predictions"]
     if change == "toolchain_build":
-        other = {**freeze, "build": {**freeze["build"], "dirty": True}}
-        write_toolchain_receipt(tmp_path, other)
-        freeze["toolchain"] = other["toolchain"]
+        receipt = write_toolchain_receipt(tmp_path, freeze)
+        receipt["build"] = {**receipt["build"], "dirty": 0}
+        (tmp_path / "toolchain.json").write_bytes(raw := json.dumps(receipt).encode())
+        freeze["toolchain"]["sha256"] = sha256(raw)
     if change == "toolchain_expectation":
         from validation import v03_archives
 

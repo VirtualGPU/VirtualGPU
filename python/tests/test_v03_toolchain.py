@@ -187,8 +187,25 @@ def test_native_boundary_check_detects_change(wheel, tmp_path):
         verify_toolchain((wheel,), modules, paths, paths, dict(frozen), frozen, (), pins)
 
 
-def _wheel(directory, distribution, version, module):
-    files = {f"{module}/__init__.py": b"value = 1\n"}
+SENTINEL = "private-sentinel"
+STARTUP = {"isolated": True, "no_site": True, "dont_write_bytecode": True}
+PUBLIC_ENVIRONMENT = {
+    "CUDA_VISIBLE_DEVICES": "",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "TRITON_BACKENDS_IN_TREE": "1",
+    "TZ": "UTC",
+}
+REVIEWED = ("validation/v03_forecast.py",)
+IDENTITY = {
+    "revision": "1" * 40,
+    "tag_object": "2" * 40,
+    "build": {"commit": "1" * 40, "dirty": False, "result_class": "formal"},
+}
+
+
+def _wheel(directory, distribution, version, files):
+    files = dict(files)
     files[f"{distribution}-{version}.dist-info/METADATA"] = (
         f"Name: {distribution}\nVersion: {version}\n".encode()
     )
@@ -214,45 +231,76 @@ def _wheel(directory, distribution, version, module):
     return archive, root
 
 
+def _module(path, package=False):
+    module = SimpleNamespace(__file__=str(path), __spec__=SimpleNamespace(origin=str(path)))
+    if package:
+        module.__path__ = [str(path.parent)]
+    return module
+
+
 @pytest.fixture
 def bound_toolchain(tmp_path):
     """A complete synthetic expectation, private binding and matching process state."""
     import base64
     import json
 
-    from validation.v03_toolchain import PUBLIC_ENVIRONMENT, STARTUP_FLAGS
+    tmp_path = tmp_path / SENTINEL
+    tmp_path.mkdir()
 
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    wheels, modules, expected, local = {}, {}, [], []
-    for distribution, module in (("numpy", "numpy"), ("triton", "triton"), ("core", "virtualgpu")):
-        archive, root = _wheel(tmp_path, distribution, "1.0", module)
-        wheels[distribution] = archive, root
-        package = root / module
-        modules[module] = SimpleNamespace(
-            __file__=str(package / "__init__.py"), __path__=[str(package)]
-        )
+    layout = {
+        "numpy": {"numpy/__init__.py": b"value = 1\n", "numpy/linalg.py": b"value = 2\n"},
+        "triton": {"triton/__init__.py": b"value = 1\n"},
+        "virtualgpu": {"virtualgpu/__init__.py": b"", "virtualgpu/_core.abi3.so": b"native"},
+    }
+    bound = {
+        "numpy": [["numpy", "numpy/__init__.py"]],
+        "triton": [["triton", "triton/__init__.py"]],
+        "virtualgpu": [
+            ["virtualgpu", "virtualgpu/__init__.py"],
+            ["virtualgpu._core", "virtualgpu/_core.abi3.so"],
+        ],
+    }
+    modules, expected, local, paths = {}, [], [], []
+    for distribution, files in layout.items():
+        archive, root = _wheel(tmp_path, distribution, "1.0", files)
+        paths.append(str(root))
+        for name in files:
+            dotted = name.removesuffix(".py").removesuffix(".abi3.so").replace("/", ".")
+            package = dotted.endswith(".__init__")
+            modules[dotted.removesuffix(".__init__")] = _module(root / name, package)
         row = {
             "distribution": distribution,
             "archive": str(archive),
             "root": str(root),
-            "modules": [[module, f"{module}/__init__.py"]],
+            "modules": bound[distribution],
         }
-        if distribution == "core":
+        if distribution == "virtualgpu":
             core = {**row, "version": "1.0"}
         else:
             local.append(row)
             expected.append(
                 {"distribution": distribution, "version": "1.0", "sha256": digest(archive)}
             )
+    repository, library = tmp_path / "checkout", tmp_path / "lib"
+    for path in (repository / REVIEWED[0], library / "json/__init__.py", library / "os.py"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+    modules["validation.v03_forecast"] = _module(repository / REVIEWED[0])
+    modules["json"] = _module(library / "json/__init__.py", True)
+    modules["os"] = SimpleNamespace(
+        __file__=str(library / "os.py"), __spec__=SimpleNamespace(origin="frozen")
+    )
+    modules["sys"] = SimpleNamespace(__spec__=SimpleNamespace(origin="built-in"))
     assemblers, selected, assembler_rows = [], {}, []
     for target, basename in (("sm_121", "ptxas-blackwell"), ("sm_89", "ptxas")):
         tool = tmp_path / target / basename
         tool.parent.mkdir()
-        tool.write_bytes(f"#!/bin/sh\nprintf '{basename} 1.0'\n".encode())
+        tool.write_bytes(f"#!/bin/sh\nprintf '{basename} {SENTINEL}'\n".encode())
         tool.chmod(0o700)
-        output = f"{basename} 1.0".encode()
+        output = f"{basename} {SENTINEL}".encode()
         assemblers.append(
             {
                 "target": target,
@@ -279,13 +327,12 @@ def bound_toolchain(tmp_path):
     expectation = {
         "status": "prediction_toolchain_expected",
         "python": {"implementation": "cpython", "version": "3.12.3"},
-        "startup_flags": STARTUP_FLAGS,
+        "startup_flags": dict(STARTUP),
         "wheels": expected,
         "assemblers": assemblers,
         "native_files": [{"role": "interpreter", "sha256": digest(interpreter)}],
-        "environment": PUBLIC_ENVIRONMENT,
+        "environment": dict(PUBLIC_ENVIRONMENT),
     }
-    paths = [str(root) for _, root in wheels.values()]
     binding = {
         "nonce": "ab" * 16,
         "wheels": local,
@@ -294,11 +341,13 @@ def bound_toolchain(tmp_path):
         "assemblers": assembler_rows,
         "native_files": [{"role": "interpreter", "path": str(interpreter)}],
         "environment": private,
+        "repository": str(repository),
+        "standard_library": [str(library)],
     }
     runtime = SimpleNamespace(
         flags=SimpleNamespace(isolated=1, no_site=1, dont_write_bytecode=1),
         environment={**PUBLIC_ENVIRONMENT, **private},
-        import_paths=paths,
+        import_paths=list(paths),
         modules=modules,
         implementation="cpython",
         version="3.12.3",
@@ -308,47 +357,57 @@ def bound_toolchain(tmp_path):
     return expectation, binding, runtime, (lambda record: json.dumps(record).encode())
 
 
-IDENTITY = {
-    "revision": "1" * 40,
-    "tag_object": "2" * 40,
-    "build": {"commit": "1" * 40, "dirty": False, "result_class": "formal"},
-}
+def _loaded(bound_toolchain):
+    from validation.v03_toolchain import load_expectation, load_private_binding
+
+    expectation, binding, runtime, encode = bound_toolchain
+    public = load_expectation(encode(expectation))
+    return public, load_private_binding(encode(binding), public), runtime
 
 
-def test_matching_toolchain_produces_a_receipt_without_private_values(tmp_path, bound_toolchain):
-    from validation.v03_toolchain import (
-        load_expectation,
-        load_private_binding,
-        observe_boundary,
-        toolchain_receipt,
-        verify_receipt,
-    )
+def test_matching_toolchain_produces_a_receipt_without_private_values(bound_toolchain):
+    from validation.v03_toolchain import observe_boundary, toolchain_receipt, verify_receipt
 
     expectation, binding, runtime, encode = bound_toolchain
     public_raw, private_raw = encode(expectation), encode(binding)
-    public = load_expectation(public_raw)
-    toolchain = load_private_binding(private_raw, public)
-    before, core = observe_boundary(public, toolchain, runtime)
-    after, core_after = observe_boundary(public, toolchain, runtime)
-    require_unchanged_toolchain((before, core), (after, core_after))
+    public, toolchain, _ = _loaded(bound_toolchain)
+    before = observe_boundary(public, toolchain, runtime, REVIEWED)
+    require_unchanged_toolchain(before, observe_boundary(public, toolchain, runtime, REVIEWED))
+    core = before[1]
     assert core == hashlib.sha256(Path(binding["core"]["archive"]).read_bytes()).hexdigest()
     receipt = toolchain_receipt(public_raw, private_raw, "3" * 64, IDENTITY, core)
     assert verify_receipt(receipt, public_raw, IDENTITY) == receipt
     published = encode(receipt).decode()
-    assert str(tmp_path) not in published and binding["nonce"] not in published
+    assert SENTINEL not in published and binding["nonce"] not in published
     assert receipt["private_binding_sha256"] == hashlib.sha256(private_raw).hexdigest()
+    flags = {**receipt["observed"]["startup_flags"], "no_site": 1}
     for change in (
         {"extra": "/private/path"},
         {"observed": {**receipt["observed"], "wheels": []}},
+        {"observed": {**receipt["observed"], "startup_flags": flags}},
         {"build": {**IDENTITY["build"], "dirty": True}},
+        {"build": {**IDENTITY["build"], "dirty": 0}},
+        {"build": {**IDENTITY["build"], "path": "/private/build"}},
+        {"build": "formal"},
         {"boundary_checks": {"before": "matched"}},
         {"core_wheel_sha256": "unknown"},
+        {"authorization_sha256": "/private/authorization"},
         {"expectation_sha256": "4" * 64},
     ):
         with pytest.raises(ValueError, match="Toolchain receipt"):
             verify_receipt({**receipt, **change}, public_raw, IDENTITY)
+    invalid = (
+        {**IDENTITY, "tag_object": "/private/tag"},
+        {**IDENTITY, "build": {**IDENTITY["build"], "dirty": 0}},
+    )
+    for identity in ({**IDENTITY, "tag_object": "5" * 40}, *invalid):
+        with pytest.raises(ValueError, match="Toolchain receipt"):
+            verify_receipt(receipt, public_raw, identity)
+    for identity in invalid:
+        with pytest.raises(ValueError, match="Toolchain receipt"):
+            toolchain_receipt(public_raw, private_raw, "3" * 64, identity, core)
     with pytest.raises(ValueError, match="Toolchain receipt"):
-        verify_receipt(receipt, public_raw, {**IDENTITY, "tag_object": "5" * 40})
+        toolchain_receipt(public_raw, private_raw, "/private/authorization", IDENTITY, core)
 
 
 @pytest.mark.parametrize(
@@ -357,41 +416,86 @@ def test_matching_toolchain_produces_a_receipt_without_private_values(tmp_path, 
         "unknown-field",
         "status",
         "time-zone",
-        "startup",
+        "locale",
+        "visible-device",
+        "startup-off",
+        "startup-integer",
+        "startup-extra",
+        "implementation",
+        "python-version-text",
         "unsorted-wheels",
         "duplicate-wheel",
         "short-digest",
+        "uppercase-digest",
         "missing-target",
-        "no-interpreter",
+        "role-unregistered",
+        "role-path",
+        "role-control",
+        "distribution-path",
+        "distribution-control",
+        "version-path",
+        "version-text",
         "path-field",
+        "integer-version",
     ),
 )
 def test_expectation_with_unreviewed_content_is_rejected(bound_toolchain, change):
     from validation.v03_toolchain import load_expectation
 
     expectation, _, _, encode = bound_toolchain
+    environment, flags = expectation["environment"], expectation["startup_flags"]
+    wheel, native = expectation["wheels"][0], expectation["native_files"][0]
     if change == "unknown-field":
         expectation["hostname"] = "fixture"
     if change == "status":
         expectation["status"] = "fixture"
     if change == "time-zone":
-        expectation["environment"] = {**expectation["environment"], "TZ": "Local/Zone"}
-    if change == "startup":
-        expectation["startup_flags"] = {**expectation["startup_flags"], "no_site": False}
+        environment["TZ"] = "Local/Zone"
+    if change == "locale":
+        environment["LANG"] = "C"
+    if change == "visible-device":
+        environment["CUDA_VISIBLE_DEVICES"] = "0"
+    if change == "startup-off":
+        flags["no_site"] = False
+    if change == "startup-integer":
+        flags["isolated"] = 1
+    if change == "startup-extra":
+        flags["safe_path"] = True
+    if change == "implementation":
+        expectation["python"]["implementation"] = "/opt/private/python"
+    if change == "python-version-text":
+        expectation["python"]["version"] = "3.12.3 (main)"
     if change == "unsorted-wheels":
         expectation["wheels"].reverse()
     if change == "duplicate-wheel":
         expectation["wheels"].append(expectation["wheels"][-1])
     if change == "short-digest":
-        expectation["wheels"][0]["sha256"] = "abc"
+        wheel["sha256"] = "abc"
+    if change == "uppercase-digest":
+        wheel["sha256"] = wheel["sha256"].upper().replace("0", "A")
     if change == "missing-target":
         expectation["assemblers"].pop()
-    if change == "no-interpreter":
-        expectation["native_files"][0]["role"] = "loader"
+    if change == "role-unregistered":
+        native["role"] = "loader"
+    if change == "role-path":
+        expectation["native_files"].insert(0, {**native, "role": "/private/lib/libm.so.6"})
+    if change == "role-control":
+        native["role"] = "interpreter\n"
+    if change == "distribution-path":
+        wheel["distribution"] = "/private/wheels/numpy"
+    if change == "distribution-control":
+        wheel["distribution"] = "num\x1bpy"
+    if change == "version-path":
+        wheel["version"] = "1.0/../private"
+    if change == "version-text":
+        wheel["version"] = "built on a private host"
     if change == "path-field":
-        expectation["wheels"][0]["archive"] = "/private/wheel"
-    with pytest.raises(ValueError, match="expectation|Wheels|Assemblers|Native"):
+        wheel["archive"] = "/private/wheel"
+    if change == "integer-version":
+        wheel["version"] = 1
+    with pytest.raises(ValueError, match="expectation|Wheels|Assemblers|Native") as caught:
         load_expectation(encode(expectation))
+    assert "/private" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -407,52 +511,219 @@ def test_expectation_requires_strict_json(raw):
 
 @pytest.mark.parametrize(
     "change",
-    ("nonce", "extra-wheel", "role", "version-output", "environment", "modules", "core"),
+    (
+        "nonce",
+        "extra-wheel",
+        "role",
+        "version-output",
+        "environment",
+        "modules-empty",
+        "modules-short",
+        "modules-duplicate",
+        "module-name",
+        "core-field",
+        "core-without-native",
+        "core-modules-empty",
+        "import-path-empty",
+        "import-path-duplicate",
+        "import-path-relative",
+        "import-paths-none",
+        "repository-relative",
+        "library-empty",
+    ),
 )
 def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, change):
     from validation.v03_toolchain import load_expectation, load_private_binding
 
     expectation, binding, _, encode = bound_toolchain
+    wheel, core, paths = binding["wheels"][0], binding["core"], binding["import_paths"]
     if change == "nonce":
         binding["nonce"] = "ab"
     if change == "extra-wheel":
-        binding["wheels"].append({**binding["wheels"][0], "distribution": "zzz"})
+        binding["wheels"].append({**wheel, "distribution": "zzz"})
     if change == "role":
         binding["native_files"][0]["role"] = "loader"
     if change == "version-output":
         binding["assemblers"][0]["version_output"] = "b3RoZXI="
     if change == "environment":
         binding["environment"]["LD_PRELOAD"] = "/private/library.so"
-    if change == "modules":
-        binding["wheels"][0]["modules"] = [["numpy"]]
-    if change == "core":
-        del binding["core"]["version"]
-    with pytest.raises(ValueError, match="Private toolchain binding"):
+    if change == "modules-empty":
+        wheel["modules"] = []
+    if change == "modules-short":
+        wheel["modules"] = [["numpy"]]
+    if change == "modules-duplicate":
+        wheel["modules"] = wheel["modules"] * 2
+    if change == "module-name":
+        wheel["modules"] = [["/private/numpy", "numpy/__init__.py"]]
+    if change == "core-field":
+        del core["version"]
+    if change == "core-without-native":
+        core["modules"] = core["modules"][:1]
+    if change == "core-modules-empty":
+        core["modules"] = []
+    if change == "import-path-empty":
+        paths.append("")
+    if change == "import-path-duplicate":
+        paths.append(paths[0])
+    if change == "import-path-relative":
+        paths[0] = "relative/root"
+    if change == "import-paths-none":
+        paths.clear()
+    if change == "repository-relative":
+        binding["repository"] = "checkout"
+    if change == "library-empty":
+        binding["standard_library"] = []
+    with pytest.raises(ValueError, match="Private toolchain binding") as caught:
         load_private_binding(encode(binding), load_expectation(encode(expectation)))
+    assert "/private" not in str(caught.value) and SENTINEL not in str(caught.value)
 
 
 @pytest.mark.parametrize(
-    "change", ("flags", "version", "executable", "environment", "assembler", "wheel", "core")
+    ("change", "rule"),
+    (
+        ("flags", "interpreter"),
+        ("flag-two", "interpreter"),
+        ("version", "interpreter"),
+        ("executable", "interpreter"),
+        ("environment", "environment"),
+        ("wheel-archive", "wheels"),
+        ("wheel-missing", "wheels"),
+        ("core-extra-file", "wheels"),
+        ("import-path-added", "wheel-modules"),
+        ("import-path-repeated", "wheel-modules"),
+        ("bound-module-elsewhere", "wheel-modules"),
+        ("bound-module-not-loaded", "wheel-modules"),
+        ("core-not-loaded", "wheel-modules"),
+        ("module-outside", "loaded-modules"),
+        ("module-unreviewed-source", "loaded-modules"),
+        ("module-site-packages", "loaded-modules"),
+        ("module-symlink", "loaded-modules"),
+        ("module-relative", "loaded-modules"),
+        ("module-namespace", "loaded-modules"),
+        ("module-without-origin", "loaded-modules"),
+        ("module-not-in-wheel", "wheel-modules"),
+        ("assembler-selected", "assemblers"),
+        ("assembler-output", "assemblers"),
+        ("native-changed", "native-files"),
+    ),
 )
-def test_process_that_differs_from_the_expectation_is_rejected(tmp_path, bound_toolchain, change):
-    from validation.v03_toolchain import load_expectation, load_private_binding, observe_boundary
+def test_process_that_differs_from_the_expectation_is_rejected(bound_toolchain, change, rule):
+    from validation.v03_toolchain import ToolchainMismatch, observe_boundary
 
-    expectation, binding, runtime, encode = bound_toolchain
-    public = load_expectation(encode(expectation))
-    toolchain = load_private_binding(encode(binding), public)
+    _, binding, _, _ = bound_toolchain
+    public, toolchain, runtime = _loaded(bound_toolchain)
+    root = Path(binding["repository"]).parent
+    library = Path(binding["standard_library"][0])
+    modules = runtime.modules
     if change == "flags":
         runtime.flags.no_site = 0
+    if change == "flag-two":
+        runtime.flags.isolated = 2
     if change == "version":
         runtime.version = "3.12.9"
     if change == "executable":
-        runtime.executable = str(tmp_path / "other-python")
+        runtime.executable = str(root / "other-python")
     if change == "environment":
         runtime.environment["PTXAS_OPTIONS"] = "-g"
-    if change == "assembler":
-        runtime.assemblers["sm_89"] = (tmp_path / "elsewhere", tmp_path / "elsewhere")
-    if change == "wheel":
+    if change == "wheel-archive":
         Path(binding["wheels"][0]["archive"]).write_bytes(b"replaced")
-    if change == "core":
+    if change == "wheel-missing":
+        Path(binding["wheels"][0]["archive"]).unlink()
+    if change == "core-extra-file":
         (Path(binding["core"]["root"]) / "virtualgpu/extra.py").write_bytes(b"unreviewed")
-    with pytest.raises(ValueError):
-        observe_boundary(public, toolchain, runtime)
+    if change == "import-path-added":
+        runtime.import_paths.insert(0, str(root))
+    if change == "import-path-repeated":
+        runtime.import_paths.append(runtime.import_paths[0])
+    if change == "bound-module-elsewhere":
+        (root / "numpy").mkdir()
+        (root / "numpy/__init__.py").write_bytes(b"")
+        modules["numpy"] = _module(root / "numpy/__init__.py", True)
+    if change == "bound-module-not-loaded":
+        del modules["triton"]
+    if change == "core-not-loaded":
+        del modules["virtualgpu._core"]
+    if change == "module-outside":
+        (root / "helper.py").write_bytes(b"")
+        modules["helper"] = _module(root / "helper.py")
+    if change == "module-unreviewed-source":
+        path = Path(binding["repository"]) / "validation/unreviewed.py"
+        path.write_bytes(b"")
+        modules["validation.unreviewed"] = _module(path)
+    if change == "module-site-packages":
+        path = library / "site-packages/extra/__init__.py"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"")
+        modules["extra"] = _module(path, True)
+    if change == "module-symlink":
+        (library / "alias.py").symlink_to(library / "os.py")
+        modules["alias"] = _module(library / "alias.py")
+    if change == "module-relative":
+        modules["relative"] = SimpleNamespace(__file__="os.py", __spec__=None)
+    if change == "module-namespace":
+        modules["space"] = SimpleNamespace(
+            __path__=[str(library)], __spec__=SimpleNamespace(origin=None)
+        )
+    if change == "module-without-origin":
+        modules["unknown"] = SimpleNamespace()
+    if change == "module-not-in-wheel":
+        path = Path(binding["wheels"][0]["root"]) / "numpy/linalg.py"
+        modules["numpy.other"] = _module(path.with_name("missing.py"))
+    if change == "assembler-selected":
+        runtime.assemblers["sm_89"] = (root / "elsewhere", root / "elsewhere")
+    if change == "assembler-output":
+        tool = Path(binding["assemblers"][0]["path"])
+        tool.write_bytes(tool.read_bytes())
+        tool.write_bytes(b"#!/bin/sh\nprintf 'raw tool output'\n")
+    if change == "native-changed":
+        Path(binding["native_files"][0]["path"]).write_bytes(b"other interpreter")
+    with pytest.raises(ToolchainMismatch) as caught:
+        observe_boundary(public, toolchain, runtime, REVIEWED)
+    assert str(caught.value) == f"Prediction toolchain check failed: {rule}"
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert caught.value.detail is not None
+
+
+def test_empty_module_binding_cannot_hide_a_package_loaded_elsewhere(bound_toolchain):
+    """An earlier binding with no modules let a loaded package come from any directory."""
+    from validation.v03_toolchain import (
+        ToolchainMismatch,
+        load_expectation,
+        load_private_binding,
+        observe_boundary,
+    )
+
+    expectation, binding, runtime, encode = bound_toolchain
+    public = load_expectation(encode(expectation))
+    unbound = {**binding, "wheels": [{**wheel, "modules": []} for wheel in binding["wheels"]]}
+    with pytest.raises(ValueError, match="registered module files"):
+        load_private_binding(encode(unbound), public)
+    _, toolchain, _ = _loaded(bound_toolchain)
+    outside = Path(binding["repository"]).parent / "outside/triton/__init__.py"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(b"")
+    runtime.modules["triton.runtime"] = _module(outside)
+    with pytest.raises(ToolchainMismatch, match="wheel-modules"):
+        observe_boundary(public, toolchain, runtime, REVIEWED)
+
+
+@pytest.mark.parametrize("target", ("wheel-member", "wheel-archive", "assembler", "native"))
+def test_same_bytes_in_a_replaced_file_change_the_boundary_identity(bound_toolchain, target):
+    from validation.v03_toolchain import observe_boundary
+
+    _, binding, _, _ = bound_toolchain
+    public, toolchain, runtime = _loaded(bound_toolchain)
+    before = observe_boundary(public, toolchain, runtime, REVIEWED)
+    path = {
+        "wheel-member": Path(binding["wheels"][0]["root"]) / "numpy/linalg.py",
+        "wheel-archive": Path(binding["core"]["archive"]),
+        "assembler": Path(binding["assemblers"][1]["path"]),
+        "native": Path(binding["native_files"][0]["path"]),
+    }[target]
+    copy = path.with_name(path.name + ".copy")
+    copy.write_bytes(path.read_bytes())
+    copy.chmod(path.stat().st_mode)
+    copy.replace(path)
+    after = observe_boundary(public, toolchain, runtime, REVIEWED)
+    with pytest.raises(ValueError, match="identities changed"):
+        require_unchanged_toolchain(before, after)

@@ -4,7 +4,9 @@ import base64
 import csv
 import hashlib
 import io
+import json
 import os
+import re
 import stat
 from dataclasses import dataclass
 from email.parser import BytesHeaderParser
@@ -282,7 +284,7 @@ def require_unchanged_toolchain(before, after):
 EXPECTATION = "validation/v03-prediction-toolchain.json"
 EXPECTATION_STATUS = "prediction_toolchain_expected"
 RECEIPT_STATUS = "prediction_toolchain_observed"
-STARTUP_FLAGS = {"isolated": True, "no_site": True, "dont_write_bytecode": True}
+STARTUP_FLAGS = ("isolated", "no_site", "dont_write_bytecode")
 # Fixed values keep the receipt free of locale, time zone and directory names.
 PUBLIC_ENVIRONMENT = {
     "CUDA_VISIBLE_DEVICES": "",
@@ -295,6 +297,41 @@ PRIVATE_ENVIRONMENT = ENVIRONMENT_KEYS - PUBLIC_ENVIRONMENT.keys()
 OBSERVED_FIELDS = ("python", "startup_flags", "wheels", "assemblers", "native_files", "environment")
 RECEIPT_SCOPE = "Public projection. Private paths were verified only by the forecast process."
 BOUNDARY_CHECKS = {"before": "matched", "after": "matched"}
+# Roles are fixed names. A further role needs its own registered name here first.
+NATIVE_ROLES = frozenset({"interpreter"})
+CORE_MODULE = "virtualgpu._core"
+DISTRIBUTION = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?")
+VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){0,3}[a-z0-9.+-]{0,24}")
+PYTHON_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+BUILTIN_ORIGINS = ("built-in", "frozen")
+
+
+class ToolchainMismatch(ValueError):
+    """Names only the failed rule. The cause is kept in `detail` for private evidence."""
+
+    def __init__(self, rule, detail=None):
+        super().__init__(f"Prediction toolchain check failed: {rule}")
+        self.rule = rule
+        self.detail = detail
+
+
+def _checked(rule, check):
+    # Operating system and tool errors quote private paths and raw tool output.
+    try:
+        return check()
+    except Exception as error:
+        raise ToolchainMismatch(rule, error) from None
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _text(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
 def _json_object(raw, keys, label):
@@ -302,10 +339,6 @@ def _json_object(raw, keys, label):
     if not isinstance(record, dict) or record.keys() != set(keys):
         raise ValueError(f"{label}: unexpected fields")
     return record
-
-
-def _digest(value):
-    return isinstance(value, str) and len(value) == 64 and not set(value) - set("0123456789abcdef")
 
 
 def _rows(rows, fields, key, label):
@@ -327,18 +360,35 @@ def _rows(rows, fields, key, label):
     return rows
 
 
+def formal_build(build, revision):
+    """Require the three-field formal build identity of one commit, with exact types."""
+    if (
+        not isinstance(build, dict)
+        or build.keys() != {"commit", "dirty", "result_class"}
+        or not _text(COMMIT, revision)
+        or build["commit"] != revision
+        or build["dirty"] is not False
+        or build["result_class"] != "formal"
+    ):
+        raise ValueError("Toolchain receipt: expected the formal build of the tagged revision")
+    return build
+
+
 def load_expectation(raw):
     """Parse the tagged public expectation. It names no path, host or processor."""
     fields = ("status", *OBSERVED_FIELDS)
     record = _json_object(raw, fields, "Toolchain expectation")
-    python = record["python"]
+    python, flags = record["python"], record["startup_flags"]
     if (
         record["status"] != EXPECTATION_STATUS
-        or record["startup_flags"] != STARTUP_FLAGS
         or record["environment"] != PUBLIC_ENVIRONMENT
+        or not isinstance(flags, dict)
+        or flags.keys() != set(STARTUP_FLAGS)
+        or any(value is not True for value in flags.values())
         or not isinstance(python, dict)
         or python.keys() != {"implementation", "version"}
-        or any(not isinstance(value, str) or not value for value in python.values())
+        or python["implementation"] != "cpython"
+        or not _text(PYTHON_VERSION, python["version"])
     ):
         raise ValueError("Toolchain expectation: unexpected status, interpreter or settings")
     wheels = _rows(record["wheels"], ("distribution", "version", "sha256"), "distribution", "Wheels")
@@ -349,16 +399,22 @@ def load_expectation(raw):
         "Assemblers",
     )
     natives = _rows(record["native_files"], ("role", "sha256"), "role", "Native files")
+    if any(
+        not _text(DISTRIBUTION, row["distribution"]) or not _text(VERSION, row["version"])
+        for row in wheels
+    ):
+        raise ValueError("Toolchain expectation: invalid distribution name or version")
     digests = [row["sha256"] for row in (*wheels, *assemblers, *natives)]
     digests += [row["version_output_sha256"] for row in assemblers]
-    if not all(map(_digest, digests)):
+    if not all(_text(DIGEST, digest) for digest in digests):
         raise ValueError("Toolchain expectation: expected SHA-256 digests")
     if [(row["target"], row["basename"]) for row in assemblers] != sorted(
         (target, basename) for target, (basename, _) in PTXAS_TARGETS.items()
     ):
         raise ValueError("Toolchain expectation: expected one assembler for each registered target")
-    if "interpreter" not in {row["role"] for row in natives}:
-        raise ValueError("Toolchain expectation: the interpreter is not bound")
+    roles = {row["role"] for row in natives}
+    if not roles <= NATIVE_ROLES or "interpreter" not in roles:
+        raise ValueError("Toolchain expectation: native files need registered roles")
     return record
 
 
@@ -371,32 +427,65 @@ class PrivateToolchain:
     native_files: tuple
     interpreter: Path
     environment: dict
+    repository: Path
+    standard_library: tuple
 
 
 def _modules(rows):
-    if not isinstance(rows, list) or any(
-        not isinstance(row, list) or len(row) != 2 or not all(isinstance(v, str) for v in row)
-        for row in rows
+    """A wheel must name the modules that the forecast loads from it."""
+    if (
+        not isinstance(rows, list)
+        or not rows
+        or any(
+            not isinstance(row, list)
+            or len(row) != 2
+            or not _text(MODULE, row[0])
+            or not isinstance(row[1], str)
+            or not row[1]
+            for row in rows
+        )
+        or len({row[0] for row in rows}) != len(rows)
     ):
-        raise ValueError("Private toolchain binding: unexpected module files")
+        raise ValueError("Private toolchain binding: expected registered module files")
     return tuple(map(tuple, rows))
+
+
+def _directories(paths):
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or any(not isinstance(path, str) or not Path(path).is_absolute() for path in paths)
+        or len(set(paths)) != len(paths)
+    ):
+        raise ValueError("Private toolchain binding: expected distinct absolute directories")
+    return tuple(paths)
 
 
 def load_private_binding(raw, expectation):
     """Attach local paths to the public expectation. The binding itself is never published."""
-    fields = ("nonce", "wheels", "core", "import_paths", "assemblers", "native_files", "environment")
+    fields = (
+        "nonce",
+        "wheels",
+        "core",
+        "import_paths",
+        "assemblers",
+        "native_files",
+        "environment",
+        "repository",
+        "standard_library",
+    )
     record = _json_object(raw, fields, "Private toolchain binding")
-    nonce, paths, environment = record["nonce"], record["import_paths"], record["environment"]
+    nonce, environment, repository = record["nonce"], record["environment"], record["repository"]
     if not isinstance(nonce, str) or len(nonce) < 32 or set(nonce) - set("0123456789abcdef"):
         raise ValueError("Private toolchain binding: expected a nonce of at least 128 bits")
-    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-        raise ValueError("Private toolchain binding: unexpected import paths")
     if (
         not isinstance(environment, dict)
         or environment.keys() != PRIVATE_ENVIRONMENT
         or not all(isinstance(value, str) for value in environment.values())
     ):
         raise ValueError("Private toolchain binding: unexpected private environment")
+    if not isinstance(repository, str) or not Path(repository).is_absolute():
+        raise ValueError("Private toolchain binding: expected the absolute repository checkout")
 
     def local(name, fields, key):
         rows, public = record[name], expectation[name]
@@ -426,8 +515,8 @@ def load_private_binding(raw, expectation):
     for public, row in local("assemblers", ("target", "path", "version_output"), "target"):
         try:
             output = base64.b64decode(row["version_output"], validate=True)
-        except ValueError as error:
-            raise ValueError("Private toolchain binding: invalid version output") from error
+        except ValueError:
+            raise ValueError("Private toolchain binding: invalid version output") from None
         if hashlib.sha256(output).hexdigest() != public["version_output_sha256"]:
             raise ValueError("Private toolchain binding: assembler version output differs")
         assemblers.append(PtxasPin(Path(row["path"]), public["sha256"], output, public["target"]))
@@ -441,55 +530,131 @@ def load_private_binding(raw, expectation):
         not isinstance(core, dict)
         or core.keys() != core_fields
         or any(not isinstance(core[f], str) for f in core_fields - {"modules"})
+        or not _text(DISTRIBUTION, core["distribution"])
+        or not _text(VERSION, core["version"])
     ):
         raise ValueError("Private toolchain binding: unexpected core wheel record")
+    core = dict(core, modules=_modules(core["modules"]))
+    if CORE_MODULE not in dict(core["modules"]):
+        raise ValueError("Private toolchain binding: the core wheel must bind the native core")
     return PrivateToolchain(
         wheels,
-        dict(core, modules=_modules(core["modules"])),
-        tuple(paths),
+        core,
+        _directories(record["import_paths"]),
         tuple(assemblers),
         tuple(natives.values()),
         natives["interpreter"].path,
         {**PUBLIC_ENVIRONMENT, **environment},
+        Path(repository),
+        tuple(map(Path, _directories(record["standard_library"]))),
     )
 
 
-def observe_boundary(expectation, toolchain, runtime):
+def verify_loaded_modules(modules, wheels, repository, reviewed_sources, standard_library):
+    """Attribute every loaded module to a verified wheel, reviewed source or the standard library.
+
+    `wheels` maps each unpacked root to its verified member names. Modules without a
+    file must be built in or frozen. Namespace packages are rejected. Standard library
+    files are located, not hashed, and shared libraries opened by native code are not seen.
+    """
+    for name, module in modules.items():
+        origin = getattr(module, "__file__", None)
+        if origin is None:
+            source = getattr(getattr(module, "__spec__", None), "origin", None)
+            if source not in BUILTIN_ORIGINS:
+                raise ValueError(f"Loaded module has no reviewed origin: {name}")
+            continue
+        path = Path(origin) if isinstance(origin, str) else None
+        if path is None or not path.is_absolute() or path.resolve() != path or not path.is_file():
+            raise ValueError(f"Loaded module is not an ordinary absolute file: {name}")
+        for root, members in wheels.items():
+            if path.is_relative_to(root):
+                found = path.relative_to(root).as_posix() in members
+                break
+        else:
+            if path.is_relative_to(repository):
+                found = path.relative_to(repository).as_posix() in reviewed_sources
+            else:
+                found = any(
+                    path.is_relative_to(root)
+                    and not {"site-packages", "dist-packages"} & set(path.relative_to(root).parts)
+                    for root in standard_library
+                )
+        if not found:
+            raise ValueError(f"Loaded module is outside the reviewed toolchain: {name}")
+
+
+def _tree_stamps(pin):
+    files = [pin.archive, *(path for path in pin.root.rglob("*") if not path.is_dir())]
+    return tuple(sorted((str(path), _file_stamp(path.lstat())) for path in files))
+
+
+def observe_boundary(expectation, toolchain, runtime, reviewed_sources):
     """Verify the running process against both records at one boundary of the forecast.
 
-    The runtime supplies flags, environment, import_paths, modules, implementation,
-    version, executable and the assembler paths selected for each target.
-    Returns the file identities to compare across the run and the core wheel SHA-256.
+    The runtime supplies flags, environment, import_paths, every loaded module,
+    implementation, version, executable and the assembler paths selected for each target.
+    Returns file identities to compare across the run and the core wheel SHA-256.
+    A failure names its rule only. Bytes are rechecked at each boundary, so a change
+    between two boundaries that is undone before the second one is not detected.
     """
-    flags = {name: bool(getattr(runtime.flags, name)) for name in STARTUP_FLAGS}
-    python = {"implementation": runtime.implementation, "version": runtime.version}
-    if flags != expectation["startup_flags"] or python != expectation["python"]:
-        raise ValueError("The interpreter or its startup flags differ from the expectation")
-    if Path(runtime.executable) != toolchain.interpreter:
-        raise ValueError("The running interpreter is not the bound interpreter file")
-    core = toolchain.core
-    try:
+
+    def interpreter():
+        flags = {name: getattr(runtime.flags, name) == 1 for name in STARTUP_FLAGS}
+        python = {"implementation": runtime.implementation, "version": runtime.version}
+        if (
+            flags != expectation["startup_flags"]
+            or python != expectation["python"]
+            or Path(runtime.executable) != toolchain.interpreter
+        ):
+            raise ValueError("Interpreter differs")
+
+    def wheels():
+        core = toolchain.core
         with open(core["archive"], "rb") as source:
-            core_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
-    except (OSError, TypeError) as error:
-        raise ValueError("The core wheel archive is unavailable") from error
-    core_pin = WheelPin(
-        Path(core["archive"]),
-        core_sha256,
-        Path(core["root"]),
-        core["distribution"],
-        core["version"],
-        core["modules"],
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        pin = WheelPin(
+            Path(core["archive"]),
+            digest,
+            Path(core["root"]),
+            core["distribution"],
+            core["version"],
+            core["modules"],
+        )
+        pins = (*toolchain.wheels, pin)
+        roots = {pin.root: pin.verify() for pin in pins}
+        if len(roots) != len(pins):
+            raise ValueError("Wheel roots overlap")
+        return pins, roots, digest
+
+    _checked("interpreter", interpreter)
+    _checked(
+        "environment", lambda: verify_environment(runtime.environment, toolchain.environment)
     )
-    stamps = verify_toolchain(
-        (*toolchain.wheels, core_pin),
-        runtime.modules,
-        runtime.import_paths,
-        toolchain.import_paths,
-        runtime.environment,
-        toolchain.environment,
-        tuple((pin, *runtime.assemblers[pin.target]) for pin in toolchain.assemblers),
-        toolchain.native_files,
+    pins, roots, core_sha256 = _checked("wheels", wheels)
+    _checked(
+        "wheel-modules",
+        lambda: verify_imports(pins, runtime.modules, runtime.import_paths, toolchain.import_paths),
+    )
+    _checked(
+        "loaded-modules",
+        lambda: verify_loaded_modules(
+            runtime.modules,
+            roots,
+            toolchain.repository,
+            reviewed_sources,
+            toolchain.standard_library,
+        ),
+    )
+    stamps = (
+        _checked("wheel-files", lambda: tuple(map(_tree_stamps, pins))),
+        _checked(
+            "assemblers",
+            lambda: tuple(
+                observe_ptxas(pin, *runtime.assemblers[pin.target]) for pin in toolchain.assemblers
+            ),
+        ),
+        _checked("native-files", lambda: tuple(pin.verify() for pin in toolchain.native_files)),
     )
     return stamps, core_sha256
 
@@ -497,12 +662,12 @@ def observe_boundary(expectation, toolchain, runtime):
 def toolchain_receipt(expectation_raw, binding_raw, authorization_sha256, identity, core_sha256):
     """Describe a toolchain that matched its expectation before and after the forecast."""
     expectation = load_expectation(expectation_raw)
-    return {
+    receipt = {
         "status": RECEIPT_STATUS,
         "scope": RECEIPT_SCOPE,
         "revision": identity["revision"],
         "tag_object": identity["tag_object"],
-        "build": identity["build"],
+        "build": formal_build(identity["build"], identity["revision"]),
         "authorization_sha256": authorization_sha256,
         "expectation_sha256": hashlib.sha256(expectation_raw).hexdigest(),
         "private_binding_sha256": hashlib.sha256(binding_raw).hexdigest(),
@@ -510,6 +675,7 @@ def toolchain_receipt(expectation_raw, binding_raw, authorization_sha256, identi
         "observed": {field: expectation[field] for field in OBSERVED_FIELDS},
         "boundary_checks": BOUNDARY_CHECKS,
     }
+    return verify_receipt(receipt, expectation_raw, identity)
 
 
 RECEIPT_FIELDS = frozenset(
@@ -534,19 +700,25 @@ def verify_receipt(receipt, expectation_raw, identity):
     expectation = load_expectation(expectation_raw)
     if not isinstance(receipt, dict) or receipt.keys() != RECEIPT_FIELDS:
         raise ValueError("Toolchain receipt: unexpected fields")
+    if not _text(COMMIT, identity["tag_object"]):
+        raise ValueError("Toolchain receipt: expected the published tag object")
     expected = {
         "status": RECEIPT_STATUS,
         "scope": RECEIPT_SCOPE,
         "revision": identity["revision"],
         "tag_object": identity["tag_object"],
-        "build": identity["build"],
         "expectation_sha256": hashlib.sha256(expectation_raw).hexdigest(),
-        "observed": {field: expectation[field] for field in OBSERVED_FIELDS},
         "boundary_checks": BOUNDARY_CHECKS,
     }
+    observed = {field: expectation[field] for field in OBSERVED_FIELDS}
+    # Compare serialized values so that 1 cannot stand in for true.
+    if _canonical(receipt["observed"]) != _canonical(observed):
+        raise ValueError("Toolchain receipt differs from the tagged expectation or the freeze")
+    formal_build(identity["build"], identity["revision"])
+    formal_build(receipt["build"], identity["revision"])
     if any(receipt[key] != value for key, value in expected.items()):
         raise ValueError("Toolchain receipt differs from the tagged expectation or the freeze")
     for key in ("authorization_sha256", "private_binding_sha256", "core_wheel_sha256"):
-        if not _digest(receipt[key]):
+        if not _text(DIGEST, receipt[key]):
             raise ValueError(f"Toolchain receipt: expected a SHA-256 digest for {key}")
     return receipt
