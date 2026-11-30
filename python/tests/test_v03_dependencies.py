@@ -260,7 +260,11 @@ LAUNCHERS = (
     "subprocess.getstatusoutput",
     "asyncio.create_subprocess_exec",
     "asyncio.create_subprocess_shell",
+    "asyncio.subprocess.create_subprocess_exec",
+    "asyncio.subprocess.create_subprocess_shell",
     "pty.spawn",
+    *(f"posix.{name}" for name in ("execv", "execve", "posix_spawn", "posix_spawnp", "system")),
+    "_posixsubprocess.fork_exec",
     "importlib.__import__",
 )
 
@@ -268,7 +272,7 @@ LAUNCHERS = (
 @pytest.mark.parametrize("target", LAUNCHERS)
 @pytest.mark.parametrize("form", ("direct", "module-alias", "name-import"))
 def test_direct_launch_and_import_functions_always_need_registration(tmp_path, target, form):
-    module, _, name = target.partition(".")
+    module, _, name = target.rpartition(".")
     if form == "direct":
         source = f'import {module}\n{target}(["git", "status"])\n'
     elif form == "module-alias":
@@ -278,3 +282,123 @@ def test_direct_launch_and_import_functions_always_need_registration(tmp_path, t
     tracked = write_sources(tmp_path, {"entry.py": source})
     with pytest.raises(ValueError, match="Unreviewed dynamic call"):
         import_closure(tmp_path, ("entry",), tracked, {})
+
+
+def test_listed_launch_functions_exist_under_these_names():
+    import importlib
+
+    for target in LAUNCHERS:
+        module, _, name = target.rpartition(".")
+        assert callable(getattr(importlib.import_module(module), name)), target
+
+
+def flagged(tmp_path, source, sources=None):
+    tracked = write_sources(tmp_path, {"entry.py": source, **(sources or {})})
+    try:
+        import_closure(tmp_path, ("entry",), tracked, {})
+    except ValueError as error:
+        assert "Unreviewed dynamic call in entry.py" in str(error)
+        return True
+    return False
+
+
+TWO_FUNCTIONS = """
+def first():
+    {first}
+    return {call}
+
+def second():
+    {second}
+    return {use}
+"""
+SAME_NAME = {
+    "module-alias": ("import os as shared", "shared.posix_spawn(program, argv, env)"),
+    "legacy-subprocess-alias": ("import subprocess as shared", "shared.run([program])"),
+    "dynamic-import-alias": ("import importlib as shared", "shared.import_module(name)"),
+    "name-import": ("from subprocess import run as shared", "shared([program])"),
+    "name-import-same-name": ("from os import system", "system(command)"),
+    "asyncio-name-import": (
+        "from asyncio.subprocess import create_subprocess_exec as shared",
+        "shared(program)",
+    ),
+    "plain-import": ("import subprocess", "subprocess.run([program])"),
+    "plain-dotted-import": (
+        "import asyncio.subprocess",
+        "asyncio.subprocess.create_subprocess_shell(command)",
+    ),
+    "literal-git-through-an-ambiguous-name": (
+        "import subprocess as shared",
+        'shared.run(["git", "status"], check=True)',
+    ),
+    "literal-git-through-an-ambiguous-function": (
+        "from subprocess import check_output as shared",
+        'shared(["git", "status"])',
+    ),
+}
+OTHER = {
+    "module-alias": "import pathlib as {name}",
+    "name-import": "from pathlib import Path as {name}",
+    "relative-import": "from . import helper as {name}",
+    "relative-name-import": "from .helper import value as {name}",
+}
+
+
+@pytest.mark.parametrize("order", ("launcher-first", "launcher-last"))
+@pytest.mark.parametrize("other", OTHER)
+@pytest.mark.parametrize("case", SAME_NAME)
+def test_a_name_imported_twice_is_judged_against_every_target(tmp_path, case, other, order):
+    binding, call = SAME_NAME[case]
+    name = binding.split()[-1].partition(".")[0]
+    harmless = OTHER[other].format(name=name)
+    pair = (binding, call, harmless, name)
+    if order == "launcher-last":
+        pair = (harmless, name, binding, call)
+    source = TWO_FUNCTIONS.format(first=pair[0], call=pair[1], second=pair[2], use=pair[3])
+    package = {"pkg/__init__.py": "", "pkg/helper.py": "value = 1\n", "pkg/entry.py": source}
+    tracked = write_sources(tmp_path, package)
+    place = "8 .second." if order == "launcher-last" else "4 .first."
+    with pytest.raises(ValueError, match=f"Unreviewed dynamic call in pkg/entry.py:{place}"):
+        import_closure(tmp_path, ("pkg.entry",), tracked, {})
+
+
+def test_plain_import_is_not_hidden_by_an_alias_of_the_same_name(tmp_path):
+    hidden = "import subprocess\n\ndef other():\n    import pathlib as subprocess\n\n"
+    assert flagged(tmp_path, hidden + "subprocess.run([program])\n")
+    assert flagged(tmp_path, hidden + 'subprocess.run(["git", "status"])\n')
+    assert flagged(tmp_path, "import os.path\nimport pathlib as os\nos.system(command)\n")
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        'import subprocess\nsubprocess.run(["git", "status"], check=True)\n',
+        'import subprocess as child\nchild.check_output(("git", "status"), cwd=folder)\n',
+        'from subprocess import run as child\nchild(["git", *arguments], text=True)\n',
+        # Two imports of the same launcher module, or of two subprocess launchers, stay exempt.
+        "import subprocess as child\n\ndef other():\n    import subprocess as child\n\n"
+        'child.run(["git", "status"])\n',
+        "from subprocess import run as child\n\ndef other():\n"
+        '    from subprocess import check_call as child\n\nchild(["git", "status"])\n',
+        # A harmless name bound twice needs nothing.
+        "import pathlib as shared\n\ndef other():\n    import json as shared\n\nshared.Path('.')\n",
+        "from . import helper as shared\nshared.run(['program'])\n",
+    ),
+)
+def test_single_and_unambiguous_imports_keep_their_result(tmp_path, source):
+    package = {"pkg/__init__.py": "", "pkg/helper.py": "", "pkg/entry.py": source}
+    tracked = write_sources(tmp_path, package)
+    assert "pkg/entry.py" in import_closure(tmp_path, ("pkg.entry",), tracked, {})
+
+
+def test_bindings_outside_import_statements_remain_a_stated_limit(tmp_path):
+    """Not found by design. The scan follows import statements, not Python scopes or objects."""
+    for source in (
+        "import subprocess\nroutine = subprocess.run\nroutine([program])\n",
+        "import subprocess\ngetattr(subprocess, 'run')([program])\n",
+        "from subprocess import *\nrun([program])\n",
+        "loop.subprocess_exec(factory, program)\n",
+        "loop.subprocess_shell(factory, command)\n",
+        "loader.exec_module(module)\n",
+        "import os\nos.fork()\nos.forkpty()\n",
+    ):
+        assert not flagged(tmp_path, source)

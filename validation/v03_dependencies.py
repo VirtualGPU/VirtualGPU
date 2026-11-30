@@ -117,21 +117,54 @@ def _imported_modules(node, package):
     return []
 
 
+def _bindings(tree):
+    """Every target that an import anywhere in the file can give to each bound name.
+
+    Scopes are not analyzed. Two functions that import different modules under one
+    name give that name both targets, and a call through it is judged against both.
+    A relative import keeps its dots: it names a project module, never a launcher,
+    and still counts as another possible target.
+    """
+    targets = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                # Without an alias, "import a.b" binds the name a to the module a.
+                bound = alias.asname or alias.name.partition(".")[0]
+                targets.setdefault(bound, set()).add(alias.name if alias.asname else bound)
+        if isinstance(node, ast.ImportFrom):
+            module = "." * node.level + (node.module or "")
+            for alias in node.names:
+                targets.setdefault(alias.asname or alias.name, set()).add(
+                    f"{module}.{alias.name}"
+                )
+    return targets
+
+
+_DYNAMIC = frozenset(
+    {
+        "exec",
+        "eval",
+        "__import__",
+        "builtins.exec",
+        "builtins.eval",
+        "builtins.__import__",
+        "importlib.import_module",
+        "importlib.__import__",
+        "importlib.util.spec_from_file_location",
+        "runpy.run_module",
+        "runpy.run_path",
+    }
+)
+
+
 class _Calls(ast.NodeVisitor):
     def __init__(self, path, source, tree):
         self.path = path
         self.digest = sha256(source)
         self.owners = []
         self.sites = []
-        self.aliases = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        self.aliases[alias.asname] = alias.name
-            if isinstance(node, ast.ImportFrom) and not node.level:
-                for alias in node.names:
-                    self.aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+        self.aliases = _bindings(tree)
 
     def visit_FunctionDef(self, node):
         self.owners.append(node.name)
@@ -142,25 +175,13 @@ class _Calls(ast.NodeVisitor):
     visit_ClassDef = visit_FunctionDef
 
     def visit_Call(self, node):
-        target = ast.unparse(node.func)
-        head, dot, tail = target.partition(".")
-        target = self.aliases.get(head, head) + dot + tail
-        dynamic = target in {
-            "exec",
-            "eval",
-            "__import__",
-            "builtins.exec",
-            "builtins.eval",
-            "builtins.__import__",
-            "importlib.import_module",
-            "importlib.__import__",
-            "importlib.util.spec_from_file_location",
-            "runpy.run_module",
-            "runpy.run_path",
-        }
-        launcher = target in _SUBPROCESS_LAUNCHERS or target in _OTHER_LAUNCHERS
-        exempt = target in _SUBPROCESS_LAUNCHERS and _literal_git(node)
-        if dynamic or (launcher and not exempt):
+        head, dot, tail = ast.unparse(node.func).partition(".")
+        # Judge the call against every module or function that its first name may be.
+        targets = {origin + dot + tail for origin in self.aliases.get(head, {head})}
+        marked = targets & (_DYNAMIC | _SUBPROCESS_LAUNCHERS | _OTHER_LAUNCHERS)
+        # Exempt only when every possible target is a subprocess launcher.
+        exempt = targets <= _SUBPROCESS_LAUNCHERS and _literal_git(node)
+        if marked and not exempt:
             self.sites.append(
                 DynamicSite(
                     self.path,
@@ -195,7 +216,11 @@ _OTHER_LAUNCHERS = frozenset(
         "subprocess.getstatusoutput",
         "asyncio.create_subprocess_exec",
         "asyncio.create_subprocess_shell",
+        "asyncio.subprocess.create_subprocess_exec",
+        "asyncio.subprocess.create_subprocess_shell",
         "pty.spawn",
+        *(f"posix.{name}" for name in ("execv", "execve", "posix_spawn", "posix_spawnp", "system")),
+        "_posixsubprocess.fork_exec",
     }
 )
 _PLAIN_GIT_KEYWORDS = frozenset({"cwd", "capture_output", "text", "check"})
@@ -210,9 +235,14 @@ def _literal_git(node):
     positional argument, an expanded argument or any other keyword can replace the
     program, its environment or its shell.
 
-    Limits. Only static, recognizable calls are inspected. A call reached through
-    getattr, a rebound name, sys.modules or a wrapper is not guaranteed to be found,
-    and multiprocessing and native loading are outside this scan. An exempt call only
+    Limits. Only static, recognizable calls are inspected, by the names that import
+    statements bind. This is not Python scope analysis. A call reached through
+    getattr, an assigned name, a wildcard import, sys.modules or a wrapper is not
+    guaranteed to be found. Methods of objects are not inspected, because an
+    attribute name does not show the type of its object: an event loop's
+    subprocess_exec and subprocess_shell and an import loader that runs code are
+    examples. fork and forkpty start no new program file and are not listed.
+    Multiprocessing and native loading are outside this scan. An exempt call only
     shows that the top-level program name is the literal git. Git arguments can still
     start other programs, for example through an alias. A passing scan is not a claim
     that no other launch exists.
