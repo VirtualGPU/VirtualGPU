@@ -90,8 +90,33 @@ TOOLCHAIN = canonical_json(
 REFERENCES = approvals.REFERENCE_PATHS
 
 
+FAILED = "failed and cannot be used again"
+
+
+def unusable(git, record=None):
+    """A failed reader and its history refuse every further use, also from memory."""
+    reads = [git.head, git.status, git.is_complete, git.history, git.finish]
+    reads.append(lambda: git.reference(approvals.MAIN_REF))
+    reads.append(lambda: git.object("1" * 40))
+    reads.append(git.pin_published_main)
+    if record is not None:
+        reads.append(lambda: record.reaches(record.pin, record.pin))
+        reads.append(lambda: record.entry(record.pin, "README.md"))
+        reads.append(lambda: record.blob(record.pin, "README.md"))
+        reads.append(lambda: record.introduction("README.md"))
+        reads.append(record.tag)
+        reads.append(lambda: approvals.read_authorizations(record, "1" * 40, "2" * 40, "matrix"))
+    for read in reads:
+        with pytest.raises(approvals.AuthorityError, match=FAILED):
+            read()
+    git.abandon()
+    git.abandon()
+    assert git._batch is None and git._state == "failed"
+    return True
+
+
 def strict(repository):
-    return approvals.StrictGit(str(repository.clone), EXPECTATION)
+    return approvals._StrictGit(str(repository.clone), EXPECTATION)
 
 
 def history(repository):
@@ -258,20 +283,30 @@ def test_strict_reader_uses_a_fixed_environment_and_fixed_references(cloned, mon
     (cloned.clone / "untracked.txt").write_bytes(b"")
     assert git.status() == b"?? untracked.txt\0"
     assert git.first_parent(main)[0] == main
-    for name in ("HEAD", "refs/heads/main", "refs/tags/other", "main", "--help"):
-        with pytest.raises(approvals.AuthorityError, match="fixed references"):
-            git.reference(name)
-    with pytest.raises(approvals.AuthorityError):
-        git.reference(approvals.TAG_REF)
     kind, payload = git.object(main)
     assert kind == "commit" and payload.startswith(b"tree ")
-    for identifier in ("HEAD", main.upper(), main[:12], main + "\n" + main, "0" * 40):
-        with pytest.raises(approvals.AuthorityError):
-            git.object(identifier)
     git.finish()
-    for read in (git.head, git.status, lambda: git.object(main), git.finish):
+    for read in (git.head, git.status, lambda: git.object(main), git.finish, git.history):
         with pytest.raises(approvals.AuthorityError, match="finished"):
             read()
+    git.abandon()
+    assert git._state == "finished"
+
+    for name in ("HEAD", "refs/heads/main", "refs/tags/other", "main", "--help"):
+        git = strict(cloned)
+        with pytest.raises(approvals.AuthorityError, match="fixed references"):
+            git.reference(name)
+        assert unusable(git)
+    git = strict(cloned)
+    with pytest.raises(approvals.AuthorityError, match="Git command failed"):
+        git.reference(approvals.TAG_REF)
+    assert unusable(git)
+    for identifier in ("HEAD", main.upper(), main[:12], main + "\n" + main, "0" * 40):
+        git = strict(cloned)
+        git.object(main)
+        with pytest.raises(approvals.AuthorityError, match="object"):
+            git.object(identifier)
+        assert unusable(git)
 
 
 def test_strict_reader_starts_git_only_from_the_fixed_program_and_search_path(cloned, monkeypatch):
@@ -314,23 +349,25 @@ def test_no_git_process_starts_before_checkout_and_pin_are_checked(cloned, monke
     launched = []
     monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
     with pytest.raises(approvals.AuthorityError):
-        approvals.StrictGit(checkout, expectation)
+        approvals._StrictGit(checkout, expectation)
     assert launched == []
     with pytest.raises(TypeError):
-        approvals.StrictGit(str(cloned.clone), EXPECTATION, "/usr/bin")
+        approvals._StrictGit(str(cloned.clone), EXPECTATION, "/usr/bin")
 
 
 def test_output_limits_stop_a_command(cloned, monkeypatch):
     git = strict(cloned)
+    main = git.reference(approvals.MAIN_REF)
     monkeypatch.setattr(approvals, "STDOUT_LIMIT", 8)
     with pytest.raises(approvals.AuthorityError, match="output limit"):
-        git.first_parent(git.reference(approvals.MAIN_REF))
+        git.first_parent(main)
+    assert unusable(git)
     monkeypatch.setattr(approvals, "STDOUT_LIMIT", 600)
-    main = git.reference(approvals.MAIN_REF)
+    git = strict(cloned)
     with pytest.raises(approvals.AuthorityError, match="output limit"):
         for _ in range(8):
             git.object(main)
-    git.abandon()
+    assert unusable(git)
 
 
 def test_shallow_history_is_refused(repository, monkeypatch, tmp_path):
@@ -473,55 +510,67 @@ def test_checkout_changed_after_admission_stops_git_and_the_final_check(
     monkeypatch.setattr(approvals.subprocess, "Popen", record)
     alter(cloned)
     reads = {
-        "before-command": (git.head, git.status, git.is_complete, git.finish),
+        "before-command": (git.head,),
         "before-batch": (lambda: git.object(main),),
         "at-finish": (git.finish,),
     }[moment]
-    for read in reads:
-        with pytest.raises(approvals.AuthorityError, match=message):
-            read()
-    assert launched == []
-    git.abandon()
+    with pytest.raises(approvals.AuthorityError, match=message):
+        reads[0]()
+    assert unusable(git) and launched == []
 
 
-def test_replaced_git_program_after_its_check_stops_git(cloned, monkeypatch):
+@pytest.mark.parametrize("read", ("head", "pin_published_main", "finish"))
+def test_replaced_git_program_after_its_check_stops_git(cloned, monkeypatch, read):
     git = strict(cloned)
     launched = []
     monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
     monkeypatch.setattr(approvals, "read_private_file", lambda path: b"another program")
-    for read in (git.head, git.pin_published_main, git.finish):
-        with pytest.raises(approvals.AuthorityError, match="differs from the pinned executable"):
-            read()
-    assert launched == []
+    with pytest.raises(approvals.AuthorityError, match="differs from the pinned executable"):
+        getattr(git, read)()
+    assert unusable(git) and launched == []
 
 
 def test_history_exists_only_for_the_main_pin_matched_to_the_remote(cloned):
     git = strict(cloned)
     local = git.reference(approvals.MAIN_REF)
-    with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
-        git.history()
     for token in (local, object(), None):
         with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
-            approvals.History(git, token)
+            approvals._History(git, token)
     with pytest.raises(TypeError):
-        approvals.History(git)
-    cloned.commit("Upstream moved", {"moved.txt": b"moved\n"})
-    with pytest.raises(approvals.AuthorityError, match="Fetch origin"):
-        git.pin_published_main()
+        approvals._History(git)
     with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
         git.history()
-    with pytest.raises(approvals.AuthorityError, match="successful check of published main"):
-        approvals.History(git, local)
-    with pytest.raises(approvals.AuthorityError, match="once"):
+    assert unusable(git)
+
+    cloned.commit("Upstream moved", {"moved.txt": b"moved\n"})
+    git = strict(cloned)
+    with pytest.raises(approvals.AuthorityError, match="Fetch origin"):
         git.pin_published_main()
-    git.abandon()
+    assert git._pin is None and unusable(git)
+    for token in (local, approvals._INTERNAL):
+        with pytest.raises(approvals.AuthorityError, match="successful check|" + FAILED):
+            approvals._History(git, token)
 
     cloned.refresh()
     git = strict(cloned)
     pin = git.pin_published_main()
     record = git.history()
     assert record.pin == pin != local and record.chain[1] == local
+    with pytest.raises(approvals.AuthorityError, match="once"):
+        git.pin_published_main()
+    assert unusable(git, record)
+
+    git = strict(cloned)
+    git.pin_published_main()
+    record = git.history()
     git.finish()
+    for read in (
+        lambda: record.reaches(pin, local),
+        lambda: record.blob(pin, "README.md"),
+        record.tag,
+    ):
+        with pytest.raises(approvals.AuthorityError, match="finished"):
+            read()
 
 
 # History.
@@ -636,9 +685,13 @@ def test_path_that_was_not_added_exactly_once_is_refused(tmp_path, monkeypatch, 
         assert record.introduction(path) == root
         with pytest.raises(approvals.AuthorityError, match="Git order"):
             record.require_before(root, root, "fixture")
+        assert unusable(git, record)
+        return
     else:
         with pytest.raises(approvals.AuthorityError, match="added exactly once|absent from main"):
             record.introduction(path)
+        assert unusable(git, record)
+        return
     git.finish()
 
 
@@ -663,13 +716,12 @@ def test_tag_on_a_merged_side_line_is_an_ancestor_but_not_on_the_first_parent_ch
     assert tagged not in record.chain and first in record.chain
     record.require_before(revision, final, "fixture")
     record.require_before(revision, merge, "fixture")
-    with pytest.raises(approvals.AuthorityError, match="Git order"):
-        record.require_before(revision, revision, "fixture")
-    with pytest.raises(approvals.AuthorityError, match="Git order"):
-        record.require_before(final, revision, "fixture")
-    with pytest.raises(approvals.AuthorityError, match="Git order"):
-        record.require_before(revision, first, "fixture")
     git.finish()
+    for pair in ((revision, revision), (final, revision), (revision, first)):
+        git, record = history(repo)
+        with pytest.raises(approvals.AuthorityError, match="Git order"):
+            record.require_before(*pair, "fixture")
+        assert unusable(git, record)
 
 
 def _loose(repo, identifier):
@@ -880,6 +932,12 @@ class Chain:
             self.repo.refresh()
         return str(self.repo.clone)
 
+    def at_tag(self):
+        """The clone with the tagged commit checked out, as matrix and fit require."""
+        checkout = self.checkout()
+        self.repo.git("checkout", "--quiet", "v0.3-final", cwd=self.repo.clone)
+        return checkout
+
     def open(self):
         self.checkout()
         git = strict(self.repo)
@@ -955,9 +1013,9 @@ def test_authorization_before_or_at_the_tag_is_refused(tmp_path, monkeypatch):
     early.repo.git("tag", "-a", "v0.3-final", "-m", "tag")
     git, record, tag_object, revision = early.open()
     assert revision == record.introduction(path)
-    with pytest.raises(approvals.AuthorityError, match="Git order"):
+    with pytest.raises(approvals.AuthorityError, match="already present in the tagged tree"):
         approvals.read_authorizations(record, tag_object, revision, "matrix")
-    git.finish()
+    assert unusable(git, record)
 
 
 def test_authorization_on_a_line_that_does_not_contain_the_tag_is_refused(tmp_path, monkeypatch):
@@ -973,7 +1031,7 @@ def test_authorization_on_a_line_that_does_not_contain_the_tag_is_refused(tmp_pa
     assert record.reaches(record.pin, revision)
     with pytest.raises(approvals.AuthorityError, match="Git order"):
         approvals.read_authorizations(record, tag_object, revision, "matrix")
-    git.finish()
+    assert unusable(git, record)
 
 
 @pytest.mark.parametrize(
@@ -1198,12 +1256,16 @@ def test_expectation_must_equal_the_tag_blob_and_the_approved_digest(tmp_path, m
     git, record, _, revision = chain.open()
     path = "release.txt"
     approvals.authenticate_expectation(record, revision, path, b"release\n", digest(b"release\n"))
-    for raw, bound in ((b"other\n", digest(b"other\n")), (b"release\n", SHA)):
-        with pytest.raises(approvals.AuthorityError, match="approved bytes"):
-            approvals.authenticate_expectation(record, revision, path, raw, bound)
-    with pytest.raises(approvals.AuthorityError):
-        approvals.authenticate_expectation(record, revision, "absent.txt", b"", digest(b""))
     git.finish()
+    for name, raw, bound in (
+        (path, b"other\n", digest(b"other\n")),
+        (path, b"release\n", SHA),
+        ("absent.txt", b"", digest(b"")),
+    ):
+        git, record, _, revision = chain.open()
+        with pytest.raises(approvals.AuthorityError, match="approved bytes|absent from the commit"):
+            approvals.authenticate_expectation(record, revision, name, raw, bound)
+        assert unusable(git, record)
 
 
 def test_prediction_authorization_binds_published_release_approval_and_tool_pins(
@@ -1229,17 +1291,19 @@ def test_prediction_authorization_binds_published_release_approval_and_tool_pins
         "toolchain_expectation_sha256": digest(pins),
     }
     approvals.verify_prediction_bindings(record, revision, bound)
+    git.finish()
     for key in bound:
+        git, record, _, revision = chain.open()
         with pytest.raises(approvals.AuthorityError, match="published release or tagged pins"):
             approvals.verify_prediction_bindings(record, revision, {**bound, key: SHA})
-    git.finish()
+        assert unusable(git, record)
     chain.repo.commit("Edit approval after the tag", {approvals.SCORE_APPROVAL: b"edited\n"})
     git, record, _, revision = chain.open()
     with pytest.raises(approvals.AuthorityError, match="published release or tagged pins"):
         approvals.verify_prediction_bindings(
             record, revision, {**bound, "score_approval_sha256": digest(b"edited\n")}
         )
-    git.finish()
+    assert unusable(git, record)
 
 
 # The batch reader's end and the single authority entry.
@@ -1307,8 +1371,7 @@ def test_batch_reader_that_ends_badly_after_its_last_object_is_refused(
     assert approvals.read_authorizations(record, tag_object, revision, "prediction")
     with pytest.raises(approvals.AuthorityError, match=message):
         git.finish()
-    with pytest.raises(approvals.AuthorityError, match="finished"):
-        record.blob(revision, "README.md")
+    assert unusable(git, record)
     read = []
     with pytest.raises(approvals.AuthorityError, match=message):
         approvals.read_authority(checkout, "forecast", lambda *a: read.append(a))
@@ -1326,10 +1389,10 @@ def test_batch_reader_within_its_limits_ends_cleanly(chain, monkeypatch):
 @pytest.mark.parametrize("stage", approvals.STAGES)
 def test_authority_is_returned_complete_after_the_reader_ended(chain, monkeypatch, stage):
     raws = {name: chain.publish(name) for name in ("matrix", "fit", "prediction")}
-    checkout = chain.checkout()
+    checkout = chain.at_tag()
     name = approvals.STAGE_APPROVAL[stage]
     events = []
-    real = approvals.StrictGit.finish
+    real = approvals._StrictGit.finish
 
     def finish(git):
         events.append("finish")
@@ -1340,10 +1403,10 @@ def test_authority_is_returned_complete_after_the_reader_ended(chain, monkeypatc
         assert (tag_object, revision) == (chain.tag_object, chain.revision)
         return history.blob(revision, "release.txt")
 
-    monkeypatch.setattr(approvals.StrictGit, "finish", finish)
+    monkeypatch.setattr(approvals._StrictGit, "finish", finish)
     result = approvals.read_authority(checkout, stage, reader)
     assert events == ["reader", "finish"]
-    assert result.pin == result.head == chain.commits["prediction"]
+    assert result.pin == chain.commits["prediction"] and result.head == chain.revision
     assert (result.tag_object, result.revision) == (chain.tag_object, chain.revision)
     assert result.identity == chain.identity and result.status == b""
     assert result.record == chain.record(name) == result.authorizations[name][0]
@@ -1405,15 +1468,292 @@ def test_authority_is_not_returned_when_any_check_fails(chain, monkeypatch, chan
         reader, error, message = (lambda *a: 1 // 0), ZeroDivisionError, "division"
     if change == "reader-replaces-checkout":
         reader, message = (lambda *a: replace_checkout(chain.repo)), "changed after it was admitted"
-    abandoned = []
-    real = approvals.StrictGit.abandon
+    readers = []
+    real = approvals._StrictGit.__init__
     monkeypatch.setattr(
-        approvals.StrictGit, "abandon", lambda git: (abandoned.append(1), real(git))[1]
+        approvals._StrictGit, "__init__", lambda git, *a: (readers.append(git), real(git, *a))[1]
     )
     with pytest.raises(error, match=message):
         approvals.read_authority(checkout, stage, reader)
-    started = change not in ("unknown-stage", "expectation-missing", "reader-replaces-checkout")
-    assert abandoned == [1] * started
+    assert len(readers) == (change not in ("unknown-stage", "expectation-missing"))
+    for git in readers:
+        assert unusable(git)
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit"))
+@pytest.mark.parametrize("state", ("main-checked-out", "untracked-file", "ignored-file", "edited"))
+def test_matrix_and_fit_need_the_clean_tagged_checkout(chain, stage, state):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    checkout = chain.at_tag()
+    assert approvals.read_authority(checkout, stage).head == chain.revision
+    if state == "main-checked-out":
+        chain.repo.git("checkout", "--quiet", "main", cwd=chain.repo.clone)
+    if state == "untracked-file":
+        (chain.repo.clone / "untracked.txt").write_bytes(b"")
+    if state == "ignored-file":
+        (chain.repo.clone / ".git/info").mkdir(exist_ok=True)
+        (chain.repo.clone / ".git/info/exclude").write_bytes(b"ignored.txt\n")
+        (chain.repo.clone / "ignored.txt").write_bytes(b"")
+    if state == "edited":
+        (chain.repo.clone / "README.md").write_bytes(b"edited\n")
+    called = []
+    with pytest.raises(approvals.AuthorityError, match="not the clean tagged revision"):
+        approvals.read_authority(checkout, stage, lambda *a: called.append(a))
+    assert called == []
+    # Forecast and geometry only receive the observations. Their entries judge them.
+    seen = approvals.read_authority(checkout, "forecast")
+    assert (seen.head != chain.revision) == (state == "main-checked-out")
+    assert (seen.status == b"") == (state == "main-checked-out")
+
+
+def test_history_given_to_the_reader_answers_nothing_afterwards(chain):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    checkout, kept = chain.checkout(), []
+
+    def keep(history, tag_object, revision):
+        kept.append(history)
+        return history.reaches(history.pin, revision)
+
+    assert approvals.read_authority(checkout, "forecast", keep).extra is True
+    record = kept.pop()
+    for read in (
+        lambda: record.reaches(record.pin, record.pin),
+        lambda: record.blob(record.pin, "README.md"),
+        lambda: record.entry(record.pin, "README.md"),
+        lambda: record.introduction("README.md"),
+        record.tag,
+        record._git.head,
+        record._git.finish,
+    ):
+        with pytest.raises(approvals.AuthorityError, match="finished"):
+            read()
+
+    def fail(history, tag_object, revision):
+        kept.append(history)
+        raise KeyError("reader")
+
+    with pytest.raises(KeyError):
+        approvals.read_authority(checkout, "forecast", fail)
+    assert unusable(kept[0]._git, kept[0])
+    assert not hasattr(approvals, "StrictGit") and not hasattr(approvals, "History")
+
+
+RESPONSES = """
+import subprocess, sys
+mode, arguments = sys.argv[1], sys.argv[2:]
+child = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+output, count = sys.stdout.buffer, 0
+while line := sys.stdin.buffer.readline():
+    child.stdin.write(line)
+    child.stdin.flush()
+    header = child.stdout.readline()
+    fields = header.split()
+    body = child.stdout.read(int(fields[2]) + 1) if len(fields) == 3 else b""
+    count += 1
+    if count == 3 and mode == "exits":
+        sys.exit(9)
+    if count == 3 and mode == "other-id":
+        header = b"1" * 40 + header[40:]
+    if count == 3 and mode == "missing":
+        header, body = line.strip() + b" missing\\n", b""
+    if count == 3 and mode == "other-bytes":
+        body = bytes([body[0] ^ 1]) + body[1:]
+    if count == 3 and mode == "short":
+        body = body[:-2]
+    output.write(header + body)
+    output.flush()
+    if count == 3 and mode == "short":
+        sys.exit(0)
+"""
+
+
+@pytest.mark.parametrize("mode", ("exits", "other-id", "missing", "other-bytes", "short"))
+def test_reader_whose_batch_answers_wrongly_once_is_failed_for_good(cloned, monkeypatch, mode):
+    real = approvals.subprocess.Popen
+
+    def launch(arguments, **options):
+        if arguments[-2:] == ["cat-file", "--batch"]:
+            arguments = [sys.executable, "-I", "-S", "-B", "-c", RESPONSES, mode, *arguments]
+        return real(arguments, **options)
+
+    monkeypatch.setattr(approvals.subprocess, "Popen", launch)
+    git = strict(cloned)
+    main = git.pin_published_main()
+    assert git.object(main)[0] == git.object(main)[0] == "commit"
+    with pytest.raises(approvals.AuthorityError, match="Git object"):
+        git.object(main)
+    assert unusable(git)
+
+    git = strict(cloned)
+    git.pin_published_main()
+    record = git.history()
+    with pytest.raises(approvals.AuthorityError, match="Git object|does not name"):
+        record.blob(record.pin, "README.md")
+    assert unusable(git, record)
+
+
+# Repository redirection, with real Git.
+
+
+def link_away(repository, path):
+    """Move a part of .git out of the repository and leave a link to it in its place."""
+    target = repository.clone / ".git" / path
+    kept = repository.clone.parent / ("kept-" + path.replace("/", "-"))
+    target.rename(kept)
+    target.symlink_to(kept)
+
+
+REDIRECTIONS = {
+    "HEAD": "no real HEAD",
+    "objects": "reached through a link",
+    "refs": "reached through a link",
+    "info": "reached through a link",
+    "objects/info": "reached through a link",
+    "objects/pack": "reached through a link",
+    "packed-refs": "packed references are not a regular file",
+    "refs/heads": "reached through a link",
+    "refs/remotes": "reached through a link",
+    "refs/tags": "reached through a link",
+    "refs/remotes/origin": "reached through a link",
+    "refs/remotes/origin/main": "reached through a link",
+    "refs/tags/v0.3-final": "reached through a link",
+    "refs/tags/v0.2-final": "reached through a link",
+}
+
+
+def loose_references(repository):
+    """Write the three fixed references as loose files and make the optional directories."""
+    main = repository.git("rev-parse", "refs/remotes/origin/main", cwd=repository.clone).strip()
+    for reference in (approvals.MAIN_REF, approvals.TAG_REF, approvals.LEGACY_TAG_REF):
+        loose = repository.clone / ".git" / reference
+        loose.parent.mkdir(parents=True, exist_ok=True)
+        loose.write_text(main + "\n")
+    (repository.clone / ".git/objects/info").mkdir(exist_ok=True)
+    (repository.clone / ".git/info").mkdir(exist_ok=True)
+
+
+@pytest.mark.parametrize("path", REDIRECTIONS)
+def test_repository_parts_reached_through_a_link_are_refused(cloned, monkeypatch, path):
+    loose_references(cloned)
+    if path == "packed-refs":
+        cloned.git("pack-refs", "--all", cwd=cloned.clone)
+    checkout = str(cloned.clone)
+    approvals.admit_repository(checkout)
+    git = strict(cloned)
+    link_away(cloned, path)
+    # Git itself still reads through most of these links.
+    launched = []
+    monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
+    with pytest.raises(approvals.AuthorityError, match=REDIRECTIONS[path]):
+        approvals.admit_repository(checkout)
+    with pytest.raises(approvals.AuthorityError, match=REDIRECTIONS[path]):
+        strict(cloned)
+    with pytest.raises(approvals.AuthorityError, match=REDIRECTIONS[path]):
+        git.head()
+    assert unusable(git) and launched == []
+
+
+@pytest.mark.parametrize("name", ("commondir", "gitdir"))
+@pytest.mark.parametrize("form", ("file", "link", "dangling-link"))
+def test_common_directory_redirection_is_refused_with_unchanged_configuration(
+    tmp_path, monkeypatch, name, form
+):
+    repo = Repository(tmp_path)
+    repo.commit("Start", {"README.md": b"start\n"})
+    monkeypatch.setattr(approvals, "GIT_CONFIG", repo.make_clone())
+    other = tmp_path / "other"
+    repo.git("clone", "--quiet", f"file://{repo.upstream}", str(other), cwd=tmp_path)
+    repo.git("commit", "--quiet", "--allow-empty", "-m", "Elsewhere", cwd=other)
+    elsewhere = repo.git("rev-parse", "HEAD", cwd=other).strip()
+    config = (repo.clone / ".git/config").read_bytes()
+    redirect = repo.clone / ".git" / name
+    if form == "file":
+        redirect.write_text(f"{other}/.git\n")
+    elif form == "link":
+        (tmp_path / "pointer").write_text(f"{other}/.git\n")
+        redirect.symlink_to(tmp_path / "pointer")
+    else:
+        redirect.symlink_to(tmp_path / "absent")
+    if (name, form) == ("commondir", "file"):
+        # Real Git now reads the other repository although the configuration bytes are the same.
+        (repo.clone / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        assert repo.git("rev-parse", "HEAD", cwd=repo.clone).strip() == elsewhere
+    assert (repo.clone / ".git/config").read_bytes() == config
+    with pytest.raises(approvals.AuthorityError, match="disallowed feature"):
+        approvals.admit_repository(str(repo.clone))
+    with pytest.raises(approvals.AuthorityError, match="disallowed feature"):
+        strict(repo)
+
+
+@pytest.mark.parametrize(
+    "state", ("fresh-clone", "tag-checked-out", "fetched", "packed-references", "gc")
+)
+def test_ordinary_clone_states_are_admitted_and_read(chain, state):
+    for name in ("matrix", "fit"):
+        chain.publish(name)
+    checkout = chain.checkout()
+    clone = chain.repo.clone
+    chain.publish("prediction")
+    if state == "fresh-clone":
+        shutil.rmtree(clone)
+        checkout = chain.checkout()
+    if state == "tag-checked-out":
+        chain.at_tag()
+    if state == "fetched":
+        chain.checkout()
+    if state == "packed-references":
+        chain.checkout()
+        chain.repo.git("pack-refs", "--all", cwd=clone)
+        assert not (clone / ".git/refs/remotes/origin/main").exists()
+        assert not (clone / ".git/refs/tags/v0.3-final").exists()
+    if state == "gc":
+        chain.checkout()
+        chain.repo.git("gc", "--quiet", cwd=clone)
+    chain.checkout()
+    assert (clone / ".git/config").read_bytes() == approvals.GIT_CONFIG
+    result = approvals.read_authority(checkout, "forecast")
+    assert result.pin == chain.commits["prediction"] and result.revision == chain.revision
+    if state == "tag-checked-out":
+        assert approvals.read_authority(checkout, "fit").head == chain.revision
+
+
+@pytest.mark.parametrize("present", ("matrix", "fit", "prediction"))
+@pytest.mark.parametrize("line", ("side-line-merged-later", "first-parent"))
+def test_no_authorization_may_exist_in_the_tagged_tree(tmp_path, monkeypatch, present, line):
+    """The tag holds an approval path, and main first gains that path after the tag."""
+    chain = Chain(tmp_path, monkeypatch)
+    repo, path = chain.repo, approvals.APPROVALS[present][0]
+    repo.git("tag", "-d", "v0.3-final")
+    if line == "side-line-merged-later":
+        repo.git("checkout", "--quiet", "-b", "release")
+    chain.revision = repo.commit("Release that already holds the path", {path: b"early\n"})
+    repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    chain.tag_object = repo.git("rev-parse", "refs/tags/v0.3-final").strip()
+    chain.identity.update(revision=chain.revision, tag_object=chain.tag_object)
+    chain.identity["build"]["commit"] = chain.revision
+    if line == "side-line-merged-later":
+        if present == "matrix":
+            repo.commit("Final text", {path: canonical_json(chain.record("matrix"))})
+        else:
+            repo.commit("Remove", remove=[path])
+        repo.git("checkout", "--quiet", "main")
+        repo.commit("Main work", {"main.txt": b"main\n"})
+        repo.git("merge", "--quiet", "--no-ff", "-m", "Merge release", "release")
+    else:
+        repo.commit("Remove", remove=[path])
+    if not (line == "side-line-merged-later" and present == "matrix"):
+        chain.publish("matrix")
+    git, record, tag_object, revision = chain.open()
+    assert record.entry(revision, path) is not None
+    if line == "side-line-merged-later" and present == "matrix":
+        # Without the tree check this passes: one first-parent addition, after the tag.
+        added = record.introduction(path)
+        record.require_before(revision, added, "fixture")
+    with pytest.raises(approvals.AuthorityError, match="already present in the tagged tree"):
+        approvals.read_authorizations(record, tag_object, revision, "matrix")
+    assert unusable(git, record)
 
 
 # Deployments and roots.
@@ -2154,8 +2494,7 @@ print(repr(loaded))
 def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
     for name in ("matrix", "fit", "prediction"):
         chain.publish(name)
-    git, _, _, _ = chain.open()
-    git.finish()
+    chain.at_tag()
     root = str(Path(approvals.__file__).resolve().parents[1])
     output = subprocess.check_output(
         [
@@ -2189,6 +2528,7 @@ def test_authority_module_source_imports_no_plan_or_third_party_module():
         "hashlib",
         "os",
         "re",
+        "stat",
         "subprocess",
         "threading",
         "datetime",

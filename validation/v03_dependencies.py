@@ -34,7 +34,7 @@ def _compiler_site(owner, line, col, expression):
 
 
 _APPROVALS_PATH = "validation/v03_approvals.py"
-_APPROVALS_SHA256 = "a94b491908364be0f92c8d1b111a049782e03ff6742d852ed22c874b57fcbe65"
+_APPROVALS_SHA256 = "f79e19da6c254a5435477fff9e807833a1aca0874dbb043a9832b0204a5d18e0"
 _STRICT_GIT = '["/usr/bin/git", "--no-pager", "-C", self._checkout, "-c", "core.commitGraph=false", '
 
 
@@ -48,7 +48,7 @@ def _strict_git_site(owner, line, col, arguments, stdin):
     return DynamicSite(
         _APPROVALS_PATH,
         _APPROVALS_SHA256,
-        ("StrictGit", owner),
+        ("_StrictGit", owner),
         (line, col),
         ast.dump(call, include_attributes=False),
     )
@@ -87,8 +87,8 @@ APPROVED_SITES = {
         'subprocess.run([ptxas_path, *flags, ptx_file, "-o", cubin_file], '
         "capture_output=True, text=True, check=False)",
     ): (),
-    _strict_git_site("_run", 445, 18, "*arguments", "DEVNULL"): (),
-    _strict_git_site("object", 544, 26, '"cat-file", "--batch"', "PIPE"): (),
+    _strict_git_site("_run", 493, 18, "*arguments", "DEVNULL"): (),
+    _strict_git_site("object", 598, 26, '"cat-file", "--batch"', "PIPE"): (),
 }
 
 

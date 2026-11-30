@@ -8,7 +8,9 @@ admits the repository, checks the installed Git against the checkout's
 expectation, pins published main, reads and validates history, reads the
 authorizations and runs ``reader`` on the open history. It returns only after the
 Git batch process ended cleanly and the repository was rechecked. Nothing read
-from history exists outside it before that final check.
+from history exists outside it before that final check. The reader and history
+classes are internal. The underscore names the supported interface. It is not a
+security boundary.
 
 Then: ``load_deployment`` with the digest from the authorization, ``open_root``,
 ``read_run`` for upstream stages, ``reserve_marker`` before real inputs are read,
@@ -24,6 +26,7 @@ or a marker that someone deleted.
 import hashlib
 import os
 import re
+import stat
 import subprocess
 import threading
 from datetime import datetime, timezone
@@ -227,14 +230,15 @@ def _authorization_reference(value, stage, label):
 # Repository admission. Nothing here runs Git.
 
 
-def _absent(directory, name):
+def _kind(directory, name):
+    """None when the name is absent, else "file", "directory" or "other". No link is followed."""
     try:
-        os.stat(name, dir_fd=directory, follow_symlinks=False)
+        mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
     except FileNotFoundError:
-        return True
+        return None
     except OSError:
-        pass
-    return False
+        return "other"
+    return "file" if stat.S_ISREG(mode) else "directory" if stat.S_ISDIR(mode) else "other"
 
 
 def _subdirectory(directory, name):
@@ -266,8 +270,18 @@ def _admit(root, opened):
     if config != GIT_CONFIG:
         raise AuthorityError("The repository configuration differs from an ordinary clone")
     objects, refs, info = enter(git, "objects"), enter(git, "refs"), enter(git, "info")
-    if objects is None or refs is None:
-        raise AuthorityError("The repository has no object or reference directory")
+    if objects is None or refs is None or _kind(git, "HEAD") != "file":
+        raise AuthorityError("The repository has no real HEAD, object or reference directory")
+    # The directories and files that lead to the fixed references are real where they exist.
+    # A reference may be absent here when it is packed.
+    enter(refs, "heads")
+    for reference in (MAIN_REF, TAG_REF, LEGACY_TAG_REF):
+        *parents, name = reference.split("/")
+        directory = git
+        for parent in parents:
+            directory = None if directory is None else enter(directory, parent)
+        if directory is not None and _kind(directory, name) not in (None, "file"):
+            raise AuthorityError("Repository metadata is reached through a link")
     object_info, pack = enter(objects, "info"), enter(objects, "pack")
     refused = [
         *((git, name) for name in ("config.worktree", "shallow", "commondir", "gitdir")),
@@ -279,11 +293,11 @@ def _admit(root, opened):
             if object_info is not None
         ),
     ]
-    if not all(_absent(directory, name) for directory, name in refused):
+    if any(_kind(directory, name) for directory, name in refused):
         raise AuthorityError("The repository uses a disallowed feature")
     if pack is not None and any(name.endswith(".promisor") for name in os.listdir(pack)):
         raise AuthorityError("The repository uses a disallowed feature")
-    if not _absent(git, "packed-refs"):
+    if _kind(git, "packed-refs"):
         try:
             packed, _ = read_regular(git, "packed-refs")
         except ValueError:
@@ -299,8 +313,11 @@ def admit_repository(checkout):
 
     The checkout must be an ordinary clone of the public repository whose
     configuration was never edited. Alternates, grafts, shallow history, promisor
-    packs, replacement refs and per-worktree configuration are refused. Returns the
-    identities of the checkout and .git directories and the configuration bytes.
+    packs, replacement refs and per-worktree configuration are refused. So is a
+    redirection of the repository: commondir, gitdir, or a link at .git, HEAD, config,
+    objects, refs, packed-refs or on the way to one of the three fixed references.
+    Loose object directories are not inspected. Objects are checked by ID when read.
+    Returns the identities of the checkout and .git directories and the configuration bytes.
     """
     try:
         root = open_directory(checkout)
@@ -369,6 +386,25 @@ def verify_git_pin(expectation_raw):
 # Strict Git reader.
 
 
+def _guarded(method):
+    """Refuse a reader that failed or finished, and fail it for good on any error.
+
+    The first argument is the reader or the history that belongs to it.
+    """
+
+    def guarded(owner, *arguments):
+        reader = owner._reader()
+        reader._require_open()
+        try:
+            return method(owner, *arguments)
+        except BaseException:
+            reader.abandon()
+            raise
+
+    guarded.__name__, guarded.__doc__ = method.__name__, method.__doc__
+    return guarded
+
+
 class _Stream:
     """Read one pipe on a thread, counting bytes. Stop the process at the limit."""
 
@@ -396,7 +432,7 @@ class _Stream:
         return not self.overflow
 
 
-class StrictGit:
+class _StrictGit:
     """Run the six local history commands and the one remote query in a fixed environment.
 
     Git starts only after the repository is admitted and the installed executable
@@ -404,6 +440,10 @@ class StrictGit:
     every start and when the reader finishes. The search path of these Git
     processes is a constant. It is separate from the path a stage verifies after
     authorization, and neither stands in for the other.
+
+    Internal: entries use ``read_authority``. The reader is open, finished or failed.
+    Any error in it or in its history fails it for good, and neither a failed nor a
+    finished reader starts Git or returns anything again.
     """
 
     def __init__(self, checkout, expectation_raw):
@@ -430,18 +470,26 @@ class StrictGit:
         self._batch_bytes = 0
         self._pin = None
         self._pin_attempted = False
-        self._finished = False
+        self._state = "open"
 
-    def recheck(self):
+    def _reader(self):
+        return self
+
+    def _require_open(self):
+        if self._state == "finished":
+            raise AuthorityError("This Git reader has finished")
+        if self._state != "open":
+            raise AuthorityError("This Git reader failed and cannot be used again")
+
+    def _recheck(self):
         """Reopen the fixed checkout path and require the admitted directories and bytes."""
         if admit_repository(self._checkout) != self._admitted:
             raise AuthorityError("The checkout changed after it was admitted")
         _require_git(self._git_sha256)
 
+    @_guarded
     def _run(self, *arguments):
-        if self._finished:
-            raise AuthorityError("This Git reader has finished")
-        self.recheck()
+        self._recheck()
         process = subprocess.Popen(
             [
                 "/usr/bin/git",
@@ -469,6 +517,7 @@ class StrictGit:
             raise AuthorityError("A Git command failed")
         return bytes(output.data)
 
+    @_guarded
     def is_complete(self):
         if self._run("rev-parse", "--is-shallow-repository") != b"false\n":
             raise AuthorityError("The repository history is shallow")
@@ -479,21 +528,25 @@ class StrictGit:
             raise AuthorityError("A Git command returned an unexpected identifier")
         return text[:-1]
 
+    @_guarded
     def reference(self, name):
         """Resolve one of the three fixed references to its object ID."""
         if name not in (MAIN_REF, TAG_REF, LEGACY_TAG_REF):
             raise AuthorityError("Only the fixed references may be resolved")
         return self._identifier(self._run("rev-parse", "--verify", name))
 
+    @_guarded
     def head(self):
         return self._identifier(self._run("rev-parse", "HEAD"))
 
+    @_guarded
     def status(self):
         """Porcelain status including untracked and ignored files. Empty means clean."""
         return self._run(
             "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"
         )
 
+    @_guarded
     def first_parent(self, pin):
         if not _is(COMMIT, pin):
             raise AuthorityError("Expected a pinned commit")
@@ -505,6 +558,7 @@ class StrictGit:
             raise AuthorityError("The first-parent history is malformed")
         return chain
 
+    @_guarded
     def pin_published_main(self):
         """Pin main once: the local remote-tracking ref must equal the remote branch now."""
         if self._pin_attempted:
@@ -517,9 +571,10 @@ class StrictGit:
         self._pin = pin
         return pin
 
+    @_guarded
     def history(self):
         """History of the main pin that this reader matched to the remote. No other pin."""
-        return History(self, _INTERNAL)
+        return _History(self, _INTERNAL)
 
     def _read(self, size):
         self._batch_bytes += size
@@ -530,6 +585,7 @@ class StrictGit:
             raise AuthorityError("A Git object is missing or truncated")
         return data
 
+    @_guarded
     def object(self, identifier):
         """Read one object through the persistent batch reader and recompute its Git SHA-1.
 
@@ -537,10 +593,8 @@ class StrictGit:
         """
         if not _is(COMMIT, identifier):
             raise AuthorityError("Expected a 40-character lowercase object ID")
-        if self._finished:
-            raise AuthorityError("This Git reader has finished")
         if self._batch is None:
-            self.recheck()
+            self._recheck()
             self._batch = subprocess.Popen(
                 [
                     "/usr/bin/git",
@@ -582,18 +636,16 @@ class StrictGit:
             raise AuthorityError("A Git object does not match its ID")
         return kind.decode(), payload
 
+    @_guarded
     def finish(self):
         """End the batch reader and require a clean end. Only then is what was read trusted.
 
         Close its input, read its output to the end, wait for Git to exit by itself and
         require no further output, no exceeded limit and exit status zero. Then recheck
-        the repository and the Git program. After this the reader reads nothing more.
+        the repository and the Git program. After this the reader reads nothing more
+        and cannot be started again.
         """
-        if self._finished:
-            raise AuthorityError("This Git reader has finished")
-        self._finished = True
         process, errors = self._batch, self._batch_errors
-        self._batch = None
         if process is not None:
             try:
                 process.stdin.close()
@@ -610,13 +662,17 @@ class StrictGit:
                 raise AuthorityError("A Git command exceeded its output limit")
             if status:
                 raise AuthorityError("A Git command failed")
-        if admit_repository(self._checkout) != self._admitted:
-            raise AuthorityError("The checkout changed after it was admitted")
-        _require_git(self._git_sha256)
+        self._recheck()
+        self._batch = None
+        self._state = "finished"
 
     def abandon(self):
-        """Stop the batch reader after an error, without judging it. Nothing read is trusted."""
-        self._finished = True
+        """Fail the reader for good and stop its batch process. Nothing read is trusted.
+
+        Safe to repeat, and safe after a clean finish, which it leaves finished.
+        """
+        if self._state == "open":
+            self._state = "failed"
         process, errors = self._batch, self._batch_errors
         self._batch = None
         if process is not None:
@@ -669,15 +725,16 @@ def _tree_entries(payload):
     return entries
 
 
-class History:
+class _History:
     """All commits reachable from the remotely matched main pin, with its first-parent chain.
 
-    Created only by ``StrictGit.history``. What it returns is trusted only after
-    ``StrictGit.finish`` succeeded, which ``read_authority`` does for its callers.
+    Internal, created only by the reader's ``history``. What it returns is trusted
+    only after the reader finished cleanly, which ``read_authority`` does for its
+    callers. It answers nothing once its reader failed or finished, also from memory.
     """
 
     def __init__(self, git, token):
-        if token is not _INTERNAL or not isinstance(git, StrictGit) or git._pin is None:
+        if token is not _INTERNAL or not isinstance(git, _StrictGit) or git._pin is None:
             raise AuthorityError("History needs a successful check of published main")
         git.is_complete()
         self._git = git
@@ -701,6 +758,10 @@ class History:
             if list(parents[:1]) != following:
                 raise AuthorityError("The first-parent history does not match the commits")
 
+    def _reader(self):
+        return self._git
+
+    @_guarded
     def reaches(self, descendant, ancestor):
         """Whether ancestor is reachable from descendant through any parents."""
         if descendant not in self._commits or ancestor not in self._commits:
@@ -715,11 +776,13 @@ class History:
                 pending.extend(self._commits[identifier][1])
         return False
 
+    @_guarded
     def require_before(self, earlier, later, label):
         """A strict ancestry edge: distinct commits, the earlier reachable from the later."""
         if earlier == later or not self.reaches(later, earlier):
             raise AuthorityError(f"{label}: required Git order does not hold")
 
+    @_guarded
     def entry(self, commit, path):
         """Mode and blob of an exact path in a commit, or None when it is absent."""
         if commit not in self._commits:
@@ -741,6 +804,7 @@ class History:
                 identifier = found[1]
         return found
 
+    @_guarded
     def blob(self, commit, path):
         """Bytes of a regular file at an exact path in a commit."""
         found = self.entry(commit, path)
@@ -751,6 +815,7 @@ class History:
             raise AuthorityError("A tree entry does not name a file")
         return payload
 
+    @_guarded
     def introduction(self, path):
         """The one first-parent main commit that added a path which never changed afterwards.
 
@@ -771,6 +836,7 @@ class History:
             raise AuthorityError("A published record is absent from main")
         return added
 
+    @_guarded
     def tag(self):
         """Resolve the fixed v0.3 tag to its object and commit, which main must contain."""
         tag_object = self._git.reference(TAG_REF)
@@ -789,6 +855,7 @@ class History:
         return tag_object, revision
 
 
+@_guarded
 def authenticate_expectation(history, revision, path, raw, bound_sha256):
     """Require the checkout's expectation to equal the tag blob and the approved digest."""
     if history.blob(revision, path) != raw or _sha256(raw) != bound_sha256:
@@ -829,6 +896,7 @@ def checked_identity(identity):
     return identity
 
 
+@_guarded
 def verify_identity(history, identity, tag_object, revision):
     """Check an identity against the tag, the pinned registrations and the tagged profiles."""
     checked_identity(identity)
@@ -943,17 +1011,22 @@ def _checked_approval(name, record):
     return record
 
 
+@_guarded
 def read_authorizations(history, tag_object, revision, through):
     """Read the published approvals up to one stage and check their order and identity.
 
     ``through`` is ``matrix``, ``fit`` or ``prediction``. Each record must be canonical,
     added exactly once on first-parent main in a commit after the tag, and never
-    changed. Additions follow the order matrix, fit, prediction, and every record
+    changed. None of the three may exist in the tagged tree. Additions follow the
+    order matrix, fit, prediction, and every record
     carries the same identity. Returns ``{name: (record, AuthorizationRef)}``.
     """
     names = list(APPROVALS)
     if through not in names:
         raise AuthorityError("Unknown authorization")
+    # One addition after the tag: the tagged tree holds none of the three, whatever its line.
+    if any(history.entry(revision, path) is not None for path, _ in APPROVALS.values()):
+        raise AuthorityError("An authorization is already present in the tagged tree")
     result, previous, identity = {}, None, None
     for name in names[: names.index(through) + 1]:
         path, _ = APPROVALS[name]
@@ -979,6 +1052,7 @@ def read_authorizations(history, tag_object, revision, through):
     return result
 
 
+@_guarded
 def verify_prediction_bindings(history, revision, record):
     """Match the prediction authorization to the published release, score approval and tool pins.
 
@@ -1023,8 +1097,13 @@ def read_authority(checkout, stage, reader=None):
     Reads the stage's expectation from the checkout, admits the repository, checks
     the installed Git, pins published main once, validates history, the tag and the
     authorizations up to this stage, and matches the expectation to its tag blob and
-    approved digest. ``reader(history, tag_object, revision)`` may read further
-    blobs and paths. It must only read. Its return value is in ``extra``.
+    approved digest. For matrix and fit, HEAD must be the tagged commit and the
+    status empty. Forecast and geometry get ``head`` and ``status`` as observations
+    only: their entries still run their own registered code checks.
+
+    ``reader(history, tag_object, revision)`` may read further blobs and paths. It
+    must only read. Its return value is in ``extra``. The history answers nothing
+    after this function returned or failed.
 
     The result has ``pin``, ``tag_object``, ``revision``, ``identity``,
     ``authorizations`` (name to record and reference), ``authorization`` (this
@@ -1035,7 +1114,7 @@ def read_authority(checkout, stage, reader=None):
         raise AuthorityError("Unknown stage")
     path = STAGE_EXPECTATION[stage]
     expectation = read_checkout_file(checkout, path)
-    git = StrictGit(checkout, expectation)
+    git = _StrictGit(checkout, expectation)
     try:
         pin = git.pin_published_main()
         history = git.history()
@@ -1050,6 +1129,8 @@ def read_authority(checkout, stage, reader=None):
             bound = authorizations["matrix"][0]["environment_expectation"]["sha256"]
         authenticate_expectation(history, revision, path, expectation, bound)
         head, status = git.head(), git.status()
+        if name != "prediction" and (head != revision or status != b""):
+            raise AuthorityError("The checkout is not the clean tagged revision")
         extra = None if reader is None else reader(history, tag_object, revision)
     except BaseException:
         git.abandon()
@@ -1221,7 +1302,10 @@ def _require_root(root, purpose):
 
 
 def write_private_evidence(root, name, raw):
-    """Write one private evidence file once. Only a verified private evidence root accepts it."""
+    """Write one private evidence file once. Only a verified private evidence root accepts it.
+
+    The root comes from ``open_root``. The entry of each stage fixes its exact file names.
+    """
     _require_root(root, "private_evidence")
     root.recheck()
     publish_exclusive(root.descriptor, name, raw)

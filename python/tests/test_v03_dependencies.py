@@ -181,7 +181,7 @@ def test_strict_git_launches_are_registered_one_by_one_and_bound_to_their_source
 
     path = "validation/v03_approvals.py"
     registered = sorted((site.owner, site.position) for site in APPROVED_SITES if site.path == path)
-    assert [owner for owner, _ in registered] == [("StrictGit", "_run"), ("StrictGit", "object")]
+    assert [owner for owner, _ in registered] == [("_StrictGit", "_run"), ("_StrictGit", "object")]
     source = (v03_plan.REPO_ROOT / path).read_text(encoding="utf-8")
     assert source.count("subprocess.Popen(") == 2 and "executable=" not in source
     helpers = {"validation/v03_artifacts.py": ""}
