@@ -101,7 +101,7 @@ on the mix illustrates the single-rate limitation. It carries no
 formal verdict. [Plan A result](../docs/results/analysis/v0.3-non-mma-same-device-check-gb10-plan-a-result.md),
 [earlier descriptive check](../docs/results/analysis/v0.3-non-mma-same-device-check-gb10.md)
 
-## Freeze requirements and status at the draft baseline
+## Freeze requirements and status at the registration baseline
 
 The status below is as of `1df16bc`. A completed diagnostic report
 can document a failed check, a known limit or an unavailable row.
@@ -211,7 +211,7 @@ one workload IR stop the comparison.
 
 Before use, pin the legacy formula from the parent of `4c70e03` in
 reviewed code with a SHA-256. Compare its byte count against the
-proposed transform on the same extraction, op by op. Use only
+registered transform on the same extraction, op by op. Use only
 public v0.2 or development fixtures for both devices and families,
 with causal and non-causal attention, multiple stage counts, zero
 `ldmatrix` and nonzero `ld.shared`. Use fixed extraction fixtures
