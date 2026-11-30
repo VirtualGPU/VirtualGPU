@@ -178,7 +178,7 @@ _UNQUOTED_END = re.compile(r"[\s\"'`:;,()\[\]{}<>|=*?]")
 
 
 _SAFE_COMPONENT = "[A-Za-z0-9._+-]"
-_SAFE_PATH = re.compile(rf"(?:/{_SAFE_COMPONENT}+)+")
+_SAFE_PATH = re.compile(rf"(?:/[A-Za-z0-9._]{_SAFE_COMPONENT}*)+")
 _SAFE_REST = re.compile(rf"(?:/{_SAFE_COMPONENT}+)*/?")
 
 
@@ -195,8 +195,13 @@ def public_reason(reason, approved_paths=()):
     """
     if not isinstance(reason, str):
         raise ValueError("Expected a text failure reason")
-    approved = sorted(set(approved_paths), key=lambda path: len(str(path)), reverse=True)
-    if any(not isinstance(path, str) or not _SAFE_PATH.fullmatch(path) for path in approved):
+    approved = sorted(set(approved_paths), key=lambda path: (-len(str(path)), str(path)))
+    if any(
+        not isinstance(path, str)
+        or not _SAFE_PATH.fullmatch(path)
+        or {".", ".."} & set(path.split("/"))
+        for path in approved
+    ):
         raise ValueError("Approved paths must be absolute and use unambiguous characters")
     parts, position = [], 0
     while match := _PATH_START.search(reason, position):

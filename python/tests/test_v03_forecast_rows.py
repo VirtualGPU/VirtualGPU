@@ -479,6 +479,42 @@ def test_public_reason_with_approved_paths_still_has_known_gaps():
         "/srv/\u00e9",
         "/srv//run",
         "/srv/run/",
+        "/srv/./run",
+        "/srv/../run",
+        "/srv/+run",
+        "/-srv/run",
+        "/",
     ):
         with pytest.raises(ValueError, match="Approved paths"):
             public_reason("text", (invalid,))
+
+
+def test_public_reason_matches_every_level_of_a_longest_approved_path():
+    from validation.v03_forecast_rows import public_reason
+
+    approved = ("/a", "/a/b.c", "/a/b.c/d+e", "/a/b.c/d+e/f-g", "/.cache/x")
+    for path in approved:
+        for tail in ("", "/k.ptx", "/n/k.ptx"):
+            for close in (" end", ", end", ": end", ") end", ". End", "\n"):
+                assert public_reason(f"open {path}{tail}{close}", approved) == f"open <path>{close}"
+    assert public_reason("open /a/b.cx/k and /a/b.c/d+ex", approved) == "open <path> and <path>"
+    assert public_reason("open /.cache/x/k and /.cachex", approved) == "open <path> and <path>"
+
+
+def test_public_reason_limits_stay_visible():
+    """These outputs show why the replacement is not a privacy guarantee."""
+    from validation.v03_forecast_rows import public_reason
+
+    approved = ("/srv/run",)
+    assert public_reason("see file://host.example/srv/run/k", approved) == (
+        "see file://host.example/srv/run/k"
+    )
+    assert public_reason('open "/srv/run/a\\"b/k.ptx" now', approved) == 'open "<path>"b/k.ptx" now'
+    assert (
+        public_reason("open /srv/run/\u00e9t\u00e9/k.ptx", approved)
+        == "open <path>\u00e9t\u00e9<path>"
+    )
+    assert public_reason("open C:\\Users\\name\\k.ptx", approved) == "open C:\\Users\\name\\k.ptx"
+    assert public_reason("decrease /2 and retry", approved) == "decrease <path> and retry"
+    assert public_reason("open /srv/run/+k and /-opt/x", approved) == "open <path> and /-opt/x"
+    assert public_reason("open /srv/run/k.", approved) == "open <path>."
