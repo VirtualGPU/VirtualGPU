@@ -1,9 +1,18 @@
-# Proposed v0.3 prediction artifact failure amendment
+# v0.3 prediction artifact failure amendment
 
-**Status: proposed.** This rule was drafted before any v0.3 holdout
-predictions were generated or timing labels read. It requires approval
-from both project owners and must merge before implementation. The
-[v0.2 CPU prediction archive](README.md#v02-cpu-prediction-archive)
+**Status: approved by both project owners.** The owners approved the
+rule at `3a796b7` before any v0.3 holdout predictions were generated
+or timing labels read. This update records approval only.
+Implementation still follows merge.
+
+[ZacharyZcR approved `3a796b7`](https://github.com/VirtualGPU/VirtualGPU/pull/86#issuecomment-7266918558).
+The [correction](https://github.com/VirtualGPU/VirtualGPU/pull/86#issuecomment-7266929635)
+clarified that this approval applied only to the version without a limit.
+[LukeGus initially proposed a 10% limit](https://github.com/VirtualGPU/VirtualGPU/pull/86#issuecomment-7266526174),
+then [withdrew it and approved `3a796b7`](https://github.com/VirtualGPU/VirtualGPU/pull/86#issuecomment-7267349719)
+without an automatic failure-rate threshold.
+
+The [v0.2 CPU prediction archive](README.md#v02-cpu-prediction-archive)
 already retained failed and mismatched artifacts. The v0.3 registrations
 require failed rows to remain in the archives, but did not specify how to
 classify a prediction-time mismatch with released AOT metadata.
@@ -69,11 +78,10 @@ as the number of successful forecasts divided by the number of
 registered configurations. Keep archive roles and applicable scenarios
 or arms separate. Bind the receipt to the archive digests.
 
-Luke reviews these counts, coverage and reasons before approving
-opening and may withhold approval. This proposal adds no automatic
+LukeGus reviews these counts, coverage and reasons before approving
+opening and may withhold approval. The approved rule adds no automatic
 failure-rate threshold, so an archive with many failures can still
-be scored if opening is approved. Both owners are asked to approve
-that tradeoff as part of this amendment.
+be scored if opening is approved.
 
 The [preregistration](v03-preregistration.md#freeze-and-release)
 requires coverage of all four cohorts including failed and unsupported
