@@ -168,6 +168,76 @@ supply no additional variant for the four v0.3 cohorts.
 [H3/H4](../docs/results/analysis/v0.3-gb10-h3-h4-posthoc.md),
 [non-MMA](../docs/results/analysis/v0.3-non-mma-same-device-check-registration.md)
 
+### Proposed alternate IR construction
+
+**Proposed, awaiting owner confirmation.** This adds an executable
+construction and an earlier archive deadline to the H7 registration.
+The original registered metric and thresholds stay in force.
+
+For each unambiguously identified NVIDIA Triton operand `smem_load`
+with both diagnostic fields, let `B` be its current `bytes_per_cta`,
+`P` its `ptx_ldmatrix_bytes_per_cta` and `T` its
+`ttgir_tile_bytes_per_cta`. When `P > 0`, set the uncorrected byte
+count to `B - P + T`. Both versions of the frontend add the same
+plain PTX `ld.shared` charge, so the subtraction preserves that
+charge. With `P = 0`, retain `B`. Reject missing expected or partial
+diagnostic fields, negative inputs, `P > B`, and ambiguous op
+matches. Classify out-of-scope ops by frontend and role before
+handling them. An unexplained nonannotated shared load stops the
+construction. No other IR field or prediction setting may change,
+including the profile, configuration, draws, seed, frontend cache
+identity and artifact inputs. Bind the original and alternate IR
+digests, the transform code SHA-256 and the modified op inventory.
+
+In the NVIDIA paths, GEMM emits one `smem_load_AB` and attention
+emits one `smem_load_QKV` in its modeled pipeline loop. The
+frontends add `ld.shared` and `ldmatrix` from the same selected PTX
+body. The TTGIR summary uses the first top-level loop and the PTX
+summary prefers a backward-branch body with `cp.async`, then the
+largest span. Neither summary establishes separate operand ops for
+the main and diagonal causal loops. Commit `ae02278` counts both
+loops for resource spill allocation but does not split the operand
+IR. The frontend changes at `8bd71b4` are Ascend-specific. Prologue
+shared stores, regular shared stores and non-Triton frontends fall
+outside this proposed workload comparison. The owner must resolve
+whether the comparison restores the legacy count on the single
+modeled causal op or requires separately verified loop mappings.
+The proposed construction has no causal equivalence result yet.
+
+Before use, pin the legacy formula from the parent of `4c70e03` in
+reviewed code with a SHA-256. Compare its byte count against the
+proposed transform on the same extraction, op by op. Use only
+public v0.2 or development fixtures for both devices and families,
+with causal loop and stage coverage, zero `ldmatrix` and nonzero
+`ld.shared`. Supplement missing cases with explicit synthetic
+fixtures. The public v0.2 diagnostic table has aggregates per
+configuration and does not prove an op-by-op mapping of the two
+actual causal loops. Require independent recomputation and report
+fixture coverage gaps before approving this construction. No
+formal tool may depend on an unpublished Git object.
+
+### Near-L2 geometry artifact
+
+The preregistration describes a band of roughly 0.75 to 1.25 times
+the 24 MiB physical L2 on GB10 and requires flags for the
+working-set and resident-wave cases before label release. It calls
+for predicted working-set geometry and the target profile. #29
+specifies its own six descriptive cases and gives nominal FP16
+A+B or K+V operand footprints. Preserve those six cases and their
+coverage in the official forecasts.
+
+The original text does not fix the exact footprint calculation for
+the broader GB10 flags, the handling of endpoints or aggregation
+over configurations, or an executable and output schema. These
+items are pending owner confirmation. Before opening, generate the
+reviewed geometry-only artifact from the manifests, frozen IR and
+profile, with no measured timings. Bind the reviewed flagger and
+input hashes and the artifact digest in the freeze. Its coverage
+record must identify the affected cases and geometries and retain
+the six #29 flags. Flagged cases remain in the ordinary cohort
+scores. [Original band](v03-preregistration.md#known-limits),
+[#29](v03-holdout-near-l2-amendment.md)
+
 ### Timing and archive isolation
 
 The H7 registrations prescribe the post-opening comparisons without
@@ -228,8 +298,14 @@ Before generating any holdout prediction, independently review and
 merge the PR required by #66. Add the exact RTX 4070 prediction
 artifact at the path above without editing its bytes. Verify each
 prediction profile's path and digest from the tagged tree and bind
-them to the formal archive. Bind the reviewed score snapshot as
-`score_code_commit` and verify it against the clean tagged checkout.
+them to the formal archive. Introduce a separate score approval on
+main after the binding merge. That approval records the reviewed
+`score_code_commit`, prediction profile paths and digests and
+manifest release digest. Bind the approval digest in the freeze.
+Require the score commit to precede the approval and the approval
+to be an ancestor of the clean tag. Compare the complete tracked
+Python scoring dependency set between the reviewed commit and tag.
+Reject later changes to the published approval, even if reverted.
 Today [`verified_freeze`](v03_score.py) hardcodes
 `profiles/{device}.json` and uses the earlier manifest release's
 `code_commit` for its scoring-code comparison. Change the scoring
