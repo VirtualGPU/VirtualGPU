@@ -301,3 +301,267 @@ def test_control_failure_keeps_published_score_and_blocks_reentry(
             release,
             inputs,
         )
+
+
+FAMILY_OPERANDS = {"gemm": ("triton", "smem_load_AB"), "attention": ("triton-aot", "smem_load_QKV")}
+
+
+def _captured(device, family):
+    frontend, operand = FAMILY_OPERANDS[family]
+    target = DEVICES[device]
+    return {
+        "status": "ok",
+        "metadata": {
+            "config": {},
+            "frontend": frontend,
+            "target_vendor": "nvidia",
+            "target_arch": target,
+            "toolchain": {
+                "artifact_hash_version": "2",
+                "ptx_sha256": "a" * 64,
+                "ttgir_sha256": "b" * 64,
+                "compiler": "triton",
+                "compiler_version": "3.9.0",
+                "assembler": "ptxas",
+                "assembler_version": "13.0",
+                "target_sm_compiled": target,
+                "enable_fp_fusion": True,
+            },
+        },
+        "launch": {"grid": [1, 1, 1], "dynamic_smem_bytes": 0},
+        "resources": {"registers_per_thread": 32, "static_smem_bytes": 64},
+        "body": {
+            "prologue": {"ops": []},
+            "epilogue": {"ops": []},
+            "pipeline_loop": {
+                "ops": [
+                    {
+                        "kind": "smem_load",
+                        "op_id": operand,
+                        "bytes_per_cta": 96,
+                        "ptx_ldmatrix_bytes_per_cta": 64,
+                        "ttgir_tile_bytes_per_cta": 16,
+                    }
+                ]
+            },
+        },
+    }
+
+
+@pytest.fixture
+def produced_freeze(tmp_path, monkeypatch):
+    """Write the producer's own bundle to disk and describe it in a formal freeze record."""
+    from validation import v03_archives
+    from validation.v02_inputs import TARGETS
+    from validation.v03_forecast_rows import LAUNCH_FIELDS, assemble_case_rows
+    from validation.v03_geometry import DIAGNOSTIC_SOURCES, NEAR_L2_29, RESIDENT_WAVE
+    from validation.v03_ldmatrix import canonical_ir
+    from validation.v03_predict import assemble_forecast_bundle
+
+    build = {"commit": REVISION, "dirty": False, "result_class": "formal"}
+    keys = ["matched", "compile_failed", "over_limit"]
+    cases = [{"case_id": "fixture", "config_ids": keys}]
+    inputs = {
+        family: {
+            "configs": [{"config_id": key, "num_stages": 2} for key in keys],
+            "devices": {device: {"cases": cases} for device in DEVICES},
+        }
+        for family in FAMILIES
+    }
+    wave = {key: {"ctas": count, "full_wave_capacity": 96} for key, count in RESIDENT_WAVE.items()}
+    inputs["aot"] = {
+        "cohorts": {
+            "gb10-gemm": {"cases": {key: {"wave_reference": row} for key, row in wave.items()}}
+        }
+    }
+    release = {
+        "inputs": {key: sha256(key.encode()) for key in ("gemm", "attention", "history", "aot")}
+    }
+    profile = json.dumps(
+        {"measured": {"overhead": {field: {"value": 2.0} for field in LAUNCH_FIELDS}}}
+    ).encode()
+    identity = {
+        "revision": REVISION,
+        "tag_object": CODE,
+        "build": build,
+        "score_code_commit": CODE,
+        "score_approval_sha256": DIGEST,
+        "release_sha256": DIGEST,
+        "profiles": {device: {"path": f"{device}.json", "sha256": DIGEST} for device in DEVICES},
+        "fits": {"path": "fit.json", "sha256": DIGEST},
+        "inputs": release["inputs"],
+    }
+
+    def read_aot(device, family, case):
+        return {
+            "matched": _captured(device, family),
+            "compile_failed": {"status": "compile_failed", "reason": "fixture"},
+            "over_limit": {"status": "resource_exceeded", "exceeded": ["registers_per_thread"]},
+        }
+
+    def predict(key, method, cache, ir, profile_bytes):
+        scale = json.loads(profile_bytes)["measured"]["overhead"]["launch_overhead_us"]["value"]
+        nominal = 1.0 + scale + ir["body"]["pipeline_loop"]["ops"][0]["bytes_per_cta"]
+        if method != "core":
+            return {"status": "ok", "nominal_latency_ns": nominal}
+        draws = {str(index): nominal for index in range(DRAWS + 1)}
+        return {"status": "ok", "nominal_latency_ns": nominal, "draws": draws, "build": build}
+
+    def predict_case(device, family, case, configs, captured, base, variants):
+        return assemble_case_rows(
+            family,
+            case,
+            captured,
+            base,
+            variants,
+            lambda key: deepcopy(captured[key]),
+            predict,
+            build,
+            (),
+        )
+
+    bundle, coverage = assemble_forecast_bundle(
+        identity,
+        inputs,
+        read_aot,
+        predict_case,
+        dict.fromkeys(DEVICES, profile),
+        lambda: ("toolchain",),
+    )
+    freeze = {
+        key: identity[key]
+        for key in (
+            "revision",
+            "tag_object",
+            "build",
+            "score_code_commit",
+            "score_approval_sha256",
+            "release_sha256",
+            "profiles",
+            "fits",
+        )
+    }
+    freeze.update(forecast_coverage=coverage, seals={})
+    sources = {path: b"source " + path.encode() for path in DIAGNOSTIC_SOURCES}
+
+    def tagged_file(command, reference):
+        revision, path = reference.split(":", 1)
+        assert (command, revision) == ("show", REVISION)
+        return sources[path]
+
+    monkeypatch.setattr(v03_archives, "git", tagged_file)
+
+    def write():
+        names = {"official": "predictions", "sensitivity": "sensitivity"}
+        for role, archive in bundle.items():
+            path = tmp_path / (role.replace("/", "-") + ".json")
+            path.write_bytes(raw := canonical_ir(archive))
+            reference = {"path": path.name, "sha256": sha256(raw)}
+            if role in names:
+                freeze[names[role]] = reference
+            else:
+                freeze["controls"] = {"ldmatrix": reference}
+        official_ir = bundle["official"]["ir"]
+        rows = {
+            family: {
+                "fixture": {
+                    key: {
+                        cache: {
+                            metric: (
+                                {"status": "ok", "bytes": 1024}
+                                if binding["status"] == "ok"
+                                else {"status": "missing", "reason": binding["status"]}
+                            )
+                            for metric in ("w1", "w2")
+                        }
+                        for cache in CACHES
+                    }
+                    for key, binding in official_ir[f"gb10-{family}"]["fixture"].items()
+                }
+            }
+            for family in FAMILIES
+        }
+        geometry = canonical_ir(
+            {
+                "inputs": {
+                    "revision": REVISION,
+                    "target": TARGETS["gb10"],
+                    "diagnostic_sources_sha256": {
+                        path: sha256(raw) for path, raw in sources.items()
+                    },
+                    "manifests": {family: release["inputs"][family] for family in FAMILIES},
+                    "aot_sha256": release["inputs"]["aot"],
+                    "ir_index_sha256": sha256(canonical_ir(official_ir)),
+                    "profile_sha256": freeze["profiles"]["gb10"]["sha256"],
+                    "official_predictions_sha256": freeze["predictions"]["sha256"],
+                },
+                "rows": rows,
+                "result_sha256": sha256(canonical_ir(rows)),
+                "configuration_counts": {family: len(keys) for family in FAMILIES},
+                "w1_w2_hits": [],
+                "resident_wave": wave,
+                "near_l2_issue_29": NEAR_L2_29,
+            }
+        )
+        (tmp_path / "geometry.json").write_bytes(geometry)
+        freeze["near_l2"] = {"path": "geometry.json", "sha256": sha256(geometry)}
+
+    return inputs, release, freeze, bundle, write
+
+
+def test_produced_bundle_passes_the_archive_verifier(tmp_path, produced_freeze):
+    from validation.v03_predict import publish_verified_freeze
+
+    inputs, release, freeze, bundle, write = produced_freeze
+    write()
+    official = bundle["official"]["forecasts"]["rtx4070-gemm"]["fixture"]["warm"]
+    assert official["core"]["matched"]["status"] == "ok"
+    assert official["core"]["compile_failed"]["stage"] == "capture_aot"
+    assert official["neusight_style"]["over_limit"]["status"] == "unsupported"
+    destination = tmp_path / "freeze.json"
+    publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+    assert json.loads(destination.read_bytes()) == freeze
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "missing-code-commit",
+        "missing-inputs",
+        "approval-field-name",
+        "different-inputs",
+        "wrong-sha",
+        "swap-official-sensitivity",
+        "swap-official-control",
+    ),
+)
+def test_produced_bundle_with_changed_identity_or_reference_is_rejected(
+    tmp_path, produced_freeze, change
+):
+    from validation.v03_predict import publish_verified_freeze
+
+    inputs, release, freeze, bundle, write = produced_freeze
+    official = bundle["official"]
+    if change == "missing-code-commit":
+        del official["prediction_code_commit"]
+    if change == "missing-inputs":
+        del bundle["sensitivity"]["inputs"]
+    if change == "approval-field-name":
+        control = bundle["control/ldmatrix"]
+        control["score_code_commit"] = control.pop("prediction_code_commit")
+    if change == "different-inputs":
+        official["inputs"] = {**official["inputs"], "aot": DIGEST}
+    write()
+    if change == "wrong-sha":
+        freeze["sensitivity"]["sha256"] = DIGEST
+    if change == "swap-official-sensitivity":
+        freeze["predictions"], freeze["sensitivity"] = freeze["sensitivity"], freeze["predictions"]
+    if change == "swap-official-control":
+        freeze["predictions"], freeze["controls"]["ldmatrix"] = (
+            freeze["controls"]["ldmatrix"],
+            freeze["predictions"],
+        )
+    destination = tmp_path / "freeze.json"
+    with pytest.raises(ValueError):
+        publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+    assert not destination.exists()

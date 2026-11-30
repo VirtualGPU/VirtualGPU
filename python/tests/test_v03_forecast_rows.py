@@ -329,8 +329,19 @@ def test_full_bundle_separates_roles_and_binds_sensitivity_profiles():
             family, case, capture, base, variants, unexpected, unexpected, BUILD, ()
         )
 
+    identity = {
+        "revision": BUILD["commit"],
+        "tag_object": "2" * 40,
+        "build": BUILD,
+        "score_code_commit": "3" * 40,
+        "score_approval_sha256": "4" * 64,
+        "release_sha256": "5" * 64,
+        "profiles": {"fixture": {}},
+        "fits": {"path": "fit.json", "sha256": "6" * 64},
+        "inputs": {"gemm": "7" * 64},
+    }
     bundle, coverage = assemble_forecast_bundle(
-        {"build": BUILD},
+        identity,
         inputs,
         aot,
         predict_case,
@@ -338,6 +349,10 @@ def test_full_bundle_separates_roles_and_binds_sensitivity_profiles():
         lambda: ("same toolchain",),
     )
     assert len(calls) == 4 and len(bundle["official"]["forecasts"]) == 4
+    for archive in bundle.values():
+        assert archive["prediction_code_commit"] == identity["score_code_commit"]
+        assert archive["inputs"] == identity["inputs"]
+        assert not {"score_code_commit", "score_approval_sha256", "release_sha256"} & set(archive)
     assert len(bundle["sensitivity"]["scenarios"]) == 12
     for scenario in bundle["sensitivity"]["scenarios"].values():
         assert set(scenario["forecasts"]) == {"rtx4070-attention", "rtx4070-gemm"}

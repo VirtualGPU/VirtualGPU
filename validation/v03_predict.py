@@ -51,7 +51,14 @@ def verify_prediction_checkout(main, release, release_sha, core):
     build = core.build_info()
     require_formal_build(build, revision, "Prediction core")
     tag_object = git("rev-parse", f"refs/tags/{TAG}").decode().strip()
-    return {"revision": revision, "tag_object": tag_object, "build": build, **identity}
+    return {
+        "revision": revision,
+        "tag_object": tag_object,
+        "build": build,
+        "release_sha256": release_sha,
+        "inputs": release["inputs"],
+        **identity,
+    }
 
 
 def load_prediction_fits(main, root, fit_path, fit_sha256, identity):
@@ -69,6 +76,19 @@ def load_prediction_fits(main, root, fit_path, fit_sha256, identity):
         approval=approval,
     )
     return {**identity, "fits": {"path": fit_path, "sha256": fit_sha256}}, fits
+
+
+def archive_identity(identity):
+    """Return the registered identity fields shared by every forecast archive."""
+    return {
+        "revision": identity["revision"],
+        "tag_object": identity["tag_object"],
+        "build": identity["build"],
+        "prediction_code_commit": identity["score_code_commit"],
+        "profiles": identity["profiles"],
+        "fits": identity["fits"],
+        "inputs": identity["inputs"],
+    }
 
 
 def extract_config(family, module, target, case, config):
@@ -176,7 +196,7 @@ def assemble_forecast_bundle(identity, inputs, read_aot, predict_case, profiles,
     from validation.v03_plan import DEVICES, FAMILIES
 
     def generate():
-        meta = {**identity, "draws": DRAWS, "seed": SEED}
+        meta = {**archive_identity(identity), "draws": DRAWS, "seed": SEED}
         official = {**meta, "id": "official", "role": "official", "forecasts": {}, "ir": {}}
         control = {
             **meta,

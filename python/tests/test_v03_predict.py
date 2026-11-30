@@ -136,7 +136,7 @@ def test_prediction_checkout_uses_public_approval_and_clean_tag(monkeypatch):
     revision = "1" * 40
     code = "2" * 40
     sha = "3" * 64
-    release = {"code_commit": "4" * 40}
+    release = {"code_commit": "4" * 40, "inputs": {"gemm": sha}}
     profiles = {"fixture": {}}
     approval = {"score_code_commit": code, "profiles": profiles}
     build = {"commit": revision, "dirty": False, "result_class": "formal"}
@@ -166,6 +166,8 @@ def test_prediction_checkout_uses_public_approval_and_clean_tag(monkeypatch):
         "revision": revision,
         "tag_object": revision,
         "build": build,
+        "release_sha256": "release-digest",
+        "inputs": release["inputs"],
         "score_approval_sha256": sha,
     }
     monkeypatch.setattr(v03_predict, "require_reviewed_code", lambda *a, **k: "unrelated")
