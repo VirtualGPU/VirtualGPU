@@ -124,6 +124,47 @@ def test_bound_fit_rejects_invalid_json(tmp_path, fit_bundle, token, message):
 
 
 @pytest.mark.parametrize(
+    "encoding",
+    ["utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"],
+)
+def test_bound_fit_rejects_non_utf8_json(tmp_path, fit_bundle, encoding):
+    identity, bundle = fit_bundle
+    raw = json.dumps(bundle).encode(encoding)
+    path = tmp_path / "fit.json"
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="^Invalid JSON$"):
+        load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
+
+
+@pytest.mark.parametrize(
+    "invalid_utf8",
+    [
+        pytest.param(b"\xed\xa0\x80", id="surrogate"),
+        pytest.param(b"\xc0\xaf", id="overlong"),
+        pytest.param(b"\xe2\x82", id="truncated"),
+    ],
+)
+def test_bound_fit_rejects_invalid_utf8_bytes(tmp_path, fit_bundle, invalid_utf8):
+    identity, bundle = fit_bundle
+    raw = json.dumps(bundle).encode().replace(b'"fixture"', b'"' + invalid_utf8 + b'"', 1)
+    path = tmp_path / "fit.json"
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="^Invalid JSON$"):
+        load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
+
+
+@pytest.mark.parametrize(("text", "ensure_ascii"), [("\u03bb", False), ("\ud800", True)])
+def test_bound_fit_accepts_utf8_and_json_escapes(tmp_path, fit_bundle, text, ensure_ascii):
+    identity, bundle = fit_bundle
+    bundle["runtime"]["numpy"] = text
+    raw = json.dumps(bundle, ensure_ascii=ensure_ascii).encode("utf-8")
+    path = tmp_path / "fit.json"
+    path.write_bytes(raw)
+    fits = load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
+    assert {family: len(fit.weights) for family, fit in fits.items()} == FEATURE_WIDTHS
+
+
+@pytest.mark.parametrize(
     "mutation",
     [
         "training_profile",
