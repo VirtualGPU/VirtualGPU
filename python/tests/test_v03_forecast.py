@@ -21,6 +21,20 @@ def test_ir_store_writes_exact_bytes_under_their_digest(tmp_path):
     assert len(list((tmp_path / "ir").iterdir())) == 2
 
 
+@pytest.mark.parametrize(
+    "raw",
+    (b'{"body": 1}', b'{"b":1,"a":2}', b'{"body":1}\n', b"null", b"[1]", b'{"body":1e999}', b"{"),
+)
+def test_ir_store_writes_nothing_for_bytes_that_are_not_a_canonical_object(tmp_path, raw):
+    with pytest.raises(ValueError):
+        store_ir(tmp_path, {sha256(FIRST): FIRST, sha256(raw): raw})
+    assert not (tmp_path / "ir").exists()
+    store_ir(tmp_path, {sha256(FIRST): FIRST})
+    (tmp_path / "ir" / f"{sha256(raw)}.json").write_bytes(raw)
+    with pytest.raises(ValueError):
+        verify_ir_store(tmp_path, {"c": {"k": {"x": {"status": "ok", "sha256": sha256(raw)}}}})
+
+
 @pytest.mark.parametrize("change", ("digest", "name", "existing", "symlink-file", "symlink-root"))
 def test_ir_store_rejects_substitution(tmp_path, change):
     digest = sha256(FIRST)
@@ -68,7 +82,8 @@ def test_ir_store_that_differs_from_the_index_is_rejected(tmp_path, change):
     spaced = b'{"body": 1}'
     second = {"noncanonical": spaced, "overflow": b'{"body":1e999}'}.get(change, SECOND)
     bodies = [FIRST, second]
-    store_ir(tmp_path, {sha256(raw): raw for raw in bodies})
+    store_ir(tmp_path, {sha256(FIRST): FIRST})
+    (tmp_path / "ir" / f"{sha256(second)}.json").write_bytes(second)
     target = tmp_path / "ir" / f"{sha256(SECOND)}.json"
     if change == "unreferenced":
         (tmp_path / "ir" / "extra.json").write_bytes(FIRST)

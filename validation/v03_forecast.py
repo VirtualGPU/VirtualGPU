@@ -13,6 +13,10 @@ IR_DIRECTORY = "ir"
 
 def store_ir(root, bodies):
     """Write each matched official IR once as ir/<sha256>.json with its canonical bytes."""
+    for digest, raw in bodies.items():
+        require_digest(digest, "Official IR")
+        if sha256(raw) != digest or not _canonical_object(raw):
+            raise ValueError("Official IR is not a canonical object with its archived SHA-256")
     try:
         os.mkdir(root / IR_DIRECTORY, 0o700)
     except FileExistsError:
@@ -20,9 +24,6 @@ def store_ir(root, bodies):
     directory = os.open(root / IR_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for digest, raw in sorted(bodies.items()):
-            require_digest(digest, "Official IR")
-            if sha256(raw) != digest:
-                raise ValueError("Official IR bytes differ from their archived SHA-256")
             name = f"{digest}.json"
             try:
                 fd = os.open(
@@ -42,6 +43,12 @@ def store_ir(root, bodies):
     finally:
         os.close(directory)
     sync_directory(root)
+
+
+def _canonical_object(raw):
+    # Bytes and digest only. The frontend builds the IR and the core validates its schema.
+    record = strict_json(raw)
+    return isinstance(record, dict) and canonical_ir(record) == raw
 
 
 def _require_same_ir(directory, name, raw):
@@ -71,7 +78,7 @@ def verify_ir_store(root, official_ir):
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError("Stored official IR is not a regular file")
                 raw = stream.read()
-            if sha256(raw) != digest or canonical_ir(strict_json(raw)) != raw:
+            if sha256(raw) != digest or not _canonical_object(raw):
                 raise ValueError(f"Stored official IR differs from its digest: {digest}")
     finally:
         os.close(directory)
