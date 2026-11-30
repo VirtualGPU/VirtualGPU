@@ -256,6 +256,7 @@ def test_capture_code_guard_is_only_called_at_the_capture_entry_point():
             calls.append((path.name, capture.value))
     assert calls == [
         ("v03_capture.py", True),
+        ("v03_near_l2_diagnostic.py", False),
         ("v03_predict.py", False),
         ("v03_score.py", False),
     ]
