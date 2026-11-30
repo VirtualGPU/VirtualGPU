@@ -239,13 +239,17 @@ def _module(path, package=False):
 
 
 @pytest.fixture
-def bound_toolchain(tmp_path):
+def bound_toolchain(tmp_path, monkeypatch):
     """A complete synthetic expectation, private binding and matching process state."""
     import base64
     import json
 
+    from validation import v03_toolchain
+
     tmp_path = tmp_path / SENTINEL
     tmp_path.mkdir()
+    monkeypatch.setattr(v03_toolchain, "REPO_ROOT", tmp_path / "checkout")
+    monkeypatch.setattr(v03_toolchain, "SCORE_CODE", REVIEWED)
 
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -341,7 +345,6 @@ def bound_toolchain(tmp_path):
         "assemblers": assembler_rows,
         "native_files": [{"role": "interpreter", "path": str(interpreter)}],
         "environment": private,
-        "repository": str(repository),
         "standard_library": [str(library)],
     }
     runtime = SimpleNamespace(
@@ -352,9 +355,14 @@ def bound_toolchain(tmp_path):
         implementation="cpython",
         version="3.12.3",
         executable=str(interpreter),
+        standard_library=[str(library)],
         assemblers=selected,
     )
     return expectation, binding, runtime, (lambda record: json.dumps(record).encode())
+
+
+def CHECKOUT(binding):
+    return Path(binding["standard_library"][0]).parent / "checkout"
 
 
 def _loaded(bound_toolchain):
@@ -371,8 +379,8 @@ def test_matching_toolchain_produces_a_receipt_without_private_values(bound_tool
     expectation, binding, runtime, encode = bound_toolchain
     public_raw, private_raw = encode(expectation), encode(binding)
     public, toolchain, _ = _loaded(bound_toolchain)
-    before = observe_boundary(public, toolchain, runtime, REVIEWED)
-    require_unchanged_toolchain(before, observe_boundary(public, toolchain, runtime, REVIEWED))
+    before = observe_boundary(public, toolchain, runtime)
+    require_unchanged_toolchain(before, observe_boundary(public, toolchain, runtime))
     core = before[1]
     assert core == hashlib.sha256(Path(binding["core"]["archive"]).read_bytes()).hexdigest()
     receipt = toolchain_receipt(public_raw, private_raw, "3" * 64, IDENTITY, core)
@@ -528,8 +536,17 @@ def test_expectation_requires_strict_json(raw):
         "import-path-duplicate",
         "import-path-relative",
         "import-paths-none",
-        "repository-relative",
         "library-empty",
+        "library-relative",
+        "space-in-archive",
+        "quote-in-root",
+        "comma-in-assembler",
+        "unicode-in-native",
+        "dot-segment-in-import-path",
+        "double-slash-in-library",
+        "trailing-slash-in-home",
+        "colon-in-cache",
+        "relative-entry-in-path-list",
     ),
 )
 def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, change):
@@ -569,10 +586,28 @@ def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, cha
         paths[0] = "relative/root"
     if change == "import-paths-none":
         paths.clear()
-    if change == "repository-relative":
-        binding["repository"] = "checkout"
     if change == "library-empty":
         binding["standard_library"] = []
+    if change == "library-relative":
+        binding["standard_library"] = ["lib"]
+    if change == "space-in-archive":
+        wheel["archive"] = "/srv/my wheels/numpy.whl"
+    if change == "quote-in-root":
+        core["root"] = "/srv/it's/unpacked"
+    if change == "comma-in-assembler":
+        binding["assemblers"][0]["path"] = "/srv/a,b/ptxas-blackwell"
+    if change == "unicode-in-native":
+        binding["native_files"][0]["path"] = "/srv/pyth\u00f6n"
+    if change == "dot-segment-in-import-path":
+        paths[0] = "/srv/a/../b"
+    if change == "double-slash-in-library":
+        binding["standard_library"] = ["/usr//lib"]
+    if change == "trailing-slash-in-home":
+        binding["environment"]["HOME"] = "/srv/home/"
+    if change == "colon-in-cache":
+        binding["environment"]["TRITON_CACHE_DIR"] = "/srv/cache:other"
+    if change == "relative-entry-in-path-list":
+        binding["environment"]["PATH"] = "/usr/bin:bin"
     with pytest.raises(ValueError, match="Private toolchain binding") as caught:
         load_private_binding(encode(binding), load_expectation(encode(expectation)))
     assert "/private" not in str(caught.value) and SENTINEL not in str(caught.value)
@@ -585,6 +620,8 @@ def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, cha
         ("flag-two", "interpreter"),
         ("version", "interpreter"),
         ("executable", "interpreter"),
+        ("standard-library-elsewhere", "interpreter"),
+        ("standard-library-extra", "interpreter"),
         ("environment", "environment"),
         ("wheel-archive", "wheels"),
         ("wheel-missing", "wheels"),
@@ -612,7 +649,7 @@ def test_process_that_differs_from_the_expectation_is_rejected(bound_toolchain, 
 
     _, binding, _, _ = bound_toolchain
     public, toolchain, runtime = _loaded(bound_toolchain)
-    root = Path(binding["repository"]).parent
+    root = CHECKOUT(binding).parent
     library = Path(binding["standard_library"][0])
     modules = runtime.modules
     if change == "flags":
@@ -623,6 +660,10 @@ def test_process_that_differs_from_the_expectation_is_rejected(bound_toolchain, 
         runtime.version = "3.12.9"
     if change == "executable":
         runtime.executable = str(root / "other-python")
+    if change == "standard-library-elsewhere":
+        runtime.standard_library = [str(root / "other-lib")]
+    if change == "standard-library-extra":
+        runtime.standard_library.append(str(root / "lib-dynload"))
     if change == "environment":
         runtime.environment["PTXAS_OPTIONS"] = "-g"
     if change == "wheel-archive":
@@ -647,7 +688,7 @@ def test_process_that_differs_from_the_expectation_is_rejected(bound_toolchain, 
         (root / "helper.py").write_bytes(b"")
         modules["helper"] = _module(root / "helper.py")
     if change == "module-unreviewed-source":
-        path = Path(binding["repository"]) / "validation/unreviewed.py"
+        path = CHECKOUT(binding) / "validation/unreviewed.py"
         path.write_bytes(b"")
         modules["validation.unreviewed"] = _module(path)
     if change == "module-site-packages":
@@ -678,7 +719,7 @@ def test_process_that_differs_from_the_expectation_is_rejected(bound_toolchain, 
     if change == "native-changed":
         Path(binding["native_files"][0]["path"]).write_bytes(b"other interpreter")
     with pytest.raises(ToolchainMismatch) as caught:
-        observe_boundary(public, toolchain, runtime, REVIEWED)
+        observe_boundary(public, toolchain, runtime)
     assert str(caught.value) == f"Prediction toolchain check failed: {rule}"
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
     assert caught.value.detail is not None
@@ -699,12 +740,12 @@ def test_empty_module_binding_cannot_hide_a_package_loaded_elsewhere(bound_toolc
     with pytest.raises(ValueError, match="registered module files"):
         load_private_binding(encode(unbound), public)
     _, toolchain, _ = _loaded(bound_toolchain)
-    outside = Path(binding["repository"]).parent / "outside/triton/__init__.py"
+    outside = CHECKOUT(binding).parent / "outside/triton/__init__.py"
     outside.parent.mkdir(parents=True)
     outside.write_bytes(b"")
     runtime.modules["triton.runtime"] = _module(outside)
     with pytest.raises(ToolchainMismatch, match="wheel-modules"):
-        observe_boundary(public, toolchain, runtime, REVIEWED)
+        observe_boundary(public, toolchain, runtime)
 
 
 @pytest.mark.parametrize("target", ("wheel-member", "wheel-archive", "assembler", "native"))
@@ -713,7 +754,7 @@ def test_same_bytes_in_a_replaced_file_change_the_boundary_identity(bound_toolch
 
     _, binding, _, _ = bound_toolchain
     public, toolchain, runtime = _loaded(bound_toolchain)
-    before = observe_boundary(public, toolchain, runtime, REVIEWED)
+    before = observe_boundary(public, toolchain, runtime)
     path = {
         "wheel-member": Path(binding["wheels"][0]["root"]) / "numpy/linalg.py",
         "wheel-archive": Path(binding["core"]["archive"]),
@@ -724,6 +765,6 @@ def test_same_bytes_in_a_replaced_file_change_the_boundary_identity(bound_toolch
     copy.write_bytes(path.read_bytes())
     copy.chmod(path.stat().st_mode)
     copy.replace(path)
-    after = observe_boundary(public, toolchain, runtime, REVIEWED)
+    after = observe_boundary(public, toolchain, runtime)
     with pytest.raises(ValueError, match="identities changed"):
         require_unchanged_toolchain(before, after)

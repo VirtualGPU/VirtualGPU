@@ -13,7 +13,9 @@ from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
+from validation.provenance import REPO_ROOT
 from validation.v03_artifacts import strict_json
+from validation.v03_plan import SCORE_CODE
 from validation.v03_ptxas import TARGETS as PTXAS_TARGETS
 from validation.v03_ptxas import PtxasPin
 
@@ -309,6 +311,22 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 BUILTIN_ORIGINS = ("built-in", "frozen")
 
 
+SAFE_PATH = re.compile(r"(?:/[A-Za-z0-9._+-]+)+")
+
+
+def safe_path(value):
+    """A bound private path: ASCII, absolute, normalized, with unambiguous characters only.
+
+    Each component holds letters, digits, dot, underscore, plus or hyphen, so the end of
+    such a path is certain wherever a tool quotes it.
+    """
+    return (
+        isinstance(value, str)
+        and SAFE_PATH.fullmatch(value) is not None
+        and not {".", ".."} & set(value.split("/"))
+    )
+
+
 class ToolchainMismatch(ValueError):
     """Names only the failed rule. The cause is kept in `detail` for private evidence."""
 
@@ -427,7 +445,6 @@ class PrivateToolchain:
     native_files: tuple
     interpreter: Path
     environment: dict
-    repository: Path
     standard_library: tuple
 
 
@@ -454,7 +471,7 @@ def _directories(paths):
     if (
         not isinstance(paths, list)
         or not paths
-        or any(not isinstance(path, str) or not Path(path).is_absolute() for path in paths)
+        or not all(map(safe_path, paths))
         or len(set(paths)) != len(paths)
     ):
         raise ValueError("Private toolchain binding: expected distinct absolute directories")
@@ -471,11 +488,10 @@ def load_private_binding(raw, expectation):
         "assemblers",
         "native_files",
         "environment",
-        "repository",
         "standard_library",
     )
     record = _json_object(raw, fields, "Private toolchain binding")
-    nonce, environment, repository = record["nonce"], record["environment"], record["repository"]
+    nonce, environment = record["nonce"], record["environment"]
     if not isinstance(nonce, str) or len(nonce) < 32 or set(nonce) - set("0123456789abcdef"):
         raise ValueError("Private toolchain binding: expected a nonce of at least 128 bits")
     if (
@@ -484,8 +500,6 @@ def load_private_binding(raw, expectation):
         or not all(isinstance(value, str) for value in environment.values())
     ):
         raise ValueError("Private toolchain binding: unexpected private environment")
-    if not isinstance(repository, str) or not Path(repository).is_absolute():
-        raise ValueError("Private toolchain binding: expected the absolute repository checkout")
 
     def local(name, fields, key):
         rows, public = record[name], expectation[name]
@@ -537,7 +551,7 @@ def load_private_binding(raw, expectation):
     core = dict(core, modules=_modules(core["modules"]))
     if CORE_MODULE not in dict(core["modules"]):
         raise ValueError("Private toolchain binding: the core wheel must bind the native core")
-    return PrivateToolchain(
+    toolchain = PrivateToolchain(
         wheels,
         core,
         _directories(record["import_paths"]),
@@ -545,9 +559,16 @@ def load_private_binding(raw, expectation):
         tuple(natives.values()),
         natives["interpreter"].path,
         {**PUBLIC_ENVIRONMENT, **environment},
-        Path(repository),
         tuple(map(Path, _directories(record["standard_library"]))),
     )
+    bound = [pin.path for pin in (*toolchain.assemblers, *toolchain.native_files)]
+    for pin in toolchain.wheels:
+        bound += [pin.archive, pin.root]
+    bound += [core["archive"], core["root"], *environment["PATH"].split(":")]
+    bound += [environment[key] for key in PRIVATE_ENVIRONMENT - {"PATH"}]
+    if not all(safe_path(str(path)) for path in bound):
+        raise ValueError("Private toolchain binding: a bound path has ambiguous characters")
+    return toolchain
 
 
 def verify_loaded_modules(modules, wheels, repository, reviewed_sources, standard_library):
@@ -589,11 +610,13 @@ def _tree_stamps(pin):
     return tuple(sorted((str(path), _file_stamp(path.lstat())) for path in files))
 
 
-def observe_boundary(expectation, toolchain, runtime, reviewed_sources):
+def observe_boundary(expectation, toolchain, runtime):
     """Verify the running process against both records at one boundary of the forecast.
 
     The runtime supplies flags, environment, import_paths, every loaded module,
-    implementation, version, executable and the assembler paths selected for each target.
+    implementation, version, executable, the interpreter's own standard library
+    directories and the assembler paths selected for each target. Repository modules
+    must be reviewed scoring code in this checkout.
     Returns file identities to compare across the run and the core wheel SHA-256.
     A failure names its rule only. Bytes are rechecked at each boundary, so a change
     between two boundaries that is undone before the second one is not detected.
@@ -606,6 +629,7 @@ def observe_boundary(expectation, toolchain, runtime, reviewed_sources):
             flags != expectation["startup_flags"]
             or python != expectation["python"]
             or Path(runtime.executable) != toolchain.interpreter
+            or set(map(Path, runtime.standard_library)) != set(toolchain.standard_library)
         ):
             raise ValueError("Interpreter differs")
 
@@ -641,8 +665,8 @@ def observe_boundary(expectation, toolchain, runtime, reviewed_sources):
         lambda: verify_loaded_modules(
             runtime.modules,
             roots,
-            toolchain.repository,
-            reviewed_sources,
+            REPO_ROOT,
+            SCORE_CODE,
             toolchain.standard_library,
         ),
     )
