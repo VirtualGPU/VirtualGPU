@@ -1007,3 +1007,152 @@ def test_all_ok_rows_unsupported_still_builds_descriptive_artifact(tmp_path):
         "status": "unsupported",
         "reason": "Occupancy(TooMuchSharedMemory { bytes: 200000, max: 101376 })",
     }
+
+
+def _patch_checkout_for_profile_bytes(tmp_path, monkeypatch, profile_bytes: bytes):
+    repo_root = tmp_path / "repo"
+    profile_path, _ = v03_score.PREDICTION_PROFILES["gb10"]
+    profile_sha = sha256(profile_bytes)
+    rtx_path, rtx_sha = v03_score.PREDICTION_PROFILES["rtx4070"]
+    tagged_files = {profile_path: profile_bytes}
+    for rel in DIAGNOSTIC_SOURCES:
+        path = repo_root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = f"source:{rel}\n".encode()
+        path.write_bytes(raw)
+        tagged_files[rel] = raw
+
+    profiles = {
+        "gb10": {"path": profile_path, "sha256": profile_sha},
+        "rtx4070": {"path": rtx_path, "sha256": rtx_sha},
+    }
+    monkeypatch.setattr(
+        diag,
+        "PREDICTION_PROFILES",
+        {"gb10": (profile_path, profile_sha), "rtx4070": (rtx_path, rtx_sha)},
+    )
+    monkeypatch.setattr(diag, "published_tag_revision", lambda: REVISION)
+    monkeypatch.setattr(
+        diag,
+        "read_published",
+        lambda main, path, status: (
+            {"score_code_commit": SCORE_COMMIT, "profiles": profiles},
+            APPROVAL_SHA,
+        ),
+    )
+    monkeypatch.setattr(diag, "verify_score_approval", lambda *args: SCORE_COMMIT)
+    monkeypatch.setattr(diag, "require_reviewed_code", lambda code, capture: REVISION)
+    monkeypatch.setattr(diag, "verify_prediction_profiles", lambda rev, profs: None)
+    monkeypatch.setattr(diag, "require_tagged_core", lambda core, rev: None)
+
+    def fake_git(*args):
+        if args == ("rev-parse", f"refs/tags/{v03_score.TAG}"):
+            return f"{TAG_OBJECT}\n".encode()
+        if args[0] == "show":
+            _, spec = args
+            _, rel = spec.split(":", 1)
+            return tagged_files[rel]
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(diag, "git", fake_git)
+    formal_core = SimpleNamespace(
+        build_info=lambda: {"commit": REVISION, "dirty": False, "result_class": "formal"}
+    )
+    return repo_root, formal_core, profile_sha
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'\xef\xbb\xbf{"secret_token":"do_not_leak"}',
+        '{"secret_token":"do_not_leak"}'.encode("utf-16"),
+        '{"secret_token":"do_not_leak"}'.encode("utf-16-be"),
+        '{"secret_token":"do_not_leak"}'.encode("utf-32"),
+        '{"secret_token":"do_not_leak"}'.encode("utf-32-be"),
+        b'{"secret_token":"\xed\xa0\x80"}',
+        b'{"secret_token":"\xe4\xb8"}',
+        b'{"secret_token":"\xff"}',
+    ],
+    ids=[
+        "utf8-bom",
+        "utf16-bom",
+        "utf16-be",
+        "utf32-bom",
+        "utf32-be",
+        "utf8-surrogate",
+        "utf8-truncated",
+        "utf8-invalid-byte",
+    ],
+)
+def test_rejects_bom_utf16_utf32_and_invalid_utf8_across_official_ir_and_profile(
+    tmp_path, monkeypatch, raw
+):
+    fx = _build_fixture(tmp_path)
+    digest = sha256(raw)
+
+    # 1. Official archive reading path (matching SHA, error must not leak content or path).
+    official_rel = "secret-dir/official-bad.json"
+    official_file = fx["root"] / official_rel
+    official_file.parent.mkdir(parents=True, exist_ok=True)
+    official_file.write_bytes(raw)
+    with pytest.raises(ValueError) as official_exc:
+        diag.read_official_archive(fx["root"], official_rel, digest)
+    assert str(official_exc.value) == "Invalid JSON"
+    assert "secret_token" not in str(official_exc.value)
+    assert "secret-dir" not in str(official_exc.value)
+
+    # 2. Archived IR file reading path (matching SHA, error must not leak content or path).
+    (fx["root"] / "ir" / f"{digest}.json").write_bytes(raw)
+    with pytest.raises(ValueError) as ir_exc:
+        diag.read_canonical_ir_file(fx["root"], digest)
+    assert str(ir_exc.value) == "Invalid JSON"
+    assert "secret_token" not in str(ir_exc.value)
+    assert digest not in str(ir_exc.value)
+
+    # 3. Tagged GB10 profile reading path in verify_diagnostic_checkout (matching SHA).
+    repo_root, formal_core, _ = _patch_checkout_for_profile_bytes(tmp_path, monkeypatch, raw)
+    with pytest.raises(ValueError) as profile_exc:
+        diag.verify_diagnostic_checkout(
+            "main",
+            {"inputs": {}},
+            RELEASE_SHA,
+            formal_core,
+            repo_root=repo_root,
+        )
+    assert str(profile_exc.value) == "Invalid JSON"
+    assert "secret_token" not in str(profile_exc.value)
+    assert "gb10" not in str(profile_exc.value)
+
+
+def test_accepts_valid_utf8_across_official_ir_and_profile(tmp_path, monkeypatch):
+    fx = _build_fixture(tmp_path)
+
+    # 1. Official archive accepts valid UTF-8 (including multi-byte UTF-8 text).
+    utf8_official = b'{"ir":{},"note":"caf\xc3\xa9"}'
+    utf8_official_sha = sha256(utf8_official)
+    (fx["root"] / "utf8-official.json").write_bytes(utf8_official)
+    parsed_official = diag.read_official_archive(
+        fx["root"], "utf8-official.json", utf8_official_sha
+    )
+    assert parsed_official == {"ir": {}, "note": "caf\u00e9"}
+
+    # 2. IR reader accepts canonical UTF-8 bytes (canonical_ir escapes non-ASCII).
+    canonical_payload = canonical_ir({"kind": "gemm", "note": "caf\u00e9"})
+    canonical_sha = sha256(canonical_payload)
+    (fx["root"] / "ir" / f"{canonical_sha}.json").write_bytes(canonical_payload)
+    assert diag.read_canonical_ir_file(fx["root"], canonical_sha) == canonical_payload.decode()
+
+    # 3. Profile checkout reader accepts valid UTF-8 bytes (including multi-byte UTF-8 text).
+    utf8_profile = b'{"identity":{"name":"gb10-caf\xc3\xa9"}}'
+    repo_root, formal_core, profile_sha = _patch_checkout_for_profile_bytes(
+        tmp_path, monkeypatch, utf8_profile
+    )
+    checked = diag.verify_diagnostic_checkout(
+        "main",
+        {"inputs": {}},
+        RELEASE_SHA,
+        formal_core,
+        repo_root=repo_root,
+    )
+    assert checked["gb10_profile_sha256"] == profile_sha
+    assert checked["gb10_profile_text"] == '{"identity":{"name":"gb10-caf\u00e9"}}'
