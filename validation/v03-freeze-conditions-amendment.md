@@ -117,7 +117,7 @@ that its mechanism passed.
 | Non-MMA pass on both devices and resulting profile eligibility | **Unmet and explicitly relaxed by this proposal.** The RTX 4070 rejection and GB10 not-decided results stand. No scorer, threshold, new rate, replacement dataset or fresh run is authorized. [RTX 4070](../docs/results/analysis/v0.3-rtx4070-check-results.md#same-device-non-mma-check), [GB10](../docs/results/analysis/v0.3-non-mma-same-device-check-gb10-plan-a-result.md) |
 | Mechanism rechecks | **Reporting met.** Both profile reports are available. Retain every unavailable row, the RTX 4070 independence or cancellation and stability checks, and the spill boundary as carried over and not rechecked on both devices. #66 specifies no separate mechanism pass. [GB10 recheck](../docs/results/analysis/v0.3-mechanism-recheck-gb10-0.23.0.md), [RTX 4070 recheck](../docs/results/analysis/v0.3-rtx4070-check-results.md#descriptive-mechanism-recheck), [baseline](../docs/results/analysis/v0.3-mechanism-recheck-baseline.md) |
 | Port-floor decision and RTX 4070 F3 report | **Reporting met.** GB10 chose F3 by the registered comparison. The RTX 4070 F0/F3 recheck failed and is a known limit. #66 already requires publication rather than a pass and keeps the chosen core form. [F3 registration and GB10 result](../docs/results/analysis/v0.3-port-floor-merge-registration.md#result-f3-is-chosen), [RTX 4070 result](../docs/results/analysis/v0.3-rtx4070-check-results.md#f3-port-floor-recheck) |
-| F-dep and the `ldmatrix` correction | **Owner disposition pending.** The registered RTX 4070 F-dep test against F-max has not run. The F-dep registration requires the two changes to enter together or both stay out. The independent `ldmatrix` registration treats the byte count as a correction, and that correction is already on main at `4c70e03`. The preregistration excludes unqualified F-dep and does not resolve the pairing. The registered comparison and its current tooling gap are detailed below. [F-dep](../docs/results/analysis/h7-fdep-registration.md), [`ldmatrix`](../docs/results/analysis/h7-ldmatrix-registration.md), [preregistration scope](v03-preregistration.md#mechanism-scope-draft) |
+| F-dep and the `ldmatrix` correction | **Scope decided, control verification pending.** Keep the merged byte correction and omit F-dep by public owner decision. This departs from the F-dep joint-entry condition. Its RTX 4070 test did not run and its v0.3 holdout control is inapplicable. [Owner decision](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7265652412), [registered holdout comparisons](#registered-holdout-comparisons) |
 | Registered comparison archives and near-L2 reporting | **Independent cross-device qualification unmet.** A form-c pass was never a prerequisite for prediction freeze. The sealed test determines the standing of the existing change, with the registered six geometry flags reported descriptively and the near-capacity uncertainty kept open regardless of the verdict. The separate H7 archives and reporting support are **pending** as applicable. [Preregistration](v03-preregistration.md#prediction-path-inventory), [near-L2 amendment](v03-holdout-near-l2-amendment.md) |
 | Spill decision and boundary | **Decision reporting met.** The scorer was not run for either GPU and the decision is not decided. Long-launch boundary validation is **unmet**. #66 already permits the carry-over with these limitations. The v0.3 core uses the static count. The two open counter work items belong to the pre-release checklist below. [Spill decision](../docs/results/analysis/v0.3-spill-decision-registration.md), [roadmap](../ROADMAP.md#030-close-the-known-model-gaps) |
 | Launch and launch-cost work | **Ordinary RTX 4070 launch qualification unmet.** #66 already registers the carry-over and its required disclosure and sensitivity. Fresh WSL diagnosis or replacement measurements are outside the prediction freeze prerequisites and need their own registration. GB10's accepted launch mode uses the ordinary campaign rules. [Freeze-use amendment](v03-rtx4070-freeze-use-amendment.md#effect-of-the-carried-values-on-predictions), [roadmap](../ROADMAP.md#040-data-center-nvidia-ampere-and-hopper) |
@@ -127,18 +127,18 @@ that its mechanism passed.
 | Clean tag, official forecasts and #66 sensitivity archive | **Pending.** Create the authorized clean `v0.3-final` tag after the registered prerequisites and binding PR. Generate the three methods for all four cohorts and both regimes, including unsupported and failed rows. Publish `v03-freeze-amendment.json` with UTC and digest bindings for the release, fits, profiles, seals, score code, formal forecasts and sensitivity archive. [Preregistration freeze order](v03-preregistration.md#freeze-and-release), [#66 freeze order](v03-rtx4070-freeze-use-amendment.md#prediction-profile-and-score-code-binding) |
 | Opening, scoring and formal release | **Pending, after prediction freeze.** LukeGus must publicly approve opening on issue #27 after publication and identify the exact freeze. The subsequent `validation/v03-label-release.json` on origin/main must bind the same freeze. Verify all frozen inputs and sealed digests on the clean tagged checkout before parsing any label. Score once. The formal release requires separate project-owner approval. [Opening and tag authority](v03-rtx4070-freeze-use-amendment.md#authority-for-opening-and-tagging), [release procedure](v03-holdout-release-draft.md#freeze-scoring-and-opening) |
 
-## Pending disposition of F-dep and the byte correction
+## Owner disposition of F-dep and the byte correction
 
-The owners are considering retaining the `4c70e03` byte correction
-while leaving out F-dep. That choice would depart from the F-dep
-registration's joint-entry condition. The disposition remains open.
-If approved, record the departure publicly, the unrun RTX 4070 F-dep
-test, and the resulting scope. The `ldmatrix` comparison would then
-test only the effect of the frontend's byte accounting with F-dep
-absent from both arms. It could assess neither F-dep nor the joint
-change. The `ld.shared.v4` rate proxy would remain an assumption.
+ZacharyZcR, as a project owner, approved keeping the `4c70e03` byte
+correction and leaving F-dep out of v0.3. This departs from the
+F-dep registration's together-or-neither condition. The RTX 4070
+F-dep test did not run and its separate holdout comparison is
+inapplicable. Compare only the two byte accounts with the same
+core and with F-dep absent from both arms. The `ld.shared.v4` rate
+proxy remains an assumption.
+[Owner decision](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7265652412),
 [F-dep registration](../docs/results/analysis/h7-fdep-registration.md),
-[`ldmatrix` registration](../docs/results/analysis/h7-ldmatrix-registration.md)
+[byte correction](../docs/results/analysis/h7-ldmatrix-registration.md)
 
 ## Registered holdout comparisons
 
@@ -149,8 +149,8 @@ clean-cold under the registered workload protocol.
 | Source and reading | Inputs and coverage | Tooling and freeze treatment |
 | --- | --- | --- |
 | [Official evaluation](v03-preregistration.md#decisions) | The tagged core, roofline with wave quantization and frozen NeuSight-style fit for both GPUs and families in both cache regimes. This archive supplies the decision. | The `v03_score` path reads this one official archive. The v0.2 predictor is tied to its earlier tag. Add the reviewed CPU v0.3 prediction path and freeze the archive before opening. |
-| [H7 byte correction](../docs/results/analysis/h7-ldmatrix-registration.md#judged-quantity-on-the-v03-holdout) | Compare the same core with and without the frontend correction, on GB10 and RTX 4070, GEMM and attention, in both cache regimes. Confirmation uses absolute signed median latency error, also by `num_stages` within attention. A rise for attention stage 2 and the ranking metrics are descriptive. | The frontend records TTGIR tile bytes and PTX `ldmatrix` bytes, while the core consumes the selected `bytes_per_cta` only. The registration identifies the old and corrected accounting, but an executable method for constructing and verifying the alternate IR for this freeze is pending owner approval. The existing predictor generates one core row and the scorer has no paired archive or stage-comparison path. The [v0.2 post-hoc replay](../scripts/posthoc_ldmatrix_bytes.py) is earlier evidence. Freeze both arms before opening. |
-| [H7 F-dep](../docs/results/analysis/h7-fdep-registration.md#tests) | Conditional on both changes entering v0.3, compare the byte correction alone with the correction plus F-dep. The registered comparison covers both GPUs and families, using the holdout cache regimes. The judged quantity is absolute signed median error by stage, with mean top-five regret and mean tau reported. GEMM loops without SFU or shuffle should have identical chains. The separate v0.2 counterfactual is historical. | The RTX 4070 eligibility test has not run and the owner disposition is pending. There is no reviewed alternate core or generation and scoring procedure for this comparison. If F-dep stays out, omit this comparison and disclose why. If admitted, its actual method requires registration and both arms must be frozen before opening. |
+| [H7 byte correction](../docs/results/analysis/h7-ldmatrix-registration.md#judged-quantity-on-the-v03-holdout) | Compare the same core with and without the frontend correction, on GB10 and RTX 4070, GEMM and attention, in both cache regimes. Confirmation uses absolute signed median latency error, also by `num_stages` within attention. A rise for attention stage 2 and the ranking metrics are descriptive. | The frontend records TTGIR tile bytes and PTX `ldmatrix` bytes, while the core consumes the selected `bytes_per_cta` only. The owner approved the alternate construction below. Implementation and independent verification remain pending. The existing predictor generates one core row and the scorer has no paired archive or stage-comparison path. The [v0.2 post-hoc replay](../scripts/posthoc_ldmatrix_bytes.py) is earlier evidence. Freeze both arms before opening. |
+| [H7 F-dep](../docs/results/analysis/h7-fdep-registration.md#tests) | Conditional on both changes entering v0.3, compare the byte correction alone with the correction plus F-dep. The registered comparison covers both GPUs and families, using the holdout cache regimes. The judged quantity is absolute signed median error by stage, with mean top-five regret and mean tau reported. GEMM loops without SFU or shuffle should have identical chains. The separate v0.2 counterfactual is historical. | **Inapplicable.** F-dep stays out by owner decision, so this control has no archive entry. |
 | [Form c](v03-preregistration.md#prediction-path-inventory) and [near-L2 reporting](v03-holdout-near-l2-amendment.md#descriptive-reporting) | The standing of the existing form follows the official four-cohort test. No separate form-c threshold or old-form v0.3 comparison is registered. Report the six named near-L2 cases descriptively from the official predictions in both cache regimes. The preregistration also calls for geometry flags for GB10 cases near the working-set or resident-wave band before label release. | Retain the same forecast rows and eligibility. Record the flags before opening and produce the descriptive breakdown in the report. Earlier wave-rescan, development and v0.2 comparisons use other data. Neither the flags nor the family decisions close the near-capacity issue in design section 9.3. |
 | [#66 sensitivity](v03-rtx4070-freeze-use-amendment.md#descriptive-sensitivity-and-freeze-order) | The official RTX 4070 inputs versus twelve launch-value perturbations for GEMM and attention in both cache regimes, with no timing labels. | Create a separate sensitivity archive in the official freeze step. The current v0.3 path does not generate or bind it. Do not substitute its rows for official or H7 comparison rows. |
 
@@ -168,10 +168,11 @@ supply no additional variant for the four v0.3 cohorts.
 [H3/H4](../docs/results/analysis/v0.3-gb10-h3-h4-posthoc.md),
 [non-MMA](../docs/results/analysis/v0.3-non-mma-same-device-check-registration.md)
 
-### Proposed alternate IR construction
+### Owner-approved alternate IR construction
 
-**Proposed, awaiting owner confirmation.** This adds an executable
-construction and an earlier archive deadline to the H7 registration.
+This owner-approved addition fixes the construction and a stricter
+archive deadline before the freeze. The original H7 registration
+specified neither the construction nor the deadline.
 The original registered metric and thresholds stay in force.
 
 For each unambiguously identified NVIDIA Triton operand `smem_load`
@@ -199,22 +200,42 @@ the main and diagonal causal loops. Commit `ae02278` counts both
 loops for resource spill allocation but does not split the operand
 IR. The frontend changes at `8bd71b4` are Ascend-specific. Prologue
 shared stores, regular shared stores and non-Triton frontends fall
-outside this proposed workload comparison. The owner must resolve
-whether the comparison restores the legacy count on the single
-modeled causal op or requires separately verified loop mappings.
-The proposed construction has no causal equivalence result yet.
+outside this workload comparison. Restore the legacy count on the
+one modeled causal op. Preserve the existing loop selection and
+spill split in both arms. The
+comparison only isolates the byte correction. It does not validate
+per-loop physical traffic or detect duplication or omission in the
+current single-loop model. Multiple diagnosed shared-load ops in
+one workload IR stop the comparison.
 
 Before use, pin the legacy formula from the parent of `4c70e03` in
 reviewed code with a SHA-256. Compare its byte count against the
 proposed transform on the same extraction, op by op. Use only
 public v0.2 or development fixtures for both devices and families,
-with causal loop and stage coverage, zero `ldmatrix` and nonzero
-`ld.shared`. Supplement missing cases with explicit synthetic
-fixtures. The public v0.2 diagnostic table has aggregates per
-configuration and does not prove an op-by-op mapping of the two
-actual causal loops. Require independent recomputation and report
-fixture coverage gaps before approving this construction. No
-formal tool may depend on an unpublished Git object.
+with causal and non-causal attention, multiple stage counts, zero
+`ldmatrix` and nonzero `ld.shared`. Use fixed extraction fixtures
+and explicit synthetic cases where public per-op values are missing.
+Verify equal byte counts on the identical frontend summary using the
+legacy formula `(summary.smem_load_bytes_per_iter or tile_fallback)
++ loop_ptx_ld_shared_bytes`. Verify that every other IR field is
+byte-identical under the same serialization. Require independent
+recomputation and report fixture coverage gaps. If the verification
+disagrees, stop the freeze and return to review. No formal tool may
+depend on an unpublished Git object.
+
+The verification inputs are the GEMM and attention formulas from
+`120724401a721cc5fe4f1b090278e98029e07aa6`, and fixed extraction
+fixtures with the same summary, fallback geometry, plain PTX shared
+loads and original IR supplied to both paths. Cover both target
+architectures. Retain each expected byte count, actual converted
+count, complete IR diff and input digest. The public
+[v0.2 byte table](../docs/results/analysis/h7-ldmatrix-bytes/v02-ldmatrix-bytes.json)
+has SHA-256 `2a15b658b3c6b3e022bdb4850932143e82ec2fd7df78eee54f8ba28ddf99e84d`.
+It has 324 GEMM and 228 attention summaries per device, with
+nonzero plain shared-load bytes in 60 attention summaries per
+device and no zero-`ldmatrix` example. Its aggregate values are
+auxiliary evidence. The fixed and synthetic fixtures supply the
+missing per-op inputs and zero-`ldmatrix` case.
 
 ### Near-L2 geometry artifact
 
@@ -226,17 +247,34 @@ specifies its own six descriptive cases and gives nominal FP16
 A+B or K+V operand footprints. Preserve those six cases and their
 coverage in the official forecasts.
 
-The original text does not fix the exact footprint calculation for
-the broader GB10 flags, the handling of endpoints or aggregation
-over configurations, or an executable and output schema. These
-items are pending owner confirmation. Before opening, generate the
-reviewed geometry-only artifact from the manifests, frozen IR and
-profile, with no measured timings. Bind the reviewed flagger and
-input hashes and the artifact digest in the freeze. Its coverage
-record must identify the affected cases and geometries and retain
-the six #29 flags. Flagged cases remain in the ordinary cohort
-scores. [Original band](v03-preregistration.md#known-limits),
-[#29](v03-holdout-near-l2-amendment.md)
+Before labels, the proposed geometry supplement fixes the closed band
+to 18 through 30 MiB and requires every declared configuration in
+each GB10 case. It marks a case if any computed configuration is
+in band and records every footprint, matching configuration IDs
+and configuration counts. Missing, unsupported and uncomputable
+configurations are reported separately. The #29 results remain
+descriptive and use the original cases and footprints.
+
+**Footprint method pending.** The requested first-resident-wave
+union of tensor read sectors, excluding writes, spill and shared
+memory, does not match the current core's two metrics.
+`L2Model::begin_tile` deduplicates identical chunk keys and sums
+sector-rounded bytes for one step per active chunk, with spill
+pressure added separately for the capacity calculation.
+`compute_total_read_footprint` instead sums maximum full streams
+per chunk over all CTAs and outer trips for warm rescan. It has
+no occupancy or first-wave limit. The strided lookup also omits
+explicit blocks. The owner must resolve the footprint definition
+before a flagger can be reviewed. The old preregistration does not
+fix the executable or archive schema. Neither metric is selected
+here. [Core L2 implementation](../crates/vgpu-core/src/l2/mod.rs),
+[original band](v03-preregistration.md#known-limits), [#29](v03-holdout-near-l2-amendment.md)
+
+Before opening, publish the approved geometry-only artifact with
+the flagger, manifests, frozen IR, profile and output hashes. Verify
+its reviewed method with synthetic boundary, overlap, occupancy and
+uncomputable cases before use. No measured timings enter the flags.
+All cases retain their original eligibility and scoring.
 
 ### Timing and archive isolation
 
@@ -271,7 +309,7 @@ are verified and published.
 
 | Order and dependency | Task | Acceptance evidence | Assignee |
 | --- | --- | --- | --- |
-| 1. Before final scope selection | Resolve the F-dep and `ldmatrix` pairing. | Public owner disposition cited in the reviewed scope, with the unrun RTX 4070 test and any departure disclosed. | Project owners |
+| 1. Before final scope selection | Record the public H7 scope decision and resolve the GB10 geometry flag method. | Public H7 decision and unrun RTX 4070 test disclosed. Reviewed GB10 method with its footprint scope, test fixtures, input requirements and output schema. | Project owners |
 | 2. After the scope disposition and before the tag | Merge the prediction-profile and score-code binding PR and the required comparison support. | Reviewed commit or commits, byte-identical RTX 4070 profile, verified path and digest for each prediction profile, unchanged capture policies and capture source, and passing binding and comparison fixtures. | To be assigned |
 | 2. In parallel with the binding work | Review and pin the historical training inventory. | Digest-bound input manifests and source receipts, per-family row census, eligible configurations and regimes, effective sessions and exclusions, deduplication record, and the device and original split for each training row. Include no v0.3 timing labels. | To be assigned |
 | 3. After reviewed bindings, scope and inventory | Freeze the exact scope, build and two learned fits. | Reviewed scope and clean authorized `v0.3-final` tag, recorded core and frontend revisions, toolchain and source input digests, formal build identity matching the tag, and GEMM and attention fit digests with frozen feature builders, profile features, transforms and coefficients. Each family uses the same coefficients on both devices. | To be assigned |
@@ -306,6 +344,25 @@ Require the score commit to precede the approval and the approval
 to be an ancestor of the clean tag. Compare the complete tracked
 Python scoring dependency set between the reviewed commit and tag.
 Reject later changes to the published approval, even if reverted.
+In Git ancestry order require `release.code_commit <=
+score_code_commit < approval_commit <= tag_revision <= frozen_at <
+opened_at` and `plan_commit < approval_commit`. A strict edge
+requires distinct commits. The tag must contain the exact approval.
+Require full history and exactly one addition of the fixed approval
+path on the first-parent history of pinned origin/main. Reject
+edits, deletions, renames or reintroductions. If the approved code
+changes, stop for a separate owner-approved procedure without
+editing or replacing the approval. The approval also binds the
+applicable control IDs, which under the H7 decision comprise only
+`ldmatrix`. Forecast digests are bound in the later freeze.
+
+Review the full tracked Python dependencies of prediction and of
+scoring and reporting separately, including lazy and relative
+imports and package initializers. Bind both sets to the approved
+commit. Unresolved dynamic imports require a reviewed fixed mapping.
+The native core, frontend build and toolchain retain their formal
+build, tag and digest checks.
+
 Today [`verified_freeze`](v03_score.py) hardcodes
 `profiles/{device}.json` and uses the earlier manifest release's
 `code_commit` for its scoring-code comparison. Change the scoring
@@ -314,6 +371,36 @@ capture-policy checks. Bind and verify the three archive roles in the
 [comparison inventory](#registered-holdout-comparisons) and reject
 role, identity or digest substitution before reading any label. Keep
 the comparison output outside the formal verdict.
+
+Verify published ancestry and opening, the clean tag, formal build and
+score approval, the profiles and fits, then the identity, completeness
+and digests of every prediction archive. Each role and ID must be
+distinct, with exact required control coverage and distinct in-root
+files. Reject symlink paths and file aliases, including hard links.
+Check opened file identities and compute the digests and parse the
+archives from the same opened files. Verify the seal records and all
+report hashes before parsing any timing labels.
+
+Atomically create and sync a write-once scoring marker after those
+checks and before the first timing parse. Use the fixed scoring-root
+marker for that freeze, independently of the output location. Bind
+the freeze, release, opening and score approval, the code and tag,
+each report digest and the official output identity. Parse the
+verified snapshot once. Publish the official result using a synced
+temporary file and an atomic operation that fails if the destination
+exists, then sync the destination directory. Start the control
+report only afterwards, with the same verified snapshot and without
+access to the official destination through the reporting interface.
+The sensitivity report receives predictions only.
+
+An existing marker blocks a second invocation. Preserve the marker,
+temporary outputs and logs if execution stops before publication.
+Report the interruption and possible prior timing parse. Recovery
+requires separate public owner approval and the identical tag,
+code, frozen inputs and report digests, with a record of prior
+parsing and how temporary outputs are handled. Provide no general
+recovery switch. The local marker constrains the official entry
+point and does not establish that no copy or alternate reader exists.
 
 Cover the binding with CPU fixtures for changed profile bytes, path
 substitution, policy/prediction swaps, missing or mismatched score
