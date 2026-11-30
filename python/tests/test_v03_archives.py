@@ -401,7 +401,12 @@ def produced_freeze(tmp_path, monkeypatch):
     from validation import v03_archives
     from validation.v02_inputs import TARGETS
     from validation.v03_forecast_rows import LAUNCH_FIELDS, assemble_case_rows
-    from validation.v03_geometry import DIAGNOSTIC_SOURCES, NEAR_L2_29, RESIDENT_WAVE
+    from validation.v03_geometry import (
+        DIAGNOSTIC_SOURCES,
+        NEAR_L2_29,
+        RESIDENT_WAVE,
+        official_ir_unavailable,
+    )
     from validation.v03_ldmatrix import canonical_ir
     from validation.v03_predict import assemble_forecast_bundle
 
@@ -519,7 +524,7 @@ def produced_freeze(tmp_path, monkeypatch):
                             metric: (
                                 {"status": "ok", "bytes": 1024}
                                 if binding["status"] == "ok"
-                                else {"status": "missing", "reason": binding["status"]}
+                                else official_ir_unavailable(binding)
                             )
                             for metric in ("w1", "w2")
                         }
@@ -579,22 +584,32 @@ def test_produced_bundle_passes_the_archive_verifier(tmp_path, produced_freeze):
     destination = tmp_path / "freeze.json"
     publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
     assert json.loads(destination.read_bytes()) == freeze
+    rows = json.loads((tmp_path / "geometry.json").read_bytes())["rows"]["gemm"]["fixture"]
+    assert rows["compile_failed"]["warm"]["w1"] == {
+        "status": "missing",
+        "reason": "official IR missing (capture_aot): fixture",
+    }
+    assert rows["over_limit"]["cold"]["w2"]["status"] == "unsupported"
+    assert rows["matched"]["warm"]["w2"] == {"status": "ok", "bytes": 1024}
+
+
+ROLE_FIELDS_ERROR = "{}: archive fields differ from its registered role"
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "error"),
     (
-        "missing-code-commit",
-        "missing-inputs",
-        "approval-field-name",
-        "different-inputs",
-        "wrong-sha",
-        "swap-official-sensitivity",
-        "swap-official-control",
+        ("missing-code-commit", ROLE_FIELDS_ERROR.format("official")),
+        ("missing-inputs", ROLE_FIELDS_ERROR.format("sensitivity")),
+        ("approval-field-name", ROLE_FIELDS_ERROR.format("control/ldmatrix")),
+        ("different-inputs", "official: archive identity differs from the approved freeze"),
+        ("wrong-sha", "sensitivity: archive SHA-256 mismatch"),
+        ("swap-official-sensitivity", ROLE_FIELDS_ERROR.format("official")),
+        ("swap-official-control", ROLE_FIELDS_ERROR.format("official")),
     ),
 )
 def test_produced_bundle_with_changed_identity_or_reference_is_rejected(
-    tmp_path, produced_freeze, change
+    tmp_path, produced_freeze, change, error
 ):
     from validation.v03_predict import publish_verified_freeze
 
@@ -620,8 +635,9 @@ def test_produced_bundle_with_changed_identity_or_reference_is_rejected(
             freeze["predictions"],
         )
     destination = tmp_path / "freeze.json"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as caught:
         publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+    assert str(caught.value) == error
     assert not destination.exists()
 
 
@@ -826,18 +842,24 @@ def test_receipts_need_integer_sessions_and_attempts(
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "error"),
     (
-        "legacy-code-commit-kept",
-        "legacy-approval-digest",
-        "unknown-top-level",
-        "unknown-scenario-field",
-        "unknown-variant-field",
-        "missing-transform",
+        ("legacy-code-commit-kept", ROLE_FIELDS_ERROR.format("official")),
+        ("legacy-approval-digest", ROLE_FIELDS_ERROR.format("sensitivity")),
+        ("unknown-top-level", ROLE_FIELDS_ERROR.format("control/ldmatrix")),
+        (
+            "unknown-scenario-field",
+            "sensitivity: scenarios fields differ from the registered role",
+        ),
+        (
+            "unknown-variant-field",
+            "control/ldmatrix: variants fields differ from the registered role",
+        ),
+        ("missing-transform", ROLE_FIELDS_ERROR.format("control/ldmatrix")),
     ),
 )
 def test_produced_bundle_with_fields_outside_its_role_is_rejected(
-    tmp_path, produced_freeze, change
+    tmp_path, produced_freeze, change, error
 ):
     from validation.v03_predict import publish_verified_freeze
 
@@ -857,6 +879,7 @@ def test_produced_bundle_with_fields_outside_its_role_is_rejected(
         del bundle["control/ldmatrix"]["transform_sha256"]
     write()
     destination = tmp_path / "freeze.json"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as caught:
         publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+    assert str(caught.value) == error
     assert not destination.exists()
