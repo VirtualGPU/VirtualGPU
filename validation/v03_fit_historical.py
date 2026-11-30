@@ -5,30 +5,26 @@ bindings. This module does not open historical reports or start a stage.
 """
 
 import json
+import math
 import os
 from hashlib import sha256
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from validation.v03_historical_fit import fit_historical
+from validation.v03_artifacts import open_archive, unique_object
+from validation.v03_fits import SOURCES
+from validation.v03_historical_fit import ROW_IDENTITY, checked_tile, fit_historical, row_identity
 
-_ROW_KEY = ("source", "case_id", "config_id", "cache")
-_ROW_IDENTITY = (*_ROW_KEY, "device", "family", "original_split")
 _FAMILIES = ("gemm", "attention")
 
 
-def _index_rows(rows):
+def _index_rows(rows, family):
     indexed = {}
     for row in rows:
-        if any(type(row.get(field)) is not str or not row[field] for field in _ROW_IDENTITY):
-            raise ValueError("Invalid historical row identity")
-        if (
-            row["cache"] not in ("cold", "warm")
-            or row["original_split"] not in ("development", "holdout")
-            or row["device"] not in ("gb10", "rtx4070")
-            or row["family"] not in _FAMILIES
-        ):
-            raise ValueError("Invalid historical row identity")
-        key = (row["family"], *(row[field] for field in _ROW_KEY))
+        key = row_identity(row)
+        source = SOURCES.get(row["source"])
+        if source is None or source[:3] != (family, row["device"], row["original_split"]):
+            raise ValueError(f"Historical source provenance differs from registration: {key}")
         if key in indexed:
             raise ValueError(f"Duplicate historical row: {key}")
         indexed[key] = row
@@ -36,17 +32,23 @@ def _index_rows(rows):
 
 
 def order_rows(rows, expected_inventory):
-    """Validate identities against an independent inventory, then sort within each family."""
-    expected = _index_rows(expected_inventory)
-    actual = _index_rows(rows)
-    if expected.keys() != actual.keys():
-        raise ValueError("Missing or extra historical matrix rows")
-    for key, row in actual.items():
-        if any(row[field] != expected[key][field] for field in _ROW_IDENTITY):
-            raise ValueError(f"Historical row provenance changed: {key}")
-    result = {family: [] for family in _FAMILIES}
-    for key in sorted(actual):
-        result[key[0]].append(actual[key])
+    """Validate outer families and row provenance before ordering stage 1 rows."""
+    if any(
+        type(data) is not dict or data.keys() != set(_FAMILIES)
+        for data in (rows, expected_inventory)
+    ):
+        raise ValueError("Expected outer GEMM and attention families")
+    result = {}
+    for family in _FAMILIES:
+        expected = _index_rows(expected_inventory[family], family)
+        actual = _index_rows(rows[family], family)
+        if expected.keys() != actual.keys():
+            raise ValueError(f"Missing or extra historical matrix rows in {family}")
+        for key, row in actual.items():
+            if any(row[field] != expected[key][field] for field in ROW_IDENTITY):
+                raise ValueError(f"Historical row provenance changed: {key}")
+            checked_tile(row, family)
+        result[family] = [actual[key] for key in sorted(actual)]
     return result
 
 
@@ -57,28 +59,55 @@ def canonical_json(data):
     )
 
 
-def _unique_object(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON object key")
-    return result
+def _nonfinite_json(value):
+    raise ValueError(f"Nonfinite historical JSON number: {value}")
+
+
+def _finite_json_float(value):
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        _nonfinite_json(value)
+    return parsed
 
 
 def read_fixed_json(raw, expected_sha256):
     """Require the caller's digest and the canonical bytes before consuming a fixed matrix."""
     if sha256(raw).hexdigest() != expected_sha256:
         raise ValueError("Fixed historical JSON SHA-256 mismatch")
-    data = json.loads(raw, object_pairs_hook=_unique_object)
+    data = json.loads(
+        raw,
+        object_pairs_hook=unique_object,
+        parse_constant=_nonfinite_json,
+        parse_float=_finite_json_float,
+    )
     if canonical_json(data) != raw:
         raise ValueError("Expected canonical historical JSON bytes")
     return data
+
+
+def read_fixed_file(path, expected_sha256):
+    """Read the same bytes that are SHA-checked, rejecting symlinked path components."""
+    path = Path(path).absolute()
+    relative = path.relative_to(path.anchor).as_posix()
+    with open_archive(path.anchor, relative) as (stream, identity):
+        before = os.fstat(stream.fileno())
+        raw = stream.read()
+        with open_archive(path.anchor, relative) as (current, current_identity):
+            after = os.fstat(current.fileno())
+            if current_identity != identity or (
+                before.st_size,
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+            ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ValueError("Fixed historical JSON path was replaced while reading")
+    return read_fixed_json(raw, expected_sha256)
 
 
 def solve_families(training):
     """Invoke the numerical solver once per family, in registered order."""
     if training.keys() != set(_FAMILIES) or any(not training[family] for family in _FAMILIES):
         raise ValueError("Expected nonempty GEMM and attention training rows")
-    return {family: fit_historical(training[family]) for family in _FAMILIES}
+    return {family: fit_historical(training[family], family=family) for family in _FAMILIES}
 
 
 def _sync_directory(path):
