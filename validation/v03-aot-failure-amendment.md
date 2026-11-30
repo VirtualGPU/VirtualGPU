@@ -63,10 +63,17 @@ freeze. Identify the counting scope by archive and, as applicable,
 scenario or arm, cache regime and method. List every mismatched
 `(cohort, case_id, config_id)` with its comparison evidence. Report
 the affected archive rows separately from the unique mismatch keys,
-since one comparison can affect more than one row. Bind the receipt
-to the archive digests, and make it available to Luke before opening
-approval. The receipt adds no automatic abort threshold for failed
-rows.
+since one comparison can affect more than one row. Also report
+prediction coverage for each cohort, case, cache regime and method
+as the number of successful forecasts divided by the number of
+registered configurations. Keep archive roles and applicable scenarios
+or arms separate. Bind the receipt to the archive digests.
+
+Luke reviews these counts, coverage and reasons before approving
+opening and may withhold approval. This proposal adds no automatic
+failure-rate threshold, so an archive with many failures can still
+be scored if opening is approved. Both owners are asked to approve
+that tradeoff as part of this amendment.
 
 The [preregistration](v03-preregistration.md#freeze-and-release)
 requires coverage of all four cohorts including failed and unsupported
@@ -86,7 +93,27 @@ Pairs lacking a forecast are reported as unavailable, and the
 rank comparison uses candidates with predictions and eligible
 measurements. A prediction failure does not alter measurement
 eligibility or remove a hardware-eligible measured candidate from
-the oracle. If a measured eligible case has no core shortlist, the
-existing rule fails both shortlist criteria. Keep the
+the oracle.
+
+A missing forecast is not scored as an incorrect forecast. Removing
+poor predictions can improve agreement among the remaining directional
+calls or lower mean absolute relative error. Losing good predictions
+can worsen either metric. When a core shortlist remains, it is drawn
+from the remaining eligible candidates with forecasts, and shortlist
+results can improve or worsen. The explicit failure for missing
+predictions applies when an eligible measured case has no core
+shortlist. The existing rule then fails both shortlist criteria.
+
+In the formal scoring report, show coverage denominators, counts and
+missing reasons alongside the affected metrics. The scorer already
+provides per-case prediction status counts, statuses by missing key,
+and measured and scored configuration counts. Use those counts to
+distinguish prediction coverage over the manifest from scoring coverage
+(scored over eligible measured configurations). Detailed failure stages
+and reasons come from the frozen archive, since the scorer emits
+statuses for missing forecasts but does not carry their reasons into
+the result. Present these data in an independent descriptive report
+alongside the official metrics, using the frozen forecasts and the
+published score. Keep the
 [registered thresholds](v03-preregistration.md#decisions), opening
-requirements and formal scoring procedure unchanged.
+requirements, eligibility and formal scoring procedure unchanged.
