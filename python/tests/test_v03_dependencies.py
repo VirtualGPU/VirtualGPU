@@ -81,6 +81,7 @@ def test_both_approved_workload_modules_and_scoring_closures_are_bound():
     assert "validation/v03_capture.py" not in score
     assert "validation/phase2_aot.py" not in score | prediction
     assert score | prediction <= set(v03_plan.SCORE_CODE)
+    assert "validation/v03_near_l2_diagnostic.py" in v03_plan.SCORE_CODE
     v03_score.verify_scoring_dependencies()
     v03_predict.verify_prediction_dependencies()
 
