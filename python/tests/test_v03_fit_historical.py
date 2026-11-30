@@ -295,3 +295,22 @@ def test_synthetic_matrix_publication_feeds_both_numerical_fits(tmp_path):
         assert fit.weights.shape == (width,)
         assert all(math.isfinite(weight) for weight in fit.weights)
         assert target.tolist() == [math.log(10), math.log(15), math.log(5)]
+
+
+def test_zero_scale_in_second_fit_preserves_attempt_without_publishing_bundle(tmp_path):
+    rows = by_family(
+        [matrix_row(f"case{i}") for i in range(3)],
+        [matrix_row(f"case{i}", family="attention") for i in range(3)],
+    )
+    for family_rows in rows.values():
+        for i, row in enumerate(family_rows):
+            row["tile"]["values"] = [float(i)] * len(row["tile"]["values"])
+    for i, row in enumerate(rows["attention"]):
+        row["tile"]["values"][-1] = i * 1e-200
+
+    output, marker = tmp_path / "fit.json", tmp_path / "fit.started"
+    with pytest.raises(ValueError, match="finite positive feature scale: column 13$"):
+        workflow.publish_once(
+            output, marker, attempt={}, build=lambda: workflow.solve_families(rows)
+        )
+    assert set(tmp_path.iterdir()) == {marker}

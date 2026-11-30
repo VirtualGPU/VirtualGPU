@@ -104,13 +104,17 @@ def fit_historical(rows, *, family):
     if constant.size:
         raise ValueError(f"Exact constant feature column: {constant[0]}")
 
-    # Keep these operations bit-identical to neusight.fit with penalty 1.0.
-    # Eligibility is established by the historical input checks. Keep the original split.
+    # Preserve the frozen operation order for rows with finite positive scales.
+    # The proposed historical precheck stops on an unusable scale before normalization.
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             center = matrix.mean(axis=0)
             scale = matrix.std(axis=0)
-            scale[scale == 0] = 1.0
+            invalid_scale = np.flatnonzero(~np.isfinite(scale) | (scale <= 0))
+            if invalid_scale.size:
+                raise ValueError(
+                    f"Expected a finite positive feature scale: column {invalid_scale[0]}"
+                )
             normalized = (matrix - center) / scale
     except FloatingPointError as error:
         raise ValueError("Historical feature normalization is not finite") from error

@@ -191,7 +191,7 @@ def test_nonfinite_features_are_rejected_before_constant_column_check(value, mon
     rows = synthetic_rows(13)
     for row in rows:
         tile = row["tile"]
-        row["tile"] = replace(tile, values=(value, *tile.values[1:]))
+        row["tile"] = replace(tile, values=(1.0, value, *tile.values[2:]))
     monkeypatch.setattr(np, "asarray", lambda *args, **kwargs: pytest.fail("unexpected matrix"))
     with pytest.raises(ValueError, match="finite historical tile features"):
         fit_fixture(rows)
@@ -206,6 +206,8 @@ def test_nonfinite_features_are_rejected_before_constant_column_check(value, mon
         (14, 1128, 1e7, 1e-3),
         (13, 3612, 1e8, 1e-4),
         (14, 1128, 1e8, 1e-4),
+        (13, 79, 0.0, 1e-160),
+        (14, 79, 0.0, 1e-160),
     ],
 )
 @pytest.mark.parametrize("collinear", [True, False], ids=["collinear", "near-collinear"])
@@ -227,7 +229,22 @@ def test_scaled_families_preserve_frozen_fit_bits(width, count, mean, spread, co
 
     actual, target = fit_fixture(rows, {13: "gemm", 14: "attention"}[width])
     assert_fit_bits(actual, neusight.fit(rows))
-    assert (actual.scale > 0).all() and np.isfinite(target).all()
+    assert (actual.scale > 0).all()
+    if spread == 1e-160:
+        assert actual.scale[0] < 1e-150
+    expected_targets = np.array(
+        [
+            math.log(
+                max(
+                    ((row["measured_ns"] - row["tile"].launch_ns) / row["tile"].waves)
+                    / row["tile"].wave_floor_ns,
+                    1.0,
+                )
+            )
+            for row in rows
+        ]
+    )
+    assert target.tobytes() == expected_targets.tobytes()
 
 
 @pytest.mark.parametrize(
@@ -331,3 +348,25 @@ def test_checked_tile_preserves_signed_zero_in_values_and_launch():
     row["tile"]["launch_ns"] = -0.0
     tile = checked_tile(row, "gemm")
     assert tile.values[0].hex() == tile.launch_ns.hex() == "-0x0.0p+0"
+
+
+@pytest.mark.parametrize("family,width", [("gemm", 13), ("attention", 14)])
+@pytest.mark.parametrize("value", [5e-324, 1e-200], ids=["subnormal", "variance-underflow"])
+def test_nonconstant_column_with_zero_computed_scale_stops(family, width, value, monkeypatch):
+    rows = matrix_fixture(synthetic_rows(width), family)
+    column = width - 2
+    for i, row in enumerate(rows):
+        row["tile"]["values"][column] = value if i % 2 else 0.0
+
+    matrix = np.asarray([row["tile"]["values"] for row in rows])
+    assert (matrix.min(axis=0) != matrix.max(axis=0)).all()
+    scale = matrix.std(axis=0)
+    assert np.flatnonzero(scale == 0).tolist() == [column]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid scale reached target calculation or solve")
+
+    monkeypatch.setattr(math, "log", unexpected)
+    monkeypatch.setattr(np.linalg, "solve", unexpected)
+    with pytest.raises(ValueError, match=f"finite positive feature scale: column {column}$"):
+        fit_historical(rows, family=family)
