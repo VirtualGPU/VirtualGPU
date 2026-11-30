@@ -6,6 +6,8 @@
 
 - NVIDIA Tesla T4 (`sm_75`) profile and Turing microbenchmark support (`16x8x8` FP16 MMA, synchronous loop barriers and small-L2 working-set sizing, suite `0.24.0`)
 - PyPI Trusted Publishing with PEP 740 build attestations, `aarch64` wheel verification, and `sdist` and `twine check --strict` validation in the release workflow
+- Analytic prefilter for GEMM config menus (default on, `--no-prefilter` to disable): configs whose single-stage pipeline buffers `(BM+BN)·BK·elem_bytes` exceed `max_shared_mem_per_block_bytes` skip AOT compilation and are reported `unsupported` with a `prefilter: smem_overflow` reason - the same end state as the occupancy check's `TooMuchSharedMemory`, without the wasted compile. Stage-clamp and register-spill risks are annotated per config (`prefilter_warnings`) instead of dropping anything that might compile; counts land in `provenance.prefilter`
+- Tiered prediction for large menus (opt-in, `--tiered` / `tiered=True`): draws are rationed across successive-halving tiers: all configs ranked on nominal values first, the top 25% promoted to 8 draws, the final `max(top_k, 5%)` survivors predicted at the caller's full draw count. Perturbation worlds depend only on (profile, draws, seed), so pruned and surviving configs share the same universes; pruned entries keep their last tier's record (`tier_draws`), and `provenance.tiered` logs the tier plan. Small menus collapse into a single full-draws pass identical to the untiered path
 
 ### Fixed
 
