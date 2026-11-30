@@ -283,7 +283,9 @@ def test_stage_approval_is_added_once_after_the_tag(tmp_path, monkeypatch, histo
 
     monkeypatch.setattr(v03_plan, "REPO_ROOT", tmp_path)
     path = "validation/v03-approvals/prediction.json"
-    record = b'{"status": "prediction_approved", "timestamp_utc": "2026-12-01T00:00:00+00:00"}'
+    record = (
+        b'{"status": "prediction_approved", "timestamp_utc": "2026-12-01T00:00:00.000000+00:00"}'
+    )
     if history == "wrong-status":
         record = record.replace(b"prediction_approved", b"fit_approved")
     if history == "duplicate-field":
@@ -341,3 +343,32 @@ def test_stage_approval_is_added_once_after_the_tag(tmp_path, monkeypatch, histo
     else:
         with pytest.raises((ValueError, CalledProcessError)):
             v03_plan.read_added_once("main", path, "prediction_approved", tag)
+
+
+@pytest.mark.parametrize(
+    "written",
+    (
+        "2026-12-01T00:00:00.000000Z",
+        "2026-12-01T00:00:00+00:00",
+        "2026-12-01T00:00:00.000+00:00",
+        "2026-12-01 00:00:00.000000+00:00",
+        "2026-12-01T08:00:00.000000+08:00",
+        "2026-12-01T00:00:00.000000-00:00",
+        "20261201T000000.000000+0000",
+        "20261201X000000Z",
+        "2026-13-01T00:00:00.000000+00:00",
+        "2026-12-01T24:00:00.000000+00:00",
+        " 2026-12-01T00:00:00.000000+00:00",
+        1764547200,
+        None,
+    ),
+)
+def test_stage_approval_requires_the_exact_utc_form(written):
+    with pytest.raises(ValueError, match="UTC"):
+        v03_plan.require_stage_timestamp(written, "fixture")
+
+
+def test_stage_approval_accepts_microsecond_utc_before_any_tag_time():
+    # Git ancestry orders the records. The written time is a format check only.
+    for written in ("2026-12-01T12:34:56.000001+00:00", "1999-01-01T00:00:00.000000+00:00"):
+        v03_plan.require_stage_timestamp(written, "fixture")
