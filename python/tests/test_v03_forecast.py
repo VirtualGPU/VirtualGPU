@@ -5,7 +5,7 @@ import os
 import pytest
 
 from validation.holdout import sha256
-from validation.v03_forecast import store_ir
+from validation.v03_forecast import store_ir, verify_ir_store
 
 FIRST = b'{"body":1}'
 SECOND = b'{"body":2}'
@@ -47,3 +47,40 @@ def test_ir_store_rejects_substitution(tmp_path, change):
         assert not list((tmp_path / "elsewhere").iterdir())
     if change == "existing":
         assert (directory / f"{digest}.json").read_bytes() == SECOND
+
+
+def _index(*bodies):
+    rows = {f"config-{n}": {"status": "ok", "sha256": sha256(raw)} for n, raw in enumerate(bodies)}
+    rows["failed"] = {"status": "failed", "stage": "capture_aot", "reason": "fixture"}
+    return {"gb10-gemm": {"case": rows}}
+
+
+def test_stored_ir_matches_the_official_index(tmp_path):
+    store_ir(tmp_path, {sha256(FIRST): FIRST, sha256(SECOND): SECOND})
+    verify_ir_store(tmp_path, _index(FIRST, SECOND, FIRST))
+
+
+@pytest.mark.parametrize(
+    "change", ("unreferenced", "missing", "changed", "noncanonical", "symlink", "directory")
+)
+def test_ir_store_that_differs_from_the_index_is_rejected(tmp_path, change):
+    spaced = b'{"body": 1}'
+    bodies = [FIRST, spaced if change == "noncanonical" else SECOND]
+    store_ir(tmp_path, {sha256(raw): raw for raw in bodies})
+    target = tmp_path / "ir" / f"{sha256(SECOND)}.json"
+    if change == "unreferenced":
+        (tmp_path / "ir" / "extra.json").write_bytes(FIRST)
+    if change == "missing":
+        target.unlink()
+    if change == "changed":
+        target.chmod(0o600)
+        target.write_bytes(FIRST)
+    if change == "symlink":
+        target.unlink()
+        (tmp_path / "copy.json").write_bytes(SECOND)
+        os.symlink(tmp_path / "copy.json", target)
+    if change == "directory":
+        target.unlink()
+        target.mkdir()
+    with pytest.raises((ValueError, OSError)):
+        verify_ir_store(tmp_path, _index(*bodies))
