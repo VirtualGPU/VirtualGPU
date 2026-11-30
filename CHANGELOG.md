@@ -36,6 +36,7 @@ A failed freeze requirement was relaxed before any holdout prediction.
 - Post-hoc single-buffer loop microbenchmarks and a fused attention ablation for the `num_stages = 2` round trip, with RTX 4070 and GB10 data
 - Post-hoc analysis of GB10's 2-byte register-staged GEMM loads (H5), narrow-load microbenchmarks and frozen predictions for their candidate model forms
 - Candidate v0.3 GEMM and attention holdouts for RTX 4070 and GB10, with a historical shape audit and CPU AOT resource checks
+- NVIDIA Tesla T4 (`sm_75`) profile and Turing microbenchmark support (`16x8x8` FP16 MMA, synchronous loop barriers and small-L2 working-set sizing)
 - NVIDIA GeForce RTX 4060 Laptop GPU (`sm_89`) profile
 - NVIDIA RTX PRO 5000 72GB Blackwell (`sm_120`) profile
 - Draft the v0.3 workload holdout protocol and audit the two reference profiles for MLP repeat coverage

@@ -47,6 +47,7 @@ def test_example_and_clean_profiles_pass_sanity_errors() -> None:
         "rtx4070.json",
         "rtxpro5000-72gb.json",
         "rtxpro6000.json",
+        "t4.json",
     ):
         path = REPO_ROOT / "profiles" / name
         if path.is_file():
