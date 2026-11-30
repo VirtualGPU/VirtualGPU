@@ -172,7 +172,7 @@ def test_static_isolation_and_no_bypass_hooks():
     assert not hasattr(entry, "evaluate_and_publish_stage1")
     assert not hasattr(entry, "evaluate_and_publish_stage2")
     sig = inspect.signature(entry.bootstrap_checker_context)
-    assert set(sig.parameters.keys()) == {"stage", "deployment_path"}
+    assert set(sig.parameters.keys()) == {"stage", "deployment_path", "default_sys_path"}
 
 
 # ---------------------------------------------------------------------------
@@ -374,7 +374,7 @@ def test_standard_library_counterexamples(
 def test_checker_import_paths_a2_rule_and_counterexamples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """DECISIONS-16 A2 & B-8 (B5): remove only numpy_root & formal_wheel.root once each."""
+    """DECISIONS-16 A2, DECISIONS-17A & DECISIONS-17B-1 full import_paths and checker sys.path."""
     d_repo = tmp_path / "repo"
     d_std = tmp_path / "std"
     d_np = tmp_path / "numpy_root"
@@ -383,56 +383,112 @@ def test_checker_import_paths_a2_rule_and_counterexamples(
         d.mkdir()
     absent_zip = tmp_path / "python312.zip"
 
-    full_producer_paths = [str(d_repo), str(d_np), str(d_fw), str(absent_zip), str(d_std)]
-    expected_checker = [str(d_repo), str(absent_zip), str(d_std)]
+    default_sp = [str(absent_zip), str(d_std)]
+    # Both relative orders of the two wheel roots are accepted (checkout MUST be last)
+    full_np_fw = [*default_sp, str(d_np), str(d_fw), str(d_repo)]
+    full_fw_np = [*default_sp, str(d_fw), str(d_np), str(d_repo)]
+    expected_checker = [*default_sp, str(d_repo)]
 
     monkeypatch.setattr(sys, "path", list(expected_checker))
     assert (
         entry.verify_checker_import_paths(
-            full_producer_paths, numpy_root=str(d_np), formal_wheel_root=str(d_fw)
+            full_np_fw,
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
+        )
+        == expected_checker
+    )
+    assert (
+        entry.verify_checker_import_paths(
+            full_fw_np,
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
         )
         == expected_checker
     )
 
-    # Order mismatch rejected
-    monkeypatch.setattr(sys, "path", [str(d_std), str(absent_zip), str(d_repo)])
-    with pytest.raises(entry.CheckError, match="actual sys.path disagrees"):
+    # DECISIONS-17B-1 counterexample 1: wheel root inserted BETWEEN default items
+    # (even though removing both wheel roots would equal actual sys.path!)
+    bad_between_defaults = [str(absent_zip), str(d_np), str(d_std), str(d_fw), str(d_repo)]
+    with pytest.raises(entry.CheckError, match="default interpreter sys.path items must appear contiguously first"):
         entry.verify_checker_import_paths(
-            full_producer_paths, numpy_root=str(d_np), formal_wheel_root=str(d_fw)
-        )
-
-    monkeypatch.setattr(sys, "path", list(expected_checker))
-    # Duplicates rejected
-    with pytest.raises(entry.CheckError, match="duplicate entry rejected"):
-        entry.verify_checker_import_paths(
-            full_producer_paths + [str(d_std)], numpy_root=str(d_np), formal_wheel_root=str(d_fw)
-        )
-
-    # site-packages / dist-packages rejected (B5)
-    sp = tmp_path / "site-packages"
-    sp.mkdir()
-    with pytest.raises(entry.CheckError, match="site-packages/dist-packages rejected"):
-        entry.verify_checker_import_paths(
-            [str(d_repo), str(d_np), str(d_fw), str(sp)],
+            bad_between_defaults,
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
             numpy_root=str(d_np),
             formal_wheel_root=str(d_fw),
         )
 
-    # Missing numpy_root or identical roots rejected
-    with pytest.raises(entry.CheckError, match="numpy_root must appear exactly once"):
+    # DECISIONS-17B-1 counterexample 2: checkout placed BEFORE wheel roots
+    # (even though removing both wheel roots would equal actual sys.path!)
+    bad_checkout_before_wheels = [*default_sp, str(d_repo), str(d_np), str(d_fw)]
+    with pytest.raises(entry.CheckError, match="must appear immediately after default sys.path and before checkout"):
         entry.verify_checker_import_paths(
-            [str(d_repo), str(d_fw), str(d_std)], numpy_root=str(d_np), formal_wheel_root=str(d_fw)
+            bad_checkout_before_wheels,
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
         )
-    with pytest.raises(entry.CheckError, match="must be distinct"):
+
+    # DECISIONS-17A: checkout prepended to front of actual sys.path -> rejected
+    monkeypatch.setattr(sys, "path", [str(d_repo), *default_sp])
+    with pytest.raises(entry.CheckError, match="actual sys.path disagrees"):
         entry.verify_checker_import_paths(
-            full_producer_paths, numpy_root=str(d_np), formal_wheel_root=str(d_np)
+            full_np_fw,
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
+        )
+
+    # DECISIONS-17A: duplicate checkout in actual sys.path -> rejected
+    monkeypatch.setattr(sys, "path", [*default_sp, str(d_repo), str(d_repo)])
+    with pytest.raises(entry.CheckError, match="actual sys.path disagrees"):
+        entry.verify_checker_import_paths(
+            full_np_fw,
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
+        )
+
+    monkeypatch.setattr(sys, "path", list(expected_checker))
+    # Duplicates in declared import_paths rejected
+    with pytest.raises(entry.CheckError, match="duplicate entry rejected"):
+        entry.verify_checker_import_paths(
+            full_np_fw + [str(d_std)],
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
+        )
+
+    # site-packages rejected (B5)
+    sp = tmp_path / "site-packages"
+    sp.mkdir()
+    with pytest.raises(entry.CheckError, match="site-packages/dist-packages rejected"):
+        entry.verify_checker_import_paths(
+            [*default_sp, str(sp), str(d_np), str(d_fw), str(d_repo)],
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
         )
 
     # Existing pythonXY.zip rejected
     absent_zip.write_bytes(b"zip")
     with pytest.raises(entry.CheckError, match="pythonXY.zip entry must not exist"):
         entry.verify_checker_import_paths(
-            full_producer_paths, numpy_root=str(d_np), formal_wheel_root=str(d_fw)
+            full_np_fw,
+            checkout=str(d_repo),
+            default_sys_path=default_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
         )
 
 
@@ -839,7 +895,8 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text("# Synthetic fitting root placeholder for Part 1 test\n", encoding="utf-8")
 
-    # Approved real-file bootstrap test entry inside the temporary tag checkout (NO -c!)
+    # Approved real-file bootstrap test entry inside the temporary tag checkout (DECISIONS-17A):
+    # import stdlib first, record default sys.path, THEN append checkout at the end!
     boot_entry_rel = "validation/_synth_boot_entry.py"
     boot_entry_code = textwrap.dedent(
         """
@@ -847,17 +904,23 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
         import os
         import sys
 
+        default_sys_path = list(sys.path)
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        sys.path.insert(0, repo_root)
+        sys.path.append(repo_root)
         from validation import v03_check_fit as entry
 
-        res = entry.bootstrap_checker_context(stage="matrix", deployment_path=sys.argv[1])
+        res = entry.bootstrap_checker_context(
+            stage="matrix",
+            deployment_path=sys.argv[1],
+            default_sys_path=default_sys_path,
+        )
         out = {
             "checkout": res["checkout"],
             "verified": sorted(res["verified_modules"].keys()),
             "loaded": sorted(sys.modules.keys()),
             "arch": res["checker_environment"]["architecture"],
             "checker_sys_path": res["checker_sys_path"],
+            "json_file": json.__file__,
         }
         res["private_dir"].close()
         res["public_dir"].close()
@@ -909,14 +972,13 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
     for sub in ("hist", "ir", "build", "numpy_root", "fw_root"):
         (ext_in / sub).mkdir(parents=True)
 
-    # Probe exact sys.path when running the real file entry under -I -S -B
-    file_sys_path = [str(repo), *NO_SYMLINK_PROBE["sys_path"]]
-    # Note: `-I` does NOT prepend script dir; our script inserts repo_root at index 0.
+    # DECISIONS-17A & 17B-1: default_sys_path first, then both wheel roots, then checkout LAST
+    file_sys_path = [*NO_SYMLINK_PROBE["sys_path"], str(repo)]
     producer_import_paths = [
-        str(repo),
+        *NO_SYMLINK_PROBE["sys_path"],
         str(ext_in / "numpy_root"),
         str(ext_in / "fw_root"),
-        *NO_SYMLINK_PROBE["sys_path"],
+        str(repo),
     ]
 
     def _make_deployment(stage_name: str, nonce: str) -> tuple[Path, str, dict]:
@@ -1067,7 +1129,7 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
             "-S",
             "-B",
             "-c",
-            "import sys; sys.path.insert(0, sys.argv[1]); from validation import v03_check_fit as e; e.bootstrap_checker_context(stage='matrix', deployment_path=sys.argv[2])",
+            "import sys; d=list(sys.path); sys.path.append(sys.argv[1]); from validation import v03_check_fit as e; e.bootstrap_checker_context(stage='matrix', deployment_path=sys.argv[2], default_sys_path=d)",
             str(repo),
             str(ctx["mat_dep_path"]),
         ],
@@ -1077,6 +1139,36 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
     )
     assert proc_c.returncode != 0 and "__main__ must be a real file" in proc_c.stderr
 
+    # 3b. DECISIONS-17A: real file entry with shadowing json.py in checkout loads stdlib json
+    shadow_dir = tmp_path / "shadow_checkout"
+    shadow_dir.mkdir()
+    (shadow_dir / "json.py").write_text("raise RuntimeError('SHADOW_JSON_LOADED')\n", encoding="utf-8")
+    shadow_entry = shadow_dir / "entry_append.py"
+    shadow_entry.write_text(
+        "import os, sys; sys.path.append(os.path.dirname(os.path.abspath(__file__))); import json; print(json.__file__)\n",
+        encoding="utf-8",
+    )
+    p_append = subprocess.run(
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(shadow_entry)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    assert str(shadow_dir) not in p_append.stdout
+    shadow_prepend = shadow_dir / "entry_prepend.py"
+    shadow_prepend.write_text(
+        "import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import json\n",
+        encoding="utf-8",
+    )
+    p_prepend = subprocess.run(
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(shadow_prepend)],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    assert p_prepend.returncode != 0 and "SHADOW_JSON_LOADED" in p_prepend.stderr
+
     # 4. B-5 (B1): unlisted external module loaded before bootstrap MUST be rejected
     evil_mod = tmp_path / "evil_helper.py"
     evil_mod.write_text("X = 1\n", encoding="utf-8")
@@ -1085,13 +1177,14 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
         textwrap.dedent(
             """
             import importlib.util, sys
+            d = list(sys.path)
             spec = importlib.util.spec_from_file_location("evil_helper", sys.argv[3])
             m = importlib.util.module_from_spec(spec)
             sys.modules["evil_helper"] = m
             spec.loader.exec_module(m)
-            sys.path.insert(0, sys.argv[1])
+            sys.path.append(sys.argv[1])
             from validation import v03_check_fit as e
-            e.bootstrap_checker_context(stage="matrix", deployment_path=sys.argv[2])
+            e.bootstrap_checker_context(stage="matrix", deployment_path=sys.argv[2], default_sys_path=d)
             """
         ),
         encoding="utf-8",

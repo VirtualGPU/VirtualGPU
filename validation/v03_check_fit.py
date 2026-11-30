@@ -1095,21 +1095,43 @@ def verify_standard_library(declared: Any) -> list[str]:
 def verify_checker_import_paths(
     declared_import_paths: Any,
     *,
+    checkout: str,
+    default_sys_path: list[str],
     numpy_root: str,
     formal_wheel_root: str,
 ) -> list[str]:
-    """Verify checker sys.path per DECISIONS-16 A2.
+    """Verify full import_paths order and checker sys.path per DECISIONS-16 A2, 17A & 17B-1.
 
-    Requires ``numpy_root`` and ``formal_wheel_root`` to be distinct paths each occurring
-    exactly once in ``declared_import_paths``. Removes ONLY those two entries while
-    preserving all remaining strings and order, rejects duplicates and
-    site-packages/dist-packages, verifies absent pythonXY.zip or real no-follow dirs,
-    and requires exact equality to ``list(sys.path)``.
+    1. Validates ``default_sys_path`` (recorded by the entry under ``-I -S -B`` before
+       appending ``checkout``, never reverse-derived from ``declared_import_paths``).
+    2. Checks the FULL ``declared_import_paths`` BEFORE removing the two wheel roots:
+       - ``default_sys_path`` appears contiguously first in exact original order;
+       - ``numpy_root`` and ``formal_wheel_root`` (distinct) appear once each immediately
+         after ``default_sys_path`` and before ``checkout`` (in either relative order);
+       - ``checkout`` appears once as the final element;
+       - no extra entries, no duplicates, no site-packages/dist-packages.
+    3. Removes ONLY ``numpy_root`` and ``formal_wheel_root``, verifies absent pythonXY.zip
+       or real no-follow directories, and requires exact equality to current ``list(sys.path)``
+       without reassigning or reordering ``sys.path``.
     """
+    validate_private_abs_path(checkout, label="import_paths.checkout")
     validate_private_abs_path(numpy_root, label="import_paths.numpy_root")
     validate_private_abs_path(formal_wheel_root, label="import_paths.formal_wheel_root")
     if numpy_root == formal_wheel_root:
         raise CheckError("import_paths: numpy_root and formal_wheel.root must be distinct")
+
+    if type(default_sys_path) is not list or not default_sys_path:
+        raise CheckError("import_paths.default_sys_path: expected non-empty list")
+    seen_def: set[str] = set()
+    for item in default_sys_path:
+        parts = validate_private_abs_path(item, label="import_paths.default_sys_path")
+        if item in seen_def:
+            raise CheckError("import_paths.default_sys_path: duplicate entry rejected")
+        seen_def.add(item)
+        if _has_site_or_dist_packages(parts):
+            raise CheckError("import_paths.default_sys_path: site-packages/dist-packages rejected")
+    if checkout in seen_def or numpy_root in seen_def or formal_wheel_root in seen_def:
+        raise CheckError("import_paths.default_sys_path: must not contain checkout or wheel roots")
 
     if type(declared_import_paths) is not list or not declared_import_paths:
         raise CheckError("import_paths: expected non-empty list")
@@ -1123,10 +1145,19 @@ def verify_checker_import_paths(
         if _has_site_or_dist_packages(parts):
             raise CheckError("import_paths: site-packages/dist-packages rejected")
 
-    if declared_import_paths.count(numpy_root) != 1:
-        raise CheckError("import_paths: numpy_root must appear exactly once")
-    if declared_import_paths.count(formal_wheel_root) != 1:
-        raise CheckError("import_paths: formal_wheel.root must appear exactly once")
+    # DECISIONS-17B-1: validate FULL import_paths order BEFORE removing the two wheel roots
+    n_def = len(default_sys_path)
+    if len(declared_import_paths) != n_def + 3:
+        raise CheckError("import_paths: unexpected length (must be default_sys_path + 2 wheel roots + checkout)")
+    if declared_import_paths[:n_def] != default_sys_path:
+        raise CheckError("import_paths: default interpreter sys.path items must appear contiguously first")
+    middle_two = declared_import_paths[n_def : n_def + 2]
+    if set(middle_two) != {numpy_root, formal_wheel_root}:
+        raise CheckError(
+            "import_paths: numpy_root and formal_wheel.root must appear immediately after default sys.path and before checkout"
+        )
+    if declared_import_paths[-1] != checkout:
+        raise CheckError("import_paths: checkout must appear once as the final element")
 
     expected_checker_paths = [
         item for item in declared_import_paths if item not in (numpy_root, formal_wheel_root)
@@ -1408,34 +1439,20 @@ def _check_optional_real_ref_chain(refs_fd: int, parts: tuple[str, ...], *, labe
                 pass
 
 
-def _scan_dir_for_promisor(dir_fd: int, *, depth: int = 0) -> None:
-    if depth > 16:
-        raise CheckError("repo_admission: objects directory depth exceeded")
+def _check_pack_dir_for_promisor(pack_fd: int) -> None:
+    """Check direct entries of .git/objects/pack for any *.promisor entry (DECISIONS-17 B).
+
+    Rejects any direct entry ending with '.promisor' regardless of file type, and fails on
+    any directory read error. This checks the exact location specified by DECISIONS-17 B
+    and does not claim to find promisor files elsewhere in the object store.
+    """
     try:
-        names = os.listdir(dir_fd)
+        names = os.listdir(pack_fd)
     except OSError as exc:
-        raise CheckError("repo_admission: cannot list objects directory") from exc
+        raise CheckError("repo_admission: cannot list .git/objects/pack directory") from exc
     for name in names:
-        try:
-            st = os.lstat(name, dir_fd=dir_fd)
-        except OSError as exc:
-            raise CheckError("repo_admission: cannot stat objects entry") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise CheckError("repo_admission: symlink inside .git/objects rejected")
         if name.endswith(".promisor"):
             raise CheckError("repo_admission: promisor file rejected")
-        if stat.S_ISDIR(st.st_mode):
-            try:
-                sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError as exc:
-                raise CheckError("repo_admission: cannot open objects subdirectory no-follow") from exc
-            try:
-                _scan_dir_for_promisor(sub_fd, depth=depth + 1)
-            finally:
-                try:
-                    os.close(sub_fd)
-                except OSError:
-                    pass
 
 
 def admit_repository(checkout: str) -> tuple[tuple[int, int], tuple[int, int]]:
@@ -1507,10 +1524,12 @@ def admit_repository(checkout: str) -> tuple[tuple[int, int], tuple[int, int]]:
             obj_pack_fd = _check_optional_real_dir(obj_fd, "pack", label="repo_admission.objects.pack")
             if obj_pack_fd is not None:
                 try:
-                    os.close(obj_pack_fd)
-                except OSError:
-                    pass
-            _scan_dir_for_promisor(obj_fd)
+                    _check_pack_dir_for_promisor(obj_pack_fd)
+                finally:
+                    try:
+                        os.close(obj_pack_fd)
+                    except OSError:
+                        pass
         finally:
             try:
                 os.close(obj_fd)
@@ -2942,23 +2961,13 @@ def bootstrap_checker_context(
     *,
     stage: str,
     deployment_path: str,
+    default_sys_path: list[str],
 ) -> dict[str, Any]:
-    """Execute the §10 / DECISIONS-11A / DECISIONS-16 offline checker bootstrap in strict order.
+    """Execute the §10 / DECISIONS-11A / DECISIONS-16 / 17A / 17B offline checker bootstrap.
 
-    1. Verify ``-I -S -B`` flags and pre-authorization loaded-module whitelist (rejecting
-       ``-c``, unlisted external modules, producer modules, and polluted namespace packages).
-    2. Derive running checkout strictly from this module's own ``__file__``.
-    3. Read untrusted ``validation/v03-fit-environment.json`` strictly and extract ``git`` pin.
-    4. Verify ``/usr/bin/git`` SHA-256 and ``FORMAL_GIT_PATH`` resolution (DECISIONS-11A N1).
-    5. Admit repository metadata (DECISIONS-16 A1 + format-0 rejections) and open offline Git reader.
-    6. Load and verify post-tag authorizations (matrix/fit) and authenticate the bootstrap
-       expectation against matrix authorization and tagged Git blob (DECISIONS-11A N2).
-    7. Hash-verify and load the private deployment and its public/private ``RootId`` dirs.
-    8. Verify full checker environment (CPython/libm/arch with ``/proc/self/maps`` &
-       ``/proc/self/exe``), ``StandardLibrary``, DECISIONS-16 A2 checker ``sys.path``, and
-       post-auth full loaded-module whitelist against tagged blobs.
-    9. Cleanly close the Git batch process before returning verified artifacts/handles (B-1).
-
+    ``default_sys_path`` must be the interpreter's ``-I -S -B`` default ``sys.path`` recorded
+    by the entry point BEFORE appending ``checkout`` to the end of ``sys.path`` (never
+    reverse-derived from the deployment). Does NOT reassign or reorder ``sys.path``.
     Does NOT write any formal receipt. Caller must close ``public_dir`` and ``private_dir``.
     """
     if stage not in ("matrix", "fit"):
@@ -3014,6 +3023,8 @@ def bootstrap_checker_context(
         stdlib_roots = verify_standard_library(deployment["runtime"]["standard_library"])
         checker_sys_path = verify_checker_import_paths(
             deployment["runtime"]["import_paths"],
+            checkout=running_checkout,
+            default_sys_path=default_sys_path,
             numpy_root=deployment["runtime"]["numpy_root"],
             formal_wheel_root=deployment["runtime"]["formal_wheel"]["root"],
         )
