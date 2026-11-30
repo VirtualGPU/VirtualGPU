@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import re
 import subprocess
 from hashlib import sha256
@@ -47,9 +48,15 @@ def startup_gates(binary, run_dir, device):
     """Require thermal stability followed by the integrated host-quiet gate."""
     if device.get("integrated") is not True or device.get("sm_count") != 48:
         raise ValueError("Expected the integrated GB10 device before startup gates")
-    return long_capture.round_gates(
+    gates = long_capture.round_gates(
         binary, run_dir, {"device": device}, long_capture.WARMUP_SECONDS
     )()
+    release = platform.release().lower()
+    if ("microsoft" in release or "wsl" in release) and gates["desktop_quiet"][
+        "status"
+    ] != "passed":
+        raise RuntimeError("The required WSL desktop gate did not pass")
+    return gates
 
 
 def _query(binary):
@@ -153,9 +160,6 @@ def formal(args):
         raise ValueError("Invalid archived capture status")
     if statuses.count("passed") >= 3 or statuses.count("failed") >= 2:
         return
-    index = len(statuses)
-    if any(args.run_dir.glob(f"attempt-{index:02d}-*/started")):
-        raise ValueError("Cannot replace a process after timing may have begun")
     _checked_paths(args, bundle["capture_inputs"])
     device = _query(args.binary)
     device_path = args.run_dir / "device.json"

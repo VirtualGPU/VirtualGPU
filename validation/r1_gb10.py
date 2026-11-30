@@ -59,6 +59,8 @@ JUDGED_DEFAULT = {
 
 
 def _positive_number(value):
+    if isinstance(value, Fraction) and value > 0:
+        return value
     if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
         raise ValueError("Expected finite positive nanoseconds")
     return Fraction(str(value))
@@ -84,6 +86,11 @@ def validate_pilot_design(design):
             for field, value in zip(sync_load_share.KEY_FIELDS, POINTS[key], strict=True)
         ):
             raise ValueError("Unexpected pilot design geometry")
+        level, ctas, _, _ = POINTS[key]
+        if row["region_bytes"] != (64 << 10 if level == "l2" else 4 << 20):
+            raise ValueError("Unexpected pilot region size")
+        if row["dynamic_smem_bytes"] != sync_load_share.smem_request(ctas):
+            raise ValueError("Unexpected pilot carveout request")
         actual.append(key)
     if set(actual) != POINTS.keys():
         raise ValueError("Duplicate pilot design point")
@@ -317,7 +324,7 @@ def reduce_processes(schedule_record, runs):
             center = median(values)
             if (max(values) - min(values)) / center > Fraction(1, 10):
                 flags[key].append({"process": None, "reason": "rule 3"})
-            measured[key] = float(center)
+            measured[key] = center
     return {
         "status": "not decided"
         if any(flags[k] for k in POINTS if POINTS[k][0] == "l2")
@@ -580,11 +587,29 @@ def approved_freeze(frozen_path, expected_sha256, capture_inputs):
     if path.is_symlink() or not path.is_file():
         raise ValueError("Expected a regular frozen prediction file")
     frozen = path.read_bytes()
-    if sha256(frozen).hexdigest() != expected_sha256:
+    if sha256(frozen).hexdigest() != expected_sha256 or frozen != published_bytes(MANIFEST_PATH):
         raise ValueError("Published prediction freeze SHA-256 differs")
     bundle = json.loads(frozen)
     if bundle.get("device") != "gb10" or bundle.get("profile_sha256") != PROFILE_SHA256:
         raise ValueError("The frozen device or profile differs from the registration")
+    if (
+        bundle.get("one_and_two_barriers_bit_identical") is not True
+        or bundle.get("prediction_settings") != {"l2_state": "warm", "draws": 0, "seed": 17}
+        or bundle.get("predictions", {}).keys() != POINTS.keys()
+    ):
+        raise ValueError("The approved freeze lacks the registered prediction inventory or control")
+    core = bundle.get("core", {})
+    build = core.get("build", {})
+    if (
+        build.get("dirty") is not False
+        or build.get("result_class") != "formal"
+        or re.fullmatch(r"[0-9a-f]{40}", build.get("commit", "")) is None
+        or any(
+            re.fullmatch(r"[0-9a-f]{64}", core.get(name, "")) is None
+            for name in ("compiled_source_sha256", "wheel_sha256")
+        )
+    ):
+        raise ValueError("The approved freeze lacks the clean formal core identity")
     if (
         bundle.get("registrations") != registration_bindings()
         or bundle.get("sources") != source_bindings()
@@ -627,6 +652,17 @@ def capture_input_bindings(capture_inputs):
         for row in record["points"]
     ):
         raise ValueError("Schedule record contains fields outside the timing-free design")
+    design = [
+        {key: value for key, value in row["point"].items() if key != "field"}
+        | {"steps": row["steps"]}
+        for row in record["points"]
+    ]
+    validate_pilot_design(design)
+    if (
+        any(row["point"]["field"] != "points" for row in record["points"])
+        or capture_inputs["schedule"] != "".join(f"{row['steps']}\n" for row in design).encode()
+    ):
+        raise ValueError("Schedule bytes differ from the frozen lengths")
     long_launch.check_schedule(record, capture_inputs["schedule"])
     check_binary_receipt(capture_inputs, local_bindings)
     return local_bindings
@@ -673,6 +709,7 @@ def export_command(args):
 def archive_runs(run_dir):
     runs = []
     hashes = {}
+    started = set(run_dir.glob("attempt-*/started"))
     for index, path in enumerate(sorted(run_dir.glob("process-*.json"))):
         if path.name != f"process-{index:02d}.json":
             raise ValueError("Capture processes are missing or out of sequence")
@@ -683,6 +720,10 @@ def archive_runs(run_dir):
         if re.fullmatch(rf"attempt-{index:02d}-\d{{2,}}", attempt) is None:
             raise ValueError("The process is not bound to a registered attempt")
         attempt_dir = run_dir / attempt
+        marker = attempt_dir / "started"
+        if marker not in started:
+            raise ValueError("The captured process is missing its start marker")
+        started.remove(marker)
         startup = (attempt_dir / "startup.json").read_bytes()
         report = json.loads(startup)
         if (
@@ -706,6 +747,8 @@ def archive_runs(run_dir):
         ):
             hashes[f"{attempt}/{name}"] = sha256(content).hexdigest()
         runs.append(row)
+    if started:
+        raise ValueError("An unrecorded process may have started timing")
     return runs, hashes
 
 
@@ -722,6 +765,8 @@ def score_archive(bundle, run_dir, freeze_sha256, schedule_record):
         judgement = score_predictions(bundle["predictions"], reduced["measured"], reduced["status"])
     else:
         judgement = {"verdict": "not decided", "reason": "capture not qualified"}
+    if "measured" in reduced:
+        reduced["measured"] = {key: float(value) for key, value in reduced["measured"].items()}
     return {
         "freeze_sha256": freeze_sha256,
         "process_sha256": hashes,

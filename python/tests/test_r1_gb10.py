@@ -2,6 +2,7 @@
 
 import json
 import math
+from fractions import Fraction
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -325,6 +326,19 @@ def test_startup_requires_integrated_gb10_and_propagates_gate_failure(tmp_path, 
         )
 
 
+def test_wsl_cannot_skip_the_desktop_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(r1_gb10_capture.platform, "release", lambda: "Microsoft WSL2")
+    monkeypatch.setattr(
+        r1_gb10_capture.long_capture,
+        "round_gates",
+        lambda *_args: lambda: {"desktop_quiet": {"status": "not_applicable"}},
+    )
+    with pytest.raises(RuntimeError, match="desktop gate"):
+        r1_gb10_capture.startup_gates(
+            tmp_path / "binary", tmp_path, {"sm_count": 48, "integrated": True}
+        )
+
+
 def test_decision_order_and_all_cg_controls():
     def pred(base, fitted):
         return {"base": {"ns_per_step": base}, "r1": {"ns_per_step": fitted}}
@@ -356,7 +370,7 @@ def test_decision_order_and_all_cg_controls():
     assert r1.score_predictions(predictions, measured, "qualified")["both_wrong"]
 
 
-def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypatch):
+def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypatch, pilot_raw):
     files = {"pilot-design.json": b"design", "pilot-export-receipt.json": b"receipt"}
     for key in r1.POINTS:
         for length in ("short", "long"):
@@ -371,19 +385,14 @@ def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypa
     monkeypatch.setattr(r1, "PROFILE_SHA256", sha256(profile).hexdigest())
     monkeypatch.setattr(r1, "registration_bindings", lambda: {"a.md": "sha"})
     monkeypatch.setattr(r1, "source_bindings", lambda: {"a.py": "sha"})
+    schedule, record = r1.frozen_schedule(pilot_raw)
     bindings = {
         "binary": b"synthetic binary",
-        "schedule": b"synthetic schedule",
+        "schedule": schedule,
+        "schedule_record": r1.json_bytes(record),
         "sass": b"synthetic sass",
         "resources": b"synthetic resources",
     }
-    bindings["schedule_record"] = json.dumps(
-        {
-            "mode": sync_load_share.MODE,
-            "schedule_sha256": sha256(bindings["schedule"]).hexdigest(),
-            "points": [],
-        }
-    ).encode()
     bindings["sass_receipt"] = json.dumps(
         {
             "status": "passed",
@@ -402,6 +411,14 @@ def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypa
             "profile_sha256": r1.PROFILE_SHA256,
             "registrations": {"a.md": "sha"},
             "sources": {"a.py": "sha"},
+            "core": {
+                "build": {"commit": "a" * 40, "dirty": False, "result_class": "formal"},
+                "compiled_source_sha256": "b" * 64,
+                "wheel_sha256": "c" * 64,
+            },
+            "one_and_two_barriers_bit_identical": True,
+            "prediction_settings": {"l2_state": "warm", "draws": 0, "seed": 17},
+            "predictions": dict.fromkeys(r1.POINTS),
             "public_artifacts": {name: sha256(value).hexdigest() for name, value in files.items()},
             "capture_inputs": {name: sha256(value).hexdigest() for name, value in bindings.items()},
         }
@@ -411,15 +428,26 @@ def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypa
     bundle.write_bytes(raw)
 
     def published(command, **_kwargs):
-        assert command[-1] == f"refs/remotes/origin/main:{r1.APPROVAL_PATH}"
-        return json.dumps(
-            {"status": "approved", "manifest": r1.MANIFEST_PATH, "freeze_sha256": digest}
-        ).encode()
+        if command[-1] == f"refs/remotes/origin/main:{r1.APPROVAL_PATH}":
+            return json.dumps(
+                {"status": "approved", "manifest": r1.MANIFEST_PATH, "freeze_sha256": digest}
+            ).encode()
+        assert command[-1] == f"refs/remotes/origin/main:{r1.MANIFEST_PATH}"
+        return main_manifest
+
+    main_manifest = raw
 
     monkeypatch.setattr(r1.subprocess, "check_output", published)
     assert r1.approved_freeze(bundle, digest, bindings) == json.loads(raw)
+    bad_record = {**record, "points": []}
+    with pytest.raises(ValueError, match="full pilot design inventory"):
+        r1.capture_input_bindings({**bindings, "schedule_record": r1.json_bytes(bad_record)})
     with pytest.raises(ValueError, match="not approved"):
         r1.approved_freeze(bundle, "0" * 64, bindings)
+    main_manifest += b"\n"
+    with pytest.raises(ValueError, match="freeze SHA"):
+        r1.approved_freeze(bundle, digest, bindings)
+    main_manifest = raw
     with pytest.raises(ValueError, match="GB10 binary"):
         r1.approved_freeze(bundle, digest, {**bindings, "binary": b"changed"})
     (tmp_path / "pilot-design.json").write_bytes(b"changed")
@@ -428,6 +456,36 @@ def test_approval_checks_published_sha_and_actual_input_bytes(tmp_path, monkeypa
     bundle.write_bytes(raw + b"\n")
     with pytest.raises(ValueError, match="freeze SHA"):
         r1.approved_freeze(bundle, digest, bindings)
+
+
+def test_exact_measurement_does_not_round_the_half_error_boundary():
+    measured = {key: Fraction(100, 3) for key in r1.POINTS}
+    predictions = {
+        key: {
+            "base": {"ns_per_step": 30},
+            "r1": {"ns_per_step": 35 if key in r1.JUDGED_DEFAULT else 30},
+        }
+        for key in r1.POINTS
+    }
+    report = r1.score_predictions(predictions, measured, "qualified")
+    assert report["verdict"] == "reject on GB10"
+    assert report["closer"] == len(r1.JUDGED_DEFAULT)
+
+
+def test_closer_share_requires_at_least_two_thirds():
+    measured = {key: 100 for key in r1.POINTS}
+    judged = sorted(r1.JUDGED_DEFAULT)
+    predictions = {
+        key: {"base": {"ns_per_step": 100}, "r1": {"ns_per_step": 100}} for key in r1.POINTS
+    }
+    for index, key in enumerate(judged[:5]):
+        predictions[key] = {
+            "base": {"ns_per_step": 140},
+            "r1": {"ns_per_step": 102 if index < 3 else 150},
+        }
+    assert r1.score_predictions(predictions, measured, "qualified")["verdict"] == "reject on GB10"
+    predictions[judged[5]] = {"base": {"ns_per_step": 140}, "r1": {"ns_per_step": 102}}
+    assert r1.score_predictions(predictions, measured, "qualified")["verdict"] == "adopt on GB10"
 
 
 def test_formal_rejects_unapproved_freeze_before_any_device_operation(tmp_path, monkeypatch):
@@ -615,6 +673,13 @@ def test_formal_preserves_host_void_and_scores_three_processes(
     assert report["judgement"]["joint_verdict"] == "incomplete"
     assert report["reduction"]["host_voids"] == [0]
     assert gate_attempts == 5
+    extra_attempt = args.run_dir / "attempt-04-00"
+    extra_attempt.mkdir()
+    marker = extra_attempt / "started"
+    marker.touch()
+    with pytest.raises(ValueError, match="unrecorded process"):
+        r1.score_archive(bundle, args.run_dir, args.freeze_sha256, record)
+    marker.unlink()
     path = args.run_dir / "attempt-01-00" / "raw.json"
     path.write_bytes(path.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="raw timing or host evidence"):

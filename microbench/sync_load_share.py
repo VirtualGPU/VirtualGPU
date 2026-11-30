@@ -30,6 +30,10 @@ REUSE_POINTS = set(product(("l2", "dram"), (1,), ("disjoint",), LOADS)) | set(
 ARCHITECTURES = ("sm_89", "sm_121", "sm_121a")
 
 
+def smem_request(ctas):
+    return (CARVEOUT // ctas - RESERVED) // GRANULARITY * GRANULARITY
+
+
 def kernel_pattern(mode):
     symbol = {MODE: "12share_kernel", REUSE_MODE: "6kernel"}[mode]
     return rf"_ZN15sync_load_reuse{symbol}ILb([01])E"
@@ -153,7 +157,7 @@ def point_checks(raw, mode=MODE, *, strict_trace=True):
     pilot = "sizing_trials" in rows[0]
     for key, row in zip(keys, rows, strict=True):
         level, ctas, _, _ = key
-        request = (CARVEOUT // ctas - RESERVED) // GRANULARITY * GRANULARITY
+        request = smem_request(ctas)
         claimed = row["dynamic_smem_bytes"]
         total = (claimed + RESERVED) * ctas
         region = (64 << 10) if level == "l2" else dram_region
