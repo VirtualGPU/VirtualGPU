@@ -123,3 +123,52 @@ def test_publication_failure_preserves_evidence(tmp_path, monkeypatch, interrupt
         assert json.loads(result.read_bytes()) == {"score": 1}
     with pytest.raises(FileExistsError):
         artifacts.reserve_attempt(marker, {"freeze": "fixture"})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    (
+        b'{"a": {"b": [1, NaN]}}',
+        b'{"a": [{"b": Infinity}]}',
+        b'{"a": {"b": -Infinity}}',
+        b'{"a": [0, {"b": 1e999}]}',
+        b'{"a": {"b": [-1e999]}}',
+        b'{"a": 1.0E+400}',
+        b'{"a": {"b": 1, "b": 1}}',
+        b'[{"a": 1, "a": 2}]',
+        b'{"a": 1',
+        b"",
+        b'{"a": "\xff"}',
+        b'{"a": ' + b"9" * 5000 + b"}",
+        b"[" * 100000,
+    ),
+)
+def test_strict_json_rejects_ambiguous_or_non_finite_input(tmp_path, raw):
+    with pytest.raises(ValueError) as caught:
+        artifacts.strict_json(raw)
+    assert str(caught.value) in ("Duplicate JSON field", "Non-finite JSON number", "Invalid JSON")
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    (tmp_path / "archive.json").write_bytes(raw)
+    with pytest.raises(ValueError) as loaded:
+        artifacts.load_archives(tmp_path, {"official": reference("archive.json", raw)})
+    assert str(tmp_path) not in str(loaded.value)
+
+
+def test_strict_json_keeps_ordinary_values_exactly():
+    import math
+    import struct
+
+    raw = (
+        b'{"int": 9007199254740993, "negative": -7, "float": 0.1, "zero": -0.0, '
+        b'"tiny": 5e-324, "large": 1.7976931348623157e308, "exponent": 1E2, '
+        b'"text": "\\u00e9\\u4e2d", "raw": "\xc3\xa9", "nested": [true, null, {"k": []}]}'
+    )
+    value = artifacts.strict_json(raw)
+    assert value == json.loads(raw)
+    assert type(value["int"]) is int and value["int"] == 9007199254740993
+    assert type(value["exponent"]) is float and type(value["negative"]) is int
+    assert math.copysign(1.0, value["zero"]) == -1.0
+    for key in ("float", "zero", "tiny", "large"):
+        assert struct.pack("<d", value[key]) == struct.pack("<d", json.loads(raw)[key])
+    assert value["tiny"] > 0 and value["text"] == "\u00e9\u4e2d" and value["raw"] == "\u00e9"
+    assert artifacts.strict_json(raw.decode()) == value

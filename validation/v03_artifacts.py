@@ -1,6 +1,7 @@
 """Keep v0.3 forecast inputs and the one-time publication separate."""
 
 import json
+import math
 import os
 import stat
 from contextlib import ExitStack, contextmanager
@@ -55,8 +56,47 @@ def load_archives(root, references):
             raw = stream.read()
             if sha256(raw) != reference["sha256"]:
                 raise ValueError(f"{role}: archive SHA-256 mismatch")
-            archives[role] = json.loads(raw, object_pairs_hook=unique_object)
+            archives[role] = strict_json(raw)
     return archives
+
+
+class _Rejected(ValueError):
+    pass
+
+
+def _unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise _Rejected("Duplicate JSON field")
+    return result
+
+
+def _finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise _Rejected("Non-finite JSON number")
+    return value
+
+
+def _constant(_name):
+    raise _Rejected("Non-finite JSON number")
+
+
+def strict_json(raw):
+    """Parse JSON, rejecting duplicate fields and every number that is not finite.
+
+    Number literals such as 1e999 overflow to infinity in the standard parser.
+    The errors never quote the input. Callers check their own schema and bytes.
+    """
+    try:
+        return json.loads(
+            raw, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_constant
+        )
+    except _Rejected as error:
+        raise ValueError(str(error)) from None
+    except (ValueError, RecursionError):
+        # Includes malformed text, invalid UTF-8 and integers over the interpreter's digit limit.
+        raise ValueError("Invalid JSON") from None
 
 
 def unique_object(items):
