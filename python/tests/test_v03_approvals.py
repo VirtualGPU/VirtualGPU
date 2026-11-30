@@ -240,6 +240,96 @@ def test_disallowed_repository_features_are_refused(cloned, feature):
         approvals.admit_repository(str(cloned.clone))
 
 
+@pytest.mark.parametrize(
+    "feature",
+    (
+        "replace-empty-directory",
+        "replace-file",
+        "replace-link",
+        "replace-dangling-link",
+        "replace-reference",
+        "packed-replace-entry",
+        "packed-replace-entry-peeled",
+        "promisor-file",
+        "promisor-directory",
+        "promisor-link",
+        "promisor-dangling-link",
+        "promisor-name-only",
+        "pack-directory-unreadable",
+    ),
+)
+def test_replace_and_promisor_are_refused_at_their_exact_locations(cloned, monkeypatch, feature):
+    checkout, git = str(cloned.clone), cloned.clone / ".git"
+    main = cloned.git("rev-parse", "HEAD").strip()
+    approvals.admit_repository(checkout)
+    message = "disallowed feature"
+    if feature == "replace-empty-directory":
+        (git / "refs/replace").mkdir()
+    if feature == "replace-file":
+        (git / "refs/replace").write_bytes(b"")
+    if feature == "replace-link":
+        (git / "refs/replace").symlink_to(git / "refs/heads")
+    if feature == "replace-dangling-link":
+        (git / "refs/replace").symlink_to(git / "absent")
+    if feature == "replace-reference":
+        cloned.git("replace", main, main + "~1", cwd=cloned.clone)
+        assert (git / "refs/replace" / main).is_file()
+    if feature.startswith("packed-replace-entry"):
+        cloned.git("replace", main, main + "~1", cwd=cloned.clone)
+        cloned.git("pack-refs", "--all", cwd=cloned.clone)
+        shutil.rmtree(git / "refs/replace")
+        assert f" refs/replace/{main}\n" in (git / "packed-refs").read_text()
+        if feature.endswith("peeled"):
+            with (git / "packed-refs").open("ab") as stream:
+                stream.write(b"^" + main.encode() + b"\n")
+    pack = git / "objects/pack"
+    if feature == "promisor-file":
+        (pack / "pack-fixture.promisor").write_bytes(b"")
+    if feature == "promisor-directory":
+        (pack / "pack-fixture.promisor").mkdir()
+    if feature == "promisor-link":
+        (pack / "pack-fixture.promisor").symlink_to(git / "HEAD")
+    if feature == "promisor-dangling-link":
+        (pack / "pack-fixture.promisor").symlink_to(git / "absent")
+    if feature == "promisor-name-only":
+        (pack / ".promisor").write_bytes(b"")
+    if feature == "pack-directory-unreadable":
+        real = os.listdir
+
+        def unreadable(target):
+            if isinstance(target, int) and os.path.samefile(f"/proc/self/fd/{target}", pack):
+                raise PermissionError("fixture")
+            return real(target)
+
+        monkeypatch.setattr(approvals.os, "listdir", unreadable)
+        message = "pack directory cannot be read"
+    with pytest.raises(approvals.AuthorityError, match=message):
+        approvals.admit_repository(checkout)
+    with pytest.raises(approvals.AuthorityError, match=message):
+        strict(cloned)
+
+
+def test_repository_without_a_pack_directory_or_with_other_pack_names_is_admitted(cloned):
+    checkout, git = str(cloned.clone), cloned.clone / ".git"
+    (git / "objects/pack/promisor").write_bytes(b"")
+    (git / "objects/pack/pack-fixture.promisor.keep").write_bytes(b"")
+    (git / "objects/promisor.promisor").write_bytes(b"")
+    approvals.admit_repository(checkout)
+    for name in ("promisor", "pack-fixture.promisor.keep"):
+        (git / "objects/pack" / name).unlink()
+    _unpack(cloned)
+    for moved in (cloned.clone.parent).glob("*.pack"):
+        moved.unlink()
+    assert not any((git / "objects/pack").iterdir())
+    (git / "objects/pack").rmdir()
+    approvals.admit_repository(checkout)
+    reader = strict(cloned)
+    main = reader.pin_published_main()
+    record = reader.history()
+    assert record.blob(main, "notes.txt") == b"notes\n"
+    reader.finish()
+
+
 def test_checkout_path_must_be_canonical_and_real(cloned, tmp_path):
     alias = tmp_path / "alias"
     alias.symlink_to(cloned.clone)
@@ -2473,8 +2563,10 @@ def test_marker_arguments_are_checked_before_anything_is_written(public_root):
 # The pre-authorization import boundary, in a real interpreter.
 
 TRACE = """
-import sys
-sys.path.insert(0, sys.argv[1])
+import datetime, hashlib, json, os, re, stat, subprocess, sys, threading
+before = list(sys.path)
+sys.path.append(sys.argv[1])
+assert sys.path == before + [sys.argv[1]]
 from validation import v03_approvals as approvals
 approvals.GIT_CONFIG = open(sys.argv[2] + "/.git/config", "rb").read()
 approvals.REGISTRATIONS = eval(sys.argv[3])
@@ -2496,14 +2588,15 @@ def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
         chain.publish(name)
     chain.at_tag()
     root = str(Path(approvals.__file__).resolve().parents[1])
+    entry = chain.repo.upstream.parent / "entry.py"
+    entry.write_text(TRACE)
     output = subprocess.check_output(
         [
             sys.executable,
             "-I",
             "-S",
             "-B",
-            "-c",
-            TRACE,
+            str(entry),
             root,
             str(chain.repo.clone),
             repr(chain.registrations),
@@ -2512,6 +2605,59 @@ def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
         env={"PATH": "/usr/bin"},
     )
     assert output == b"[]\n"
+
+
+SHADOWED = ("datetime", "hashlib", "json", "re", "stat", "subprocess", "threading")
+STARTUP = """
+import sys
+{standard}
+root = sys.argv[1]
+{place}
+from validation import v03_approvals, v03_artifacts
+names = sys.argv[2].split(",")
+assert sys.path.count(root) == 1 and all(name in sys.modules for name in names)
+inside = [name for name in names if (sys.modules[name].__file__ or "").startswith(root + "/")]
+print(sys.path.index(root) == len(sys.path) - 1, inside)
+"""
+
+
+@pytest.mark.parametrize(
+    ("standard", "place", "safe"),
+    (
+        ("import " + ", ".join(SHADOWED), "sys.path.append(root)", True),
+        ("", "sys.path.append(root)", True),
+        ("import " + ", ".join(SHADOWED), "sys.path.insert(0, root)", True),
+        ("", "sys.path.insert(0, root)", False),
+    ),
+    ids=("imports-then-append", "append-only", "imports-then-front", "front-only"),
+)
+def test_checkout_file_named_like_a_standard_module_loads_only_when_checkout_is_first(
+    tmp_path, standard, place, safe
+):
+    """A real -I -S -B file entry. This layer has no formal entry: it states the rule only."""
+    root = tmp_path / "checkout"
+    (root / "validation").mkdir(parents=True)
+    source = Path(approvals.__file__).resolve().parent
+    for name in ("holdout.py", "v03_artifacts.py", "v03_approvals.py"):
+        shutil.copy(source / name, root / "validation" / name)
+    for name in SHADOWED:
+        (root / f"{name}.py").write_text(
+            "raise SystemExit('a checkout file replaced a standard module')\n"
+        )
+    entry = tmp_path / "entry.py"
+    entry.write_text(STARTUP.format(standard=standard, place=place))
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(entry), str(root), ",".join(SHADOWED)],
+        env={"PATH": "/usr/bin"},
+        capture_output=True,
+        text=True,
+    )
+    if safe:
+        last = place == "sys.path.append(root)"
+        assert (result.returncode, result.stdout) == (0, f"{last} []\n"), result.stderr
+    else:
+        assert result.returncode != 0
+        assert "a checkout file replaced a standard module" in result.stderr
 
 
 def test_authority_module_source_imports_no_plan_or_third_party_module():

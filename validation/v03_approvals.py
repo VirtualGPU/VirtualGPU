@@ -295,7 +295,12 @@ def _admit(root, opened):
     ]
     if any(_kind(directory, name) for directory, name in refused):
         raise AuthorityError("The repository uses a disallowed feature")
-    if pack is not None and any(name.endswith(".promisor") for name in os.listdir(pack)):
+    try:
+        packed = [] if pack is None else os.listdir(pack)
+    except OSError:
+        raise AuthorityError("The pack directory cannot be read") from None
+    # Any direct entry of the pack directory with this ending, whatever its type.
+    if any(name.endswith(".promisor") for name in packed):
         raise AuthorityError("The repository uses a disallowed feature")
     if _kind(git, "packed-refs"):
         try:
