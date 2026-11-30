@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from copy import deepcopy
 
 from validation.holdout import sha256
@@ -166,3 +167,38 @@ def _case_methods(results, branch, names):
         }
         for cache in CACHES
     }
+
+
+# Not used by any archive yet. Publishing a changed failure reason needs owner approval.
+PATH_PLACEHOLDER = "<path>"
+_PATH_START = re.compile(
+    r"(?:(?<=file://)|(?<=file://localhost)|(?<![A-Za-z0-9._~<$/-]))/(?=[A-Za-z0-9_.])"
+)
+_UNQUOTED_END = re.compile(r"[\s\"'`:;,()\[\]{}<>|=*?]")
+
+
+def public_reason(reason):
+    """Replace each absolute POSIX path in a failure reason and keep all other text.
+
+    A path directly after a quotation mark runs to the matching mark on the same line.
+    Any other path ends at whitespace or at one of the characters ``"'`:;,()[]{}<>|=*?``,
+    so the rest of an unquoted path that contains one of them stays in the text.
+    Relative paths, home-relative paths and Windows paths are left unchanged.
+    """
+    if not isinstance(reason, str):
+        raise ValueError("Expected a text failure reason")
+    parts, position = [], 0
+    while match := _PATH_START.search(reason, position):
+        start = match.start()
+        quote = reason[start - 1] if start and reason[start - 1] in "\"'`" else None
+        line_end = reason.find("\n", start)
+        line_end = len(reason) if line_end == -1 else line_end
+        end = reason.find(quote, start, line_end) if quote else -1
+        if end == -1:
+            stop = _UNQUOTED_END.search(reason, start)
+            end = stop.start() if stop else len(reason)
+            if reason[end - 1] == "." and end - start > 2:
+                end -= 1
+        parts += [reason[position:start], PATH_PLACEHOLDER]
+        position = end
+    return "".join((*parts, reason[position:]))

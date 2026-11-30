@@ -368,3 +368,65 @@ def test_full_bundle_separates_roles_and_binds_sensitivity_profiles():
         assert set(variant["forecasts"]["gb10-attention"]["only"]["cold"]) == {"core"}
     assert coverage["official"]["gb10-gemm"]["failed_rows_by_stage"] == {"capture_aot": 6}
     assert bodies == {}
+
+
+@pytest.mark.parametrize(
+    ("reason", "public"),
+    (
+        ("[Errno 2] No such file: '/home/user/my dir/x.ptx'", "[Errno 2] No such file: '<path>'"),
+        ('File "/opt/a b/c.py", line 3, in f', 'File "<path>", line 3, in f'),
+        ("opened `/srv/cache (old)/k.json` twice", "opened `<path>` twice"),
+        ("/tmp/work/k.ptx:12:3: error: bad operand", "<path>:12:3: error: bad operand"),
+        ("copy /a/b.ptx to /c/d.cubin.", "copy <path> to <path>."),
+        ("(/a/b) [/c/d, /e] {/f}", "(<path>) [<path>, <path>] {<path>}"),
+        ("PATH=/usr/local/bin:/usr/bin", "PATH=<path>:<path>"),
+        ("ptxas /x/k.ptx -o /x/k.cubin failed", "ptxas <path> -o <path> failed"),
+        ("see file:///home/user/x.ptx", "see file://<path>"),
+        ("see file://localhost/home/user/x.ptx now", "see file://localhost<path> now"),
+        ("outer \"cannot open '/a/b c/d'\" end", "outer \"cannot open '<path>'\" end"),
+        ("first '/a/b\nsecond line", "first '<path>\nsecond line"),
+        ("directory /var/tmp/ is full", "directory <path> is full"),
+        ("/only/a/path", "<path>"),
+        ("already <path> here", "already <path> here"),
+    ),
+)
+def test_public_reason_replaces_absolute_paths_only(reason, public):
+    from validation.v03_forecast_rows import public_reason
+
+    assert public_reason(reason) == public
+    assert public_reason(public) == public
+
+
+@pytest.mark.parametrize(
+    "reason",
+    (
+        "",
+        "/",
+        "a / b",
+        "ratio 3/4 and/or n/a",
+        "x = a/b + c/d",
+        "kernel m64n128k32-w4-s4-g1 for sm_89/ptxas",
+        "tolerance +/- 2 on 2026/11/30",
+        "http://example.com/a/b",
+        "relative ../a/b and ~/c stay",
+        "</tag> and $HOME/x",
+        "shared memory 163840 B exceeds 101376 B",
+    ),
+)
+def test_public_reason_keeps_text_without_absolute_paths(reason):
+    from validation.v03_forecast_rows import public_reason
+
+    assert public_reason(reason) == reason
+
+
+def test_public_reason_cases_that_need_a_decision():
+    """Unquoted paths are cut at the first delimiter. The rest of such a path stays public."""
+    from validation.v03_forecast_rows import public_reason
+
+    assert public_reason("cannot open /home/user/my dir/x.ptx") == "cannot open <path> dir/x.ptx"
+    assert public_reason("cannot open /srv/a,b/x.ptx") == "cannot open <path>,b/x.ptx"
+    assert public_reason("cannot open /srv/a(1)/x.ptx") == "cannot open <path>(1)<path>"
+    assert public_reason("C:/Users/name/x.ptx") == "C:<path>"
+    assert public_reason("see //server/share/x") == "see //server/share/x"
+    with pytest.raises(ValueError):
+        public_reason(["registers_per_thread"])
