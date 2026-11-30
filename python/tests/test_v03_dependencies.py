@@ -202,3 +202,79 @@ def test_strict_git_launches_are_registered_one_by_one_and_bound_to_their_source
         (tmp_path / path).write_text(changed, encoding="utf-8")
         with pytest.raises(ValueError, match="Unreviewed dynamic call"):
             import_closure(tmp_path, roots, tracked, APPROVED_SITES)
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        'subprocess.Popen(["git", "status"], -1, "/other/program")',
+        'subprocess.run(["git", "status"], *extra)',
+        'subprocess.check_output(["git", "status"], env={"PATH": "/other"})',
+        'subprocess.run(["git", "status"], env=environment)',
+        'subprocess.run(["git", "status"], executable="/other/program")',
+        'subprocess.run(["git", "status"], shell=False)',
+        'subprocess.run(["git", "status"], **options)',
+        'subprocess.run(["git", "status"], stdin=stream)',
+        'subprocess.run(["git", "status"], preexec_fn=hook)',
+        'subprocess.run(["git", "status"], cwd=root, timeout=5)',
+        "subprocess.run([])",
+        "subprocess.run(())",
+        'subprocess.run(*[["git", "status"]])',
+        'subprocess.run(args=["git", "status"])',
+        'os.system(["git", "status"])',
+        'os.system("git status")',
+    ),
+)
+def test_literal_git_exemption_is_an_allowlist(tmp_path, call):
+    source = (
+        "import os\nimport subprocess\n"
+        f"def launch(extra, environment, options, stream, hook, root):\n    {call}\n"
+    )
+    tracked = write_sources(tmp_path, {"entry.py": source})
+    with pytest.raises(ValueError, match="Unreviewed dynamic call"):
+        import_closure(tmp_path, ("entry",), tracked, {})
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        'subprocess.check_output(["git", *arguments], cwd=root)',
+        'subprocess.run(["git", "status"], cwd=root, capture_output=True, text=True, check=False)',
+        'subprocess.check_call(("git", "status"))',
+        'subprocess.call(["git"])',
+    ),
+)
+def test_literal_git_exemption_allows_only_the_four_plain_keywords(tmp_path, call):
+    source = f"import subprocess\ndef launch(arguments, root):\n    {call}\n"
+    tracked = write_sources(tmp_path, {"entry.py": source})
+    assert import_closure(tmp_path, ("entry",), tracked, {}) == {"entry.py"}
+
+
+LAUNCHERS = (
+    *(f"os.exec{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+    *(f"os.spawn{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+    "os.posix_spawn",
+    "os.posix_spawnp",
+    "os.popen",
+    "subprocess.getoutput",
+    "subprocess.getstatusoutput",
+    "asyncio.create_subprocess_exec",
+    "asyncio.create_subprocess_shell",
+    "pty.spawn",
+    "importlib.__import__",
+)
+
+
+@pytest.mark.parametrize("target", LAUNCHERS)
+@pytest.mark.parametrize("form", ("direct", "module-alias", "name-import"))
+def test_direct_launch_and_import_functions_always_need_registration(tmp_path, target, form):
+    module, _, name = target.partition(".")
+    if form == "direct":
+        source = f'import {module}\n{target}(["git", "status"])\n'
+    elif form == "module-alias":
+        source = f'import {module} as renamed\nrenamed.{name}(["git", "status"])\n'
+    else:
+        source = f'from {module} import {name} as renamed\nrenamed(["git", "status"])\n'
+    tracked = write_sources(tmp_path, {"entry.py": source})
+    with pytest.raises(ValueError, match="Unreviewed dynamic call"):
+        import_closure(tmp_path, ("entry",), tracked, {})

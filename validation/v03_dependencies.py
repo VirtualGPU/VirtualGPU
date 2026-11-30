@@ -153,19 +153,14 @@ class _Calls(ast.NodeVisitor):
             "builtins.eval",
             "builtins.__import__",
             "importlib.import_module",
+            "importlib.__import__",
             "importlib.util.spec_from_file_location",
             "runpy.run_module",
             "runpy.run_path",
         }
-        launcher = target in {
-            "subprocess.Popen",
-            "subprocess.run",
-            "subprocess.check_call",
-            "subprocess.check_output",
-            "subprocess.call",
-            "os.system",
-        }
-        if dynamic or (launcher and not _literal_git(node)):
+        launcher = target in _SUBPROCESS_LAUNCHERS or target in _OTHER_LAUNCHERS
+        exempt = target in _SUBPROCESS_LAUNCHERS and _literal_git(node)
+        if dynamic or (launcher and not exempt):
             self.sites.append(
                 DynamicSite(
                     self.path,
@@ -178,15 +173,57 @@ class _Calls(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+_SUBPROCESS_LAUNCHERS = frozenset(
+    {
+        "subprocess.Popen",
+        "subprocess.run",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.call",
+    }
+)
+# These start a program too. None of them can use the literal git exemption.
+_OTHER_LAUNCHERS = frozenset(
+    {
+        "os.system",
+        "os.popen",
+        "os.posix_spawn",
+        "os.posix_spawnp",
+        *(f"os.exec{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+        *(f"os.spawn{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+        "asyncio.create_subprocess_exec",
+        "asyncio.create_subprocess_shell",
+        "pty.spawn",
+    }
+)
+_PLAIN_GIT_KEYWORDS = frozenset({"cwd", "capture_output", "text", "check"})
+
+
 def _literal_git(node):
+    """Whether a subprocess call is a plain git command that needs no registration.
+
+    Exactly one positional argument, a nonempty list or tuple literal whose first item
+    is the constant "git", and only the keywords cwd, capture_output, text and check.
+    Every other form is registered by exact position. This is an allowlist: a further
+    positional argument, an expanded argument or any other keyword can replace the
+    program, its environment or its shell.
+
+    Limits. Only static, recognizable calls are inspected. A call reached through
+    getattr, a rebound name, sys.modules or a wrapper is not guaranteed to be found,
+    and multiprocessing and native loading are outside this scan. An exempt call only
+    shows that the top-level program name is the literal git. Git arguments can still
+    start other programs, for example through an alias. A passing scan is not a claim
+    that no other launch exists.
+    """
     return (
-        bool(node.args)
+        len(node.args) == 1
         and isinstance(node.args[0], (ast.List, ast.Tuple))
         and bool(node.args[0].elts)
         and isinstance(node.args[0].elts[0], ast.Constant)
         and node.args[0].elts[0].value == "git"
-        # A keyword can replace the program or add a shell. Expanded keywords can hide either.
-        and not any(keyword.arg in (None, "executable", "shell") for keyword in node.keywords)
+        and all(keyword.arg in _PLAIN_GIT_KEYWORDS for keyword in node.keywords)
     )
 
 
