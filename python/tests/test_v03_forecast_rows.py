@@ -449,7 +449,7 @@ APPROVED = ("/srv/run", "/srv/run/cache", "/opt/tools/bin/ptxas", "/srv")
         ("near /srv/running/x and /srvx/y", "near <path> and <path>"),
         ("file:///srv/run/k.ptx", "file://<path>"),
         ("'/srv/run/my dir/k.ptx' missing", "'<path>' missing"),
-        ("open /srv/run/k.ptx中文 failed", "open <path>中文 failed"),
+        ("open /srv/run/k.ptx\u00e9\u00e8 failed", "open <path>\u00e9\u00e8 failed"),
         ("open /srv/run/k.ptx(1) failed", "open <path>(1) failed"),
         ("ratio 3/4 under /srv", "ratio 3/4 under <path>"),
         ("see srv/run/cache and run/cache", "see srv/run/cache and run/cache"),
@@ -471,7 +471,14 @@ def test_public_reason_with_approved_paths_still_has_known_gaps():
     # A path that was never bound and holds a comma.
     assert public_reason("open /var/a,b/k.ptx", APPROVED) == "open <path>,b/k.ptx"
     # Other text that follows an unbound path without a delimiter is swallowed.
-    assert public_reason("open /var/k.ptx中文 failed", APPROVED) == "open <path> failed"
-    for invalid in ("relative/run", "/srv/my dir", "/srv/a,b", "/srv/中", "/srv//run", "/srv/run/"):
+    assert public_reason("open /var/k.ptx\u00e9\u00e8 failed", APPROVED) == "open <path> failed"
+    for invalid in (
+        "relative/run",
+        "/srv/my dir",
+        "/srv/a,b",
+        "/srv/\u00e9",
+        "/srv//run",
+        "/srv/run/",
+    ):
         with pytest.raises(ValueError, match="Approved paths"):
             public_reason("text", (invalid,))
