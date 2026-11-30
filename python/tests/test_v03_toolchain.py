@@ -790,3 +790,189 @@ def test_toolchain_records_must_be_strict_utf8(bound_toolchain, record, encoding
             load_expectation(raw)
         else:
             load_private_binding(raw, public)
+
+
+PATH_FIELDS = (
+    "wheel-archive",
+    "wheel-root",
+    "core-archive",
+    "core-root",
+    "import-path",
+    "assembler",
+    "native",
+    "HOME",
+    "TMPDIR",
+    "TRITON_CACHE_DIR",
+    "PATH-first",
+    "PATH-last",
+    "standard-library",
+)
+BAD_SPELLINGS = {
+    "double-slash": "/fixture//payload",
+    "leading-double-slash": "//fixture/payload",
+    "dot-level": "/fixture/./payload",
+    "parent-level": "/fixture/../payload",
+    "trailing-slash": "/fixture/payload/",
+    "trailing-dot-level": "/fixture/payload/.",
+    "root-only": "/",
+    "relative": "fixture/payload",
+    "empty": "",
+    "space": "/fixture/pay load",
+    "non-ascii": "/fixture/paýload",
+    "control": "/fixture/pay\x1fload",
+    "newline": "/fixture/payload\n",
+    "comma": "/fixture/pay,load",
+    "colon": "/fixture/pay:load",
+    "quote": "/fixture/pay'load",
+    "backslash": "/fixture/pay\\load",
+    "leading-plus": "/fixture/+payload",
+    "leading-hyphen": "/fixture/-payload",
+    "leading-hyphen-first-level": "/-fixture/payload",
+}
+GOOD_SPELLINGS = ("/fixture/payload", "/fixture/.cache/pay_load", "/f/a+b/c-d/e.f", "/0/1.2-3+4")
+
+
+def _set_path(binding, field, value):
+    if field.startswith("wheel-"):
+        binding["wheels"][0][field.removeprefix("wheel-")] = value
+    elif field.startswith("core-"):
+        binding["core"][field.removeprefix("core-")] = value
+    elif field == "import-path":
+        binding["import_paths"][1] = value
+    elif field == "assembler":
+        binding["assemblers"][0]["path"] = value
+    elif field == "native":
+        binding["native_files"][0]["path"] = value
+    elif field == "PATH-first":
+        binding["environment"]["PATH"] = f"{value}:/usr/bin"
+    elif field == "PATH-last":
+        binding["environment"]["PATH"] = f"/usr/bin:{value}"
+    elif field == "standard-library":
+        binding["standard_library"] = [value]
+    else:
+        binding["environment"][field] = value
+
+
+@pytest.mark.parametrize("field", PATH_FIELDS)
+@pytest.mark.parametrize("spelling", sorted(BAD_SPELLINGS))
+def test_every_bound_path_is_checked_as_written(bound_toolchain, field, spelling):
+    from validation.v03_toolchain import load_expectation, load_private_binding
+
+    expectation, binding, _, encode = bound_toolchain
+    value = BAD_SPELLINGS[spelling]
+    if field.startswith("PATH-") and spelling == "colon":
+        value = "/fixture/payload::/other"
+    _set_path(binding, field, value)
+    with pytest.raises(ValueError, match="Private toolchain binding") as caught:
+        load_private_binding(encode(binding), load_expectation(encode(expectation)))
+    assert "fixture" not in str(caught.value) and "payload" not in str(caught.value)
+
+
+@pytest.mark.parametrize("field", PATH_FIELDS)
+@pytest.mark.parametrize("value", GOOD_SPELLINGS)
+def test_every_bound_path_accepts_the_registered_characters(bound_toolchain, field, value):
+    from validation.v03_toolchain import load_expectation, load_private_binding
+
+    expectation, binding, _, encode = bound_toolchain
+    _set_path(binding, field, value)
+    toolchain = load_private_binding(encode(binding), load_expectation(encode(expectation)))
+    assert toolchain.environment["PATH"].split(":")[0]
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "/usr/lib/site-packages",
+        "/opt/dist-packages/python3",
+        "/site-packages",
+        "/usr/lib/python3.12/site-packages",
+    ),
+)
+def test_a_package_directory_cannot_be_bound_as_the_standard_library(bound_toolchain, value):
+    from validation.v03_toolchain import load_expectation, load_private_binding
+
+    expectation, binding, _, encode = bound_toolchain
+    binding["standard_library"] = [value]
+    with pytest.raises(ValueError, match="Private toolchain binding"):
+        load_private_binding(encode(binding), load_expectation(encode(expectation)))
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "duplicate",
+        "dot-level",
+        "double-slash",
+        "trailing-slash",
+        "missing-directory",
+        "extra-directory",
+        "wrong-order",
+        "not-a-list",
+        "not-text",
+        "absent-on-disk",
+        "regular-file",
+        "symlink-root",
+        "symlink-ancestor",
+        "replaced-by-symlink",
+    ),
+)
+def test_standard_library_directories_are_compared_as_written(bound_toolchain, change):
+    from validation.v03_toolchain import (
+        ToolchainMismatch,
+        load_expectation,
+        load_private_binding,
+        observe_boundary,
+    )
+
+    expectation, binding, runtime, encode = bound_toolchain
+    public = load_expectation(encode(expectation))
+    library = Path(binding["standard_library"][0])
+    second = library.parent / "lib-dynload"
+    second.mkdir()
+    binding["standard_library"] = [str(library), str(second)]
+    runtime.standard_library = [str(library), str(second)]
+    if change in ("symlink-root", "symlink-ancestor"):
+        real = library.parent / "real"
+        (real / "nested").mkdir(parents=True)
+        link = library.parent / "link"
+        link.symlink_to(real / "nested" if change == "symlink-root" else real)
+        bound = str(link) if change == "symlink-root" else str(link / "nested")
+        binding["standard_library"] = [str(library), bound]
+        runtime.standard_library = [str(library), bound]
+    toolchain = load_private_binding(encode(binding), public)
+    if change not in ("symlink-root", "symlink-ancestor"):
+        observe_boundary(public, toolchain, runtime)
+    observed = runtime.standard_library
+    if change == "duplicate":
+        observed.append(observed[0])
+    if change == "dot-level":
+        observed[1] = str(library.parent / "." / "lib-dynload").replace(
+            "/lib-dynload", "/./lib-dynload"
+        )
+    if change == "double-slash":
+        observed[1] = str(second).replace("/lib-dynload", "//lib-dynload")
+    if change == "trailing-slash":
+        observed[1] += "/"
+    if change == "missing-directory":
+        observed.pop()
+    if change == "extra-directory":
+        (library.parent / "other").mkdir()
+        observed.append(str(library.parent / "other"))
+    if change == "wrong-order":
+        observed.reverse()
+    if change == "not-a-list":
+        runtime.standard_library = tuple(observed)
+    if change == "not-text":
+        observed[1] = second
+    if change == "absent-on-disk":
+        second.rmdir()
+    if change == "regular-file":
+        second.rmdir()
+        second.write_bytes(b"")
+    if change == "replaced-by-symlink":
+        second.rmdir()
+        (library.parent / "moved").mkdir()
+        second.symlink_to(library.parent / "moved")
+    with pytest.raises(ToolchainMismatch, match="interpreter") as caught:
+        observe_boundary(public, toolchain, runtime)
+    assert SENTINEL not in str(caught.value)

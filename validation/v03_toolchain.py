@@ -311,20 +311,40 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 BUILTIN_ORIGINS = ("built-in", "frozen")
 
 
-SAFE_PATH = re.compile(r"(?:/[A-Za-z0-9._+-]+)+")
+SAFE_PATH = re.compile(r"(?:/[A-Za-z0-9._][A-Za-z0-9._+-]*)+")
+PACKAGE_DIRECTORIES = frozenset({"site-packages", "dist-packages"})
 
 
 def safe_path(value):
-    """A bound private path: ASCII, absolute, normalized, with unambiguous characters only.
+    """A bound private path as written: ASCII, absolute, normalized, unambiguous.
 
-    Each component holds letters, digits, dot, underscore, plus or hyphen, so the end of
-    such a path is certain wherever a tool quotes it.
+    Each component holds letters, digits, dot, underscore, plus or hyphen and does not
+    start with plus or hyphen, so the end of such a path is certain wherever a tool
+    quotes it and it cannot be read as an option. Check the text before any Path is built,
+    because a Path silently drops repeated slashes, dot components and a final slash.
     """
     return (
-        isinstance(value, str)
+        type(value) is str
         and SAFE_PATH.fullmatch(value) is not None
         and not {".", ".."} & set(value.split("/"))
     )
+
+
+def _path(value):
+    if not safe_path(value):
+        raise ValueError("Private toolchain binding: a bound path is not written canonically")
+    return Path(value)
+
+
+def _real_directory(value):
+    """Require an existing directory that no symlink leads to at any level."""
+    if not safe_path(value):
+        raise ValueError("Directory is not written canonically")
+    current = "/"
+    for part in value.split("/")[1:]:
+        current = os.path.join(current, part)
+        if not stat.S_ISDIR(os.lstat(current).st_mode):
+            raise ValueError("Directory path passes through a link or a file")
 
 
 class ToolchainMismatch(ValueError):
@@ -474,7 +494,7 @@ def _directories(paths):
         or not all(map(safe_path, paths))
         or len(set(paths)) != len(paths)
     ):
-        raise ValueError("Private toolchain binding: expected distinct absolute directories")
+        raise ValueError("Private toolchain binding: expected distinct canonical directories")
     return tuple(paths)
 
 
@@ -514,9 +534,9 @@ def load_private_binding(raw, expectation):
 
     wheels = tuple(
         WheelPin(
-            Path(row["archive"]),
+            _path(row["archive"]),
             public["sha256"],
-            Path(row["root"]),
+            _path(row["root"]),
             public["distribution"],
             public["version"],
             _modules(row["modules"]),
@@ -533,9 +553,9 @@ def load_private_binding(raw, expectation):
             raise ValueError("Private toolchain binding: invalid version output") from None
         if hashlib.sha256(output).hexdigest() != public["version_output_sha256"]:
             raise ValueError("Private toolchain binding: assembler version output differs")
-        assemblers.append(PtxasPin(Path(row["path"]), public["sha256"], output, public["target"]))
+        assemblers.append(PtxasPin(_path(row["path"]), public["sha256"], output, public["target"]))
     natives = {
-        public["role"]: NativePin(Path(row["path"]), public["sha256"])
+        public["role"]: NativePin(_path(row["path"]), public["sha256"])
         for public, row in local("native_files", ("role", "path"), "role")
     }
     core = record["core"]
@@ -551,7 +571,15 @@ def load_private_binding(raw, expectation):
     core = dict(core, modules=_modules(core["modules"]))
     if CORE_MODULE not in dict(core["modules"]):
         raise ValueError("Private toolchain binding: the core wheel must bind the native core")
-    toolchain = PrivateToolchain(
+    # Every remaining path is checked as written, before it is used anywhere.
+    for value in (core["archive"], core["root"], *environment["PATH"].split(":")):
+        _path(value)
+    for key in PRIVATE_ENVIRONMENT - {"PATH"}:
+        _path(environment[key])
+    library = _directories(record["standard_library"])
+    if any(PACKAGE_DIRECTORIES & set(path.split("/")) for path in library):
+        raise ValueError("Private toolchain binding: a package directory is not a standard library")
+    return PrivateToolchain(
         wheels,
         core,
         _directories(record["import_paths"]),
@@ -559,16 +587,8 @@ def load_private_binding(raw, expectation):
         tuple(natives.values()),
         natives["interpreter"].path,
         {**PUBLIC_ENVIRONMENT, **environment},
-        tuple(map(Path, _directories(record["standard_library"]))),
+        library,
     )
-    bound = [pin.path for pin in (*toolchain.assemblers, *toolchain.native_files)]
-    for pin in toolchain.wheels:
-        bound += [pin.archive, pin.root]
-    bound += [core["archive"], core["root"], *environment["PATH"].split(":")]
-    bound += [environment[key] for key in PRIVATE_ENVIRONMENT - {"PATH"}]
-    if not all(safe_path(str(path)) for path in bound):
-        raise ValueError("Private toolchain binding: a bound path has ambiguous characters")
-    return toolchain
 
 
 def verify_loaded_modules(modules, wheels, repository, reviewed_sources, standard_library):
@@ -596,10 +616,8 @@ def verify_loaded_modules(modules, wheels, repository, reviewed_sources, standar
             if path.is_relative_to(repository):
                 found = path.relative_to(repository).as_posix() in reviewed_sources
             else:
-                found = any(
-                    path.is_relative_to(root)
-                    and not {"site-packages", "dist-packages"} & set(path.relative_to(root).parts)
-                    for root in standard_library
+                found = not PACKAGE_DIRECTORIES & set(path.parts) and any(
+                    path.is_relative_to(root) for root in standard_library
                 )
         if not found:
             raise ValueError(f"Loaded module is outside the reviewed toolchain: {name}")
@@ -628,10 +646,14 @@ def observe_boundary(expectation, toolchain, runtime):
         if (
             flags != expectation["startup_flags"]
             or python != expectation["python"]
-            or Path(runtime.executable) != toolchain.interpreter
-            or set(map(Path, runtime.standard_library)) != set(toolchain.standard_library)
+            or runtime.executable != str(toolchain.interpreter)
+            # The exact list as the interpreter reports it. No set or Path hides a difference.
+            or type(runtime.standard_library) is not list
+            or runtime.standard_library != list(toolchain.standard_library)
         ):
             raise ValueError("Interpreter differs")
+        for directory in toolchain.standard_library:
+            _real_directory(directory)
 
     def wheels():
         core = toolchain.core
