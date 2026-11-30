@@ -1,6 +1,5 @@
 """Core reader and artifact builder for pre-opening GB10 near-L2 geometry diagnostics."""
 
-import json
 from pathlib import Path
 
 from validation.holdout import sha256
@@ -12,7 +11,7 @@ from validation.v03_artifacts import (
     open_archive,
     publish_result,
     require_hard_links,
-    unique_object,
+    strict_json,
 )
 from validation.v03_geometry import (
     DIAGNOSTIC_SOURCES,
@@ -46,20 +45,8 @@ from validation.v03_score import (
 U64_MAX = (1 << 64) - 1
 
 
-def _reject_non_finite(token):
-    raise ValueError(f"Non-finite JSON constant: {token}")
-
-
-def _parse_strict_json(raw, label):
-    try:
-        text = raw.decode()
-    except UnicodeDecodeError as error:
-        raise ValueError(f"{label}: invalid UTF-8 JSON") from error
-    record = json.loads(
-        text,
-        object_pairs_hook=unique_object,
-        parse_constant=_reject_non_finite,
-    )
+def _strict_json_object(raw, label):
+    record = strict_json(raw)
     if not isinstance(record, dict):
         raise ValueError(f"{label}: expected a JSON object")
     return record
@@ -73,7 +60,7 @@ def read_canonical_ir_file(root, digest):
         raw = stream.read()
     if sha256(raw) != digest:
         raise ValueError(f"{relative}: official IR SHA-256 mismatch")
-    parsed = _parse_strict_json(raw, relative)
+    parsed = _strict_json_object(raw, relative)
     if canonical_ir(parsed) != raw:
         raise ValueError(f"{relative}: official IR bytes are not canonical")
     return raw.decode()
@@ -86,7 +73,7 @@ def read_official_archive(root, relative, expected_sha256):
         raw = stream.read()
     if sha256(raw) != expected_sha256:
         raise ValueError("Official predictions archive SHA-256 mismatch")
-    return _parse_strict_json(raw, relative)
+    return _strict_json_object(raw, relative)
 
 
 def verify_diagnostic_sources(revision, read_tagged_file, repo_root=REPO_ROOT):
@@ -125,7 +112,7 @@ def verify_diagnostic_checkout(main, release, release_sha, core, repo_root=REPO_
     profile_raw = git("show", f"{revision}:{profile_path}")
     if sha256(profile_raw) != profile_sha:
         raise ValueError("gb10: tagged prediction profile digest mismatch")
-    _parse_strict_json(profile_raw, profile_path)
+    _strict_json_object(profile_raw, profile_path)
 
     sources = verify_diagnostic_sources(
         revision,

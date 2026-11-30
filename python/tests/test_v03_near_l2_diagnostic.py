@@ -461,19 +461,34 @@ def test_rejects_symlink_ir_file_directory_and_official_archive(tmp_path):
         diag.read_official_archive(fx["root"], "official.json", fx["official_sha"])
 
 
-def test_rejects_duplicate_json_keys_and_non_finite_numbers(tmp_path):
+@pytest.mark.parametrize(
+    ("raw", "pattern"),
+    [
+        (b'{"kind":"gemm","kind":"gemm"}', "Duplicate JSON field"),
+        (b'{"val":NaN}', "Non-finite JSON number"),
+        (b'{"val":Infinity}', "Non-finite JSON number"),
+        (b'{"val":-Infinity}', "Non-finite JSON number"),
+        (b'{"val":1e999}', "Non-finite JSON number"),
+        (b'{"val":-1e999}', "Non-finite JSON number"),
+        (b'{"predictions":{"latency":1e999},"ir":{}}', "Non-finite JSON number"),
+        (b'{"predictions":{"latency":-1e999},"ir":{}}', "Non-finite JSON number"),
+    ],
+)
+def test_rejects_duplicate_fields_and_non_finite_numbers_in_ir_and_official_archive(
+    tmp_path, raw, pattern
+):
     fx = _build_fixture(tmp_path)
-    dup_raw = b'{"kind":"gemm","kind":"gemm"}'
-    dup_sha = sha256(dup_raw)
-    (fx["root"] / "ir" / f"{dup_sha}.json").write_bytes(dup_raw)
-    with pytest.raises(ValueError, match="Duplicate JSON key"):
-        diag.read_canonical_ir_file(fx["root"], dup_sha)
+    digest = sha256(raw)
 
-    nan_raw = b'{"val":NaN}'
-    nan_sha = sha256(nan_raw)
-    (fx["root"] / "ir" / f"{nan_sha}.json").write_bytes(nan_raw)
-    with pytest.raises(ValueError, match="Non-finite JSON constant"):
-        diag.read_canonical_ir_file(fx["root"], nan_sha)
+    # Reject in ir/<sha256>.json even with matching digest.
+    (fx["root"] / "ir" / f"{digest}.json").write_bytes(raw)
+    with pytest.raises(ValueError, match=pattern):
+        diag.read_canonical_ir_file(fx["root"], digest)
+
+    # Reject in official archive even with matching digest.
+    (fx["root"] / "bad-official.json").write_bytes(raw)
+    with pytest.raises(ValueError, match=pattern):
+        diag.read_official_archive(fx["root"], "bad-official.json", digest)
 
 
 def test_detects_cold_warm_swap_from_diagnostic_or_artifact(tmp_path):
