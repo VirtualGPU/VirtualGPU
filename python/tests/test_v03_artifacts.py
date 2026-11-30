@@ -242,7 +242,7 @@ def test_canonical_json_is_sorted_compact_ascii_with_one_newline():
         b'{"a":{"y":1e-07,"z":"\\u00e9"},"b":[1,2.5,-0.0,true,null],"c":100000000000000000000}\n'
     )
     assert artifacts.read_canonical(raw) == value
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Out of range float values are not JSON compliant"):
         artifacts.canonical_json({"a": float("nan")})
 
 
@@ -340,22 +340,31 @@ def test_private_reads_never_follow_a_link(tmp_path):
     (tmp_path / "alias").symlink_to(real)
     (real / "link.json").symlink_to(real / "record.json")
     (real / "pipe").mkdir()
-    for path in (
-        str(tmp_path / "alias" / "record.json"),
-        str(real / "link.json"),
-        str(real / "absent.json"),
-        str(real / "pipe"),
-        str(real) + "//record.json",
-        "record.json",
-        "/record.json",
+    written = "A private path is not written canonically"
+    for path, message in (
+        (str(tmp_path / "alias" / "record.json"), "A private directory is missing or reached"),
+        (str(real / "link.json"), "A required file is missing or is a link"),
+        (str(real / "absent.json"), "A required file is missing or is a link"),
+        (str(real / "pipe"), "A required file is not a regular file"),
+        (str(real) + "//record.json", written),
+        ("record.json", written),
+        ("/record.json", "A private file must be inside a directory"),
     ):
-        with pytest.raises(ValueError) as caught:
+        with pytest.raises(ValueError, match=message) as caught:
             artifacts.read_private_file(path)
         assert str(tmp_path) not in str(caught.value)
-    for name in ("link.json", "absent.json", "pipe", "../real/record.json", "a/b", ""):
-        with pytest.raises(ValueError):
+    name_written = "A file name is not written canonically"
+    for name, message in (
+        ("link.json", "A required file is missing or is a link"),
+        ("absent.json", "A required file is missing or is a link"),
+        ("pipe", "A required file is not a regular file"),
+        ("../real/record.json", name_written),
+        ("a/b", name_written),
+        ("", name_written),
+    ):
+        with pytest.raises(ValueError, match=message):
             artifacts.read_regular(descriptor, name)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="A private directory is missing or reached through"):
         artifacts.open_directory(str(tmp_path / "alias"))
     assert (
         os.fstat(artifacts.open_child(descriptor, "pipe")).st_ino == (real / "pipe").stat().st_ino
@@ -379,7 +388,7 @@ def test_exclusive_marker_and_publication_never_replace(tmp_path):
     assert (tmp_path / "result.json").read_bytes() == b"first\n"
     assert (tmp_path / "result.json").stat().st_mode & 0o777 == 0o444
     for name in ("a/b.json", "../b.json", "", "+b.json"):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="A file name is not written canonically"):
             artifacts.publish_exclusive(descriptor, name, b"x")
     os.close(descriptor)
 
@@ -501,16 +510,31 @@ def test_failed_directory_and_file_opens_leave_no_open_descriptor(tmp_path):
         lambda: artifacts.read_private_file(str(real / "linked" / "file.json")),
         lambda: artifacts.read_private_file(str(real / "inner")),
     )
+    directory = "A private directory is missing or reached through a link"
+    messages = (
+        directory,
+        directory,
+        directory,
+        directory,
+        directory,
+        "A required file is missing or is a link",
+        directory,
+        "A required file is not a regular file",
+    )
     before = len(os.listdir("/proc/self/fd"))
-    for call in failing:
+    for call, message in zip(failing, messages, strict=True):
         for _ in range(8):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match=message):
                 call()
     assert len(os.listdir("/proc/self/fd")) == before
     descriptor = artifacts.open_directory(str(real / "inner"))
     assert len(os.listdir("/proc/self/fd")) == before + 1
-    for name in ("absent.json", "../inner/file.json", "file.json/"):
-        with pytest.raises(ValueError):
+    for name, message in (
+        ("absent.json", "A required file is missing or is a link"),
+        ("../inner/file.json", "A file name is not written canonically"),
+        ("file.json/", "A file name is not written canonically"),
+    ):
+        with pytest.raises(ValueError, match=message):
             artifacts.read_regular(descriptor, name)
     assert artifacts.read_regular(descriptor, "file.json")[0] == b"{}\n"
     os.close(descriptor)

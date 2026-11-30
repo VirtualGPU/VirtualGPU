@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -236,7 +237,9 @@ def test_disallowed_repository_features_are_refused(cloned, feature):
         path = git / feature
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"fixture\n")
-    with pytest.raises(approvals.AuthorityError):
+    linked = feature in ("git-file", "git-symlink", "refs-symlink")
+    message = "metadata is reached through a link" if linked else "uses a disallowed feature"
+    with pytest.raises(approvals.AuthorityError, match=message):
         approvals.admit_repository(str(cloned.clone))
 
 
@@ -334,7 +337,7 @@ def test_checkout_path_must_be_canonical_and_real(cloned, tmp_path):
     alias = tmp_path / "alias"
     alias.symlink_to(cloned.clone)
     for path in (str(alias), str(cloned.clone) + "/", str(cloned.clone) + "/./", "relative"):
-        with pytest.raises(approvals.AuthorityError):
+        with pytest.raises(approvals.AuthorityError, match="not a canonical real directory"):
             approvals.admit_repository(path)
 
 
@@ -345,14 +348,17 @@ def test_git_pin_checks_the_installed_executable_before_it_runs():
     actual = digest(Path("/usr/bin/git").read_bytes())
     expectation = {"git": {"executable": "/usr/bin/git", "sha256": actual}, "other": [1]}
     assert approvals.verify_git_pin(canonical_json(expectation)) == actual
-    for change in (
-        {"git": {"executable": "/usr/bin/git", "sha256": SHA}},
-        {"git": {"executable": "/usr/local/bin/git", "sha256": actual}},
-        {"git": {"executable": "/usr/bin/git", "sha256": actual, "version": "2"}},
-        {"git": None},
-        {},
+    for change, message in (
+        ({"git": {"executable": "/usr/bin/git", "sha256": SHA}}, "differs from the pinned"),
+        ({"git": {"executable": "/usr/local/bin/git", "sha256": actual}}, "fixed executable"),
+        (
+            {"git": {"executable": "/usr/bin/git", "sha256": actual, "version": "2"}},
+            "Git pin: unexpected fields",
+        ),
+        ({"git": None}, "Git pin: unexpected fields"),
+        ({}, "Git pin: unexpected fields"),
     ):
-        with pytest.raises(approvals.AuthorityError):
+        with pytest.raises(approvals.AuthorityError, match=message):
             approvals.verify_git_pin(canonical_json(change))
     with pytest.raises(approvals.AuthorityError, match="canonical"):
         approvals.verify_git_pin(json.dumps(expectation, indent=2).encode())
@@ -426,6 +432,13 @@ def test_strict_reader_starts_git_only_from_the_fixed_program_and_search_path(cl
 )
 def test_no_git_process_starts_before_checkout_and_pin_are_checked(cloned, monkeypatch, change):
     checkout, expectation = str(cloned.clone), EXPECTATION
+    message = {
+        "checkout-trailing-slash": "checkout is not written canonically",
+        "checkout-relative": "checkout is not written canonically",
+        "wrong-pin": "differs from the pinned executable",
+        "no-pin": "Git pin: unexpected fields",
+        "search-path": "does not resolve Git first",
+    }[change]
     if change == "checkout-trailing-slash":
         checkout += "/"
     if change == "checkout-relative":
@@ -438,7 +451,7 @@ def test_no_git_process_starts_before_checkout_and_pin_are_checked(cloned, monke
         monkeypatch.setattr(approvals, "GIT_PATH", "/bin:/usr/bin")
     launched = []
     monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
-    with pytest.raises(approvals.AuthorityError):
+    with pytest.raises(approvals.AuthorityError, match=message):
         approvals._StrictGit(checkout, expectation)
     assert launched == []
     with pytest.raises(TypeError):
@@ -506,19 +519,20 @@ def test_checkout_files_are_read_by_fixed_path_without_links(cloned):
     assert approvals.read_checkout_file(checkout, "notes.txt") == b"notes\n"
     (cloned.clone / "linked").symlink_to(cloned.clone / "validation")
     (cloned.clone / "validation/link.json").symlink_to(cloned.clone / "notes.txt")
-    for relative in (
-        "linked/expectation.json",
-        "validation/link.json",
-        "validation/absent.json",
-        "absent/expectation.json",
-        "validation",
-        "../clone/notes.txt",
-        "/etc/hostname",
-        "validation//expectation.json",
-        "",
-        None,
+    missing, written = "required repository file is missing", "not written canonically"
+    for relative, message in (
+        ("linked/expectation.json", "metadata is reached through a link"),
+        ("validation/link.json", missing),
+        ("validation/absent.json", missing),
+        ("absent/expectation.json", missing),
+        ("validation", missing),
+        ("../clone/notes.txt", written),
+        ("/etc/hostname", written),
+        ("validation//expectation.json", written),
+        ("", written),
+        (None, written),
     ):
-        with pytest.raises(approvals.AuthorityError):
+        with pytest.raises(approvals.AuthorityError, match=message):
             approvals.read_checkout_file(checkout, relative)
 
 
@@ -552,7 +566,7 @@ def test_main_is_pinned_once_and_the_remote_must_exist(cloned):
     with pytest.raises(approvals.AuthorityError, match="once"):
         git.pin_published_main()
     cloned.git("branch", "-m", "main", "renamed")
-    with pytest.raises(approvals.AuthorityError):
+    with pytest.raises(approvals.AuthorityError, match="A Git command failed"):
         strict(cloned).pin_published_main()
 
 
@@ -901,6 +915,7 @@ def test_first_parent_chain_must_match_the_commit_objects(cloned, monkeypatch):
         "2026-12-01T08:00:00.000000+08:00",
         "2026-12-01T00:00:00.000000-00:00",
         "20261201T000000.000000+0000",
+        "20261201X000000Z",
         "2026-13-01T00:00:00.000000+00:00",
         "2026-12-01T24:00:00.000000+00:00",
         "2026-12-31T23:59:60.000000+00:00",
@@ -1846,6 +1861,170 @@ def test_no_authorization_may_exist_in_the_tagged_tree(tmp_path, monkeypatch, pr
     assert unusable(git, record)
 
 
+# The cases of the earlier single-record reader, through the whole authority read.
+
+PUBLISHED = {
+    # change: (fixed error of read_authority, error of the JSON reader that it reports as that)
+    "wrong-status": ("prediction.json: unexpected status", None),
+    "duplicate-field": ("prediction.json: not canonical JSON", "Duplicate JSON field"),
+    "overflowing-number": ("prediction.json: not canonical JSON", "Non-finite JSON number"),
+    "byte-order-mark": ("prediction.json: not canonical JSON", "Invalid JSON"),
+    "utf-16": ("prediction.json: not canonical JSON", "Invalid JSON"),
+    "surrogate-bytes": ("prediction.json: not canonical JSON", "Invalid JSON"),
+    "indented": ("prediction.json: not canonical JSON", "JSON bytes are not canonical"),
+    "local-time": ("prediction.json: expected UTC as YYYY-MM-DDTHH:MM:SS.ffffff", None),
+    "unpublished": ("A published record is absent from main", None),
+    "added-at-tag": ("An authorization is already present in the tagged tree", None),
+    "added-before-tag": ("An authorization is already present in the tagged tree", None),
+    "edited": ("A published record was not added exactly once", None),
+    "removed-and-restored": ("A published record was not added exactly once", None),
+}
+
+
+def spy_on_json(monkeypatch):
+    """Record what the JSON reader says about each published authorization it is given."""
+    seen, real = [], approvals.read_canonical
+
+    def read(raw):
+        try:
+            return real(raw)
+        except ValueError as error:
+            seen.append(str(error))
+            raise
+
+    monkeypatch.setattr(approvals, "read_canonical", read)
+    return seen
+
+
+def prediction_in_tag(chain, raw, at_tag):
+    """Move the tag so that its tree already holds the prediction authorization path."""
+    repo, path = chain.repo, approvals.APPROVALS["prediction"][0]
+    repo.git("tag", "-d", "v0.3-final")
+    if at_tag:
+        chain.revision = repo.commit("Tag that adds the record", {path: raw})
+    else:
+        repo.commit("Approve early", {path: raw})
+        chain.revision = repo.commit("Tag", {"tagged.txt": b"tagged\n"})
+    repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+    chain.tag_object = repo.git("rev-parse", "refs/tags/v0.3-final").strip()
+    chain.identity.update(revision=chain.revision, tag_object=chain.tag_object)
+    chain.identity["build"]["commit"] = chain.revision
+
+
+@pytest.mark.parametrize("stage", ("forecast", "freeze"))
+@pytest.mark.parametrize("change", PUBLISHED)
+def test_published_authorization_is_refused_by_the_authority_read(
+    tmp_path, monkeypatch, change, stage
+):
+    chain = Chain(tmp_path, monkeypatch)
+    path = approvals.APPROVALS["prediction"][0]
+    message, parser = PUBLISHED[change]
+    raw = canonical_json(chain.record("prediction"))
+    if change.startswith("added-"):
+        prediction_in_tag(chain, raw, change == "added-at-tag")
+        raw = canonical_json(chain.record("prediction"))
+    record = chain.record("prediction")
+    if change == "wrong-status":
+        record["status"] = "fit_approved"
+    if change == "local-time":
+        record["timestamp_utc"] = "2026-12-01T00:00:00.000000+08:00"
+    raw = canonical_json(record)
+    if change == "duplicate-field":
+        raw = raw[:-2] + b',"status":"prediction_approved"}\n'
+    if change == "overflowing-number":
+        raw = raw[:-2] + b',"extra":[-1e999]}\n'
+    if change == "byte-order-mark":
+        raw = b"\xef\xbb\xbf" + raw
+    if change == "utf-16":
+        raw = raw.decode().encode("utf-16")
+    if change == "surrogate-bytes":
+        raw = raw[:-2] + b',"extra":"\xed\xa0\x80"}\n'
+    if change == "indented":
+        raw = json.dumps(record, indent=2).encode()
+    chain.publish("matrix")
+    chain.publish("fit")
+    if change == "edited":
+        chain.publish("prediction")
+        chain.repo.commit("Edit", {path: canonical_json({**record, "timestamp_utc": STAMP[:-7]})})
+    elif change == "removed-and-restored":
+        chain.publish("prediction")
+        chain.repo.commit("Remove", remove=[path])
+        chain.repo.commit("Restore", {path: raw})
+    elif change not in ("unpublished", "added-at-tag", "added-before-tag"):
+        chain.publish("prediction", raw=raw)
+    checkout, seen = chain.checkout(), spy_on_json(monkeypatch)
+    called = []
+    with pytest.raises(approvals.AuthorityError, match=re.escape(message)):
+        approvals.read_authority(checkout, stage, lambda *a: called.append(a))
+    assert called == []
+    assert seen == ([] if parser is None else [parser])
+
+
+@pytest.mark.parametrize(
+    "written",
+    (
+        "2026-12-01T00:00:00.000000Z",
+        "2026-12-01T00:00:00+00:00",
+        "2026-12-01T00:00:00.000+00:00",
+        "2026-12-01 00:00:00.000000+00:00",
+        "2026-12-01T08:00:00.000000+08:00",
+        "2026-12-01T00:00:00.000000-00:00",
+        "20261201T000000.000000+0000",
+        "20261201X000000Z",
+        "2026-13-01T00:00:00.000000+00:00",
+        "2026-12-01T24:00:00.000000+00:00",
+        " 2026-12-01T00:00:00.000000+00:00",
+        1764547200,
+        None,
+    ),
+)
+@pytest.mark.parametrize("name", ("matrix", "fit", "prediction"))
+def test_published_authorization_time_is_checked_by_the_authority_read(chain, name, written):
+    names = ["matrix", "fit", "prediction"]
+    for earlier in names[: names.index(name)]:
+        chain.publish(earlier)
+    record = chain.record(name)
+    record["timestamp_utc"] = written
+    chain.publish(name, record)
+    stage = "forecast" if name == "prediction" else name
+    path = approvals.APPROVALS[name][0]
+    shaped = type(written) is str and approvals.STAGE_TIMESTAMP.fullmatch(written)
+    reason = "expected a valid UTC date and time" if shaped else "expected UTC as YYYY-MM-DDTHH"
+    with pytest.raises(approvals.AuthorityError, match=re.escape(f"{path}: {reason}")):
+        approvals.read_authority(chain.at_tag(), stage)
+
+
+@pytest.mark.parametrize("history", ("added-after", "merged-after", "renamed-into-place"))
+@pytest.mark.parametrize("written", (STAMP, "1999-01-01T00:00:00.000000+00:00"))
+def test_published_authorization_is_accepted_by_the_authority_read(chain, history, written):
+    """Git ancestry orders the records. The written time is a format check only."""
+    repo, path = chain.repo, approvals.APPROVALS["prediction"][0]
+    chain.publish("matrix")
+    chain.publish("fit")
+    record = {**chain.record("prediction"), "timestamp_utc": written}
+    raw = canonical_json(record)
+    if history == "added-after":
+        chain.publish("prediction", record)
+        added = chain.commits["prediction"]
+    if history == "merged-after":
+        repo.git("checkout", "--quiet", "-b", "side")
+        side = repo.commit("Approve", {path: raw})
+        repo.git("checkout", "--quiet", "main")
+        repo.commit("Continue main", {"main.txt": b"main\n"})
+        repo.git("merge", "--quiet", "--no-ff", "-m", "Merge approval", "side")
+        added = repo.git("rev-parse", "HEAD").strip()
+        assert added != side
+    if history == "renamed-into-place":
+        # Accepted since the path-only rule: absent in the first parent, a regular file here.
+        repo.commit("Add elsewhere", {"elsewhere.json": raw})
+        repo.git("mv", "elsewhere.json", path)
+        added = repo.commit("Move into place")
+    for stage in ("forecast", "geometry", "freeze"):
+        result = approvals.read_authority(chain.checkout(), stage)
+        assert result.record == record and result.record["timestamp_utc"] == written
+        assert result.authorization == {"path": path, "commit": added, "sha256": digest(raw)}
+
+
 # Freeze reads the authorizations again. It has no stage of its own.
 
 
@@ -2215,7 +2394,15 @@ def test_root_identity_file_must_be_exact(tmp_path, change):
         (root / approvals.ROOT_ID).symlink_to(tmp_path / "id.json")
     elif change != "missing":
         (root / approvals.ROOT_ID).write_bytes(raw)
-    with pytest.raises(approvals.AuthorityError):
+    message = {
+        "missing": "missing or not canonical",
+        "symlink": "missing or not canonical",
+        "indented": "missing or not canonical",
+        "extra-key": "Root identity: unexpected fields",
+        "schema": "unexpected schema, purpose or nonce",
+        "nonce": "unexpected schema, purpose or nonce",
+    }[change]
+    with pytest.raises(approvals.AuthorityError, match=message):
         approvals.open_root(identity, "public_output")
 
 
@@ -2677,10 +2864,22 @@ def test_failed_checks_leave_no_open_descriptor(cloned, deployed, tmp_path):
             str(tmp_path / "absent" / "v03-fit-deployment.json"), "fit", SHA, checkout
         ),
     )
+    messages = (
+        "checkout is not a canonical real directory",
+        "checkout is not a canonical real directory",
+        "required repository file is missing",
+        "metadata is reached through a link",
+        "required repository file is missing",
+        "differs from the approved digest",
+        "unexpected schema, purpose or nonce",
+        "Root identity: not a canonical real directory",
+        "Root identity: not a canonical real directory",
+        "Deployment: not a regular file at a canonical path",
+    )
     before = descriptors()
-    for call in failing:
+    for call, message in zip(failing, messages, strict=True):
         for _ in range(8):
-            with pytest.raises(approvals.AuthorityError):
+            with pytest.raises(approvals.AuthorityError, match=message):
                 call()
     assert descriptors() == before
     (cloned.clone / ".git/shallow").write_bytes(b"")
@@ -2693,19 +2892,27 @@ def test_failed_checks_leave_no_open_descriptor(cloned, deployed, tmp_path):
 def test_marker_arguments_are_checked_before_anything_is_written(public_root):
     root, directory = public_root
     before = sorted(os.listdir(directory))
-    for arguments in (
-        ("freeze", IDENTITY, SHA, authorization("forecast")),
+    reference = "Marker authorization: unexpected authorization reference"
+    for message, *arguments in (
+        ("Marker: unknown stage", "freeze", IDENTITY, SHA, authorization("forecast")),
         (
+            "Identity: expected the formal build",
             "forecast",
             {**IDENTITY, "build": {**IDENTITY["build"], "dirty": 0}},
             SHA,
             authorization("forecast"),
         ),
-        ("forecast", IDENTITY, "/private/deployment", authorization("forecast")),
-        ("forecast", IDENTITY, SHA, authorization("fit")),
-        ("forecast", IDENTITY, SHA, {**authorization("forecast"), "commit": "main"}),
+        (
+            "Marker: expected a deployment SHA-256",
+            "forecast",
+            IDENTITY,
+            "/private/deployment",
+            authorization("forecast"),
+        ),
+        (reference, "forecast", IDENTITY, SHA, authorization("fit")),
+        (reference, "forecast", IDENTITY, SHA, {**authorization("forecast"), "commit": "main"}),
     ):
-        with pytest.raises(approvals.AuthorityError):
+        with pytest.raises(approvals.AuthorityError, match=message):
             approvals.reserve_marker(root, *arguments)
     assert sorted(os.listdir(directory)) == before
 
