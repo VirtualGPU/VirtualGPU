@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 from hashlib import sha256
 from pathlib import Path
@@ -12,6 +13,34 @@ from microbench import long_capture
 from microbench import sync_load_share as share
 from microbench.diagnostic_capture import bench
 from validation import r1_gb10 as r1
+
+
+def verify_pilot_release(args):
+    """Check the coordinator's independent release before any device operation."""
+    release_sha = args.release_sha256
+    if re.fullmatch(r"[0-9a-f]{64}", release_sha) is None:
+        raise ValueError("Expected an independently supplied pilot release SHA-256")
+    raw = args.release.read_bytes()
+    if sha256(raw).hexdigest() != release_sha:
+        raise ValueError("Pilot release SHA-256 differs from the approved value")
+
+    inputs = r1.capture_files(args, scheduled=False)
+    bindings = {name: sha256(content).hexdigest() for name, content in inputs.items()}
+    release = {
+        "status": "approved",
+        "phase": "pilot",
+        "device": "gb10",
+        "run_dir": str(args.run_dir.resolve()),
+        "registrations": r1.registration_bindings(),
+        "sources": r1.published_source_bindings(),
+        "static_inputs": bindings,
+    }
+    if json.loads(raw) != release:
+        raise ValueError(
+            "Pilot release does not bind this run, registration, code or static evidence"
+        )
+    r1.check_binary_receipt(inputs, bindings)
+    return release, raw
 
 
 def startup_gates(binary, run_dir, device):
@@ -30,6 +59,10 @@ def _query(binary):
         or (device.get("major"), device.get("minor")) != (12, 1)
         or device.get("sm_count") != 48
         or device.get("l2_size_bytes") != 24 << 20
+        or device.get("warp_size") != 32
+        or device.get("shared_mem_per_sm_bytes") != share.CARVEOUT
+        or device.get("reserved_shared_mem_per_cta_bytes") != share.RESERVED
+        or device.get("max_shared_mem_per_block_optin_bytes", 0) < share.CARVEOUT - share.RESERVED
     ):
         raise ValueError("Device query does not match the registered GB10 geometry")
     return device
@@ -46,6 +79,7 @@ def _launch(args, gate_dir, device, schedule, samples, warmup, probe, bindings):
     try:
         _checked_paths(args, bindings)
         gates = startup_gates(args.binary, gate_dir, device)
+        _checked_paths(args, bindings)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         r1.write_new(
             gate_dir / "startup.json", r1.json_bytes({"status": "failed", "reason": str(exc)})
@@ -77,12 +111,11 @@ def _launch(args, gate_dir, device, schedule, samples, warmup, probe, bindings):
 
 
 def pilot(args):
-    r1.registration_bindings()
-    inputs = r1.capture_files(args, scheduled=False)
-    bindings = {name: sha256(raw).hexdigest() for name, raw in inputs.items()}
-    r1.check_binary_receipt(inputs, bindings)
+    release, release_bytes = verify_pilot_release(args)
+    bindings = release["static_inputs"]
     long_capture.dram_reference.require_lock()
     args.run_dir.mkdir(exist_ok=False)
+    r1.write_new(args.run_dir / "pilot-release.json", release_bytes)
     _checked_paths(args, bindings)
     device = _query(args.binary)
     r1.write_new(args.run_dir / "device.json", r1.json_bytes(device))
@@ -92,6 +125,10 @@ def pilot(args):
     design, receipt = r1.export_pilot(raw)
     schedule, record = r1.frozen_schedule(result["raw"])
     receipt["binary_sha256"] = bindings["binary"]
+    receipt["static_inputs"] = bindings
+    receipt["pilot_release_sha256"] = args.release_sha256
+    receipt["registrations"] = release["registrations"]
+    receipt["sources"] = release["sources"]
     r1.write_new(args.run_dir / "design.json", design)
     r1.write_new(args.run_dir / "export-receipt.json", r1.json_bytes(receipt))
     r1.write_new(args.run_dir / "schedule", schedule)
@@ -148,6 +185,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     pilot_parser = commands.add_parser("pilot")
     r1.capture_arguments(pilot_parser, scheduled=False)
+    pilot_parser.add_argument("--release", type=Path, required=True)
+    pilot_parser.add_argument("--release-sha256", required=True)
     pilot_parser.add_argument("run_dir", type=Path)
     capture_parser = commands.add_parser("formal")
     r1.capture_arguments(capture_parser)

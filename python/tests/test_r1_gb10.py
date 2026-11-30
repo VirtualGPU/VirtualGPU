@@ -205,6 +205,24 @@ def test_freeze_checks_receipts_and_exact_barrier_control(pilot_raw, monkeypatch
     profile = b"{}"
     monkeypatch.setattr(r1, "PROFILE_SHA256", sha256(profile).hexdigest())
 
+    registrations = {"registration.md": "a" * 64}
+    sources = {"workflow.py": "b" * 64}
+    receipt.update(
+        pilot_release_sha256="c" * 64,
+        registrations=registrations,
+        sources=sources,
+        static_inputs={name: sha256(inputs[name]).hexdigest() for name in r1.STATIC_INPUTS},
+    )
+    r1.check_pilot_provenance(r1.json_bytes(receipt), registrations, sources, inputs)
+    with pytest.raises(ValueError, match="released registration"):
+        r1.check_pilot_provenance(
+            r1.json_bytes(receipt), registrations, sources, {**inputs, "resources": b"changed"}
+        )
+    with pytest.raises(ValueError, match="released registration"):
+        r1.check_pilot_provenance(
+            r1.json_bytes({**receipt, "run_dir": "/private"}), registrations, sources, inputs
+        )
+
     def predictor(irs, _profile, **_options):
         steps = [json.loads(ir)["body"]["pipeline_loop"] for ir in irs]
         return [{"status": "ok", "makespan_ns": 20 + 2 * row["trip_counts"]} for row in steps]
@@ -429,7 +447,101 @@ def test_formal_rejects_unapproved_freeze_before_any_device_operation(tmp_path, 
     assert not args.run_dir.exists()
 
 
-def test_formal_preserves_host_void_and_scores_three_processes(tmp_path, monkeypatch, captures):
+@pytest.mark.parametrize(
+    "fault", ["digest", "registration", "code", "binary", "assembly", "run_dir", None]
+)
+def test_pilot_requires_bound_release_before_query(tmp_path, monkeypatch, fault):
+    files = {
+        "binary": b"binary",
+        "sass": b"sass",
+        "resources": b"resources",
+    }
+    files["sass_receipt"] = r1.json_bytes(
+        {
+            "status": "passed",
+            "mode": sync_load_share.MODE,
+            "architecture": "sm_121",
+            **{f"{name}_sha256": sha256(raw).hexdigest() for name, raw in files.items()},
+        }
+    )
+    args = SimpleNamespace(run_dir=tmp_path / "pilot", release=tmp_path / "release.json")
+    for name, raw in files.items():
+        path = tmp_path / name
+        path.write_bytes(raw)
+        setattr(args, name, path)
+    registrations = {"registration.md": "a" * 64}
+    sources = {"workflow.py": "b" * 64}
+    release = {
+        "status": "approved",
+        "phase": "pilot",
+        "device": "gb10",
+        "run_dir": str(args.run_dir.resolve()),
+        "registrations": registrations,
+        "sources": sources,
+        "static_inputs": {name: sha256(raw).hexdigest() for name, raw in files.items()},
+    }
+    args.release.write_bytes(r1.json_bytes(release))
+    args.release_sha256 = sha256(args.release.read_bytes()).hexdigest()
+
+    if fault == "digest":
+        args.release.write_bytes(args.release.read_bytes() + b"\n")
+    if fault == "registration":
+        registrations = {"registration.md": "0" * 64}
+    if fault == "code":
+        sources = {"workflow.py": "0" * 64}
+    if fault == "binary":
+        args.binary.write_bytes(b"other binary")
+    if fault == "assembly":
+        args.sass.write_bytes(b"other sass")
+    if fault == "run_dir":
+        args.run_dir = tmp_path / "other pilot"
+    monkeypatch.setattr(r1, "registration_bindings", lambda: registrations)
+    monkeypatch.setattr(r1, "published_source_bindings", lambda: sources)
+
+    class QueryReached(Exception):
+        pass
+
+    def query(*_args):
+        if fault is not None:
+            pytest.fail("Pilot used the device despite a binding failure")
+        raise QueryReached
+
+    monkeypatch.setattr(r1_gb10_capture.long_capture.dram_reference, "require_lock", lambda: None)
+    monkeypatch.setattr(r1_gb10_capture.long_capture, "query", query)
+    if fault is None:
+        with pytest.raises(QueryReached):
+            r1_gb10_capture.pilot(args)
+        assert (args.run_dir / "pilot-release.json").read_bytes() == args.release.read_bytes()
+    else:
+        with pytest.raises(ValueError, match="Pilot release"):
+            r1_gb10_capture.pilot(args)
+        assert not args.run_dir.exists()
+
+
+def test_query_rejects_unregistered_device_before_gates(monkeypatch):
+    caller = r1_gb10_capture.long_capture
+    device = {
+        "major": 12,
+        "minor": 1,
+        "integrated": True,
+        "sm_count": 48,
+        "l2_size_bytes": 24 << 20,
+        "warp_size": 32,
+        "shared_mem_per_sm_bytes": 102400,
+        "reserved_shared_mem_per_cta_bytes": 1024,
+        "max_shared_mem_per_block_optin_bytes": 101376,
+    }
+    monkeypatch.setattr(caller, "query", lambda _binary: device)
+    assert r1_gb10_capture._query("binary") == device
+    device["max_shared_mem_per_block_optin_bytes"] = 101375
+    with pytest.raises(ValueError, match="registered GB10 geometry"):
+        r1_gb10_capture._query("binary")
+
+
+@pytest.mark.parametrize("l2_failure", [False, True])
+def test_formal_preserves_host_void_and_scores_three_processes(
+    tmp_path, monkeypatch, captures, l2_failure
+):
     record, runs = captures
     binary = tmp_path / "binary"
     binary.write_bytes(b"binary")
@@ -464,6 +576,19 @@ def test_formal_preserves_host_void_and_scores_three_processes(tmp_path, monkeyp
 
     monkeypatch.setattr(r1_gb10_capture, "startup_gates", gates)
     first = {**runs[0], "host_check": {"status": "failed"}}
+    if l2_failure:
+        repeated_cg = next(
+            point
+            for point in runs[2]["raw"]["points"]
+            if (point["level"], point["ctas_per_sm"], point["sharing"], point["load"])
+            == ("l2", 2, "full", "cg")
+        )
+        repeated_cg["launch_ns_samples"][0] = 999_999
+
+        def unexpected(*_args):
+            pytest.fail("Unqualified L2 data entered accuracy scoring")
+
+        monkeypatch.setattr(r1, "score_predictions", unexpected)
     processes = iter([first, *runs])
 
     def traced(cmd):
@@ -486,7 +611,7 @@ def test_formal_preserves_host_void_and_scores_three_processes(tmp_path, monkeyp
     args.resume = True
     r1_gb10_capture.formal(args)
     report = r1.score_archive(bundle, args.run_dir, args.freeze_sha256, record)
-    assert report["judgement"]["verdict"] == "adopt on GB10"
+    assert report["judgement"]["verdict"] == ("not decided" if l2_failure else "adopt on GB10")
     assert report["judgement"]["joint_verdict"] == "incomplete"
     assert report["reduction"]["host_voids"] == [0]
     assert gate_attempts == 5

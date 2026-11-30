@@ -21,6 +21,7 @@ PROFILE_SHA256 = "f5fa8ecccc7900bf409a2c06f6119fd57c1c915c5d97d537d152335612ab00
 APPROVAL_PATH = "validation/r1-gb10-approval.json"
 MANIFEST_PATH = "docs/results/analysis/v0.3-r1-gb10-freeze/manifest.json"
 CAPTURE_INPUTS = {"binary", "schedule", "schedule_record", "sass_receipt", "sass", "resources"}
+STATIC_INPUTS = CAPTURE_INPUTS - {"schedule", "schedule_record"}
 PROFILE_PATH = "profiles/gb10-0.23.0.json"
 ANALYSIS_DIR = "docs/results/analysis"
 REGISTRATIONS = tuple(
@@ -432,6 +433,39 @@ def source_bindings():
     return {name: sha256((ROOT / name).read_bytes()).hexdigest() for name in SOURCES}
 
 
+def published_source_bindings():
+    sources = source_bindings()
+    if any(sha256(published_bytes(name)).hexdigest() != digest for name, digest in sources.items()):
+        raise ValueError("Local workflow code differs from published main")
+    return sources
+
+
+def check_pilot_provenance(receipt, registrations, sources, capture_inputs):
+    document = json.loads(receipt)
+    fields = {
+        "binary_sha256",
+        "design_sha256",
+        "pilot_release_sha256",
+        "pilot_sha256",
+        "placement",
+        "registrations",
+        "schedule_sha256",
+        "sources",
+        "static_inputs",
+    }
+    if (
+        document.keys() != fields
+        or re.fullmatch(r"[0-9a-f]{64}", document["pilot_release_sha256"]) is None
+        or document.get("registrations") != registrations
+        or document.get("sources") != sources
+        or document.get("static_inputs")
+        != {name: sha256(capture_inputs[name]).hexdigest() for name in STATIC_INPUTS}
+    ):
+        raise ValueError(
+            "The pilot export is not bound to the released registration, code and binary"
+        )
+
+
 def build_binding(core, builder, wheel):
     build = core.build_info()
     head = builder.git_output(ROOT, "rev-parse", "HEAD").decode().strip()
@@ -498,9 +532,8 @@ def freeze_to_directory(design, receipt, capture_inputs, wheel, output):
     from scripts import recheck_mechanisms as builder
 
     registrations = registration_bindings()
-    sources = source_bindings()
-    if any(sha256(published_bytes(name)).hexdigest() != digest for name, digest in sources.items()):
-        raise ValueError("Freeze code differs from published main")
+    sources = published_source_bindings()
+    check_pilot_provenance(receipt, registrations, sources, capture_inputs)
     core = build_binding(_core, builder, wheel)
     profile = (ROOT / PROFILE_PATH).read_bytes()
     predictions, irs, capture_hashes = freeze_predictions(
@@ -614,13 +647,13 @@ def check_binary_receipt(capture_inputs, local_bindings):
 
 
 def capture_arguments(parser, *, scheduled=True):
-    names = CAPTURE_INPUTS if scheduled else CAPTURE_INPUTS - {"schedule", "schedule_record"}
+    names = CAPTURE_INPUTS if scheduled else STATIC_INPUTS
     for name in sorted(names):
         parser.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
 
 
 def capture_files(args, *, scheduled=True):
-    names = CAPTURE_INPUTS if scheduled else CAPTURE_INPUTS - {"schedule", "schedule_record"}
+    names = CAPTURE_INPUTS if scheduled else STATIC_INPUTS
     return {name: getattr(args, name).read_bytes() for name in names}
 
 
@@ -685,9 +718,10 @@ def score_archive(bundle, run_dir, freeze_sha256, schedule_record):
         raise ValueError("Capture archive is not bound to the approved freeze")
     runs, hashes = archive_runs(run_dir)
     reduced = reduce_processes(schedule_record, runs)
-    judgement = score_predictions(
-        bundle["predictions"], reduced.get("measured", {}), reduced["status"]
-    )
+    if reduced["status"] == "qualified":
+        judgement = score_predictions(bundle["predictions"], reduced["measured"], reduced["status"])
+    else:
+        judgement = {"verdict": "not decided", "reason": "capture not qualified"}
     return {
         "freeze_sha256": freeze_sha256,
         "process_sha256": hashes,

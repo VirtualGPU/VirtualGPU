@@ -196,3 +196,27 @@ The GB10 campaign has separate entry points. For their arguments use
 4. Use `score` with the approved freeze and the private formal
    archive. It verifies the input bindings, reduces the formal
    processes and reports only the GB10 decision.
+
+### GB10 pilot release record
+
+The coordinator supplies a private release file and its SHA-256
+independently. The pilot accepts that file via `--release` and the
+approved digest via `--release-sha256`. The record is a JSON object
+with `status: approved`, `phase: pilot`, `device: gb10`, and these
+bindings:
+
+| Key | Value |
+| --- | --- |
+| `run_dir` | Resolved absolute path of the new private pilot archive |
+| `registrations` | Repository-relative paths from `validation.r1_gb10.REGISTRATIONS` mapped to the SHA-256 of each file's published bytes |
+| `sources` | Repository-relative paths from `validation.r1_gb10.SOURCES` mapped to the SHA-256 of each file's published bytes |
+| `static_inputs` | SHA-256 hashes under `binary`, `sass_receipt`, `sass` and `resources` |
+
+Before querying the device, the pilot verifies this release against
+the current published `origin/main`, the checkout and the actual
+static artifacts. The formal capture instead verifies the separately
+approved prediction manifest against `origin/main` before any query
+or gate. Both commands check the queried device geometry before
+starting a gate or a timed process. The export receipt carries hashes
+of the release, timing-free design, schedule and private original.
+Keep the release bytes and their private path in the pilot archive.
