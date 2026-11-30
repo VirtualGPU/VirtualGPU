@@ -1,7 +1,9 @@
 """Compare the registered transform with both pinned pre-correction formulas."""
 
+import inspect
 import json
 from copy import deepcopy
+from hashlib import sha256
 from itertools import product
 from pathlib import Path
 
@@ -10,9 +12,23 @@ import pytest
 from validation.v03_ldmatrix import OPERAND_LOADS, U64_MAX, canonical_ir, restore_operand_bytes
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "schemas/examples"
-# Source SHA-256 at 120724401a721cc5fe4f1b090278e98029e07aa6:
-# triton_gemm.py: e7b30ed62fb04add612e08defb18acdbc4ff13b20cf269972c25b3d190d1449b
-# triton_attention.py: 773420a13c53439c767968e6473deec87100bbf9b3f5cc6c09139d20c5d1d86f
+# Source provenance verified offline. The runtime check pins only the function below.
+LEGACY_COMMIT = "120724401a721cc5fe4f1b090278e98029e07aa6"
+LEGACY_SOURCE_SHA256 = {
+    "triton_gemm.py": "e7b30ed62fb04add612e08defb18acdbc4ff13b20cf269972c25b3d190d1449b",
+    "triton_attention.py": "773420a13c53439c767968e6473deec87100bbf9b3f5cc6c09139d20c5d1d86f",
+}
+LEGACY_FORMULA_SHA256 = "e03384d91d56e9571078c37b07e6821bb6d8b6678c5923732644240144edbf3e"
+
+
+def legacy_operand_bytes(ttgir, tile, shared):
+    return (ttgir or tile) + shared
+
+
+def test_legacy_operand_formula_source_is_pinned():
+    # Hash the full inspect block, including its terminal LF, as UTF-8.
+    source = inspect.getsource(legacy_operand_bytes).replace("\r\n", "\n").replace("\r", "\n")
+    assert sha256(source.encode("utf-8")).hexdigest() == LEGACY_FORMULA_SHA256
 
 
 def fixture(family, arch, stage, causal, ttgir, tile, ptx, shared):
@@ -34,14 +50,16 @@ def fixture(family, arch, stage, causal, ttgir, tile, ptx, shared):
 
 @pytest.mark.parametrize(
     ("family", "arch", "stage", "causal", "ttgir", "ptx", "shared"),
-    product(
-        ("gemm", "attention"),
-        ("sm_89", "sm_121"),
-        (1, 2, 3, 4),
-        (False, True),
-        (0, 128),
-        (0, 384),
-        (0, 32),
+    list(
+        product(
+            ("gemm", "attention"),
+            ("sm_89", "sm_121"),
+            (1, 2, 3, 4),
+            (False, True),
+            (0, 128),
+            (0, 384),
+            (0, 32),
+        )
     ),
 )
 def test_restore_matches_pinned_frontend_accounting(
@@ -55,7 +73,7 @@ def test_restore_matches_pinned_frontend_accounting(
     operand = next(
         row for row in expected["body"]["pipeline_loop"]["ops"] if row["op_id"] == op["op_id"]
     )
-    operand["bytes_per_cta"] = (ttgir or tile) + shared
+    operand["bytes_per_cta"] = legacy_operand_bytes(ttgir, tile, shared)
     assert canonical_ir(ir) == current
     assert canonical_ir(result) == canonical_ir(expected)
     assert len(receipt["modified_ops"]) == int(operand["bytes_per_cta"] != op["bytes_per_cta"])
