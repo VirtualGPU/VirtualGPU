@@ -2,6 +2,7 @@
 
 import os
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -99,4 +100,25 @@ def test_absent_thread_environment_rejected_before_opening_mappings(monkeypatch)
         environment, "_mapped_files", lambda: pytest.fail("unexpected mapping read")
     )
     with pytest.raises(ValueError, match="OPENBLAS_NUM_THREADS=1"):
+        environment.observe_runtime()
+
+
+def test_runtime_prototype_rejects_ambiguous_blas_library_mapping(monkeypatch):
+    from numpy import _core, linalg
+
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    paths = {
+        Path(environment.sys.executable).resolve(),
+        Path(_core._multiarray_umath.__file__).resolve(),
+        Path(linalg._umath_linalg.__file__).resolve(),
+        Path("libm.so.6"),
+        Path("numpy.libs/libscipy_openblas64_fixture.so"),
+        Path("numpy/linalg/lapack_lite.fixture.so"),
+    }
+    monkeypatch.setattr(environment, "_mapped_files", lambda: {(path, 1, 1) for path in paths})
+    monkeypatch.setattr(
+        environment.ctypes, "CDLL", lambda *args, **kwargs: pytest.fail("library queried")
+    )
+    with pytest.raises(ValueError, match="^Expected one mapped library for BLAS/LAPACK$"):
         environment.observe_runtime()

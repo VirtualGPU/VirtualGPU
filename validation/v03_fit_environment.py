@@ -103,9 +103,13 @@ def observe_runtime():
 
     No formal stage consumes this prototype. The expected environment file,
     public projection, and cross-stage identity checks require reviewed schemas.
+    OMP_NUM_THREADS is checked only as an environment setting. The worker
+    count is queried from the loaded OpenBLAS library.
     """
     if any(os.environ.get(key) != "1" for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")):
-        raise ValueError("Expected OPENBLAS_NUM_THREADS=1 and OMP_NUM_THREADS=1")
+        raise ValueError(
+            "Expected environment settings OPENBLAS_NUM_THREADS=1 and OMP_NUM_THREADS=1"
+        )
     files = _mapped_files()
     interpreter = Path(sys.executable).resolve(strict=True)
     core = Path(np._core._multiarray_umath.__file__).resolve(strict=True)

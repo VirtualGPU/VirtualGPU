@@ -8,6 +8,7 @@ import json
 import math
 import os
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -74,13 +75,17 @@ def read_fixed_json(raw, expected_sha256):
     """Require the caller's digest and the canonical bytes before consuming a fixed matrix."""
     if sha256(raw).hexdigest() != expected_sha256:
         raise ValueError("Fixed historical JSON SHA-256 mismatch")
-    data = json.loads(
-        raw,
-        object_pairs_hook=unique_object,
-        parse_constant=_nonfinite_json,
-        parse_float=_finite_json_float,
-    )
-    if canonical_json(data) != raw:
+    try:
+        data = json.loads(
+            raw,
+            object_pairs_hook=unique_object,
+            parse_constant=_nonfinite_json,
+            parse_float=_finite_json_float,
+        )
+        canonical = canonical_json(data)
+    except RecursionError:
+        raise ValueError("Historical JSON nesting is too deep") from None
+    if canonical != raw:
         raise ValueError("Expected canonical historical JSON bytes")
     return data
 
@@ -104,9 +109,13 @@ def read_fixed_file(path, expected_sha256):
 
 
 def solve_families(training):
-    """Invoke the numerical solver once per family, in registered order."""
+    """Check both row orders before invoking either family solver."""
     if training.keys() != set(_FAMILIES) or any(not training[family] for family in _FAMILIES):
         raise ValueError("Expected nonempty GEMM and attention training rows")
+    for family in _FAMILIES:
+        keys = map(row_identity, training[family])
+        if any(left >= right for left, right in pairwise(keys)):
+            raise ValueError(f"Historical {family} row keys must be strictly increasing")
     return {family: fit_historical(training[family], family=family) for family in _FAMILIES}
 
 

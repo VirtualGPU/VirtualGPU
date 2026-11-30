@@ -103,6 +103,11 @@ def test_canonical_json_retains_signed_zero_and_round_trips_binary64():
         (b'{"row":{"key":1,"key":2}}\n', "Duplicate JSON key"),
         (b'{"a":1e999}\n', "Nonfinite historical JSON"),
         (b'{"a": 2}\n', "canonical historical JSON"),
+        (b'{"a":"\xff"}\n', "UTF-8|utf-8"),
+        (b"\xef\xbb\xbf{}\n", "canonical historical JSON"),
+        ("{}\n".encode("utf-16"), "canonical historical JSON"),
+        ("{}\n".encode("utf-32"), "canonical historical JSON"),
+        (b'{"a":' + b"1" * 5000 + b"}\n", "limit"),
     ],
 )
 def test_invalid_or_noncanonical_matrix_json_is_rejected(raw, reason):
@@ -122,15 +127,21 @@ def test_fit_order_and_atomic_publication(tmp_path, monkeypatch):
 
     def solve(rows, *, family):
         assert marker.exists() and not output.exists()
-        calls.append(rows[0])
-        return rows[0]
+        assert rows[0]["case_id"] == family
+        calls.append(family)
+        return family
 
     monkeypatch.setattr(workflow, "fit_historical", solve)
     workflow.publish_once(
         output,
         marker,
         attempt={"stage": "synthetic-fit"},
-        build=lambda: workflow.solve_families({"attention": ["attention"], "gemm": ["gemm"]}),
+        build=lambda: workflow.solve_families(
+            {
+                "attention": [matrix_row("attention", family="attention")],
+                "gemm": [matrix_row("gemm")],
+            }
+        ),
     )
     assert calls == ["gemm", "attention"]
     assert output.read_bytes() == b'{"attention":"attention","gemm":"gemm"}\n'
@@ -144,15 +155,18 @@ def test_second_family_error_leaves_a_marker_but_no_partial_fit(tmp_path, monkey
     calls = []
 
     def solve(rows, *, family):
-        calls.append(rows[0])
-        if rows[0] == "attention":
+        assert rows[0]["case_id"] == family
+        calls.append(family)
+        if family == "attention":
             raise RuntimeError("synthetic failure")
         return "gemm"
 
     monkeypatch.setattr(workflow, "fit_historical", solve)
 
     def build():
-        return workflow.solve_families({"gemm": ["gemm"], "attention": ["attention"]})
+        return workflow.solve_families(
+            by_family([matrix_row("gemm")], [matrix_row("attention", family="attention")])
+        )
 
     with pytest.raises(RuntimeError, match="synthetic failure"):
         workflow.publish_once(output, marker, attempt={}, build=build)
@@ -314,3 +328,60 @@ def test_zero_scale_in_second_fit_preserves_attempt_without_publishing_bundle(tm
             output, marker, attempt={}, build=lambda: workflow.solve_families(rows)
         )
     assert set(tmp_path.iterdir()) == {marker}
+
+
+@pytest.mark.parametrize("depth", [10_000, 50_000, 100_000])
+@pytest.mark.parametrize("start,end", [(b"[", b"]"), (b'{"a":', b"}")], ids=["list", "object"])
+@pytest.mark.parametrize("complete", [False, True], ids=["unclosed", "complete"])
+def test_deep_matrix_json_is_rejected_without_echoing_input(depth, start, end, complete):
+    raw = start * depth
+    if complete:
+        raw += b"0" + end * depth + b"\n"
+    with pytest.raises(ValueError, match="^Historical JSON nesting is too deep$") as error:
+        workflow.read_fixed_json(raw, sha256(raw).hexdigest())
+    assert error.value.__suppress_context__
+
+
+def test_canonical_serialization_recursion_error_is_also_rejected(monkeypatch):
+    data = 0
+    for _ in range(10_000):
+        data = [data]
+    # Return a parsed tree to exercise recursion in the real encoder independently.
+    monkeypatch.setattr(workflow.json, "loads", lambda *args, **kwargs: data)
+    raw = b"null\n"
+    with pytest.raises(ValueError, match="^Historical JSON nesting is too deep$"):
+        workflow.read_fixed_json(raw, sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("start,end", [(b"[", b"]"), (b'{"a":', b"}")], ids=["list", "object"])
+def test_deep_but_valid_matrix_json_round_trips(start, end):
+    raw = start * 800 + b'[-0.0,5e-324,"\\u03bb"]' + end * 800 + b"\n"
+    result = workflow.read_fixed_json(raw, sha256(raw).hexdigest())
+    for _ in range(800):
+        result = result[0] if start == b"[" else result["a"]
+    assert result[0].hex() == "-0x0.0p+0"
+    assert result[1].hex() == math.ulp(0.0).hex()
+    assert result[2] == "\u03bb"
+
+
+@pytest.mark.parametrize("family", ["gemm", "attention"])
+@pytest.mark.parametrize(
+    "case_ids", [("case2", "case10"), ("case2", "case2")], ids=["reversed", "duplicate"]
+)
+def test_solve_rejects_unordered_rows_in_either_family_before_solving(
+    family, case_ids, monkeypatch
+):
+    rows = {
+        name: [
+            matrix_row(case, family=name)
+            for case in (case_ids if name == family else ("case10", "case2"))
+        ]
+        for name in ("gemm", "attention")
+    }
+    monkeypatch.setattr(
+        workflow, "fit_historical", lambda *args, **kwargs: pytest.fail("fit called")
+    )
+    with pytest.raises(
+        ValueError, match=f"Historical {family} row keys must be strictly increasing"
+    ):
+        workflow.solve_families(rows)
