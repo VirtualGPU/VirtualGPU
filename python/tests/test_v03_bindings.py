@@ -259,3 +259,82 @@ def test_capture_code_guard_is_only_called_at_the_capture_entry_point():
         ("v03_predict.py", False),
         ("v03_score.py", False),
     ]
+
+
+@pytest.mark.parametrize(
+    "history",
+    (
+        "added-after",
+        "merged-after",
+        "added-at-tag",
+        "added-before-tag",
+        "edited",
+        "removed-and-restored",
+        "renamed-into-place",
+        "wrong-status",
+        "duplicate-field",
+        "local-time",
+        "unpublished",
+    ),
+)
+def test_stage_approval_is_added_once_after_the_tag(tmp_path, monkeypatch, history):
+    from subprocess import CalledProcessError, check_output
+
+    monkeypatch.setattr(v03_plan, "REPO_ROOT", tmp_path)
+    path = "validation/v03-approvals/prediction.json"
+    record = b'{"status": "prediction_approved", "timestamp_utc": "2026-12-01T00:00:00+00:00"}'
+    if history == "wrong-status":
+        record = record.replace(b"prediction_approved", b"fit_approved")
+    if history == "duplicate-field":
+        record = record[:-1] + b', "status": "prediction_approved"}'
+    if history == "local-time":
+        record = record.replace(b"+00:00", b"+08:00")
+
+    def git(*args):
+        identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+        return check_output(["git", *identity, *args], cwd=tmp_path).decode().strip()
+
+    def commit(message, name=path, raw=None):
+        if raw is not None:
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_bytes(raw)
+        git("add", "-A")
+        git("commit", "--quiet", "--allow-empty", "-m", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "--quiet", "-b", "main")
+    commit("Start")
+    if history == "added-before-tag":
+        commit("Approve early", raw=record)
+    tag = commit("Tag", raw=record if history == "added-at-tag" else None)
+    added = None
+    if history == "merged-after":
+        git("checkout", "--quiet", "-b", "side")
+        commit("Approve", raw=record)
+        git("checkout", "--quiet", "main")
+        commit("Continue main")
+        git("merge", "--quiet", "--no-ff", "-m", "Merge approval", "side")
+        added = git("rev-parse", "HEAD")
+    elif history == "renamed-into-place":
+        commit("Add elsewhere", name="elsewhere.json", raw=record)
+        (tmp_path / path).parent.mkdir(parents=True)
+        git("mv", "elsewhere.json", path)
+        commit("Move into place")
+    elif history not in ("added-at-tag", "added-before-tag", "unpublished"):
+        added = commit("Approve", raw=record)
+    if history == "edited":
+        commit("Edit", raw=record + b"\n")
+    if history == "removed-and-restored":
+        (tmp_path / path).unlink()
+        commit("Remove")
+        commit("Restore", raw=record)
+    accepted = history in ("added-after", "merged-after")
+    if accepted:
+        approval, digest, commit_id = v03_plan.read_added_once(
+            "main", path, "prediction_approved", tag
+        )
+        assert (approval["status"], commit_id) == ("prediction_approved", added)
+        assert digest == sha256(record)
+    else:
+        with pytest.raises((ValueError, CalledProcessError)):
+            v03_plan.read_added_once("main", path, "prediction_approved", tag)

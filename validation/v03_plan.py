@@ -7,6 +7,7 @@ from subprocess import check_output, run
 from validation.holdout import sha256
 from validation.provenance import COMMIT_SHA, REPO_ROOT
 from validation.v02_score import require_timestamp
+from validation.v03_artifacts import unique_object
 
 PLAN = "validation/v03-manifest-release.json"
 OPEN = "validation/v03-label-release.json"
@@ -63,6 +64,28 @@ def read_published(revision, path, status):
         raise ValueError(f"{path}: expected {status}")
     require_timestamp(record.get("timestamp_utc"), path)
     return record, sha256(raw)
+
+
+def read_added_once(main, path, status, after):
+    """Read a record that first-parent main added once, in a commit after the given one."""
+    if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise ValueError(f"{path}: verification requires complete Git history")
+    raw = git("show", f"{main}:{path}")
+    record = json.loads(raw, object_pairs_hook=unique_object)
+    if not isinstance(record, dict) or record.get("status") != status:
+        raise ValueError(f"{path}: expected {status}")
+    require_timestamp(record.get("timestamp_utc"), path)
+    changes = git("log", "--first-parent", "--format=%H", main, "--", path).decode().splitlines()
+    if len(changes) != 1:
+        raise ValueError(f"{path}: must be added once and never changed")
+    added = changes[0]
+    names = git("diff", "--name-status", "--find-renames", f"{added}^1", added).decode()
+    if f"A\t{path}" not in names.splitlines():
+        raise ValueError(f"{path}: history must record an addition")
+    require_ancestor(after, added)
+    if added == after:
+        raise ValueError(f"{path}: must be added in a later commit")
+    return record, sha256(raw), added
 
 
 def introduction(revision, path):
