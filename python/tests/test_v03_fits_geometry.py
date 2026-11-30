@@ -101,6 +101,29 @@ def test_single_explicit_fit_and_published_reference(tmp_path, fit_bundle):
 
 
 @pytest.mark.parametrize(
+    ("token", "message"),
+    [
+        pytest.param(b"1e999", "Non-finite JSON number", id="positive-overflow"),
+        pytest.param(b"-1e999", "Non-finite JSON number", id="negative-overflow"),
+        pytest.param(b"NaN", "Non-finite JSON number", id="nan"),
+        pytest.param(b"0, \"intercept\": 0", "Duplicate JSON field", id="duplicate-field"),
+        pytest.param(b"9" * 10_000, "Invalid JSON", id="integer-digit-limit"),
+        pytest.param(b"[" * 10_000 + b"0" + b"]" * 10_000, "Invalid JSON", id="nesting-limit"),
+    ],
+)
+def test_bound_fit_rejects_invalid_json(tmp_path, fit_bundle, token, message):
+    identity, bundle = fit_bundle
+    raw = json.dumps(bundle).encode().replace(b'"intercept": 0', b'"intercept": ' + token, 1)
+    path = "fit.json"
+    (tmp_path / path).write_bytes(raw)
+    digest = sha256(raw)
+    with pytest.raises(ValueError, match=message):
+        load_bound_fit(
+            tmp_path, path, digest, expected_binding={"path": path, "sha256": digest}, **identity
+        )
+
+
+@pytest.mark.parametrize(
     "mutation",
     [
         "training_profile",

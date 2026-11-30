@@ -1,6 +1,5 @@
 """Validate the single provenance-bound v0.3 historical fit bundle."""
 
-import json
 import math
 from subprocess import CalledProcessError
 
@@ -9,7 +8,7 @@ import numpy as np
 from validation.holdout import sha256
 from validation.neusight import EfficiencyFit
 from validation.v02_score import require_digest
-from validation.v03_artifacts import open_archive, unique_object
+from validation.v03_artifacts import open_archive, strict_json
 from validation.v03_plan import git, require_ancestor
 
 HISTORICAL_MANIFEST = "e0128ad31f379973ea23bc06572dd1040bf4a348670bae1c04ee05dffd26c79b"
@@ -95,7 +94,7 @@ def _coefficients(row, width, count):
 
 
 def _json_object(raw):
-    value = json.loads(raw, object_pairs_hook=unique_object)
+    value = strict_json(raw)
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object in historical fit provenance")
     return value
