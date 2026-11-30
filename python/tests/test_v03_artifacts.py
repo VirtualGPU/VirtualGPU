@@ -230,3 +230,256 @@ def test_strict_json_requires_plain_strict_utf8(tmp_path, raw):
 def test_strict_json_accepts_only_bytes(value):
     with pytest.raises(ValueError, match="Invalid JSON"):
         artifacts.strict_json(value)
+
+
+# Canonical records, descriptor reads and write-once publication for new files.
+
+
+def test_canonical_json_is_sorted_compact_ascii_with_one_newline():
+    value = {"b": [1, 2.5, -0.0, True, None], "a": {"z": "\u00e9", "y": 1e-7}, "c": 10**20}
+    raw = artifacts.canonical_json(value)
+    assert raw == (
+        b'{"a":{"y":1e-07,"z":"\\u00e9"},"b":[1,2.5,-0.0,true,null],"c":100000000000000000000}\n'
+    )
+    assert artifacts.read_canonical(raw) == value
+    with pytest.raises(ValueError):
+        artifacts.canonical_json({"a": float("nan")})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    (
+        b'{"a":1}',
+        b'{"a":1}\n\n',
+        b'{"a": 1}\n',
+        b'{"b":1,"a":2}\n',
+        b'{\n  "a": 1\n}\n',
+        b'{"a":1.0e0}\n',
+        b'{"a":1.50}\n',
+        b'{"a":"\xc3\xa9"}\n',
+        b'{"a":"\\u00E9"}\n',
+        b'{"a":1}\r\n',
+        b" " + b'{"a":1}\n',
+    ),
+)
+def test_valid_json_in_another_byte_form_is_not_canonical(raw):
+    assert artifacts.strict_json(raw) is not None
+    with pytest.raises(ValueError, match="not canonical"):
+        artifacts.read_canonical(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    (
+        b'{"a":1,"a":1}\n',
+        b'{"a":NaN}\n',
+        b'{"a":1e999}\n',
+        b"\xef\xbb\xbf{}\n",
+        b"{}\n".decode().encode("utf-16"),
+        b"",
+    ),
+)
+def test_canonical_reader_keeps_the_strict_parser_rules(raw):
+    with pytest.raises(ValueError, match="Invalid JSON|Duplicate|Non-finite"):
+        artifacts.read_canonical(raw)
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "/a",
+        "/a/b.c/d_e/f+g/h-i",
+        "/.cache/x",
+        "/0/1",
+    ),
+)
+def test_private_path_accepts_registered_spelling(value):
+    assert artifacts.private_path(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "/",
+        "",
+        "a/b",
+        "//a",
+        "/a//b",
+        "/a/./b",
+        "/a/../b",
+        "/a/b/",
+        "/a/b/.",
+        "/a b",
+        "/a\tb",
+        "/a\nb",
+        "/a/\u00e9",
+        "/a/+b",
+        "/a/-b",
+        "/-a",
+        "/a,b",
+        "/a:b",
+        "/a'b",
+        "/a\\b",
+        b"/a",
+        None,
+    ),
+)
+def test_private_path_rejects_other_spellings(value):
+    assert not artifacts.private_path(value)
+
+
+def test_private_reads_never_follow_a_link(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "record.json").write_bytes(b"{}\n")
+    assert artifacts.read_private_file(str(real / "record.json")) == b"{}\n"
+    descriptor = artifacts.open_directory(str(real))
+    raw, identity = artifacts.read_regular(descriptor, "record.json")
+    details = (real / "record.json").stat()
+    assert raw == b"{}\n" and identity == (details.st_dev, details.st_ino)
+    (tmp_path / "alias").symlink_to(real)
+    (real / "link.json").symlink_to(real / "record.json")
+    (real / "pipe").mkdir()
+    for path in (
+        str(tmp_path / "alias" / "record.json"),
+        str(real / "link.json"),
+        str(real / "absent.json"),
+        str(real / "pipe"),
+        str(real) + "//record.json",
+        "record.json",
+        "/record.json",
+    ):
+        with pytest.raises(ValueError) as caught:
+            artifacts.read_private_file(path)
+        assert str(tmp_path) not in str(caught.value)
+    for name in ("link.json", "absent.json", "pipe", "../real/record.json", "a/b", ""):
+        with pytest.raises(ValueError):
+            artifacts.read_regular(descriptor, name)
+    with pytest.raises(ValueError):
+        artifacts.open_directory(str(tmp_path / "alias"))
+    assert (
+        os.fstat(artifacts.open_child(descriptor, "pipe")).st_ino == (real / "pipe").stat().st_ino
+    )
+    os.close(descriptor)
+
+
+def test_exclusive_marker_and_publication_never_replace(tmp_path):
+    descriptor = artifacts.open_directory(str(tmp_path))
+    artifacts.create_exclusive(descriptor, ".marker.json", b"first\n")
+    artifacts.publish_exclusive(descriptor, "result.json", b"first\n")
+    for write in (artifacts.create_exclusive, artifacts.publish_exclusive):
+        for name in (".marker.json", "result.json"):
+            with pytest.raises(FileExistsError):
+                write(descriptor, name, b"second\n")
+    (tmp_path / "dangling.json").symlink_to(tmp_path / "absent")
+    for write in (artifacts.create_exclusive, artifacts.publish_exclusive):
+        with pytest.raises(FileExistsError):
+            write(descriptor, "dangling.json", b"second\n")
+    assert sorted(os.listdir(tmp_path)) == [".marker.json", "dangling.json", "result.json"]
+    assert (tmp_path / "result.json").read_bytes() == b"first\n"
+    assert (tmp_path / "result.json").stat().st_mode & 0o777 == 0o444
+    for name in ("a/b.json", "../b.json", "", "+b.json"):
+        with pytest.raises(ValueError):
+            artifacts.publish_exclusive(descriptor, name, b"x")
+    os.close(descriptor)
+
+
+@pytest.mark.parametrize("step", ("write", "sync-file", "link", "unlink", "sync-directory"))
+def test_interrupted_publication_keeps_what_exists_and_says_so(tmp_path, monkeypatch, step):
+    descriptor = artifacts.open_directory(str(tmp_path))
+    real = {name: getattr(os, name) for name in ("fsync", "link", "unlink", "open")}
+    calls = {"fsync": 0}
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, "injected failure at /private/location")
+
+    def fsync(target):
+        calls["fsync"] += 1
+        if (step == "sync-file" and calls["fsync"] == 1) or (
+            step == "sync-directory" and calls["fsync"] == 2
+        ):
+            fail()
+        return real["fsync"](target)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    if step == "write":
+        monkeypatch.setattr(os, "open", fail)
+    if step in ("link", "unlink"):
+        monkeypatch.setattr(os, step, fail)
+    with pytest.raises(artifacts.PublicationInterrupted) as caught:
+        artifacts.publish_exclusive(descriptor, "result.json", b"complete\n")
+    monkeypatch.undo()
+    assert "private" not in str(caught.value) and caught.value.__cause__ is None
+    names = sorted(os.listdir(tmp_path))
+    target = "result.json" in names
+    temporary = [name for name in names if name.endswith(".partial")]
+    assert (target, len(temporary)) == {
+        "write": (False, 0),
+        "sync-file": (False, 1),
+        "link": (False, 1),
+        "unlink": (True, 1),
+        "sync-directory": (True, 0),
+    }[step]
+    if target:
+        assert (tmp_path / "result.json").read_bytes() == b"complete\n"
+    # Nothing is cleaned up and a second call never replaces what the first one left.
+    if target:
+        with pytest.raises(FileExistsError):
+            artifacts.publish_exclusive(descriptor, "result.json", b"other\n")
+        assert sorted(os.listdir(tmp_path)) == names
+    os.close(descriptor)
+
+
+def test_target_that_appears_during_publication_is_kept(tmp_path, monkeypatch):
+    descriptor = artifacts.open_directory(str(tmp_path))
+    real_link = os.link
+
+    def racing_link(source, target, **kwargs):
+        (tmp_path / "result.json").write_bytes(b"other writer\n")
+        return real_link(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "link", racing_link)
+    with pytest.raises(FileExistsError):
+        artifacts.publish_exclusive(descriptor, "result.json", b"complete\n")
+    monkeypatch.undo()
+    assert os.listdir(tmp_path) == ["result.json"]
+    assert (tmp_path / "result.json").read_bytes() == b"other writer\n"
+    os.close(descriptor)
+
+
+@pytest.mark.parametrize("step", ("write", "sync-file", "sync-directory"))
+def test_interrupted_marker_is_reported_and_kept(tmp_path, monkeypatch, step):
+    descriptor = artifacts.open_directory(str(tmp_path))
+    real_fsync = os.fsync
+    calls = {"fsync": 0}
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "injected failure")
+
+    def fsync(target):
+        calls["fsync"] += 1
+        if calls["fsync"] == {"sync-file": 1, "sync-directory": 2}.get(step):
+            fail()
+        return real_fsync(target)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    if step == "write":
+        monkeypatch.setattr(os, "open", fail)
+    with pytest.raises(artifacts.PublicationInterrupted):
+        artifacts.create_exclusive(descriptor, ".marker.json", b"started\n")
+    monkeypatch.undo()
+    assert ((tmp_path / ".marker.json").exists()) == (step != "write")
+    if step != "write":
+        with pytest.raises(FileExistsError):
+            artifacts.create_exclusive(descriptor, ".marker.json", b"started\n")
+    os.close(descriptor)
+
+
+def test_earlier_writers_keep_their_byte_layout(tmp_path):
+    record = {"b": 1, "a": {"c": [1, 2]}}
+    artifacts.publish_result(tmp_path / "legacy.json", record)
+    artifacts.reserve_attempt(tmp_path / "legacy-marker.json", record)
+    expected = (json.dumps(record, indent=2, allow_nan=False) + "\n").encode()
+    assert (tmp_path / "legacy.json").read_bytes() == expected
+    assert (tmp_path / "legacy-marker.json").read_bytes() == expected
+    assert expected != artifacts.canonical_json(record)

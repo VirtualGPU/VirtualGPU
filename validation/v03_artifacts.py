@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import stat
 from contextlib import ExitStack, contextmanager
 from pathlib import PurePosixPath
@@ -157,3 +158,180 @@ def publish_result(destination, record):
         os.unlink(stream.name)
         os.fsync(stream.fileno())
     sync_directory(destination.parent)
+
+
+# Canonical records, descriptor-relative reads and write-once publication for new v0.3 files.
+# The functions above keep the byte layout of the records they already write.
+PRIVATE_PATH = re.compile(r"(?:/[A-Za-z0-9._][A-Za-z0-9._+-]*)+")
+NAME = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._+-]*")
+
+
+class PublicationInterrupted(RuntimeError):
+    """A write did not finish. The target, a temporary file or neither may exist."""
+
+    def __init__(self):
+        super().__init__(
+            "Publication was interrupted. Existing files are kept and nothing is retried."
+        )
+
+
+def canonical_json(value):
+    """Serialize a new v0.3 record: sorted keys, compact separators, ASCII, one final LF."""
+    text = json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return (text + "\n").encode("utf-8")
+
+
+def read_canonical(raw):
+    """Parse strictly, then require the bytes to be exactly the canonical serialization."""
+    value = strict_json(raw)
+    try:
+        canonical = canonical_json(value)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid JSON") from None
+    if canonical != raw:
+        raise ValueError("JSON bytes are not canonical")
+    return value
+
+
+def private_path(value):
+    """Whether text is a bound private path: absolute, normalized, unambiguous ASCII.
+
+    Check the text as written. Each component holds letters, digits, dot, underscore,
+    plus or hyphen, starts with none of plus and hyphen, and is not a dot component.
+    """
+    return (
+        type(value) is str
+        and PRIVATE_PATH.fullmatch(value) is not None
+        and not {".", ".."} & set(value.split("/"))
+        and os.path.normpath(value) == value
+    )
+
+
+def open_directory(path):
+    """Open a private directory by walking each component without following a link."""
+    if not private_path(path):
+        raise ValueError("A private path is not written canonically")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        descriptor = os.open("/", flags)
+        for part in path.split("/")[1:]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except OSError:
+        raise ValueError("A private directory is missing or reached through a link") from None
+    return descriptor
+
+
+def open_child(directory, name):
+    """Open one subdirectory of an open directory without following a link."""
+    if type(name) is not str or not NAME.fullmatch(name) or name in (".", ".."):
+        raise ValueError("A directory name is not written canonically")
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    except OSError:
+        raise ValueError("A private directory is missing or reached through a link") from None
+
+
+def read_regular(directory, name):
+    """Read a regular file by name inside an open directory. Return bytes and file identity."""
+    if type(name) is not str or not NAME.fullmatch(name) or name in (".", ".."):
+        raise ValueError("A file name is not written canonically")
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError:
+        raise ValueError("A required file is missing or is a link") from None
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode):
+            raise ValueError("A required file is not a regular file")
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            return stream.read(), (details.st_dev, details.st_ino)
+    except OSError:
+        raise ValueError("A required file could not be read") from None
+    finally:
+        os.close(descriptor)
+
+
+def read_private_file(path):
+    """Read a regular file at a canonical private path through no-follow descriptors."""
+    if not private_path(path):
+        raise ValueError("A private path is not written canonically")
+    parent, _, name = path.rpartition("/")
+    if not parent:
+        raise ValueError("A private file must be inside a directory")
+    directory = open_directory(parent)
+    try:
+        return read_regular(directory, name)[0]
+    finally:
+        os.close(directory)
+
+
+def _write_new(directory, name, raw):
+    descriptor = os.open(
+        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444, dir_fd=directory
+    )
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _require_absent(directory, name):
+    if type(name) is not str or not NAME.fullmatch(name):
+        raise ValueError("A file name is not written canonically")
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise PublicationInterrupted() from None
+    raise FileExistsError("The file already exists")
+
+
+def create_exclusive(directory, name, raw):
+    """Create a file that must not exist, such as an attempt marker, and sync it.
+
+    An existing name raises FileExistsError before anything is written. A later
+    failure raises PublicationInterrupted and leaves what was written.
+    """
+    _require_absent(directory, name)
+    try:
+        _write_new(directory, name, raw)
+        os.fsync(directory)
+    except FileExistsError:
+        raise FileExistsError("The file already exists") from None
+    except OSError:
+        raise PublicationInterrupted() from None
+
+
+def publish_exclusive(directory, name, raw):
+    """Publish complete bytes under a name that must not exist, without replacement.
+
+    Write and sync a temporary file, link it to the target, remove the temporary
+    name and sync the directory. An existing target raises FileExistsError. Any
+    other failure raises PublicationInterrupted: the target may already be linked,
+    only the temporary file may remain, or neither. Nothing is removed or retried.
+    """
+    _require_absent(directory, name)
+    temporary = f".{name}.{os.urandom(8).hex()}.partial"
+    try:
+        _write_new(directory, temporary, raw)
+    except OSError:
+        raise PublicationInterrupted() from None
+    try:
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    except FileExistsError:
+        # The target appeared after the first check. This call wrote only its own temporary file.
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except OSError:
+            raise PublicationInterrupted() from None
+        raise FileExistsError("The file already exists") from None
+    except OSError:
+        raise PublicationInterrupted() from None
+    try:
+        os.unlink(temporary, dir_fd=directory)
+        os.fsync(directory)
+    except OSError:
+        raise PublicationInterrupted() from None
