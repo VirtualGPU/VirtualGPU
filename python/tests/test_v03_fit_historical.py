@@ -883,6 +883,90 @@ def test_k15_freeze_identity_is_checked_before_legacy_blob_reads():
         workflow._fixed_v02_metadata(History(), tag)
 
 
+@pytest.mark.parametrize("reachable", [True, False])
+def test_legacy_tag_observation_is_consumed_through_synthetic_history(monkeypatch, reachable):
+    tag_object = "ea2ced7e13023f528b859e7ad8860f9373d773e8"
+    revision = "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a"
+    addition = "6d007ac5074c79e7bdf8b6ee1e988867d38943c8"
+    profile_bytes = {"gb10": b'{"fixture":1}', "rtx4070": b'{"fixture":2}'}
+    profiles = {device: sha256(raw).hexdigest() for device, raw in profile_bytes.items()}
+    monkeypatch.setattr(workflow, "LEGACY_PROFILES", profiles)
+    frozen_fit = workflow.canonical_json(
+        {
+            "core_revision": revision,
+            "tag_object": tag_object,
+            "profile_sha256": profiles,
+            "fits": {
+                "gemm": {
+                    "training_inputs_sha256": "c7924ebec9810b5e112e5df6d76cde48126f175d7905295734db152e2a5323ca"
+                },
+                "attention": {
+                    "training_inputs_sha256": "7940bd244e576fd0efe24aee96659e0bc7c8d47e83efa603aa4f3fc6bb3ec819"
+                },
+            },
+        }
+    )
+    freeze = {
+        "result_class": "formal",
+        "tag": "v0.2-final",
+        "tag_object": tag_object,
+        "draws": 32,
+        "seed": 17,
+        "pair_margin": 0.05,
+        "cohort_inputs": dict.fromkeys(
+            ("rtx4070-gemm", "gb10-gemm", "rtx4070-attention", "gb10-attention")
+        ),
+        "build": {"commit": revision, "dirty": False, "result_class": "formal"},
+        "binary_sha256": "a" * 64,
+        "aot_index_sha256": "b" * 64,
+        "prediction_archive_sha256": "c" * 64,
+        "fit_sha256": sha256(frozen_fit).hexdigest(),
+        "recorded_utc": "2026-01-01T00:00:00Z",
+    }
+
+    class History:
+        pin = "f" * 40
+
+        def legacy_tag(self):
+            return tag_object, revision
+
+        def reaches(self, descendant, ancestor):
+            assert descendant in (self.pin, addition) and ancestor == revision
+            return reachable
+
+        def entry(self, selected, path):
+            assert (
+                reachable
+                and selected == self.pin
+                and path == "validation/v02-freeze-amendment.json"
+            )
+            return b"100644", "f655ed69fc8b01d42d1e1b02773b55a33ca76b74"
+
+        def introduction(self, path):
+            assert path == "validation/v02-freeze-amendment.json"
+            return addition
+
+        def blob(self, selected, path):
+            return {
+                (self.pin, "validation/v02-freeze-amendment.json"): workflow.canonical_json(freeze),
+                (self.pin, "validation/v02-frozen-fit.json"): frozen_fit,
+                **{
+                    (revision, f"profiles/{device}.json"): raw
+                    for device, raw in profile_bytes.items()
+                },
+            }[selected, path]
+
+    history = History()
+    if reachable:
+        assert workflow._fixed_v02_metadata(history, history.legacy_tag()) == (
+            freeze,
+            profile_bytes,
+        )
+    else:
+        with pytest.raises(ValueError, match="tag identity differs"):
+            workflow._fixed_v02_metadata(history, history.legacy_tag())
+
+
 def test_r05_gemm_uses_registered_artifact_projection(monkeypatch):
     from validation import neusight
 
@@ -1097,22 +1181,223 @@ def test_phase1_refuses_bad_jit_before_counting_sample():
         )
 
 
-def test_r04_index_bytes_checked_before_projection(monkeypatch):
-    raw = b'{"fixture":[]}'
+def old_index_fixture(family):
+    specs = (
+        (
+            ("gb10-phase2-primary", "gb10", "development", 510),
+            ("gb10-phase2-secondary", "gb10", "holdout", 648),
+            ("rtx4070-m2-development", "rtx4070", "development", 510),
+            ("rtx4070-phase1-workload", "rtx4070", "holdout", 648),
+        )
+        if family == "gemm"
+        else (("rtx4070-attention-development", "rtx4070", "development", 376),)
+    )
+    return {
+        "features_sha256": {
+            "gemm": "bfc99d573e5bb5dd444fbd67c78866451ce07c3673cfa45355a85e9f8d0665e9",
+            "attention": "73d8efd90bcde5d4278038130653349a397bbb6819eeb4adda6a8905ce369ab4",
+        }[family],
+        "profile_sha256": {
+            "rtx4070": "3bb13b7307eabb803465a05cbcd939b78a6252bb2c54f3dc761c069ac2a8ed91",
+            "gb10": "6f4c9340e206cc60d05e7557a5acdffd2610e6778ac360ccc22faeb61bc542a1",
+        },
+        "historical_file_sha256": {"results/old-\u00e9/fixture.json": "f" * 64},
+        "rows": [
+            {
+                **matrix_row(f"fixture-{n:04}", family=family),
+                "source": source,
+                "device": device,
+                "original_split": split,
+                "split": "development",
+                "measured_ns": 30 if n % 2 else 30.0,
+            }
+            for source, device, split, count in specs
+            for n in range(count)
+        ],
+    }
+
+
+def synthetic_old_index(monkeypatch, family, index):
+    import json
+    from types import SimpleNamespace
+
+    raw = (
+        json.dumps(index, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+    ).encode()
     digest = sha256(raw).hexdigest()
-    monkeypatch.setitem(workflow._INDEX_SHA, "gemm", digest)
+    monkeypatch.setitem(workflow._INDEX_SHA, family, digest)
+    name = f"index/{family}-training-inputs.json"
 
-    class Inputs:
-        files = {"index/gemm-training-inputs.json": digest}
+    def read(request):
+        assert request == name
+        return raw
 
-        def read(self, name):
-            assert name == "index/gemm-training-inputs.json"
-            return raw
+    return SimpleNamespace(files={name: digest}, read=read)
 
-    assert workflow._read_legacy_index(Inputs(), "gemm") == {"fixture": []}
-    raw = b'{"fixture":[1]}'
+
+@pytest.mark.parametrize(("family", "expected_count"), [("gemm", 2316), ("attention", 376)])
+def test_reads_old_index_shape_preserving_both_splits_and_numeric_types(
+    monkeypatch, family, expected_count
+):
+    index = old_index_fixture(family)
+    result = workflow._read_legacy_index(synthetic_old_index(monkeypatch, family, index), family)
+    assert len(result) == expected_count
+    values = list(result.values())
+    assert {type(row["measured_ns"]) for row in values} == {int, float}
+    assert {row["split"] for row in values} == {"development"}
+    assert {row["original_split"] for row in values} == (
+        {"development", "holdout"} if family == "gemm" else {"development"}
+    )
+
+
+def test_r04_index_bytes_checked_before_projection(monkeypatch):
+    inputs = synthetic_old_index(monkeypatch, "gemm", old_index_fixture("gemm"))
+    inputs.read = lambda _name: b'{"fixture":[1]}'
     with pytest.raises(ValueError, match="evidence SHA-256 mismatch"):
-        workflow._read_legacy_index(Inputs(), "gemm")
+        workflow._read_legacy_index(inputs, "gemm")
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (lambda i: i.pop("profile_sha256"), "index fields"),
+        (lambda i: i.update(extra=None), "index fields"),
+        (lambda i: i.update(features_sha256="b" * 64), "index metadata"),
+        (lambda i: i["profile_sha256"].pop("gb10"), "index metadata"),
+        (lambda i: i.update(historical_file_sha256={"../fixture": "f" * 64}), "input path"),
+        (lambda i: i.update(historical_file_sha256={"results/fixture": 0}), "digest"),
+        (lambda i: i.update(rows={}), "row array"),
+        (lambda i: i["rows"][0].pop("original_split"), "index row fields"),
+        (lambda i: i["rows"][0].update(target=1.0), "index row fields"),
+        (lambda i: i["rows"][0].update(split="holdout"), "row provenance"),
+        (lambda i: i["rows"][0].update(original_split="holdout"), "row provenance"),
+        (lambda i: i["rows"][0].update(device="gb10"), "row provenance"),
+        (lambda i: i["rows"][0].update(sample_count=30.0), "index timing"),
+        (lambda i: i["rows"][0].update(measured_ns=True), "index timing"),
+        (lambda i: i["rows"][0]["tile"].update(values=[1.0]), "index tile"),
+        (lambda i: i["rows"][0]["tile"].update(waves=1.0), "index tile"),
+        (lambda i: i["rows"].insert(1, deepcopy(i["rows"][0])), "strictly increasing"),
+        (lambda i: i["rows"].reverse(), "strictly increasing"),
+        (lambda i: i["rows"].pop(), "source census"),
+    ],
+)
+def test_old_index_transport_and_evidence_rejections(monkeypatch, mutate, reason):
+    index = old_index_fixture("attention")
+    mutate(index)
+    inputs = synthetic_old_index(monkeypatch, "attention", index)
+    with pytest.raises(ValueError, match=reason):
+        workflow._read_legacy_index(inputs, "attention")
+
+
+@pytest.mark.parametrize(
+    ("source", "change", "reason"),
+    [
+        (source, change, reason)
+        for source in (
+            "gb10-v02-attention",
+            "rtx4070-attention-holdout",
+            "rtx4070-attention-development",
+        )
+        for change, reason in (
+            ("none", None),
+            ("one-session", "status differs across sessions"),
+            ("unregistered-status", "status is not registered"),
+            ("missing-config", "configuration census differs"),
+            ("swap-after-sha", "evidence SHA-256 mismatch"),
+        )
+    ]
+    + [
+        ("gb10-v02-attention", "missing-failed-ir", "missing its IR index entry"),
+        ("rtx4070-attention-holdout", "missing-failed-ir", "missing its IR index entry"),
+        (
+            "rtx4070-attention-development",
+            "wrong-development-index",
+            "index and report keys differ",
+        ),
+    ],
+)
+def test_attention_eligibility_reads_three_bound_sessions(source, change, reason):
+    from types import SimpleNamespace
+
+    case, report, receipt, seal = report_fixture(source)
+    case["config_ids"].append("failed")
+    declared = {"config", "failed"}
+    slots = tuple(f"fixture-session-{n}.json" for n in (1, 2, 3))
+    files, blobs, receipts = {}, {}, {}
+    for ordinal, name in enumerate(slots, 1):
+        report["session_id"] = name
+        report["protocol"]["order_seed"] = 100 + ordinal
+        report["configs"]["failed"] = {"status": "launch_failed"}
+        if change == "one-session" and ordinal == 3:
+            report["configs"]["failed"]["status"] = "ok"
+        if change == "unregistered-status":
+            report["configs"]["failed"]["status"] = "protocol_failed"
+        if change == "missing-config":
+            del report["configs"]["failed"]
+        raw = workflow.canonical_json(report)
+        files[name] = sha256(raw).hexdigest()
+        receipts[name] = {**receipt, "sha256": files[name]}
+        blobs[name] = raw
+    if change == "swap-after-sha":
+        swapped = deepcopy(report)
+        swapped["configs"]["failed"]["status"] = "ok"
+        swapped["configs"]["config"]["status"] = "launch_failed"
+        blobs[slots[-1]] = workflow.canonical_json(swapped)
+    keys = {"failed"} if change == "wrong-development-index" else {"config"}
+
+    def collect():
+        group = workflow._collect_case(
+            SimpleNamespace(files=files, read=blobs.__getitem__),
+            source,
+            case,
+            {"warm": slots},
+            {"warm": keys, "cold": keys},
+            declared,
+            "d" * 64,
+            receipts,
+            seal,
+            {},
+            set(),
+            {},
+        )
+        cohort = "gb10-attention" if source == "gb10-v02-attention" else "rtx4070-attention"
+        index = {} if change == "missing-failed-ir" else {(cohort, "fixture", "failed"): "a" * 64}
+        return group, workflow._attention_excluded(source, "fixture", declared, group, index)
+
+    if reason:
+        with pytest.raises(ValueError, match=reason):
+            collect()
+    else:
+        group, count = collect()
+        assert count == 1
+        for cache in ("warm", "cold"):
+            _, report_digests, timings = group[cache]
+            assert report_digests == [files[name] for name in slots]
+            assert set(timings) == {"config"}
+            assert timings["config"] == list(range(1, 11)) * 3
+
+
+@pytest.mark.parametrize(
+    ("retained", "excluded", "reason"),
+    [
+        (376, 40, None),
+        (374, 40, "fixed source census"),
+        (376, 39, "exclusion census"),
+        (378, 40, "fixed source census"),
+        (376, 41, "exclusion census"),
+    ],
+)
+@pytest.mark.parametrize(
+    "source", ["gb10-v02-attention", "rtx4070-attention-holdout", "rtx4070-attention-development"]
+)
+def test_attention_census_requires_376_rows_and_40_excluded_configs(
+    source, retained, excluded, reason
+):
+    if reason is None:
+        workflow._verify_source_census(source, retained, excluded)
+    else:
+        with pytest.raises(ValueError, match=reason):
+            workflow._verify_source_census(source, retained, excluded)
 
 
 @pytest.mark.parametrize("family", ["gemm", "attention"])

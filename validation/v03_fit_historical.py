@@ -43,7 +43,10 @@ from validation.v03_historical_features import (
     verified_legacy_features,
 )
 from validation.v03_historical_fit import (
+    FEATURE_WIDTHS,
+    ROW_FIELDS,
     ROW_KEY,
+    _finite_number,
     checked_tile,
     fit_historical,
     historical_median,
@@ -113,6 +116,15 @@ _PHASE2_HARNESSES = {
 _INDEX_SHA = {
     "gemm": "c7924ebec9810b5e112e5df6d76cde48126f175d7905295734db152e2a5323ca",
     "attention": "7940bd244e576fd0efe24aee96659e0bc7c8d47e83efa603aa4f3fc6bb3ec819",
+}
+_OLD_SOURCES = {
+    "gemm": {_M2, _P1, *_P2},
+    "attention": {_AD},
+}
+# From the SHA-bound public v0.2 frozen fit. The features files are not inputs.
+_OLD_FEATURES_SHA = {
+    "gemm": "bfc99d573e5bb5dd444fbd67c78866451ce07c3673cfa45355a85e9f8d0665e9",
+    "attention": "73d8efd90bcde5d4278038130653349a397bbb6819eeb4adda6a8905ce369ab4",
 }
 
 
@@ -955,8 +967,8 @@ def _collect_case(
 ):
     """Join strict verified bytes by planned slot, then run all report/trial checks.
 
-    selected is the already verified per-regime case key set, independent
-    of the reports consumed here. declared comes from the public case plan.
+    selected is the bound old-index or public GEMM case key set. The
+    attention eligibility census comes from all three effective reports.
     """
     family, device, _, _ = SOURCES[source]
     report_groups = (
@@ -1004,12 +1016,19 @@ def _collect_case(
                 ):
                     raise ValueError("Inconsistent historical v0.2 device or session")
                 modern_sessions.add(session)
-            grid = _trial_grid(source, report, caches, selected[caches[0]], declared)
-            for key, value in grid.items():
-                timings.setdefault(key[:2], []).append(value)
             slot_rows.append(report)
 
-        _compare_sessions(source, slot_rows, selected[caches[0]], caches)
+        eligible = selected[caches[0]]
+        if family == "attention":
+            eligible = _attention_eligible(slot_rows, declared)
+            if source == _AD and eligible != selected[caches[0]]:
+                raise ValueError("Historical attention index and report keys differ")
+        for report in slot_rows:
+            grid = _trial_grid(source, report, caches, eligible, declared)
+            for key, value in grid.items():
+                timings.setdefault(key[:2], []).append(value)
+
+        _compare_sessions(source, slot_rows, eligible, caches)
         if source == _M2:
             # Status consistency is retained across the original and replacement sets.
             statuses = [
@@ -1194,37 +1213,47 @@ def _ir_records(root, index, cohort, case_id, declared):
     return result
 
 
-def _collect_prepared_rows(inputs, source_plan, slots, selected_rows):
-    """Validate all selected keys and session evidence before rebuilding features.
+def _attention_eligible(reports, declared):
+    """DECISIONS-21: use the three SHA-verified effective reports."""
+    first = None
+    for report in reports:
+        configs = report["configs"]
+        if type(configs) is not dict or configs.keys() != declared:
+            raise ValueError("Historical attention configuration census differs")
+        statuses = {
+            key: jit.get("status") if type(jit) is dict else None for key, jit in configs.items()
+        }
+        if any(status not in ("ok", "launch_failed") for status in statuses.values()):
+            raise ValueError("Historical attention status is not registered")
+        if first is not None and statuses != first:
+            raise ValueError("Historical attention status differs across sessions")
+        first = statuses
+    return {key for key, status in first.items() if status == "ok"}
 
-    selected_rows is a projection of confirmed historical source evidence,
-    paired independently with this report plan by the caller. The producer
-    does not use an official matrix, or any checker output, as that plan.
-    """
-    counts = Counter(key[0] for key in selected_rows)
-    if counts != {source: spec[3] for source, spec in SOURCES.items()}:
-        raise ValueError("Historical eligible keys differ from the fixed source census")
+
+def _collect_prepared_rows(inputs, source_plan, slots, old_rows, ir_index):
+    """Validate key selection and session evidence before rebuilding features."""
     by_case = {}
-    for source, case, config, cache in selected_rows:
-        if (
-            source not in source_plan
-            or case not in source_plan[source][0]
-            or cache not in _CACHE_STATES
-        ):
+    for source, case, config, cache in old_rows:
+        if case not in source_plan[source][0]:
             raise ValueError("Historical eligible key has an unexpected case or cache")
         by_case.setdefault((source, case, cache), set()).add(config)
     phase2, modern_sessions, modern_devices = {}, set(), {}
     data = {}
     for source, (cases, _configs, seal, receipts, manifest_sha, _, _) in source_plan.items():
+        family = SOURCES[source][0]
+        retained = excluded = 0
         for case, specimen in cases.items():
             declared = set(specimen.get("config_ids", ()))
-            eligible = {cache: by_case.get((source, case, cache), set()) for cache in _CACHE_STATES}
+            eligible = {
+                cache: declared
+                if source in _IR_COHORTS
+                else by_case.get((source, case, cache), set())
+                for cache in _CACHE_STATES
+            }
             if declared and any(not keys <= declared for keys in eligible.values()):
                 raise ValueError("Historical eligible configuration is not registered")
-            if SOURCES[source][0] == "attention":
-                if len(declared - eligible["warm"]) != len(declared - eligible["cold"]):
-                    raise ValueError("Historical attention exclusion count differs by regime")
-            data[source, case] = _collect_case(
+            group = _collect_case(
                 inputs,
                 source,
                 specimen,
@@ -1238,42 +1267,50 @@ def _collect_prepared_rows(inputs, source_plan, slots, selected_rows):
                 modern_sessions,
                 modern_devices,
             )
+            data[source, case] = group
+            retained += sum(len(timings) for _, _, timings in group.values())
+            if family == "attention":
+                excluded += _attention_excluded(source, case, declared, group, ir_index)
+        _verify_source_census(source, retained, excluded)
     if len(phase2) != 54:
         raise ValueError("Historical Phase 2 session census differs")
     _verify_phase2_uuids(list(phase2.values()))
-    for source, (cases, *_) in source_plan.items():
-        if SOURCES[source][0] == "attention":
-            excluded = sum(
-                len(set(case["config_ids"]) - by_case.get((source, key, cache), set()))
-                for key, case in cases.items()
-                for cache in _CACHE_STATES
-            )
-            if excluded != 80:
-                raise ValueError("Historical attention exclusion census differs")
     return data
 
 
-def _prepare_matrix_rows(inputs, ir_root, public_plan, old_rows, selected_rows):
-    """Build both families after verification of the independent source plan.
+def _verify_source_census(source, retained, excluded):
+    family, _, _, expected = SOURCES[source]
+    if retained != expected:
+        raise ValueError("Historical eligible keys differ from the fixed source census")
+    if family == "attention" and excluded != 40:
+        raise ValueError("Historical attention exclusion census differs")
 
-    The two row-selection inputs are internal objects: old_rows is the
-    strict, SHA-bound index projection and selected_rows is the complete
-    key set independently derived from the registered inputs. Reading
-    those projections and wiring the authority is a separate boundary.
-    inputs must be the verified result of _bound_copy for this plan, so
-    index reads and report reads share the same bound manifest.
-    """
+
+def _attention_excluded(source, case, declared, group, ir_index):
+    warm, cold = (group[cache][2].keys() for cache in _CACHE_STATES)
+    if warm != cold:
+        raise ValueError("Historical attention eligibility differs by regime")
+    failed = declared - warm
+    if source in _IR_COHORTS and any(
+        (_IR_COHORTS[source], case, config) not in ir_index for config in failed
+    ):
+        raise ValueError("Historical attention failure is missing its IR index entry")
+    return len(failed)
+
+
+def _prepare_matrix_rows(inputs, ir_root, public_plan):
+    """Build both families from the verified copy and the bound public plan."""
     sources, profiles, slots, filenames, receipts, ir_index, training_profiles = public_plan
-    expected_old = {key for key in selected_rows if key[0] not in _IR_COHORTS}
-    if set(old_rows) != expected_old:
-        raise ValueError("Historical legacy index keys differ from the source plan")
     if (
         inputs.manifest_sha256 != MANIFEST_SHA256
         or inputs.files.keys() != filenames | _AUXILIARY
         or any(inputs.files[path] != digest for path, digest in receipts.items())
     ):
         raise ValueError("Historical copy differs from the verified manifest")
-    groups = _collect_prepared_rows(inputs, sources, slots, selected_rows)
+    old_rows = {}
+    for family in _FAMILIES:
+        old_rows.update(_read_legacy_index(inputs, family))
+    groups = _collect_prepared_rows(inputs, sources, slots, old_rows, ir_index)
     matrix = {family: [] for family in _FAMILIES}
     inventory = {family: [] for family in _FAMILIES}
     for (source, case_id), group in groups.items():
@@ -1300,9 +1337,78 @@ def _prepare_matrix_rows(inputs, ir_root, public_plan, old_rows, selected_rows):
 
 
 def _read_legacy_index(inputs, family):
-    """Verify an old index's original bytes without assuming its transport shape."""
+    """R04: validate the historical writer's original transport after SHA checks."""
     digest = _INDEX_SHA[family]
     name = f"index/{family}-training-inputs.json"
     if inputs.files[name] != digest:
         raise ValueError("Historical training index binding differs")
-    return _historical_json(inputs.read(name), digest)
+    index = _historical_json(inputs.read(name), digest)
+    if type(index) is not dict or index.keys() != {
+        "features_sha256",
+        "profile_sha256",
+        "historical_file_sha256",
+        "rows",
+    }:
+        raise ValueError("Unexpected historical training index fields")
+    if (
+        index["features_sha256"] != _OLD_FEATURES_SHA[family]
+        or index["profile_sha256"] != LEGACY_PROFILES
+    ):
+        raise ValueError("Historical training index metadata differs")
+    files = index["historical_file_sha256"]
+    if type(files) is not dict or not files:
+        raise ValueError("Invalid historical training index file digest map")
+    # These are historical path spellings. Never resolve them against the copy.
+    for path, file_digest in files.items():
+        checked_name(path)
+        require_digest(file_digest, "Historical training index file")
+    if type(index["rows"]) is not list:
+        raise ValueError("Expected historical training index row array")
+    rows = {}
+    preceding = None
+    for row in index["rows"]:
+        key = _legacy_row_key(row, family)
+        if preceding is not None and key <= preceding:
+            raise ValueError("Historical training index keys are not strictly increasing")
+        rows[key] = row
+        preceding = key
+    if Counter(key[0] for key in rows) != {
+        source: SOURCES[source][3] for source in _OLD_SOURCES[family]
+    }:
+        raise ValueError("Historical training index source census differs")
+    return rows
+
+
+def _legacy_row_key(row, family):
+    if type(row) is not dict or row.keys() != ROW_FIELDS | {"split"}:
+        raise ValueError("Unexpected historical training index row fields")
+    key = row_identity(row)
+    if (
+        key[0] not in _OLD_SOURCES[family]
+        or (row["device"], row["original_split"]) != SOURCES[key[0]][1:3]
+        or row["split"] != "development"
+    ):
+        raise ValueError("Historical training index row provenance differs")
+    measured, count = row["measured_ns"], row["sample_count"]
+    if type(count) is not int or count != 30 or not _finite_number(measured) or measured <= 0:
+        raise ValueError("Invalid historical training index timing")
+    tile = row["tile"]
+    if type(tile) is not dict or tile.keys() != {"values", "wave_floor_ns", "waves", "launch_ns"}:
+        raise ValueError("Unexpected historical training index tile fields")
+    values, floor, waves, launch = (
+        tile[k] for k in ("values", "wave_floor_ns", "waves", "launch_ns")
+    )
+    if (
+        type(values) is not list
+        or len(values) != FEATURE_WIDTHS[family]
+        or not all(_finite_number(value) for value in values)
+        or not _finite_number(floor)
+        or floor <= 0
+        or type(waves) is not int
+        or not _finite_number(waves)
+        or waves <= 0
+        or not _finite_number(launch)
+        or launch < 0
+    ):
+        raise ValueError("Invalid historical training index tile")
+    return key
