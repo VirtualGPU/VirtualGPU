@@ -890,10 +890,12 @@ def verify_git_pin(git_pin: Any) -> str:
 
 
 def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
-    """Validate complete SCHEMAS-v10 §8 schema of validation/v03-fit-environment.json."""
+    """Validate complete SCHEMAS-v10 §8 & DECISIONS-29A schema of validation/v03-fit-environment.json."""
     rec = _require_exact_keys(
         obj,
-        frozenset({"python", "git", "numpy", "libraries", "openblas_version", "threads"}),
+        frozenset(
+            {"python", "git", "numpy", "dependency_wheels", "libraries", "openblas_version", "threads"}
+        ),
         label="environment_expectation",
     )
     py_exp = _require_exact_keys(
@@ -923,6 +925,55 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
         raise CheckError("environment_expectation.numpy.version: expected non-empty str")
     if not is_sha256_hex(np_exp["wheel_sha256"]):
         raise CheckError("environment_expectation.numpy.wheel_sha256: invalid sha256")
+
+    dep_wheels = rec["dependency_wheels"]
+    if type(dep_wheels) is not list:
+        raise CheckError("environment_expectation.dependency_wheels: expected list")
+    prev_dist: str | None = None
+    for idx, dw_raw in enumerate(dep_wheels):
+        dw = _require_exact_keys(
+            dw_raw,
+            frozenset({"distribution", "version", "wheel_sha256", "roles"}),
+            label=f"environment_expectation.dependency_wheels[{idx}]",
+        )
+        if type(dw["distribution"]) is not str or not dw["distribution"]:
+            raise CheckError(
+                f"environment_expectation.dependency_wheels[{idx}].distribution: expected non-empty str"
+            )
+        if type(dw["version"]) is not str or not dw["version"]:
+            raise CheckError(
+                f"environment_expectation.dependency_wheels[{idx}].version: expected non-empty str"
+            )
+        if not is_sha256_hex(dw["wheel_sha256"]):
+            raise CheckError(
+                f"environment_expectation.dependency_wheels[{idx}].wheel_sha256: invalid sha256"
+            )
+        roles = dw["roles"]
+        if type(roles) is not list:
+            raise CheckError(f"environment_expectation.dependency_wheels[{idx}].roles: expected list")
+        for r_idx, role_raw in enumerate(roles):
+            wr = _require_exact_keys(
+                role_raw,
+                frozenset({"distribution", "member", "sha256"}),
+                label=f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}]",
+            )
+            if type(wr["distribution"]) is not str or not wr["distribution"]:
+                raise CheckError(
+                    f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}].distribution: invalid"
+                )
+            validate_wheel_member_path(
+                wr["member"],
+                label=f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}].member",
+            )
+            if not is_sha256_hex(wr["sha256"]):
+                raise CheckError(
+                    f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}].sha256: invalid"
+                )
+        if prev_dist is not None and not (prev_dist < dw["distribution"]):
+            raise CheckError(
+                "environment_expectation.dependency_wheels: must be strictly sorted by unique distribution"
+            )
+        prev_dist = dw["distribution"]
 
     libs = rec["libraries"]
     if type(libs) is not dict or "libm" not in libs:
@@ -1011,6 +1062,22 @@ def observe_and_verify_checker_environment(
     if set(libs_exp.keys()) != set(dep_libs.keys()):
         raise CheckError("checker_env: deployment library role set disagrees with environment expectation")
     dep_libm = dep_libs["libm"]
+
+    exp_dep_dists = {dw["distribution"] for dw in env_rec["dependency_wheels"]}
+    dep_dw = dep_rt.get("dependency_wheels")
+    if type(dep_dw) is not list:
+        raise CheckError("checker_env: deployment dependency_wheels missing or not a list")
+    priv_dep_dists: set[str] = set()
+    for dw in dep_dw:
+        if type(dw) is not dict or type(dw.get("distribution")) is not str or not dw["distribution"]:
+            raise CheckError("checker_env: invalid deployment dependency_wheels entry")
+        if dw["distribution"] in priv_dep_dists:
+            raise CheckError("checker_env: duplicate distribution in deployment dependency_wheels")
+        priv_dep_dists.add(dw["distribution"])
+    if priv_dep_dists != exp_dep_dists:
+        raise CheckError(
+            "checker_env: deployment dependency_wheels distribution set disagrees with environment expectation"
+        )
 
     # 1. Architecture
     if platform.machine() != "x86_64":
@@ -3371,21 +3438,27 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
     if type(dep_wheels) is not list:
         raise CheckError(f"{label}.dependency_wheels: expected list")
     prev_dep_root: str | None = None
+    seen_dep_dists: set[str] = set()
     seen_dep_wheels: set[str] = set()
     dep_roots: list[str] = []
     for idx, dw_raw in enumerate(dep_wheels):
         dw = _require_exact_keys(
             dw_raw,
-            frozenset({"wheel", "root"}),
+            frozenset({"distribution", "wheel", "root"}),
             label=f"{label}.dependency_wheels[{idx}]",
         )
+        if type(dw["distribution"]) is not str or not dw["distribution"]:
+            raise CheckError(f"{label}.dependency_wheels[{idx}].distribution: expected non-empty str")
         validate_private_abs_path(dw["wheel"], label=f"{label}.dependency_wheels[{idx}].wheel")
         validate_private_abs_path(dw["root"], label=f"{label}.dependency_wheels[{idx}].root")
         if prev_dep_root is not None and not (prev_dep_root < dw["root"]):
             raise CheckError(f"{label}.dependency_wheels: must be strictly sorted by unique root")
+        if dw["distribution"] in seen_dep_dists:
+            raise CheckError(f"{label}.dependency_wheels: duplicate distribution rejected")
         if dw["wheel"] in seen_dep_wheels:
             raise CheckError(f"{label}.dependency_wheels: duplicate wheel path rejected")
         prev_dep_root = dw["root"]
+        seen_dep_dists.add(dw["distribution"])
         seen_dep_wheels.add(dw["wheel"])
         dep_roots.append(dw["root"])
 

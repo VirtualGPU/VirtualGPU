@@ -803,6 +803,7 @@ def test_checker_environment_verification_positive_and_counterexamples(
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
         "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -831,6 +832,7 @@ def test_checker_environment_verification_positive_and_counterexamples(
         "runtime": {
             "interpreter": cur_exe,
             "libraries": {"libm": cur_libm_path},
+            "dependency_wheels": [],
         }
     }
     monkeypatch.setattr(sys, "executable", cur_exe)
@@ -1397,6 +1399,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
         "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -2061,6 +2064,7 @@ def test_rb1_wheel_root_site_packages_and_wheel_member_name_rules(tmp_path: Path
                 "sha256": "3" * 64,
             },
         },
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -2572,10 +2576,11 @@ def test_im04_and_im05_proc_self_exe_and_maps_dev_ino_mismatch_rejected(
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
         "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
-    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}}}
+    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
     monkeypatch.setattr(sys, "executable", cur_exe)
 
     # IM04: /proc/self/exe readlink disagrees with opened interpreter
@@ -3525,6 +3530,7 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
             "libm": NO_SYMLINK_PROBE["libm_sha256"],
             "openblas": {"distribution": "numpy", "member": "numpy.libs/lib.so", "sha256": "3" * 64},
         },
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -3560,7 +3566,7 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
     cur_env["python"]["version"] = platform.python_version()
     cur_env["python"]["executable_sha256"] = hashlib.sha256(Path(cur_exe).read_bytes()).hexdigest()
     cur_env["libraries"] = {"libm": NO_SYMLINK_PROBE["libm_sha256"]}
-    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}}}
+    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
     monkeypatch.setattr(sys, "executable", cur_exe)
     with monkeypatch.context() as mp:
         mp.setattr(sys, "implementation", SimpleNamespace(name="pypy"))
@@ -4136,10 +4142,11 @@ def test_ex_remaining_nonredundant_guards(
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
         "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
-    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}}}
+    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
     with monkeypatch.context() as mp:
         mp.setattr(sys, "executable", cur_exe)
         mp.setattr(entry, "_parse_proc_maps_libm", lambda _t: [(NO_SYMLINK_PROBE["libm"] + " (deleted)", 0, 0, 1)])
@@ -4526,8 +4533,8 @@ def test_decisions29_dependency_wheels_and_import_paths(
             "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
         },
         "dependency_wheels": [
-            {"wheel": str(tmp_path / "wheels" / "attrs.whl"), "root": str(dep_a)},
-            {"wheel": str(tmp_path / "wheels" / "jsonschema.whl"), "root": str(dep_b)},
+            {"distribution": "attrs", "wheel": str(tmp_path / "wheels" / "attrs.whl"), "root": str(dep_a)},
+            {"distribution": "jsonschema", "wheel": str(tmp_path / "wheels" / "jsonschema.whl"), "root": str(dep_b)},
         ],
         "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
@@ -4539,19 +4546,28 @@ def test_decisions29_dependency_wheels_and_import_paths(
 
     for mut, msg in (
         (lambda r: r.__setitem__("dependency_wheels", "bad"), "expected list"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": str(tmp_path / "a.whl")}]), "object keys do not match exact schema"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": "rel/a.whl", "root": str(dep_a)}]), "non-canonical absolute path"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": str(tmp_path / "a.whl"), "root": "rel/root"}]), "non-canonical absolute path"),
+        # Missing distribution (old 2-key format), missing wheel, wrong key, extra key
+        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}]), "object keys do not match exact schema"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl")}]), "object keys do not match exact schema"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"dist": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}]), "object keys do not match exact schema"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a), "extra": 1}]), "object keys do not match exact schema"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}]), "expected non-empty str"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": "rel/a.whl", "root": str(dep_a)}]), "non-canonical absolute path"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": "rel/root"}]), "non-canonical absolute path"),
         (lambda r: r.__setitem__("dependency_wheels", [
-            {"wheel": str(tmp_path / "b.whl"), "root": str(dep_b)},
-            {"wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
+            {"distribution": "jsonschema", "wheel": str(tmp_path / "b.whl"), "root": str(dep_b)},
+            {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
         ]), "strictly sorted by unique root"),
         (lambda r: r.__setitem__("dependency_wheels", [
-            {"wheel": str(tmp_path / "same.whl"), "root": str(dep_a)},
-            {"wheel": str(tmp_path / "same.whl"), "root": str(dep_b)},
+            {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
+            {"distribution": "attrs", "wheel": str(tmp_path / "b.whl"), "root": str(dep_b)},
+        ]), "duplicate distribution"),
+        (lambda r: r.__setitem__("dependency_wheels", [
+            {"distribution": "attrs", "wheel": str(tmp_path / "same.whl"), "root": str(dep_a)},
+            {"distribution": "jsonschema", "wheel": str(tmp_path / "same.whl"), "root": str(dep_b)},
         ]), "duplicate wheel path"),
         (lambda r: r.__setitem__("dependency_wheels", [
-            {"wheel": str(tmp_path / "a.whl"), "root": str(np_root)},
+            {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(np_root)},
         ]), "wheel roots must be distinct"),
         (lambda r: r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], str(np_root), str(fw_root), str(dep_a), str(co)]), "must contain every wheel root once each"),
     ):
@@ -4573,6 +4589,7 @@ def test_decisions29_dependency_wheels_and_import_paths(
     ):
         dep_obj = json.loads(dep_path.read_text(encoding="utf-8"))
         dw = {
+            "distribution": "jsonschema",
             "wheel": str(tmp_path / "ext_dw" / "jsonschema.whl"),
             "root": str(tmp_path / "ext_dw" / "jsonschema_root"),
         }
@@ -4783,10 +4800,11 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
             },
             "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
             "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
-            "openblas_version": "0.3.34.237.2",
+            "dependency_wheels": [],
+        "openblas_version": "0.3.34.237.2",
             "threads": {"openblas": 1, "omp_num_threads_env": "1"},
         }
-        dep = {"runtime": {"interpreter": NO_SYMLINK_PYTHON, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}}}
+        dep = {"runtime": {"interpreter": NO_SYMLINK_PYTHON, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
         with monkeypatch.context() as mp:
             mp.setattr(sys, "executable", NO_SYMLINK_PYTHON)
             if case_id == "R107":
@@ -5165,6 +5183,7 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
             "libm": NO_SYMLINK_PROBE["libm_sha256"],
             "openblas": {"distribution": "numpy", "member": "../outside.so", "sha256": "3" * 64},
         },
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -5454,6 +5473,7 @@ def test_b2_assigned_callsites_and_exact_keys(
             "libm": NO_SYMLINK_PROBE["libm_sha256"],
             "openblas": {"distribution": "numpy", "member": "numpy.libs/libopenblas.so", "sha256": "3" * 64},
         },
+        "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -5582,3 +5602,106 @@ def test_b2_assigned_callsites_and_exact_keys(
         mp.setattr(entry, "verify_standard_library", lambda _s: [str(fake_std)])
         with pytest.raises(entry.CheckError, match="import_paths"):
             entry.bootstrap_checker_context(stage="matrix", deployment_path=str(dep_path), default_sys_path=[str(fake_std)])
+
+
+def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DECISIONS-29-SHARED-v3: tagged env expectation dependency_wheels schema & distribution set equality."""
+    env_valid = {
+        "git": {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
+        "python": {
+            "implementation": "cpython",
+            "version": platform.python_version(),
+            "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
+        },
+        "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+        "dependency_wheels": [
+            {
+                "distribution": "attrs",
+                "version": "25.3.0",
+                "wheel_sha256": "a" * 64,
+                "roles": [],
+            },
+            {
+                "distribution": "jsonschema",
+                "version": "4.23.0",
+                "wheel_sha256": "b" * 64,
+                "roles": [
+                    {
+                        "distribution": "jsonschema",
+                        "member": "jsonschema/_native.so",
+                        "sha256": "c" * 64,
+                    }
+                ],
+            },
+        ],
+        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "openblas_version": "0.3.34.237.2",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+    }
+    entry.validate_fit_environment_expectation(env_valid)
+
+    # 1. Tagged environment expectation dependency_wheels schema rejections
+    for mut, msg in (
+        (lambda e: e.pop("dependency_wheels"), "exact schema"),
+        (lambda e: e.__setitem__("dependency_wheels", "bad"), "expected list"),
+        (lambda e: e["dependency_wheels"][0].pop("version"), "exact schema"),
+        (lambda e: e["dependency_wheels"][0].__setitem__("extra", 1), "exact schema"),
+        (lambda e: e["dependency_wheels"][0].__setitem__("distribution", ""), "expected non-empty str"),
+        (lambda e: e["dependency_wheels"][0].__setitem__("version", ""), "expected non-empty str"),
+        (lambda e: e["dependency_wheels"][0].__setitem__("wheel_sha256", "bad"), "invalid sha256"),
+        (lambda e: e["dependency_wheels"][0].__setitem__("roles", "bad"), "expected list"),
+        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("extra", 1), "exact schema"),
+        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", ""), r"roles\[0\]\.distribution: invalid"),
+        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("member", "../bad.so"), r"roles\[0\]\.member"),
+        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("sha256", "bad"), r"roles\[0\]\.sha256: invalid"),
+        (lambda e: e.__setitem__("dependency_wheels", list(reversed(e["dependency_wheels"]))), "strictly sorted by unique distribution"),
+        (lambda e: e.__setitem__("dependency_wheels", [e["dependency_wheels"][0], copy.deepcopy(e["dependency_wheels"][0])]), "strictly sorted by unique distribution"),
+    ):
+        be = copy.deepcopy(env_valid)
+        mut(be)
+        with pytest.raises(entry.CheckError, match=msg):
+            entry.validate_fit_environment_expectation(be)
+
+    # 2. observe_and_verify_checker_environment exact distribution set equality with FitRuntimePaths.dependency_wheels
+    cur_dep = {
+        "runtime": {
+            "interpreter": NO_SYMLINK_PYTHON,
+            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "dependency_wheels": [
+                {"distribution": "jsonschema", "wheel": "/tmp/j.whl", "root": "/tmp/a_root"},
+                {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/b_root"},
+            ],
+        }
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "executable", NO_SYMLINK_PYTHON)
+        # Positive: root-sorted private list has same distribution set {attrs, jsonschema}
+        res = entry.observe_and_verify_checker_environment(env_valid, cur_dep)
+        assert res["architecture"] == "x86_64"
+
+        # Missing / non-list / invalid entry / duplicate distribution / mismatched set (subset, superset, wrong name)
+        for bad_dw, msg in (
+            (None, "missing or not a list"),
+            ("bad", "missing or not a list"),
+            ([{"distribution": "", "wheel": "/tmp/a.whl", "root": "/tmp/r"}], "invalid deployment dependency_wheels entry"),
+            ([{"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"}, {"distribution": "attrs", "wheel": "/tmp/b.whl", "root": "/tmp/r2"}], "duplicate distribution"),
+            ([{"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r"}], "distribution set disagrees"),
+            ([
+                {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"},
+                {"distribution": "jsonschema", "wheel": "/tmp/j.whl", "root": "/tmp/r2"},
+                {"distribution": "referencing", "wheel": "/tmp/f.whl", "root": "/tmp/r3"},
+            ], "distribution set disagrees"),
+            ([
+                {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"},
+                {"distribution": "otherpkg", "wheel": "/tmp/o.whl", "root": "/tmp/r2"},
+            ], "distribution set disagrees"),
+        ):
+            bad_dep = copy.deepcopy(cur_dep)
+            if bad_dw is None:
+                bad_dep["runtime"].pop("dependency_wheels")
+            else:
+                bad_dep["runtime"]["dependency_wheels"] = bad_dw
+            with pytest.raises(entry.CheckError, match=msg):
+                entry.observe_and_verify_checker_environment(env_valid, bad_dep)
