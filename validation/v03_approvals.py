@@ -284,20 +284,22 @@ def require_standard_zip(paths, stdlib):
         return None
     if archives != [0] or paths[0] != expected or not private_path(expected):
         raise AuthorityError("Import paths: not the one standard archive entry in first place")
-    # Only a confirmed absence counts. Anything that cannot be told is refused.
-    unchecked = AuthorityError("Import paths: the standard archive entry could not be checked")
-    try:
-        # The directory beside the library is there: its absence would not be this entry's.
-        os.lstat(os.path.dirname(expected))
-    except OSError:
-        raise unchecked from None
-    try:
-        os.lstat(expected)
-    except FileNotFoundError:
-        return expected
-    except OSError:
-        raise unchecked from None
-    raise AuthorityError("Import paths: the standard archive entry exists")
+    # Only a confirmed absence counts, and only of the entry itself: its directory is
+    # opened without following a link, and the name is looked up inside that descriptor.
+    unchecked = "Import paths: the standard archive entry could not be checked"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with _closing(unchecked) as held:
+        try:
+            beside = held.descriptor(os.open(os.path.dirname(expected), flags))
+        except OSError:
+            raise AuthorityError(unchecked) from None
+        try:
+            os.stat(name, dir_fd=beside, follow_symlinks=False)
+        except FileNotFoundError:
+            return expected
+        except OSError:
+            raise AuthorityError(unchecked) from None
+        raise AuthorityError("Import paths: the standard archive entry exists")
 
 
 # Repository admission. Nothing here runs Git.
@@ -503,30 +505,28 @@ class _Process:
     Git runs in a session of its own, so its process group has the ID of the direct child.
     """
 
-    def __init__(self, process, releases, name):
-        self.process, self.name = process, name
+    def __init__(self, releases, name):
+        """Everything that can fail is done here, before the process is started.
+
+        The keeper owns this object from now on. The started process is then stored
+        in ``process`` by a plain assignment, so that between the return of the start
+        and its ownership no step of this module can raise.
+        """
+        self.process, self.name = None, name
         self.output = bytearray()
         self.confirmed = True
         self._received = self._requested = self._diagnostics = 0
         self._pending = b""
         self._selector = None
         self._pipes = {}
+        self._released = set()
         self._releases = releases
-        # Its pipes belong to the keeper from here on. A pipe is looked up when it is
-        # released, so that the object in place at that moment is the one that is closed.
-        for stream in ("stdin", "stdout", "stderr"):
-            if getattr(process, stream) is not None:
-                close = lambda stream=stream: self._stream(stream).close()  # noqa: E731
-                releases.hold(f"{name} {stream}", close)
-
-    def _stream(self, name):
-        return getattr(self.process, name)
+        releases.hold(name, self.destroy)
 
     def _prepare(self):
         if self._selector is not None:
             return
-        selector = self._selector = selectors.DefaultSelector()
-        self._releases.hold(f"{self.name} selector", lambda: selector.close())
+        self._selector = selectors.DefaultSelector()
         for name, stream in (("output", self.process.stdout), ("diagnostics", self.process.stderr)):
             os.set_blocking(stream.fileno(), False)
             self._selector.register(stream.fileno(), selectors.EVENT_READ, name)
@@ -608,18 +608,28 @@ class _Process:
         return self.take(size)
 
     def end(self, silent=False):
-        """Read both pipes to their end, then wait for the direct child. Return its status.
+        """Read both pipes to their end, then wait for the direct child and release all.
 
         With ``silent`` no further output may come at all: its first byte is an error
-        at once, and nothing more is waited for or looked at.
+        at once, and nothing more is waited for or looked at. A status other than zero
+        is the failure of the command. It is recorded the moment it is known, before
+        anything else is released, so that whatever the release meets comes after it.
         """
         self.pump((lambda: bool(self.output)) if silent else (lambda: False))
         if silent and self.output:
             raise AuthorityError("A Git batch reader wrote output that was not asked for")
-        self._releases.step(f"{self.name} process", self.process.wait)
+        failed = None
+        waited = self._releases.step(f"{self.name} process", self.process.wait)
+        if waited and self.process.returncode:
+            failed = AuthorityError("A Git command failed")
+            self._releases.operation(failed)
         self.release()
-        self._releases.settle(failure=lambda: AuthorityError("A Git process could not be closed"))
-        return self.process.returncode
+        self._releases.settle(
+            failed, failure=lambda: AuthorityError("A Git process could not be closed")
+        )
+        if failed is not None:
+            raise failed
+        self._releases.give(self.name)
 
     def close_input(self):
         stream = self.process.stdin
@@ -628,15 +638,28 @@ class _Process:
                 self._selector.unregister(stream.fileno())
         except OSError:
             raise AuthorityError("A Git process could not be closed") from None
-        self._releases.release(f"{self.name} stdin")
+        self._part("stdin")
         self._releases.settle(failure=lambda: AuthorityError("A Git process could not be closed"))
+
+    def _part(self, part):
+        """Have the keeper release one part of this side, once. Return whether it is confirmed.
+
+        The pipe is looked up now, so that the object in place at this moment is closed.
+        """
+        if part == "selector":
+            target, self._selector = self._selector, None
+            self._pipes.clear()
+        else:
+            target = None if self.process is None else getattr(self.process, part)
+        if target is None or part in self._released:
+            return True
+        self._released.add(part)
+        return self._releases.step(f"{self.name} {part}", target.close)
 
     def release(self):
         """Have the keeper close the selector and each pipe of this side, each once."""
-        self._pipes.clear()
-        self._selector = None
         for part in ("selector", "stdin", "stdout", "stderr"):
-            self._releases.release(f"{self.name} {part}")
+            self._part(part)
 
     def _owned(self):
         """Ask once, without reaping, whether the direct child is still ours.
@@ -665,6 +688,8 @@ class _Process:
         waited for only after a signal reached it or it had ended. Otherwise it is
         asked once without blocking.
         """
+        if self.process is None:
+            return
         seen = {"owned": self.process.returncode is None, "ending": False}
 
         def signal_group():
@@ -725,8 +750,8 @@ class _StrictGit:
                 self._releases, checkout
             )
             self._held = (root, git)
-            for descriptor in others:
-                self._releases.release(descriptor)
+            # Stop at the first close that fails: nothing more is opened after it.
+            all(self._releases.release(descriptor) for descriptor in others)
             self._releases.settle()
             self._git_sha256 = verify_git_pin(expectation_raw)
         except BaseException as first:
@@ -795,32 +820,27 @@ class _StrictGit:
     @_guarded
     def _run(self, *arguments):
         self._recheck()
-        self._command = _Process(
-            subprocess.Popen(
-                [
-                    "/usr/bin/git",
-                    "--no-pager",
-                    "-C",
-                    self._checkout,
-                    "-c",
-                    "core.commitGraph=false",
-                    *arguments,
-                ],
-                env=self._environment,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            ),
-            self._releases,
-            "command",
+        command = self._command = _Process(self._releases, "command")
+        # Owned from the moment the start returns: the keeper already holds ``command``.
+        command.process = subprocess.Popen(
+            [
+                "/usr/bin/git",
+                "--no-pager",
+                "-C",
+                self._checkout,
+                "-c",
+                "core.commitGraph=false",
+                *arguments,
+            ],
+            env=self._environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-        status = self._command.end()
-        output = bytes(self._command.output)
+        command.end()
         self._command = None
-        if status:
-            raise AuthorityError("A Git command failed")
-        return output
+        return bytes(command.output)
 
     @_guarded
     def is_complete(self):
@@ -891,26 +911,24 @@ class _StrictGit:
             raise AuthorityError("Expected a 40-character lowercase object ID")
         if self._batch is None:
             self._recheck()
-            self._batch = _Process(
-                subprocess.Popen(
-                    [
-                        "/usr/bin/git",
-                        "--no-pager",
-                        "-C",
-                        self._checkout,
-                        "-c",
-                        "core.commitGraph=false",
-                        "cat-file",
-                        "--batch",
-                    ],
-                    env=self._environment,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                ),
-                self._releases,
-                "batch",
+            self._batch = _Process(self._releases, "batch")
+            # Owned from the moment the start returns: the keeper already holds the batch.
+            self._batch.process = subprocess.Popen(
+                [
+                    "/usr/bin/git",
+                    "--no-pager",
+                    "-C",
+                    self._checkout,
+                    "-c",
+                    "core.commitGraph=false",
+                    "cat-file",
+                    "--batch",
+                ],
+                env=self._environment,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
             )
         batch = self._batch
         batch.send(identifier.encode() + b"\n")
@@ -941,10 +959,8 @@ class _StrictGit:
         batch = self._batch
         if batch is not None:
             batch.close_input()
-            status = batch.end(silent=True)
+            batch.end(silent=True)
             self._batch = None
-            if status:
-                raise AuthorityError("A Git command failed")
         self._recheck()
         self._release()
         self._releases.settle()
@@ -967,12 +983,10 @@ class _StrictGit:
             self._failure = self._releases.operation(first)
         jobs = [job for job in (self._command, self._batch) if job is not None]
         self._command = self._batch = None
-        for job in jobs:
-            job.destroy()
-            if not job.confirmed:
-                self._unreaped.append(job)
         self._held = None
+        # The keeper holds each process and both directories. It stops the processes first.
         self._releases.release_all()
+        self._unreaped.extend(job for job in jobs if not job.confirmed)
 
     def fail(self, first):
         """The one way to fail: record ``first``, release everything, then settle.

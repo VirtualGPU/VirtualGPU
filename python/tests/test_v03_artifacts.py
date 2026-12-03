@@ -804,3 +804,33 @@ def test_new_file_is_closed_and_reported_as_interrupted_when_its_close_fails(
             write(directory, "result.json", b"complete\n")
     assert len(closed) == 1 and open_descriptors() == before
     os.close(directory)
+
+
+@pytest.mark.parametrize("deeper", ("exists", "missing", "interrupted"))
+def test_nothing_deeper_is_opened_once_a_parent_failed_to_close(tmp_path, monkeypatch, deeper):
+    """The failed close is known first, so it is the error whatever lies below."""
+    real = tmp_path / "one" / "two"
+    real.mkdir(parents=True)
+    path = str(real / "three" / "four")
+    if deeper == "exists":
+        (real / "three" / "four").mkdir(parents=True)
+    walk = len(str(real).split("/")) - 1
+    before, opened, real_open, broken = open_descriptors(), [], os.open, OSError(errno.EIO, "x")
+
+    def record(name, flags, mode=0o777, *, dir_fd=None):
+        if deeper == "interrupted" and name == "three":
+            raise KeyboardInterrupt("deeper")
+        opened.append(name)
+        return real_open(name, flags, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.os, "open", record)
+        # The close of "one", after "two" was opened.
+        closed = failing_release(patch, walk, broken)
+        with pytest.raises(
+            artifacts.ReleaseFailed, match="^A private directory could not be closed$"
+        ):
+            artifacts.open_directory(path)
+    # Opened up to "two" and no further: not "three", whether or not it is there.
+    assert opened[-2:] == ["one", "two"] and len(opened) == walk + 1
+    assert len(closed) == walk + 1 and open_descriptors() == before

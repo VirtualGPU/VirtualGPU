@@ -353,7 +353,9 @@ def open_directory(path):
             descriptor = held.descriptor(os.open("/", flags))
             for part in path.split("/")[1:]:
                 child = held.descriptor(os.open(part, flags, dir_fd=descriptor))
-                held.release(descriptor)
+                if not held.release(descriptor):
+                    # Known now, so it is the error. Nothing deeper is opened after it.
+                    raise ReleaseFailed("A private directory could not be closed")
                 descriptor = child
         except OSError:
             raise ValueError("A private directory is missing or reached through a link") from None

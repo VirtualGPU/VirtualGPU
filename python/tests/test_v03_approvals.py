@@ -3260,9 +3260,19 @@ CLOSE_POSITIONS = (
     ("group-signal", "both-signals", "ownership-check", "wait", *CLOSE_POSITIONS, "several"),
 )
 def test_cleanup_errors_never_replace_the_first_error_or_drop_the_process(
-    cloned, monkeypatch, failing
+    cloned, children, monkeypatch, failing
 ):
     git, job, fail = failing_batch(cloned)
+    first = FIRST
+    if failing == "both-signals":
+        # No signal will arrive here, so the child must not end by itself when its input
+        # is closed: a controlled one that stays until the test lets it go.
+        git.abandon()
+        git = strict(cloned)
+        children("batch-answers-then-output", BATCH_COMMAND)
+        assert git.object(FIXTURE_BLOB) == ("blob", b"fixture\n")
+        job, fail = git._batch, lambda: git.object("HEAD")
+        first = "Expected a 40-character lowercase object ID"
     pid, held = job.process.pid, tuple(git._held)
     refused = PermissionError(errno.EPERM, "fixture")
     broken = OSError(errno.EIO, "fixture")
@@ -3281,7 +3291,7 @@ def test_cleanup_errors_never_replace_the_first_error_or_drop_the_process(
             if position in CLOSE_POSITIONS and position != "git-descriptor" or failing == position:
                 if position in CLOSE_POSITIONS:
                     counters.append(fail_closing(patch, git, job, position, broken))
-        with pytest.raises(approvals.AuthorityError, match="^" + FIRST + "$") as caught:
+        with pytest.raises(approvals.AuthorityError, match="^" + first + "$") as caught:
             fail()
     error = caught.value
     assert error is git._failure and error.__cause__ is None and git._state == "failed"
@@ -3602,6 +3612,8 @@ def test_interruption_before_the_start_returns_leaves_no_process_reference(
     # One attempt, no retry. The reader holds nothing of that child and released the rest.
     assert len(made) == (2 if started else 1)
     assert git._command is None and git._unreaped == [] and git._held is None
+    # The reader has no process to stop, and stopping nothing met no error.
+    assert git._cleanup_notes == [] and git._unconfirmed == []
     assert unusable(git)
     if started:
         assert made[0].returncode is None
@@ -3820,6 +3832,180 @@ def test_only_the_first_handled_event_of_a_batch_decides_the_error(
     # Whatever was ready with it, nothing after the first failure was handled.
     assert reads == [order[0]]
     assert process.returncode == -signal.SIGKILL and group.group_is_gone() and unusable(git)
+
+
+# The started process is owned before anything after its start can fail.
+
+AFTER_START = {
+    # name: (what is made to fail, at which of its calls)
+    "selector": ("selector", 1),
+    "first-pipe-mode": ("set_blocking", 1),
+    "first-pipe-registration": ("register", 1),
+    "second-pipe-mode": ("set_blocking", 2),
+    "second-pipe-registration": ("register", 2),
+    "first-wait-for-events": ("select", 1),
+    "first-read": ("read", 1),
+}
+BATCH_ONLY = {
+    "input-mode": ("set_blocking", 3),
+    "input-registration": ("register", 3),
+    "first-write": ("write", 1),
+}
+
+
+def fail_after_start(patch, step, error, started):
+    """Let the start return, then make one step after it raise. Record the real processes."""
+    target, position = step
+    real_start, count = approvals.subprocess.Popen, [0]
+
+    def start(arguments, **options):
+        started.append(real_start(arguments, **options))
+        return started[-1]
+
+    def nth(real):
+        def call(*arguments, **options):
+            count[0] += 1
+            if started and count[0] == position:
+                raise error
+            return real(*arguments, **options)
+
+        return call
+
+    patch.setattr(approvals.subprocess, "Popen", start)
+    real_selector = approvals.selectors.DefaultSelector
+    if target == "selector":
+        patch.setattr(approvals.selectors, "DefaultSelector", nth(real_selector))
+    if target in ("register", "select"):
+
+        class Selector(real_selector):
+            pass
+
+        setattr(Selector, target, nth(getattr(real_selector, target)))
+        patch.setattr(approvals.selectors, "DefaultSelector", Selector)
+    if target == "set_blocking":
+        patch.setattr(approvals.os, "set_blocking", nth(os.set_blocking))
+    if target in ("read", "write"):
+        real = getattr(os, target)
+
+        def pipe(descriptor, *rest):
+            streams = [x for p in started for x in (p.stdin, p.stdout, p.stderr) if x]
+            if any(not x.closed and x.fileno() == descriptor for x in streams):
+                raise error
+            return real(descriptor, *rest)
+
+        patch.setattr(approvals.os, target, pipe)
+
+
+def started_process_is_stopped(git, started, error, caught):
+    """The one process was started, reaped and closed, and the first error is the one raised."""
+    assert len(started) == 1 and caught.value is error and git._failure is error
+    process = started[0]
+    assert process.returncode is not None
+    assert all(
+        stream.closed for stream in (process.stdin, process.stdout, process.stderr) if stream
+    )
+    assert git._unreaped == [] and git._unconfirmed == [] and git._cleanup_notes == []
+    return git._command is None and git._batch is None and git._held is None
+
+
+@pytest.mark.parametrize("name", AFTER_START)
+@pytest.mark.parametrize("kind", (MemoryError, RuntimeError, KeyboardInterrupt))
+def test_command_that_fails_right_after_its_start_is_still_stopped(cloned, monkeypatch, name, kind):
+    git, before, started, error = strict(cloned), descriptors(), [], kind("fixture")
+    with monkeypatch.context() as patch:
+        fail_after_start(patch, AFTER_START[name], error, started)
+        with pytest.raises(kind) as caught:
+            git.head()
+    assert started_process_is_stopped(git, started, error, caught)
+    assert descriptors() == before - 2 and unusable(git)
+
+
+@pytest.mark.parametrize("name", (*AFTER_START, *BATCH_ONLY))
+@pytest.mark.parametrize("kind", (MemoryError, RuntimeError, KeyboardInterrupt))
+def test_batch_reader_that_fails_right_after_its_start_is_still_stopped(
+    cloned, monkeypatch, name, kind
+):
+    git = strict(cloned)
+    main = git.pin_published_main()
+    before, started, error = descriptors(), [], kind("fixture")
+    with monkeypatch.context() as patch:
+        fail_after_start(patch, {**AFTER_START, **BATCH_ONLY}[name], error, started)
+        with pytest.raises(kind) as caught:
+            git.object(main)
+    assert started_process_is_stopped(git, started, error, caught)
+    assert descriptors() == before - 2 and unusable(git)
+
+
+@pytest.mark.parametrize("call", ("head", "object"))
+def test_failure_before_the_start_starts_nothing(cloned, monkeypatch, call):
+    git = strict(cloned)
+    main = git.pin_published_main()
+    started, error = [], MemoryError("fixture")
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals.subprocess, "Popen", lambda *a, **k: started.append(a))
+        patch.setattr(approvals, "bytearray", lambda: throw(error), raising=False)
+        with pytest.raises(MemoryError) as caught:
+            git.head() if call == "head" else git.object(main)
+    assert caught.value is error and started == [] and unusable(git)
+    # Nothing was started, so nothing was signalled, waited for or closed in its name.
+    assert git._cleanup_notes == [] and git._unconfirmed == [] and git._unreaped == []
+
+
+def failing_step(patch, label, error):
+    """Make one named release of the keeper do its work and then fail."""
+    real, seen = approvals.Releases.step, []
+
+    def step(keeper, name, action):
+        if name == label:
+            seen.append(name)
+            return real(keeper, name, lambda: (action(), throw(error)))
+        return real(keeper, name, action)
+
+    patch.setattr(approvals.Releases, "step", step)
+    return seen
+
+
+@pytest.mark.parametrize("mode", ("status", "killed"))
+@pytest.mark.parametrize("part", ("selector", "stdout", "stderr"))
+@pytest.mark.parametrize(
+    "error", (OSError(errno.EIO, "x"), KeyboardInterrupt("x"), SystemExit("x"))
+)
+def test_failed_command_is_the_first_error_before_anything_is_released(
+    cloned, children, monkeypatch, mode, part, error
+):
+    """The status is known first. What closing meets afterwards comes after it."""
+    git = strict(cloned)
+    group = children(mode)
+    with monkeypatch.context() as patch:
+        seen = failing_step(patch, f"command {part}", error)
+        with pytest.raises((approvals.AuthorityError, KeyboardInterrupt, SystemExit)) as caught:
+            git.head()
+    first = caught.value if isinstance(error, OSError) else caught.value.__cause__
+    assert caught.value is (first if isinstance(error, OSError) else error)
+    assert type(first) is approvals.AuthorityError and str(first) == "A Git command failed"
+    assert git._failure is first and git._cleanup_notes == [error]
+    assert seen == [f"command {part}"] and git._unconfirmed == [f"command {part}"]
+    assert group.started[0].returncode == (7 if mode == "status" else -signal.SIGKILL)
+    assert group.group_is_gone() and unusable(git)
+
+
+@pytest.mark.parametrize("part", ("selector", "stdout", "stderr"))
+@pytest.mark.parametrize("error", (OSError(errno.EIO, "x"), KeyboardInterrupt("x")))
+def test_failed_batch_reader_is_the_first_error_before_anything_is_released(
+    chain, monkeypatch, part, error
+):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    faulty_batch(monkeypatch, "status")
+    git, record, tag_object, revision = chain.open()
+    with monkeypatch.context() as patch:
+        seen = failing_step(patch, f"batch {part}", error)
+        with pytest.raises((approvals.AuthorityError, KeyboardInterrupt)) as caught:
+            git.finish()
+    first = caught.value if isinstance(error, OSError) else caught.value.__cause__
+    assert str(first) == "A Git command failed" and git._failure is first
+    assert seen == [f"batch {part}"] and git._cleanup_notes == [error]
+    assert unusable(git, record)
 
 
 def failing_cleanup_close(patch, position, error):
@@ -4147,55 +4333,117 @@ def test_archive_entry_must_be_the_first_one_and_exactly_the_interpreters(tmp_pa
     assert check([archive, library], library) == archive
 
 
-@pytest.mark.parametrize("target", ("archive", "parent"))
-@pytest.mark.parametrize(
-    "error",
-    (errno.EACCES, errno.ENOTDIR, errno.EIO, errno.ELOOP, errno.ENAMETOOLONG, errno.ENOENT),
-)
+UNCHECKED = "^Import paths: the standard archive entry could not be checked$"
+LOOKUP_ERRORS = (errno.EACCES, errno.ENOTDIR, errno.EIO, errno.ELOOP, errno.ENAMETOOLONG)
+
+
+def archive_layout(tmp_path):
+    stdlib = tmp_path / "lib" / "python3.12"
+    stdlib.mkdir(parents=True)
+    return str(stdlib), tmp_path / "lib" / "python312.zip"
+
+
+@pytest.mark.parametrize("target", ("entry", "directory"))
+@pytest.mark.parametrize("error", (*LOOKUP_ERRORS, errno.ENOENT))
 def test_archive_entry_counts_as_absent_only_when_that_is_confirmed(
     tmp_path, monkeypatch, target, error
 ):
-    stdlib = tmp_path / "lib" / "python3.12"
-    stdlib.mkdir(parents=True)
-    library, archive = str(stdlib), str(tmp_path / "lib" / "python312.zip")
-    real, asked = os.lstat, []
+    library, archive = archive_layout(tmp_path)
+    before, real_open, real_stat, asked = descriptors(), os.open, os.stat, []
 
-    def lstat(path, **options):
-        asked.append((path, options))
-        if path == (archive if target == "archive" else str(tmp_path / "lib")):
+    def opening(path, flags, mode=0o777, *, dir_fd=None):
+        asked.append(("open", path, flags, dir_fd))
+        if target == "directory":
             raise OSError(error, os.strerror(error))
-        return real(path, **options)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(approvals.os, "lstat", lstat)
-    unchecked = "^Import paths: the standard archive entry could not be checked$"
-    if (target, error) == ("archive", errno.ENOENT):
-        # The one answer that means it is not there.
-        assert approvals.require_standard_zip([archive, library], library) == archive
-    else:
-        with pytest.raises(approvals.AuthorityError, match=unchecked):
-            approvals.require_standard_zip([archive, library], library)
-    # Asked without following a link, about the directory and then about the entry.
-    assert asked[0] == (str(tmp_path / "lib"), {}) and all(not options for _, options in asked)
-    assert [path for path, _ in asked] == [str(tmp_path / "lib"), archive][: len(asked)]
+    def looking(path, *, dir_fd=None, follow_symlinks=True):
+        asked.append(("stat", path, os.path.realpath(f"/proc/self/fd/{dir_fd}"), follow_symlinks))
+        raise OSError(error, os.strerror(error))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals.os, "open", opening)
+        patch.setattr(approvals.os, "stat", looking)
+        if (target, error) == ("entry", errno.ENOENT):
+            # The one answer that means it is not there: of the entry, inside its directory.
+            assert approvals.require_standard_zip([str(archive), library], library) == str(archive)
+        else:
+            with pytest.raises(approvals.AuthorityError, match=UNCHECKED):
+                approvals.require_standard_zip([str(archive), library], library)
+    # The directory is opened as a directory and without following a link. The name is
+    # then looked up inside that descriptor, again without following a link.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    expected = [("open", str(tmp_path / "lib"), flags, None)]
+    if target == "entry":
+        expected.append(("stat", "python312.zip", str(tmp_path / "lib"), False))
+    assert asked == expected and descriptors() == before and real_stat is os.stat
 
 
-def test_archive_entry_that_exists_is_refused_although_it_cannot_be_looked_into(tmp_path):
-    stdlib = tmp_path / "lib" / "python3.12"
-    stdlib.mkdir(parents=True)
-    library, archive = str(stdlib), tmp_path / "lib" / "python312.zip"
+def test_archive_entry_is_looked_up_inside_its_real_directory(tmp_path, monkeypatch):
+    library, archive = archive_layout(tmp_path)
+    before = descriptors()
+    check = approvals.require_standard_zip
+    # It exists, although nothing may read it.
     archive.write_bytes(b"PK")
     archive.chmod(0)
     with pytest.raises(approvals.AuthorityError, match="the standard archive entry exists$"):
-        approvals.require_standard_zip([str(archive), library], library)
+        check([str(archive), library], library)
+    # The directory is moved away after it was opened. The entry is still found in it.
+    real, moved = os.stat, tmp_path / "moved"
+
+    def move_then_look(path, *, dir_fd=None, follow_symlinks=True):
+        (tmp_path / "lib").rename(moved)
+        return real(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals.os, "stat", move_then_look)
+        with pytest.raises(approvals.AuthorityError, match="the standard archive entry exists$"):
+            check([str(archive), library], library)
+    moved.rename(tmp_path / "lib")
     archive.unlink()
-    # The directory beside the library must be a real directory.
-    other = tmp_path / "other"
-    (other / "lib" / "python3.12").mkdir(parents=True)
-    (tmp_path / "linked").symlink_to(other / "lib")
-    linked = str(tmp_path / "linked" / "python3.12")
-    assert approvals.require_standard_zip(
-        [str(tmp_path / "linked" / "python312.zip"), linked], linked
-    )
+    assert check([str(archive), library], library) == str(archive)
+    # A directory that is reached through a link is not the directory that was named.
+    real_lib = tmp_path / "real-lib"
+    (tmp_path / "lib").rename(real_lib)
+    (tmp_path / "lib").symlink_to(real_lib)
+    with pytest.raises(approvals.AuthorityError, match=UNCHECKED):
+        check([str(archive), library], library)
+    # A link to nowhere in its place: the entry is not found, but not because it is absent.
+    (tmp_path / "lib").unlink()
+    (tmp_path / "lib").symlink_to(tmp_path / "nowhere")
+    with pytest.raises(approvals.AuthorityError, match=UNCHECKED):
+        check([str(archive), library], library)
+    # Nothing in its place, or a file.
+    (tmp_path / "lib").unlink()
+    with pytest.raises(approvals.AuthorityError, match=UNCHECKED):
+        check([str(archive), library], library)
+    (tmp_path / "lib").write_bytes(b"")
+    with pytest.raises(approvals.AuthorityError, match=UNCHECKED):
+        check([str(archive), library], library)
+    assert descriptors() == before
+
+
+@pytest.mark.parametrize("error", (OSError(errno.EIO, "fixture"), KeyboardInterrupt("fixture")))
+def test_archive_check_closes_its_directory_and_reports_a_failed_close(
+    tmp_path, monkeypatch, error
+):
+    library, archive = archive_layout(tmp_path)
+    before = descriptors()
+    with monkeypatch.context() as patch:
+        closed = failing_cleanup_close(patch, 1, error)
+        with pytest.raises((approvals.AuthorityError, KeyboardInterrupt)) as caught:
+            approvals.require_standard_zip([str(archive), library], library)
+    assert len(closed) == 1 and descriptors() == before
+    assert caught.value is error or re.search(UNCHECKED, str(caught.value))
+    # When the entry exists, that stays the error and is the cause of an interruption.
+    archive.write_bytes(b"PK")
+    with monkeypatch.context() as patch:
+        failing_cleanup_close(patch, 1, error)
+        with pytest.raises((approvals.AuthorityError, KeyboardInterrupt)) as caught:
+            approvals.require_standard_zip([str(archive), library], library)
+    first = caught.value.__cause__ if isinstance(error, KeyboardInterrupt) else caught.value
+    assert str(first) == "Import paths: the standard archive entry exists"
+    assert descriptors() == before
 
 
 @pytest.mark.parametrize("failing", (OSError(errno.EIO, "fixture"), KeyboardInterrupt("fixture")))
