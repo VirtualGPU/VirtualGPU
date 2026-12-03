@@ -10,6 +10,7 @@ import re
 import stat
 import sys
 import sysconfig
+import traceback
 from email.parser import BytesHeaderParser
 from hashlib import file_digest, sha256
 from importlib.machinery import EXTENSION_SUFFIXES
@@ -23,6 +24,7 @@ from validation.v03_approvals import (
     read_authority,
     read_checkout_file,
     require_standard_zip,
+    write_private_evidence,
 )
 from validation.v03_artifacts import (
     ReleaseFailed,
@@ -36,6 +38,7 @@ from validation.v03_artifacts import (
 )
 
 EXPECTATION_PATH = "validation/v03-fit-environment.json"
+PUBLIC_FAILURE = "Historical producer stopped; preserve any existing attempt evidence"
 
 # These are registered NumPy loops, not an instruction-level trace. In
 # particular, the float64 ufunc entries do not attest the reduction kernels.
@@ -923,13 +926,39 @@ def run_producer(checkout, stage, deployment_path, default_paths):
     if any(authority.extra[key] != approval[key + "_code_sha256"] for key in ("fit", "comparison")):
         raise ValueError("The source bindings differ from the verified authority")
     deployment = load_deployment(deployment_path, stage, authority.deployment_sha256, checkout)
+    with Releases(lambda: ReleaseFailed("Producer evidence directory could not be closed")) as held:
+        evidence = open_root(deployment["private_evidence_root"], "private_evidence")
+        held.hold("private evidence", evidence.close)
+        try:
+            return _run_deployment(stage, authority, deployment, evidence, default_paths)
+        except BaseException as error:
+            _save_failure(evidence, stage, error)
+            raise
+
+
+def _run_deployment(stage, authority, deployment, evidence, default_paths):
     environment = ProducerRuntime(authority, deployment, default_paths)
     sys.path[:] = environment.paths
     from validation.v03_fit_historical import produce_stage
 
-    with Releases(lambda: ReleaseFailed("Producer directory could not be closed")) as held:
+    with Releases(lambda: ReleaseFailed("Producer output directory could not be closed")) as held:
         output = open_root(deployment["output_root"], "public_output")
         held.hold("public output", output.close)
-        evidence = open_root(deployment["private_evidence_root"], "private_evidence")
-        held.hold("private evidence", evidence.close)
         return produce_stage(stage, authority, deployment, output, evidence, environment)
+
+
+def _save_failure(evidence, stage, error):
+    """Attempt one private publication without replacing the original failure."""
+    try:
+        raw = canonical_json(
+            {
+                "stage": stage,
+                "public_reason": PUBLIC_FAILURE,
+                "exception": traceback.format_exception(error),
+            }
+        )
+        write_private_evidence(evidence, stage, f"v03-{stage}-failure.json", raw)
+    except BaseException:
+        # This operation is already failing. Losing diagnostic evidence cannot
+        # replace the first error, even if private publication is interrupted.
+        pass

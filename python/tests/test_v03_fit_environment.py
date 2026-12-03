@@ -314,3 +314,103 @@ def test_tagged_source_binding_detects_missing_import_or_changed_checkout(tmp_pa
     (tmp_path / name).write_bytes(b"LIMIT = 2\n")
     with pytest.raises(ValueError, match="running checkout"):
         environment._tagged_source_bindings(checkout, history, "tag")
+
+
+@pytest.mark.parametrize(
+    "where", ["authorization", "deployment", "runtime", "interruption", "existing", "write_fails"]
+)
+def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeypatch, where):
+    import json
+    from types import SimpleNamespace
+
+    from validation.v03_approvals import provision_root
+
+    private = tmp_path / "evidence"
+    private.mkdir()
+    identity = {
+        "path": str(private),
+        "root_id_sha256": provision_root(str(private), "private_evidence"),
+    }
+    marker = private / "v03-matrix-failure.json"
+    original = (
+        KeyboardInterrupt("/private/interrupt")
+        if where == "interruption"
+        else ValueError("/private/first failure")
+    )
+    authority = SimpleNamespace(
+        authorizations={"matrix": ({"fit_code_sha256": {}, "comparison_code_sha256": {}}, {})},
+        deployment_sha256="a" * 64,
+        extra={"fit": {}, "comparison": {}},
+    )
+
+    def verify_authority(*_, **kwargs):
+        if where == "authorization":
+            raise original
+        return authority
+
+    def verify_deployment(*_):
+        if where == "deployment":
+            raise original
+        return {"private_evidence_root": identity}
+
+    def fail_runtime(*_):
+        try:
+            raise OSError("synthetic original cause")
+        except OSError as cause:
+            raise original from cause
+
+    monkeypatch.setattr(environment, "read_authority", verify_authority)
+    monkeypatch.setattr(environment, "load_deployment", verify_deployment)
+    monkeypatch.setattr(environment, "_run_deployment", fail_runtime)
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/std"])
+    monkeypatch.setattr(environment, "_stdlib_module", lambda *_: None)
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    monkeypatch.setattr(environment.sys, "path", ["/std", "/checkout"])
+    if where == "existing":
+        marker.write_bytes(b"earlier failure")
+    if where == "write_fails":
+
+        def cannot_write(*_):
+            raise OSError("private publication failed")
+
+        monkeypatch.setattr(environment, "write_private_evidence", cannot_write)
+    with pytest.raises(type(original)) as caught:
+        environment.run_producer("/checkout", "matrix", "/private/deployment", ["/std"])
+    assert caught.value is original
+    if where in ("authorization", "deployment", "write_fails"):
+        assert not marker.exists()
+    elif where == "existing":
+        assert marker.read_bytes() == b"earlier failure"
+    else:
+        raw = marker.read_bytes()
+        record = json.loads(raw)
+        assert raw == environment.canonical_json(record)
+        assert record.keys() == {"stage", "public_reason", "exception"}
+        assert record["stage"] == "matrix"
+        assert "/private/" not in record["public_reason"]
+        assert str(original) in "".join(record["exception"])
+        assert "synthetic original cause" in "".join(record["exception"])
+
+
+def test_command_line_interruption_hides_private_traceback(tmp_path):
+    import subprocess
+    import sys
+
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "v03_fit_historical.py"
+    entry.write_bytes(
+        (Path(__file__).resolve().parents[2] / "validation" / entry.name).read_bytes()
+    )
+    (validation / "v03_fit_environment.py").write_text(
+        "def run_producer(*args):\n    raise KeyboardInterrupt('/private/sensitive')\n"
+    )
+    process = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(entry), "matrix", "/private/deployment"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert process.returncode in (130, -2)
+    assert process.stdout == ""
+    assert process.stderr == environment.PUBLIC_FAILURE + "\n"

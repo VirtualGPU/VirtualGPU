@@ -1640,12 +1640,22 @@ def _main():
     if checkout in default_paths:
         parser.exit(1, "Unexpected historical producer import paths\n")
     sys.path.append(checkout)
+    failure = "Historical producer stopped; preserve any existing attempt evidence"
     try:
         from validation.v03_fit_environment import run_producer
 
         run_producer(checkout, args.stage, args.deployment, default_paths)
+    except KeyboardInterrupt:
+        # Preserve the interruption and its process status without exposing
+        # its traceback on the terminal.
+        sys.excepthook = lambda *_: print(failure, file=sys.stderr)
+        raise
+    except SystemExit as error:
+        parser.exit(
+            error.code if type(error.code) is int and error.code != 0 else 1, failure + "\n"
+        )
     except Exception:
-        parser.exit(1, "Historical producer stopped; preserve any existing attempt evidence\n")
+        parser.exit(1, failure + "\n")
 
 
 if __name__ == "__main__":
