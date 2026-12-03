@@ -1490,10 +1490,12 @@ class _Verified:
     """
 
     __slots__ = ("_fields",)
+    _created = "An authority result is created by reading the authority"
+    _read_only = "An authority result is read-only"
 
     def __init__(self, token, **fields):
         if token is not _INTERNAL:
-            raise AuthorityError("An authority result is created by reading the authority")
+            raise AuthorityError(self._created)
         object.__setattr__(self, "_fields", fields)
 
     def __getattr__(self, name):
@@ -1503,10 +1505,10 @@ class _Verified:
         return fields[name] if name == "extra" else _own(fields[name])
 
     def __setattr__(self, name, value):
-        raise AttributeError("An authority result is read-only")
+        raise AttributeError(self._read_only)
 
     def __delattr__(self, name):
-        raise AttributeError("An authority result is read-only")
+        raise AttributeError(self._read_only)
 
 
 class Authority(_Verified):
@@ -1853,20 +1855,17 @@ def _require_same_authority(record, forecast):
         raise AuthorityError("Geometry and forecast differ in authorization or identity")
 
 
-class Run:
+class Run(_Verified):
     """A complete stage read once: the index, its marker and the exact bytes of each output.
 
     Use ``outputs`` for the verified bytes. A later reopening of a file reads bytes
-    that this object did not check.
+    that this object did not check. Read-only in the same way as an authority result.
+    ``root`` is the open root itself.
     """
 
-    def __init__(self, token, **fields):
-        if token is not _INTERNAL:
-            raise AuthorityError("A run is created by reading a complete stage")
-        self.__dict__.update(fields)
-
-    def __setattr__(self, name, value):
-        raise AttributeError("A verified run is read-only")
+    __slots__ = ()
+    _created = "A run is created by reading a complete stage"
+    _read_only = "A verified run is read-only"
 
 
 def reserve_marker(root, stage, identity, deployment_sha256, authorization, forecast=None):

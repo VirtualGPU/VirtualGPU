@@ -2075,22 +2075,10 @@ def nested(value):
     return []
 
 
-@pytest.mark.parametrize("kind", ("tag", "matrix", "geometry", "freeze"))
-def test_verified_result_cannot_be_changed_in_any_way(chain, kind):
-    """Not by assignment, deletion, its instance dictionary, its class or what it handed out."""
-    for name in ("matrix", "fit", "prediction"):
-        chain.publish(name)
-    checkout = chain.at_tag()
-    extra = {"kept": ["by the caller"]}
-
-    def read():
-        if kind == "tag":
-            return approvals.read_tag(checkout, lambda *a: extra)
-        return approvals.read_authority(checkout, kind, lambda *a: extra)
-
-    result, again = read(), read()
+def unchangeable(result, again, other):
+    """Try every way to change a verified result. Return how many handed out parts were emptied."""
     names = sorted(result._fields)
-    assert names == sorted(again._fields) and "pin" in names and "extra" in names
+    assert names == sorted(again._fields)
     before = {name: json.dumps(repr(getattr(result, name))) for name in names}
     for name in names:
         with pytest.raises(AttributeError, match="read-only"):
@@ -2105,7 +2093,7 @@ def test_verified_result_cannot_be_changed_in_any_way(chain, kind):
     with pytest.raises(TypeError):
         vars(result)
     assert not hasattr(result, "__dict__")
-    for name, value in (("__dict__", {}), ("__class__", approvals.Authority), ("_fields", {})):
+    for name, value in (("__dict__", {}), ("__class__", other), ("_fields", {})):
         with pytest.raises(AttributeError, match="read-only"):
             setattr(result, name, value)
     with pytest.raises(AttributeError, match="read-only"):
@@ -2121,6 +2109,25 @@ def test_verified_result_cannot_be_changed_in_any_way(chain, kind):
             changed += 1
         assert json.dumps(repr(getattr(result, name))) == before[name]
         assert getattr(result, name) == getattr(again, name)
+    return changed
+
+
+@pytest.mark.parametrize("kind", ("tag", "matrix", "geometry", "freeze"))
+def test_verified_result_cannot_be_changed_in_any_way(chain, kind):
+    """Not by assignment, deletion, its instance dictionary, its class or what it handed out."""
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    checkout = chain.at_tag()
+    extra = {"kept": ["by the caller"]}
+
+    def read():
+        if kind == "tag":
+            return approvals.read_tag(checkout, lambda *a: extra)
+        return approvals.read_authority(checkout, kind, lambda *a: extra)
+
+    result, again = read(), read()
+    assert {"pin", "extra"} < set(result._fields)
+    changed = unchangeable(result, again, approvals.Authority)
     assert changed >= (5 if kind == "tag" else 20)
     assert (result.revision, result.pin) == (chain.revision, chain.commits["prediction"])
     # What the caller's own reader returned is handed back as it is.
@@ -5301,6 +5308,13 @@ def test_complete_stage_has_a_marker_outputs_and_a_final_index(public_root):
         run.index = {}
     with pytest.raises(approvals.AuthorityError, match="reading a complete stage"):
         approvals.Run(object(), stage="forecast", index=index, root=root)
+    # Read-only in every way, like an authority result. The root is the open root itself.
+    again = approvals.read_run(root, "forecast", reference["sha256"])
+    assert sorted(run._fields) == ["index", "marker", "outputs", "reference", "root", "stage"]
+    assert unchangeable(run, again, approvals.Authority) >= 6
+    assert run.root is root and not isinstance(run, approvals.Authority | approvals.TagAuthority)
+    with pytest.raises(TypeError):
+        approvals.Run(stage="forecast", index=index, root=root)
     assert [row["path"] for row in index["artifacts"]] == sorted(
         (marker["path"], *approvals.STAGE_OUTPUTS["forecast"])
     )
