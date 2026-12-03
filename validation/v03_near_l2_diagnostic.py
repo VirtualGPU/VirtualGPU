@@ -1,57 +1,710 @@
-"""Core reader and artifact builder for pre-opening GB10 near-L2 geometry diagnostics."""
+"""Core reader, artifact builder, and formal CLI entry for pre-opening GB10 near-L2 geometry."""
 
+import argparse
 import base64
+import csv
 import hashlib
+import io
 import os
+import platform
+import re
+import stat
+import sys
+import sysconfig
+from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
+from zipfile import ZipFile
 
-from validation.holdout import sha256
-from validation.provenance import REPO_ROOT
-from validation.v02_inputs import TARGETS
-from validation.v02_score import CACHES, require_digest
-from validation.v03_archives import checked_ir_bindings
-from validation.v03_artifacts import (
-    canonical_json,
-    open_archive,
-    open_directory,
-    private_path,
-    publish_exclusive,
-    read_canonical,
-    read_private_file,
-    strict_json,
-)
-from validation.v03_geometry import (
-    DIAGNOSTIC_SOURCES,
-    GEOMETRY_ARTIFACT_NAME,
-    HIGH_BYTES,
-    LOW_BYTES,
-    NEAR_L2_29,
-    UNCOMPUTABLE_REASON,
-    diagnostic_source_digests,
-    official_ir_unavailable,
-    resident_wave_triplet,
-    verify_geometry,
-)
-from validation.v03_ldmatrix import canonical_ir
-from validation.v03_plan import (
-    DEVICES,
-    FAMILIES,
-    git,
-    read_published,
-    require_reviewed_code,
-)
-from validation.v03_score import (
-    PREDICTION_PROFILES,
-    SCORE_APPROVAL,
-    TAG,
-    published_tag_revision,
-    verify_prediction_profiles,
-    verify_score_approval,
-)
-from validation.v03_toolchain import WheelPin, formal_build, verify_imports
+if __name__ != "__main__":
+    from validation.holdout import sha256
+    from validation.provenance import REPO_ROOT
+    from validation.v02_inputs import TARGETS
+    from validation.v03_artifacts import (
+        Releases,
+        canonical_json,
+        open_archive,
+        open_directory,
+        private_path,
+        publish_exclusive,
+        read_canonical,
+        read_private_file,
+        strict_json,
+    )
+    from validation.v03_geometry import (
+        CACHES,
+        DIAGNOSTIC_SOURCES,
+        FAMILIES,
+        GEOMETRY_ARTIFACT_NAME,
+        HIGH_BYTES,
+        LOW_BYTES,
+        NEAR_L2_29,
+        OFFICIAL_PREDICTIONS_NAME,
+        UNCOMPUTABLE_REASON,
+        diagnostic_source_digests,
+        official_ir_unavailable,
+        publish_geometry_index,
+        require_digest,
+        reserve_geometry_marker,
+        resident_wave_triplet,
+        verify_fit_prerequisites,
+        verify_geometry,
+        verify_geometry_forecast_binding,
+    )
+    from validation.v03_ldmatrix import canonical_ir
+    from validation.v03_plan import (
+        DEVICES,
+        INPUTS,
+        git,
+        read_published,
+        require_reviewed_code,
+    )
+    from validation.v03_score import (
+        PREDICTION_PROFILES,
+        SCORE_APPROVAL,
+        TAG,
+        published_tag_revision,
+        verify_prediction_profiles,
+        verify_score_approval,
+    )
 
 U64_MAX = (1 << 64) - 1
 CORE_WHEEL_KEYS = frozenset({"distribution", "version", "archive", "root", "modules"})
+GEOMETRY_ENVIRONMENT_KEYS = frozenset(
+    {"core", "interpreter", "repository", "standard_library", "reviewed_sources", "import_paths"}
+)
+TOOLCHAIN_EXPECTATION_KEYS = frozenset(
+    {
+        "status",
+        "git",
+        "core",
+        "python",
+        "startup_flags",
+        "wheels",
+        "assemblers",
+        "native_files",
+        "environment",
+    }
+)
+PUBLIC_NONPATH_ENV = {
+    "CUDA_VISIBLE_DEVICES": "",
+    "TRITON_BACKENDS_IN_TREE": "1",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "TZ": "UTC",
+}
+STARTUP_FLAG_NAMES = ("isolated", "no_site", "dont_write_bytecode")
+PACKAGE_DIRECTORIES = frozenset({"site-packages", "dist-packages"})
+BUILTIN_ORIGINS = frozenset({"built-in", "frozen"})
+FORBIDDEN_PRE_AUTH_MODULES = frozenset({"numpy", "torch", "triton", "virtualgpu"})
+_PRE_AUTH_ALLOWED_REPO_MODULES = frozenset(
+    {
+        "validation",
+        "validation.holdout",
+        "validation.v03_approvals",
+        "validation.v03_artifacts",
+    }
+)
+_ENTRY_RELATIVE_PATH = "validation/v03_near_l2_diagnostic.py"
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_PYTHON_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+_MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_NAME_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._+-]*")
+
+GEOMETRY_FAILURE_RULES = frozenset(
+    {
+        "usage",
+        "bootstrap",
+        "authority",
+        "deployment",
+        "environment_before",
+        "prerequisites",
+        "marker",
+        "official_archive",
+        "diagnostic",
+        "environment_after",
+        "publication",
+        "cleanup",
+        "unexpected",
+    }
+)
+
+
+class GeometryRuleError(ValueError):
+    """Fixed public failure rule for the formal geometry entry; never quotes paths or input."""
+
+    def __init__(self, rule):
+        if rule not in GEOMETRY_FAILURE_RULES:
+            rule = "unexpected"
+        super().__init__(f"Formal geometry failed: {rule}")
+        self.rule = rule
+
+
+def _step(rule, fn):
+    try:
+        return fn()
+    except GeometryRuleError:
+        raise
+    except Exception:
+        raise GeometryRuleError(rule) from None
+
+
+def _file_stamp(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _actual_standard_library():
+    stdlib = sysconfig.get_path("stdlib")
+    platstdlib = sysconfig.get_path("platstdlib")
+    if not isinstance(stdlib, str) or not isinstance(platstdlib, str):
+        raise ValueError("Interpreter did not report standard library paths")
+    derived = []
+    for item in (stdlib, platstdlib, f"{platstdlib}/lib-dynload"):
+        if item not in derived:
+            derived.append(item)
+    return derived
+
+
+def _require_pre_auth_isolation(checkout, modules):
+    """Ensure no third-party or post-authorization repository modules loaded before authority."""
+    for name, module in list(modules.items()):
+        top = name.partition(".")[0]
+        if top in FORBIDDEN_PRE_AUTH_MODULES:
+            raise ValueError(f"Forbidden module loaded before authorization: {name}")
+        origin = getattr(module, "__file__", None)
+        if not isinstance(origin, str):
+            continue
+        if origin == checkout or origin.startswith(checkout + "/"):
+            if name == "__main__":
+                if origin != f"{checkout}/{_ENTRY_RELATIVE_PATH}":
+                    raise ValueError("Entry __main__ file differs from the geometry script")
+                continue
+            if name not in _PRE_AUTH_ALLOWED_REPO_MODULES:
+                raise ValueError(
+                    f"Unexpected repository module loaded before authorization: {name}"
+                )
+
+
+def _load_geometry_toolchain_expectation(raw):
+    """Parse canonical v03-prediction-toolchain.json and extract geometry's applicable pins."""
+    from validation.v03_artifacts import read_canonical as _read_canonical
+
+    record = _read_canonical(raw)
+    if type(record) is not dict or set(record) != TOOLCHAIN_EXPECTATION_KEYS:
+        raise ValueError("Toolchain expectation has unexpected keys")
+    if record["status"] != "prediction_toolchain_expected":
+        raise ValueError("Toolchain expectation status mismatch")
+    git_pin = record["git"]
+    if (
+        type(git_pin) is not dict
+        or set(git_pin) != {"executable", "sha256"}
+        or git_pin["executable"] != "/usr/bin/git"
+        or type(git_pin["sha256"]) is not str
+        or _DIGEST_RE.fullmatch(git_pin["sha256"]) is None
+    ):
+        raise ValueError("Toolchain expectation git pin is invalid")
+    core_rule = record["core"]
+    if (
+        type(core_rule) is not dict
+        or set(core_rule) != {"dirty", "result_class"}
+        or core_rule["dirty"] is not False
+        or core_rule["result_class"] != "formal"
+    ):
+        raise ValueError("Toolchain expectation core rule is invalid")
+    py_info = record["python"]
+    if (
+        type(py_info) is not dict
+        or set(py_info) != {"implementation", "version"}
+        or py_info["implementation"] != "cpython"
+        or type(py_info["version"]) is not str
+        or _PYTHON_VERSION_RE.fullmatch(py_info["version"]) is None
+    ):
+        raise ValueError("Toolchain expectation python pin is invalid")
+    flags = record["startup_flags"]
+    if (
+        type(flags) is not dict
+        or set(flags) != set(STARTUP_FLAG_NAMES)
+        or any(flags[name] is not True for name in STARTUP_FLAG_NAMES)
+    ):
+        raise ValueError("Toolchain expectation startup_flags is invalid")
+    if record["environment"] != PUBLIC_NONPATH_ENV:
+        raise ValueError("Toolchain expectation environment differs from the five fixed values")
+    if type(record["wheels"]) is not list or type(record["assemblers"]) is not list:
+        raise ValueError("Toolchain expectation wheels and assemblers must be lists")
+    natives = record["native_files"]
+    if (
+        type(natives) is not list
+        or not natives
+        or any(
+            type(row) is not dict
+            or set(row) != {"role", "sha256"}
+            or type(row["role"]) is not str
+            or not row["role"]
+            or type(row["sha256"]) is not str
+            or _DIGEST_RE.fullmatch(row["sha256"]) is None
+            for row in natives
+        )
+    ):
+        raise ValueError("Toolchain expectation native_files is invalid")
+    roles = [row["role"] for row in natives]
+    if roles != sorted(set(roles)) or "interpreter" not in roles:
+        raise ValueError(
+            "Toolchain expectation native_files must sort unique roles with interpreter"
+        )
+    interpreter_sha = next(row["sha256"] for row in natives if row["role"] == "interpreter")
+    return record, interpreter_sha
+
+
+def _repo_relative_path(value):
+    if type(value) is not str or not value or value.startswith("/"):
+        return False
+    parts = value.split("/")
+    return all(_NAME_RE.fullmatch(part) is not None and part not in (".", "..") for part in parts)
+
+
+def _verify_real_directory(path):
+    from validation.v03_artifacts import Releases as _Releases
+    from validation.v03_artifacts import open_directory as _open_directory
+    from validation.v03_artifacts import private_path as _private_path
+
+    if not _private_path(path):
+        raise ValueError("Directory path is not written canonically")
+    with _Releases(lambda: ValueError("Directory descriptor could not be closed")) as held:
+        held.acquire(_open_directory, path)
+
+
+def _verify_standard_library_roots(standard_library, actual_stdlib):
+    if type(standard_library) is not dict or set(standard_library) != {"roots"}:
+        raise ValueError("StandardLibrary must contain exact key roots")
+    roots = standard_library["roots"]
+    if (
+        type(roots) is not list
+        or not roots
+        or any(type(item) is not str for item in roots)
+        or len(set(roots)) != len(roots)
+    ):
+        raise ValueError("StandardLibrary roots must be a non-empty list of unique strings")
+    for item in roots:
+        if PACKAGE_DIRECTORIES & set(item.split("/")):
+            raise ValueError("StandardLibrary root may not name a package directory")
+        _verify_real_directory(item)
+    if roots != actual_stdlib:
+        raise ValueError("StandardLibrary roots differ from the running interpreter")
+
+
+def _verify_geometry_import_paths(
+    import_paths, default_sys_path, core_wheel_root, checkout, actual_stdlib
+):
+    from validation.v03_approvals import require_standard_zip
+
+    if (
+        type(import_paths) is not list
+        or not import_paths
+        or any(type(item) is not str for item in import_paths)
+        or len(set(import_paths)) != len(import_paths)
+    ):
+        raise ValueError("Geometry import_paths must be a non-empty list of unique strings")
+    for item in import_paths:
+        if PACKAGE_DIRECTORIES & set(item.split("/")):
+            raise ValueError("Geometry import_paths may not include a package directory")
+    require_standard_zip(default_sys_path, actual_stdlib[0])
+    zip_entry = require_standard_zip(import_paths, actual_stdlib[0])
+    expected = [*default_sys_path, core_wheel_root, checkout]
+    if import_paths != expected:
+        raise ValueError(
+            "Geometry import_paths must keep default paths in order, then core wheel root, then checkout last"
+        )
+    for item in import_paths:
+        if item != zip_entry:
+            _verify_real_directory(item)
+
+
+def _verify_reviewed_sources(reviewed_sources, checkout, tag_blobs, allowed_paths):
+    from validation.v03_approvals import read_checkout_file
+
+    if type(reviewed_sources) is not list or not reviewed_sources:
+        raise ValueError("Geometry reviewed_sources must be a non-empty list")
+    by_module = {}
+    by_path = {}
+    seen_modules = []
+    for entry in reviewed_sources:
+        if type(entry) is not dict or set(entry) != {"module", "path", "sha256"}:
+            raise ValueError("ReviewedSource must contain exact keys module, path, sha256")
+        module = entry["module"]
+        rel = entry["path"]
+        digest = entry["sha256"]
+        if (
+            type(module) is not str
+            or _MODULE_RE.fullmatch(module) is None
+            or not _repo_relative_path(rel)
+            or type(digest) is not str
+            or _DIGEST_RE.fullmatch(digest) is None
+        ):
+            raise ValueError("ReviewedSource contains invalid module, path, or digest")
+        if rel not in allowed_paths:
+            raise ValueError("ReviewedSource path is outside the approved code closure")
+        if rel not in tag_blobs:
+            raise ValueError("ReviewedSource path is absent from the tagged revision")
+        if hashlib.sha256(tag_blobs[rel]).hexdigest() != digest:
+            raise ValueError("ReviewedSource digest differs from the tagged blob")
+        working = read_checkout_file(checkout, rel)
+        if hashlib.sha256(working).hexdigest() != digest:
+            raise ValueError("ReviewedSource working tree file differs from the tagged blob")
+        seen_modules.append(module)
+        by_module[module] = (rel, digest)
+        by_path[rel] = digest
+    if seen_modules != sorted(set(seen_modules)):
+        raise ValueError("ReviewedSources must be unique and sorted by module name")
+    return by_module, by_path
+
+
+def _verify_geometry_loaded_modules(
+    modules,
+    core_root,
+    core_members,
+    checkout,
+    reviewed_by_module,
+    reviewed_by_path,
+    actual_stdlib,
+):
+    from validation.v03_approvals import read_checkout_file
+
+    core_root_path = Path(core_root)
+    checkout_path = Path(checkout)
+    stdlib_paths = tuple(Path(item) for item in actual_stdlib)
+    for name, module in list(modules.items()):
+        origin = getattr(module, "__file__", None)
+        if origin is None:
+            spec_origin = getattr(getattr(module, "__spec__", None), "origin", None)
+            if name == "validation" and spec_origin is None:
+                if list(getattr(module, "__path__", ())) != [f"{checkout}/validation"]:
+                    raise ValueError("Namespace package validation path differs from checkout")
+                continue
+            if spec_origin not in BUILTIN_ORIGINS:
+                raise ValueError(f"Loaded module has no reviewed origin: {name}")
+            continue
+        if type(origin) is not str:
+            raise ValueError(f"Loaded module has non-string __file__: {name}")
+        path = Path(origin)
+        if not path.is_absolute() or path.resolve() != path or not path.is_file():
+            raise ValueError(f"Loaded module is not an ordinary absolute file: {name}")
+        top = name.partition(".")[0]
+        if top == "virtualgpu":
+            if not path.is_relative_to(core_root_path):
+                raise ValueError(
+                    f"virtualgpu module was not loaded from the verified core wheel: {name}"
+                )
+            rel = path.relative_to(core_root_path).as_posix()
+            if rel not in core_members:
+                raise ValueError(f"virtualgpu module is absent from verified wheel members: {name}")
+            continue
+        if path.is_relative_to(core_root_path):
+            rel = path.relative_to(core_root_path).as_posix()
+            if rel not in core_members:
+                raise ValueError(f"Wheel module is absent from verified members: {name}")
+            continue
+        if path.is_relative_to(checkout_path):
+            rel = path.relative_to(checkout_path).as_posix()
+            if rel not in reviewed_by_path:
+                raise ValueError(f"Loaded repository module is not in reviewed_sources: {name}")
+            if name == "__main__":
+                if rel != _ENTRY_RELATIVE_PATH:
+                    raise ValueError("Entry __main__ file differs from the geometry script")
+            else:
+                expected = reviewed_by_module.get(name)
+                if expected != (rel, reviewed_by_path[rel]):
+                    raise ValueError(f"Loaded repository module mapping mismatch: {name}")
+            working = read_checkout_file(checkout, rel)
+            if hashlib.sha256(working).hexdigest() != reviewed_by_path[rel]:
+                raise ValueError(f"Loaded repository file changed from reviewed digest: {name}")
+            continue
+        if PACKAGE_DIRECTORIES & set(path.parts) or not any(
+            path.is_relative_to(root) for root in stdlib_paths
+        ):
+            raise ValueError(f"Loaded module is outside the reviewed geometry environment: {name}")
+
+
+def _verify_interpreter_and_environment(
+    expectation, interpreter_sha, interpreter_path, actual_stdlib, stdlib_spec
+):
+    from validation.v03_artifacts import private_path as _private_path
+    from validation.v03_artifacts import read_private_file as _read_private_file
+
+    flags = {name: getattr(sys.flags, name) == 1 for name in STARTUP_FLAG_NAMES}
+    if flags != expectation["startup_flags"]:
+        raise ValueError("Geometry requires -I -S -B startup flags")
+    py_actual = {
+        "implementation": platform.python_implementation().lower(),
+        "version": platform.python_version(),
+    }
+    if py_actual != expectation["python"]:
+        raise ValueError("Interpreter implementation or version differs from expectation")
+    for key, value in expectation["environment"].items():
+        if os.environ.get(key) != value:
+            raise ValueError(
+                f"Environment variable differs from the fixed geometry expectation: {key}"
+            )
+    if not _private_path(interpreter_path) or sys.executable != interpreter_path:
+        raise ValueError("Running interpreter differs from the geometry deployment")
+    interp_bytes = _read_private_file(interpreter_path)
+    if hashlib.sha256(interp_bytes).hexdigest() != interpreter_sha:
+        raise ValueError("Interpreter binary SHA-256 differs from the tagged native pin")
+    interp_stamp = _file_stamp(os.lstat(interpreter_path))
+    _verify_standard_library_roots(stdlib_spec, actual_stdlib)
+    return interp_stamp
+
+
+def _wheel_tree_stamps(archive_path, root_path):
+    root = Path(root_path)
+    files = [Path(archive_path), *(p for p in root.rglob("*") if not p.is_dir())]
+    return tuple(sorted((str(p), _file_stamp(p.lstat())) for p in files))
+
+
+_FORMAL_DEVICES = {"gb10": "sm_121", "rtx4070": "sm_89"}
+_FORMAL_INPUTS = {
+    "history": "validation/v03-holdout-history.json",
+    "aot": "validation/v03-holdout-aot-audit.json",
+    "gemm": "validation/v03-gemm-holdout.json",
+    "attention": "validation/v03-attention-holdout.json",
+}
+# Stdlib-only allowlist of geometry's reviewed repository modules (no NumPy/v03_plan import needed).
+_GEOMETRY_REVIEWED_CLOSURE = frozenset(
+    {
+        "validation/holdout.py",
+        "validation/provenance.py",
+        "validation/v02_inputs.py",
+        "validation/v03_approvals.py",
+        "validation/v03_artifacts.py",
+        "validation/v03_geometry.py",
+        "validation/v03_ldmatrix.py",
+        "validation/v03_near_l2_diagnostic.py",
+    }
+)
+
+
+def _formal_build_stdlib(build, revision):
+    """Require the three-field formal build identity of one commit without importing NumPy."""
+    if (
+        type(build) is not dict
+        or build.keys() != {"commit", "dirty", "result_class"}
+        or type(revision) is not str
+        or _COMMIT_RE.fullmatch(revision) is None
+        or build["commit"] != revision
+        or build["dirty"] is not False
+        or build["result_class"] != "formal"
+    ):
+        raise ValueError("Toolchain receipt: expected the formal build of the tagged revision")
+    return build
+
+
+def _wheel_member_name(name):
+    path = PurePosixPath(name)
+    if (
+        not path.parts
+        or name != path.as_posix()
+        or path.is_absolute()
+        or ".." in path.parts
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise ValueError("Noncanonical wheel entry")
+    if (
+        "__pycache__" in path.parts
+        or path.suffix in (".pyc", ".pth", ".egg-link")
+        or any(part.startswith("__editable__") or part.endswith(".data") for part in path.parts)
+        or path.name == "direct_url.json"
+    ):
+        raise ValueError("Wheel entry requires an unregistered install or import mechanism")
+    return name
+
+
+def _wheel_members_stdlib(source, distribution, version):
+    files = {}
+    with ZipFile(source) as archive:
+        for item in archive.infolist():
+            name = _wheel_member_name(
+                item.filename.removesuffix("/") if item.is_dir() else item.filename
+            )
+            mode = item.external_attr >> 16
+            kind = stat.S_IFMT(mode)
+            if kind not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG):
+                raise ValueError("Wheel contains a special file")
+            if item.is_dir():
+                continue
+            if name in files:
+                raise ValueError("Duplicate wheel entry")
+            with archive.open(item) as stream:
+                files[name] = (
+                    base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest())
+                    .rstrip(b"=")
+                    .decode("ascii"),
+                    item.file_size,
+                    bool(mode & 0o111),
+                )
+        records = [name for name in files if name.endswith(".dist-info/RECORD")]
+        if len(records) != 1 or len(PurePosixPath(records[0]).parts) != 2:
+            raise ValueError("Wheel requires a unique RECORD")
+        record = records[0]
+        metadata_name = record.removesuffix("RECORD") + "METADATA"
+        if metadata_name not in files:
+            raise ValueError("Wheel METADATA is missing")
+        metadata = BytesHeaderParser().parsebytes(archive.read(metadata_name))
+        if metadata.get_all("Name") != [distribution] or metadata.get_all("Version") != [version]:
+            raise ValueError("Wheel name or version differs from its audited identity")
+        rows = archive.read(record).decode("utf-8")
+    entries = {}
+    for name, digest, size in csv.reader(io.StringIO(rows)):
+        _wheel_member_name(name)
+        if name in entries or name not in files:
+            raise ValueError("Wheel RECORD contains a duplicate or absent entry")
+        file_digest, length, executable = files[name]
+        expected = ("", "") if name == record else ("sha256=" + file_digest, str(length))
+        if (digest, size) != expected:
+            raise ValueError("Wheel RECORD digest or size mismatch")
+        entries[name] = (file_digest, executable)
+    if entries.keys() != files.keys():
+        raise ValueError("Wheel contains entries absent from RECORD")
+    return entries
+
+
+def _directory_files_stdlib(root):
+    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError("Wheel root must be an absolute ordinary directory")
+    files = {}
+    pending = [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            name = _wheel_member_name(path.relative_to(root).as_posix())
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                with path.open("rb") as stream:
+                    files[name] = (
+                        base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest())
+                        .rstrip(b"=")
+                        .decode("ascii"),
+                        bool(mode & 0o111),
+                    )
+            else:
+                raise ValueError("Unpacked wheel contains a link or special file")
+    return files
+
+
+def _verify_wheel_pin_stdlib(archive, expected_sha256, root, distribution, version, module_files):
+    archive_path = Path(archive)
+    root_path = Path(root)
+    with archive_path.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != expected_sha256:
+            raise ValueError("Wheel archive SHA-256 mismatch")
+        source.seek(0)
+        members = _wheel_members_stdlib(source, distribution, version)
+    if _directory_files_stdlib(root_path) != members:
+        raise ValueError("Unpacked wheel file tree, mode or bytes differ from the reviewed wheel")
+    for module, name in module_files:
+        if not module or name not in members:
+            raise ValueError("Invalid wheel module binding")
+    return members
+
+
+def _verify_wheel_imports_stdlib(root, module_files, modules, import_paths, expected_paths):
+    if tuple(import_paths) != tuple(expected_paths):
+        raise ValueError("Unreviewed Python import path")
+    root_path = Path(root)
+    bindings = {name: root_path / path for name, path in module_files}
+    if len(bindings) != len(module_files):
+        raise ValueError("Overlapping wheel module bindings")
+    for name, path in bindings.items():
+        module = modules.get(name)
+        if module is None or getattr(module, "__file__", None) != str(path):
+            raise ValueError(f"Package import origin differs from the reviewed wheel: {name}")
+        if path.name == "__init__.py" and list(getattr(module, "__path__", ())) != [
+            str(path.parent)
+        ]:
+            raise ValueError(f"Package import search path differs from the reviewed wheel: {name}")
+    for name, module in modules.items():
+        parents = [package for package in bindings if name.startswith(package + ".")]
+        if parents and name not in bindings:
+            parent = bindings[max(parents, key=len)].parent
+            origin = getattr(module, "__file__", None)
+            if (
+                not origin
+                or not Path(origin).is_relative_to(parent)
+                or Path(origin).resolve() != Path(origin)
+                or not Path(origin).is_file()
+            ):
+                raise ValueError(f"Nested module origin differs from the reviewed wheel: {name}")
+
+
+def _checked_ir_bindings_stdlib(bindings, inventory):
+    if bindings.keys() != inventory.keys():
+        raise ValueError("Archive IR cohort coverage differs from the registered inventory")
+    for cohort, cases in inventory.items():
+        rows = bindings[cohort]
+        if rows.keys() != cases.keys():
+            raise ValueError(f"{cohort}: IR case coverage differs from the manifest")
+        for case_id, case in cases.items():
+            if set(rows[case_id]) != set(case["config_ids"]):
+                raise ValueError(
+                    f"{cohort}/{case_id}: IR candidate coverage differs from the manifest"
+                )
+            for row in rows[case_id].values():
+                if row["status"] == "ok":
+                    require_digest(row.get("sha256"), "Frozen IR")
+                elif row["status"] not in ("failed", "unsupported"):
+                    raise ValueError(f"{cohort}/{case_id}: unknown IR status")
+
+
+def _load_post_auth_modules():
+    """Import only stdlib-only geometry modules after authorization (zero NumPy dependency)."""
+    from validation import v03_artifacts, v03_geometry
+    from validation.holdout import sha256 as _sha256
+    from validation.v02_inputs import TARGETS as _TARGETS
+    from validation.v03_ldmatrix import canonical_ir as _canonical_ir
+
+    globals().update(
+        {
+            "sha256": _sha256,
+            "TARGETS": _TARGETS,
+            "CACHES": v03_geometry.CACHES,
+            "require_digest": v03_geometry.require_digest,
+            "Releases": v03_artifacts.Releases,
+            "canonical_json": v03_artifacts.canonical_json,
+            "open_archive": v03_artifacts.open_archive,
+            "open_directory": v03_artifacts.open_directory,
+            "private_path": v03_artifacts.private_path,
+            "publish_exclusive": v03_artifacts.publish_exclusive,
+            "read_canonical": v03_artifacts.read_canonical,
+            "read_private_file": v03_artifacts.read_private_file,
+            "strict_json": v03_artifacts.strict_json,
+            "DIAGNOSTIC_SOURCES": v03_geometry.DIAGNOSTIC_SOURCES,
+            "FAMILIES": v03_geometry.FAMILIES,
+            "GEOMETRY_ARTIFACT_NAME": v03_geometry.GEOMETRY_ARTIFACT_NAME,
+            "HIGH_BYTES": v03_geometry.HIGH_BYTES,
+            "LOW_BYTES": v03_geometry.LOW_BYTES,
+            "NEAR_L2_29": v03_geometry.NEAR_L2_29,
+            "OFFICIAL_PREDICTIONS_NAME": v03_geometry.OFFICIAL_PREDICTIONS_NAME,
+            "UNCOMPUTABLE_REASON": v03_geometry.UNCOMPUTABLE_REASON,
+            "diagnostic_source_digests": v03_geometry.diagnostic_source_digests,
+            "official_ir_unavailable": v03_geometry.official_ir_unavailable,
+            "publish_geometry_index": v03_geometry.publish_geometry_index,
+            "reserve_geometry_marker": v03_geometry.reserve_geometry_marker,
+            "resident_wave_triplet": v03_geometry.resident_wave_triplet,
+            "verify_fit_prerequisites": v03_geometry.verify_fit_prerequisites,
+            "verify_geometry": v03_geometry.verify_geometry,
+            "verify_geometry_forecast_binding": v03_geometry.verify_geometry_forecast_binding,
+            "canonical_ir": _canonical_ir,
+            "DEVICES": _FORMAL_DEVICES,
+            "INPUTS": _FORMAL_INPUTS,
+        }
+    )
 
 
 def _strict_json_object(raw, label):
@@ -88,18 +741,16 @@ def _checked_core_wheel_modules(rows):
     return tuple((row[0], row[1]) for row in rows)
 
 
-def verify_geometry_core_wheel(
+def _verify_core_wheel_archive_and_tree(
     core_wheel,
     expected_wheel_sha256,
-    core,
     revision,
     read_tagged_file,
-    *,
-    modules=None,
-    import_paths=None,
-    expected_import_paths=None,
 ):
-    """Verify the approved core wheel archive, members, RECORD, unpacked tree, and loaded _core."""
+    """Verify core wheel archive, RECORD, unpacked tree, DECISIONS-17B #2, and tag Python sources.
+
+    Runs BEFORE the wheel root is added to sys.path or virtualgpu is imported.
+    """
     require_digest(expected_wheel_sha256, "Core wheel")
     if type(core_wheel) is not dict or set(core_wheel) != CORE_WHEEL_KEYS:
         raise ValueError("Core wheel binding must contain the exact five registered keys")
@@ -121,18 +772,17 @@ def verify_geometry_core_wheel(
     archive_raw = read_private_file(archive)
     if sha256(archive_raw) != expected_wheel_sha256:
         raise ValueError("Wheel archive SHA-256 mismatch")
-    root_fd = open_directory(root)
-    os.close(root_fd)
+    with Releases(lambda: ValueError("Wheel directory descriptor could not be closed")) as held:
+        held.acquire(open_directory, root)
 
-    pin = WheelPin(
-        archive=Path(archive),
-        sha256=expected_wheel_sha256,
-        root=Path(root),
-        distribution=distribution,
-        version=version,
-        module_files=module_files,
+    members = _verify_wheel_pin_stdlib(
+        archive,
+        expected_wheel_sha256,
+        root,
+        distribution,
+        version,
+        module_files,
     )
-    members = pin.verify()
 
     for member in members:
         top = PurePosixPath(member).parts[0]
@@ -154,6 +804,28 @@ def verify_geometry_core_wheel(
     core_member = dict(module_files)["virtualgpu._core"]
     if PurePosixPath(core_member).parts[0] != "virtualgpu":
         raise ValueError("Core wheel virtualgpu._core must reside under virtualgpu/")
+    return module_files, members, core_member
+
+
+def verify_geometry_core_wheel(
+    core_wheel,
+    expected_wheel_sha256,
+    core,
+    revision,
+    read_tagged_file,
+    *,
+    modules=None,
+    import_paths=None,
+    expected_import_paths=None,
+):
+    """Verify the approved core wheel archive, members, RECORD, unpacked tree, and loaded _core."""
+    module_files, members, core_member = _verify_core_wheel_archive_and_tree(
+        core_wheel,
+        expected_wheel_sha256,
+        revision,
+        read_tagged_file,
+    )
+    root = core_wheel["root"]
     expected_core_file = str(Path(root) / core_member)
     if getattr(core, "__file__", None) != expected_core_file:
         raise ValueError("Loaded virtualgpu._core file differs from the verified core wheel")
@@ -165,7 +837,7 @@ def verify_geometry_core_wheel(
     build_info = getattr(core, "build_info", None)
     if not callable(build_info):
         raise ValueError("Loaded virtualgpu._core lacks callable build_info()")
-    build = formal_build(build_info(), revision)
+    build = _formal_build_stdlib(build_info(), revision)
 
     if modules is not None or import_paths is not None or expected_import_paths is not None:
         if modules is None or import_paths is None or expected_import_paths is None:
@@ -174,11 +846,13 @@ def verify_geometry_core_wheel(
             )
         if modules.get("virtualgpu._core") is not core:
             raise ValueError("Loaded virtualgpu._core module differs from sys.modules binding")
-        verify_imports((pin,), modules, import_paths, expected_import_paths)
+        _verify_wheel_imports_stdlib(
+            root, module_files, modules, import_paths, expected_import_paths
+        )
 
     return {
-        "distribution": distribution,
-        "version": version,
+        "distribution": core_wheel["distribution"],
+        "version": core_wheel["version"],
         "wheel_sha256": expected_wheel_sha256,
         "core_member": core_member,
         "core_file": expected_core_file,
@@ -217,8 +891,10 @@ def read_official_archive(root, relative, expected_sha256, *, canonical=False):
     return _strict_json_object(raw, relative)
 
 
-def verify_diagnostic_sources(revision, read_tagged_file, repo_root=REPO_ROOT):
+def verify_diagnostic_sources(revision, read_tagged_file, repo_root=None):
     """Hash DIAGNOSTIC_SOURCES at the tag and verify identical bytes in the checkout."""
+    if repo_root is None:
+        repo_root = REPO_ROOT
     tagged = diagnostic_source_digests(revision, read_tagged_file)
     if set(tagged) != set(DIAGNOSTIC_SOURCES):
         raise ValueError("Incomplete tagged near-L2 diagnostic sources")
@@ -238,9 +914,11 @@ def verify_diagnostic_checkout(
     core,
     core_wheel,
     wheel_sha256,
-    repo_root=REPO_ROOT,
+    repo_root=None,
 ):
     """Verify tag, approval, core wheel and build identity, GB10 profile, and diagnostic sources."""
+    if repo_root is None:
+        repo_root = REPO_ROOT
     revision = published_tag_revision()
     approval, approval_sha = read_published(main, SCORE_APPROVAL, "score_approved")
     identity = {
@@ -312,11 +990,11 @@ def verify_official_archive_bindings(official, checkout, inputs, release_inputs)
     for key, value in expected.items():
         if official.get(key) != value:
             raise ValueError(f"Official archive {key} differs from the checked freeze inputs")
-    formal_build(official.get("build"), checkout["revision"])
+    _formal_build_stdlib(official.get("build"), checkout["revision"])
     ir_index = official.get("ir")
     if not isinstance(ir_index, dict):
         raise ValueError("Official archive lacks an IR index")
-    checked_ir_bindings(ir_index, _inventory(inputs))
+    _checked_ir_bindings_stdlib(ir_index, _inventory(inputs))
 
 
 def _validate_diagnostic_output(result, expected_cache):
@@ -451,8 +1129,10 @@ def build_geometry_artifact(
     return verify_geometry(artifact, freeze_view, inputs, release_inputs, official, sources)
 
 
-def publish_geometry_artifact(root, artifact, filename=GEOMETRY_ARTIFACT_NAME):
+def publish_geometry_artifact(root, artifact, filename=None):
     """Publish a canonical geometry artifact exclusively inside a verified output root."""
+    if filename is None:
+        filename = GEOMETRY_ARTIFACT_NAME
     raw = canonical_json(artifact)
     root.recheck()
     publish_exclusive(root.descriptor, filename, raw)
@@ -460,12 +1140,7 @@ def publish_geometry_artifact(root, artifact, filename=GEOMETRY_ARTIFACT_NAME):
 
 
 def write_geometry_artifact(destination, artifact):
-    """Write a canonical JSON geometry payload once via no-follow descriptors and publish_exclusive.
-
-    Uses v03_artifacts canonical_json, open_directory, and publish_exclusive without overwriting
-    existing destinations or following parent symlinks. Callers must verify the artifact before
-    writing; full formal entry orchestration is completed in phase 2.
-    """
+    """Write a canonical JSON geometry payload once via no-follow descriptors and publish_exclusive."""
     dest = os.fspath(destination)
     if not private_path(dest):
         raise ValueError("Geometry destination must be a canonical private path")
@@ -473,8 +1148,385 @@ def write_geometry_artifact(destination, artifact):
     if not parent:
         raise ValueError("Geometry destination must be inside a directory")
     raw = canonical_json(artifact)
-    directory = open_directory(parent)
-    try:
+    with Releases(lambda: ValueError("Destination directory could not be closed")) as held:
+        directory = held.acquire(open_directory, parent)
         publish_exclusive(directory, name, raw)
-    finally:
-        os.close(directory)
+
+
+def _derive_checkout(entry_file):
+    if not isinstance(entry_file, str) or not os.path.isabs(entry_file):
+        raise ValueError("Geometry entry must be launched by an absolute file path")
+    path = Path(entry_file)
+    if path.name != "v03_near_l2_diagnostic.py" or path.parent.name != "validation":
+        raise ValueError("Geometry entry must run from validation/v03_near_l2_diagnostic.py")
+    return str(path.parent.parent)
+
+
+def _enumerate_checkout_python_paths(checkout):
+    """Collect candidate repository-relative Python paths under validation/ and python/virtualgpu/."""
+    candidates = set()
+    root = Path(checkout)
+    for base in (root / "validation", root / "python" / "virtualgpu"):
+        if not base.is_dir():
+            continue
+        for item in base.rglob("*.py"):
+            if item.is_symlink() or not item.is_file():
+                continue
+            rel = item.relative_to(root).as_posix()
+            if _repo_relative_path(rel):
+                candidates.add(rel)
+    return sorted(candidates)
+
+
+def _collect_tag_inputs(history, tag_object, revision, checkout):
+    """Read all required tagged repository blobs through the verified strict Git reader."""
+    release_raw = history.blob(history.pin, "validation/v03-manifest-release.json")
+    score_approval_raw = history.blob(revision, "validation/v03-score-approval.json")
+    input_blobs = {
+        "gemm": history.blob(revision, "validation/v03-gemm-holdout.json"),
+        "attention": history.blob(revision, "validation/v03-attention-holdout.json"),
+        "aot": history.blob(revision, "validation/v03-holdout-aot-audit.json"),
+        "history": history.blob(revision, "validation/v03-holdout-history.json"),
+    }
+    gb10_profile_raw = history.blob(revision, "profiles/gb10-0.23.0.json")
+    diag_sources = (
+        "crates/vgpu-core/src/from_ir.rs",
+        "crates/vgpu-core/src/l2/mod.rs",
+        "crates/vgpu-core/src/python.rs",
+        "validation/v03_near_l2_diagnostic.py",
+    )
+    tag_blobs = {path: history.blob(revision, path) for path in diag_sources}
+    for rel in _enumerate_checkout_python_paths(checkout):
+        if rel not in tag_blobs and history.entry(revision, rel) is not None:
+            tag_blobs[rel] = history.blob(revision, rel)
+    return {
+        "release_raw": release_raw,
+        "score_approval_raw": score_approval_raw,
+        "input_blobs": input_blobs,
+        "gb10_profile_raw": gb10_profile_raw,
+        "tag_blobs": tag_blobs,
+    }
+
+
+def _parse_tagged_plan_and_profile(authority):
+    """Validate tagged release, manifests, AOT audit, score approval, and GB10 profile bytes."""
+    extra = authority.extra
+    pred_record = authority.record
+    release_raw = extra["release_raw"]
+    if sha256(release_raw) != pred_record["release_sha256"]:
+        raise ValueError("Manifest release digest differs from prediction authorization")
+    release = _strict_json_object(release_raw, "validation/v03-manifest-release.json")
+    if release.get("status") != "released":
+        raise ValueError("Manifest release status mismatch")
+    release_inputs = release.get("inputs")
+    if type(release_inputs) is not dict or set(release_inputs) != set(INPUTS):
+        raise ValueError("Manifest release inputs are incomplete")
+
+    parsed_inputs = {}
+    for key in ("gemm", "attention", "aot", "history"):
+        raw = extra["input_blobs"][key]
+        if sha256(raw) != release_inputs[key]:
+            raise ValueError(f"Tagged {key} input digest differs from release")
+        parsed_inputs[key] = _strict_json_object(raw, INPUTS[key])
+    aot = parsed_inputs["aot"]
+    if aot.get("history_sha256") != release_inputs["history"] or aot.get("manifests") != {
+        family: release_inputs[family] for family in FAMILIES
+    }:
+        raise ValueError("Tagged AOT audit differs from release inputs")
+
+    score_raw = extra["score_approval_raw"]
+    if sha256(score_raw) != pred_record["score_approval_sha256"]:
+        raise ValueError("Score approval digest differs from prediction authorization")
+    score_approval = _strict_json_object(score_raw, "validation/v03-score-approval.json")
+    score_code_commit = score_approval.get("score_code_commit")
+    if type(score_code_commit) is not str or _COMMIT_RE.fullmatch(score_code_commit) is None:
+        raise ValueError("Score approval lacks a valid score_code_commit")
+
+    profile_raw = extra["gb10_profile_raw"]
+    profile_sha = authority.identity["profiles"]["gb10"]["sha256"]
+    if sha256(profile_raw) != profile_sha:
+        raise ValueError("Tagged GB10 profile digest differs from identity")
+    _strict_json_object(profile_raw, "profiles/gb10-0.23.0.json")
+    return release, parsed_inputs, score_code_commit, profile_raw.decode("utf-8"), profile_sha
+
+
+def run_formal_geometry(deployment_path, *, entry_file=__file__):
+    """Execute the full formal geometry workflow with strict pre-/post-marker ordering."""
+
+    # 1. Bootstrap under -I -S -B: derive checkout from __file__, keep stdlib ahead of checkout.
+    def _bootstrap():
+        if not (
+            sys.flags.isolated == 1
+            and sys.flags.no_site == 1
+            and sys.flags.dont_write_bytecode == 1
+        ):
+            raise ValueError("Formal geometry requires python -I -S -B")
+        checkout = _derive_checkout(entry_file)
+        default_sys_path = list(sys.path)
+        if checkout in default_sys_path:
+            raise ValueError("Checkout root must not appear in default sys.path before bootstrap")
+        sys.path.append(checkout)
+        from validation import v03_approvals, v03_artifacts
+
+        if not v03_artifacts.private_path(checkout):
+            raise ValueError("Checkout path is not written canonically")
+        _verify_real_directory(checkout)
+        v03_approvals.read_checkout_file(checkout, _ENTRY_RELATIVE_PATH)
+        actual_stdlib = _actual_standard_library()
+        v03_approvals.require_standard_zip(default_sys_path, actual_stdlib[0])
+        _require_pre_auth_isolation(checkout, sys.modules)
+        return checkout, default_sys_path, actual_stdlib, v03_approvals, v03_artifacts
+
+    checkout, default_sys_path, actual_stdlib, v03_approvals, v03_artifacts = _step(
+        "bootstrap", _bootstrap
+    )
+
+    # 2. Strict Git authority verification (before touching deployment or any third-party module).
+    def _read_auth():
+        _require_pre_auth_isolation(checkout, sys.modules)
+        authority = v03_approvals.read_authority(
+            checkout,
+            "geometry",
+            reader=lambda history, tag_object, revision: _collect_tag_inputs(
+                history, tag_object, revision, checkout
+            ),
+        )
+        if authority.head != authority.revision or authority.status != b"":
+            raise ValueError("Formal geometry requires a clean checkout at the tagged revision")
+        _require_pre_auth_isolation(checkout, sys.modules)
+        return authority
+
+    authority = _step("authority", _read_auth)
+
+    # 3. Private geometry deployment verification (fixed filename, SHA match before using paths).
+    deployment = _step(
+        "deployment",
+        lambda: v03_approvals.load_deployment(
+            deployment_path, "geometry", authority.deployment_sha256, checkout
+        ),
+    )
+
+    # 4. Pre-marker environment and core wheel verification, then load virtualgpu._core from wheel.
+    def _verify_env_before():
+        expectation, interpreter_sha = _load_geometry_toolchain_expectation(authority.expectation)
+        env = deployment["environment"]
+        if type(env) is not dict or set(env) != GEOMETRY_ENVIRONMENT_KEYS:
+            raise ValueError("GeometryEnvironment must contain exact six registered keys")
+        repo = env["repository"]
+        if (
+            type(repo) is not dict
+            or set(repo) != {"root", "revision"}
+            or repo["root"] != checkout
+            or repo["revision"] != authority.revision
+        ):
+            raise ValueError("GeometryEnvironment repository differs from checkout or tag revision")
+        interp = env["interpreter"]
+        if type(interp) is not dict or set(interp) != {"path"}:
+            raise ValueError("GeometryEnvironment interpreter must contain exact key path")
+        interpreter_path = interp["path"]
+        _verify_interpreter_and_environment(
+            expectation, interpreter_sha, interpreter_path, actual_stdlib, env["standard_library"]
+        )
+
+        # Load only stdlib-only geometry modules after authority and before setting wheel sys.path.
+        _load_post_auth_modules()
+        tag_blobs = authority.extra["tag_blobs"]
+        allowed_paths = _GEOMETRY_REVIEWED_CLOSURE | {
+            rel for rel in tag_blobs if rel.startswith("python/virtualgpu/")
+        }
+        reviewed_by_module, reviewed_by_path = _verify_reviewed_sources(
+            env["reviewed_sources"], checkout, tag_blobs, allowed_paths
+        )
+
+        core_wheel = env["core"]
+        wheel_sha = authority.identity["build"]["wheel_sha256"]
+        _verify_geometry_import_paths(
+            env["import_paths"], default_sys_path, core_wheel["root"], checkout, actual_stdlib
+        )
+
+        def read_tag_blob(commit, path):
+            if commit != authority.revision or path not in tag_blobs:
+                raise ValueError(f"Missing tagged blob: {path}")
+            return tag_blobs[path]
+
+        # Verify wheel archive, RECORD, unpacked tree, and DECISIONS-17B #2 BEFORE setting sys.path.
+        _verify_core_wheel_archive_and_tree(
+            core_wheel, wheel_sha, authority.revision, read_tag_blob
+        )
+
+        # Set exact approved sys.path and load virtualgpu._core from the verified formal wheel.
+        sys.path[:] = list(env["import_paths"])
+        from virtualgpu import _core as loaded_core
+
+        if not callable(getattr(loaded_core, "diagnose_l2_geometry", None)):
+            raise ValueError("Loaded virtualgpu._core lacks diagnose_l2_geometry")
+
+        def observe_boundary():
+            interp_stamp = _verify_interpreter_and_environment(
+                expectation,
+                interpreter_sha,
+                interpreter_path,
+                actual_stdlib,
+                env["standard_library"],
+            )
+            if list(sys.path) != env["import_paths"]:
+                raise ValueError("Runtime sys.path differs from approved geometry import_paths")
+            v03_approvals.require_standard_zip(sys.path, actual_stdlib[0])
+            wheel_check = verify_geometry_core_wheel(
+                core_wheel,
+                wheel_sha,
+                loaded_core,
+                authority.revision,
+                read_tag_blob,
+                modules=sys.modules,
+                import_paths=sys.path,
+                expected_import_paths=env["import_paths"],
+            )
+            _verify_geometry_loaded_modules(
+                sys.modules,
+                core_wheel["root"],
+                wheel_check["members"],
+                checkout,
+                reviewed_by_module,
+                reviewed_by_path,
+                actual_stdlib,
+            )
+            stamps = (interp_stamp, _wheel_tree_stamps(core_wheel["archive"], core_wheel["root"]))
+            return wheel_check, stamps
+
+        wheel_check, before_stamps = observe_boundary()
+        return loaded_core, wheel_check, before_stamps, observe_boundary, read_tag_blob
+
+    loaded_core, wheel_check, before_stamps, observe_boundary, read_tag_blob = _step(
+        "environment_before", _verify_env_before
+    )
+
+    # 5. Open public output root O under Releases and check prerequisites BEFORE marking.
+    with v03_artifacts.Releases(lambda: GeometryRuleError("cleanup")) as held:
+        root = _step(
+            "prerequisites",
+            lambda: v03_approvals.open_root(deployment["output_root"], "public_output"),
+        )
+        held.hold("public_output", root.close)
+
+        def _verify_prereqs():
+            release, parsed_inputs, score_code_commit, profile_text, profile_sha = (
+                _parse_tagged_plan_and_profile(authority)
+            )
+            sources = verify_diagnostic_sources(
+                authority.revision, read_tag_blob, repo_root=Path(checkout)
+            )
+            verify_fit_prerequisites(root, authority)
+            forecast_run = v03_approvals.read_run(root, "forecast")
+            verify_geometry_forecast_binding(
+                forecast_run,
+                authorization=authority.authorization,
+                identity=authority.identity,
+                geometry_deployment_sha256=authority.deployment_sha256,
+                prediction_authorization=authority.record,
+            )
+            checkout_info = {
+                "revision": authority.revision,
+                "tag_object": authority.tag_object,
+                "build": wheel_check["build"],
+                "wheel_sha256": authority.identity["build"]["wheel_sha256"],
+                "score_approval_sha256": authority.record["score_approval_sha256"],
+                "score_code_commit": score_code_commit,
+                "profiles": authority.identity["profiles"],
+                "gb10_profile_text": profile_text,
+                "gb10_profile_sha256": profile_sha,
+                "diagnostic_sources_sha256": sources,
+            }
+            return release, parsed_inputs, forecast_run, checkout_info
+
+        release, parsed_inputs, forecast_run, checkout_info = _step(
+            "prerequisites", _verify_prereqs
+        )
+
+        # 6. Exclusive attempt marker BEFORE opening official forecast payload or IR bodies.
+        marker = _step(
+            "marker",
+            lambda: reserve_geometry_marker(
+                root,
+                authority.identity,
+                authority.deployment_sha256,
+                authority.authorization,
+                forecast_run,
+                prediction_authorization=authority.record,
+            ),
+        )
+
+        # 7. Post-marker: parse canonical official forecast archive from verified run bytes.
+        def _parse_official():
+            if OFFICIAL_PREDICTIONS_NAME not in forecast_run.outputs:
+                raise ValueError("Forecast run is missing official predictions bytes")
+            official_raw = forecast_run.outputs[OFFICIAL_PREDICTIONS_NAME]
+            official = read_canonical(official_raw)
+            if type(official) is not dict:
+                raise ValueError("Official predictions archive must be a JSON object")
+            return official, sha256(official_raw)
+
+        official, official_sha = _step("official_archive", _parse_official)
+
+        # 8. Post-marker: read canonical IR files and run virtualgpu._core.diagnose_l2_geometry.
+        artifact = _step(
+            "diagnostic",
+            lambda: build_geometry_artifact(
+                Path(deployment["output_root"]["path"]),
+                official,
+                official_sha,
+                parsed_inputs,
+                release["inputs"],
+                checkout_info,
+                loaded_core.diagnose_l2_geometry,
+            ),
+        )
+
+        # 9. Second boundary check of environment and wheel BEFORE publishing any output.
+        def _verify_env_after():
+            _, after_stamps = observe_boundary()
+            if after_stamps != before_stamps:
+                raise ValueError("Geometry interpreter or wheel file identities changed during run")
+
+        _step("environment_after", _verify_env_after)
+
+        # 10. Publish canonical geometry artifact, then completion index last.
+        def _publish():
+            artifact_ref = publish_geometry_artifact(root, artifact)
+            index_ref = publish_geometry_index(
+                root, marker, prediction_authorization=authority.record
+            )
+            return artifact_ref, index_ref
+
+        artifact_ref, index_ref = _step("publication", _publish)
+        return {"marker": marker, "artifact": artifact_ref, "index": index_ref}
+
+
+def main(argv=None):
+    """CLI entry point: emits only fixed public failure text to stderr on error."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--deployment", required=True)
+    try:
+        args, extra = parser.parse_known_args(argv)
+        if extra:
+            raise GeometryRuleError("usage")
+    except SystemExit:
+        sys.stderr.write("Formal geometry failed: usage\n")
+        return 2
+    except GeometryRuleError as error:
+        sys.stderr.write(f"{error}\n")
+        return 2
+
+    try:
+        run_formal_geometry(args.deployment, entry_file=__file__)
+    except GeometryRuleError as error:
+        sys.stderr.write(f"{error}\n")
+        return 1
+    except Exception:
+        sys.stderr.write("Formal geometry failed: unexpected\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

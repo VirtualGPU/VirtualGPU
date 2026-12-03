@@ -1,10 +1,10 @@
 """Validate the independent pre-opening GB10 geometry artifact."""
 
 import json
+import re
 
 from validation.holdout import sha256
 from validation.v02_inputs import TARGETS
-from validation.v02_score import CACHES, require_digest
 from validation.v03_approvals import (
     AuthorityError,
     Run,
@@ -12,15 +12,65 @@ from validation.v03_approvals import (
     publish_index,
     read_run,
     require_bound_run,
+    require_stage_timestamp,
     reserve_marker,
 )
 from validation.v03_artifacts import open_archive, read_canonical, read_regular, strict_json
-from validation.v03_forecast_rows import SHARED_FAILURE_STAGES
 from validation.v03_ldmatrix import canonical_ir
-from validation.v03_plan import FAMILIES
+
+CACHES = ("warm", "cold")
+FAMILIES = ("gemm", "attention")
+SHARED_FAILURE_STAGES = frozenset({"capture_aot", "frozen_frontend", "artifact_match"})
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def require_digest(value, label):
+    if type(value) is not str or _DIGEST_RE.fullmatch(value) is None:
+        raise ValueError(f"{label}: expected a 64-character lowercase SHA-256 digest")
+    return value
+
 
 GEOMETRY_ARTIFACT_NAME = "v03-near-l2-geometry.json"
 OFFICIAL_PREDICTIONS_NAME = "v03-predictions.json"
+FIT_BUNDLE_NAME = "v03-fit-bundle.json"
+FIT_ENVIRONMENT_RECEIPT_NAME = "v03-fit-environment-receipt.json"
+STAGE2_RECEIPT_NAME = "v03-fit-stage2-receipt.json"
+FIT_BUNDLE_KEYS = frozenset(
+    {
+        "identity",
+        "historical_inputs_sha256",
+        "fit_code_sha256",
+        "matrix",
+        "row_inventory",
+        "environment_receipt",
+        "build_receipt",
+        "sources",
+        "settings",
+        "fits",
+    }
+)
+STAGE2_RECEIPT_KEYS = frozenset(
+    {
+        "identity",
+        "timestamp_utc",
+        "status",
+        "authorization",
+        "deployment_sha256",
+        "comparison_code_sha256",
+        "private_environment_sha256",
+        "stage",
+        "matrix_run",
+        "fit_run",
+        "matrix",
+        "row_inventory",
+        "fits",
+        "stage1_receipt",
+        "environment_receipt",
+        "epsilon",
+        "penalty",
+        "families",
+    }
+)
 GEOMETRY_TOP_LEVEL_KEYS = frozenset(
     {
         "inputs",
@@ -317,12 +367,11 @@ def verify_geometry_forecast_binding(
         raise AuthorityError("Geometry requires a verified forecast run")
     checked_identity(identity)
     require_digest(geometry_deployment_sha256, "Geometry deployment")
-    if forecast_run.index["authorization"] != authorization:
-        raise AuthorityError(
-            "Geometry and forecast must share the exact prediction authorization reference"
-        )
-    if forecast_run.index["identity"] != identity:
-        raise AuthorityError("Geometry and forecast must share the exact identity")
+    if (
+        forecast_run.index["authorization"] != authorization
+        or forecast_run.index["identity"] != identity
+    ):
+        raise AuthorityError("Geometry and forecast differ in authorization or identity")
     if forecast_run_ref is not None and forecast_run.reference != forecast_run_ref:
         raise AuthorityError(
             "Geometry marker forecast_run differs from the verified forecast index"
@@ -477,3 +526,108 @@ def read_geometry_run(
             geometry_run.index["identity"] if identity is None else identity,
         )
     return geometry_run, forecast_run, artifact
+
+
+def verify_fit_prerequisites(root, authority):
+    """Verify fit_run, fits bundle, and stage 2 PASS receipt metadata before geometry marking.
+
+    Checks canonical bytes, exact SHAs, identical Identity, PASS status, and the full binding
+    graph between matrix, fit, and prediction authorizations without recalculating coefficients.
+    """
+    pred_record = authority.record
+    matrix_record, _ = authority.authorizations["matrix"]
+    fit_record, fit_auth_ref = authority.authorizations["fit"]
+    identity = authority.identity
+
+    fit_run = read_run(root, "fit", pred_record["fit_run"]["sha256"])
+    require_bound_run(fit_run, fit_auth_ref, fit_record["deployment_sha256"], identity)
+    if fit_run.reference != pred_record["fit_run"]:
+        raise AuthorityError("Fit run reference differs from the prediction authorization")
+
+    if FIT_BUNDLE_NAME not in fit_run.outputs:
+        raise AuthorityError("Fit run is missing the fit bundle")
+    bundle_raw = fit_run.outputs[FIT_BUNDLE_NAME]
+    if sha256(bundle_raw) != pred_record["fits"]["sha256"]:
+        raise AuthorityError("Fit bundle digest differs from the prediction authorization")
+    try:
+        bundle = read_canonical(bundle_raw)
+    except ValueError:
+        raise AuthorityError("Fit bundle is not canonical JSON") from None
+    if type(bundle) is not dict or set(bundle) != FIT_BUNDLE_KEYS:
+        raise AuthorityError("Fit bundle has unexpected fields")
+
+    fit_env_refs = [
+        entry
+        for entry in fit_run.index["artifacts"]
+        if entry["path"] == FIT_ENVIRONMENT_RECEIPT_NAME
+    ]
+    if len(fit_env_refs) != 1:
+        raise AuthorityError("Fit run is missing the fit environment receipt reference")
+    fit_env_ref = fit_env_refs[0]
+
+    if (
+        bundle["identity"] != identity
+        or bundle["historical_inputs_sha256"] != matrix_record["historical_inputs_sha256"]
+        or bundle["fit_code_sha256"] != matrix_record["fit_code_sha256"]
+        or bundle["matrix"] != fit_record["matrix"]
+        or bundle["row_inventory"] != fit_record["row_inventory"]
+        or bundle["environment_receipt"] != fit_env_ref
+        or bundle["build_receipt"] != matrix_record["build_receipt"]
+        or type(bundle["sources"]) is not dict
+        or type(bundle["settings"]) is not dict
+        or type(bundle["fits"]) is not dict
+        or set(bundle["fits"]) != set(FAMILIES)
+    ):
+        raise AuthorityError("Fit bundle metadata differs from the bound authorizations")
+
+    stage2_ref = pred_record["stage2_receipt"]
+    if stage2_ref["path"] != STAGE2_RECEIPT_NAME:
+        raise AuthorityError("Stage 2 receipt path differs from the registered name")
+    try:
+        stage2_raw, _ = read_regular(root.descriptor, STAGE2_RECEIPT_NAME)
+        receipt = read_canonical(stage2_raw)
+    except ValueError:
+        raise AuthorityError("Stage 2 receipt is missing or not canonical JSON") from None
+    if sha256(stage2_raw) != stage2_ref["sha256"]:
+        raise AuthorityError("Stage 2 receipt digest differs from the prediction authorization")
+    if type(receipt) is not dict or set(receipt) != STAGE2_RECEIPT_KEYS:
+        raise AuthorityError("Stage 2 receipt has unexpected fields")
+
+    require_stage_timestamp(receipt["timestamp_utc"], "Stage 2 receipt")
+    require_digest(receipt["private_environment_sha256"], "Stage 2 private environment")
+    if (
+        type(receipt["stage"]) is not int
+        or receipt["stage"] != 2
+        or receipt["status"] != "PASS"
+        or receipt["identity"] != identity
+        or receipt["authorization"] != fit_auth_ref
+        or receipt["deployment_sha256"] != fit_record["deployment_sha256"]
+        or receipt["comparison_code_sha256"] != matrix_record["comparison_code_sha256"]
+        or receipt["matrix_run"] != fit_record["matrix_run"]
+        or receipt["fit_run"] != pred_record["fit_run"]
+        or receipt["matrix"] != fit_record["matrix"]
+        or receipt["row_inventory"] != fit_record["row_inventory"]
+        or receipt["fits"] != pred_record["fits"]
+        or receipt["stage1_receipt"] != fit_record["stage1_receipt"]
+        or receipt["environment_receipt"] != fit_env_ref
+        or receipt["epsilon"] != "0.000001"
+        or receipt["penalty"] != "1.0"
+    ):
+        raise AuthorityError("Stage 2 receipt is not PASS or differs from the binding graph")
+
+    families = receipt["families"]
+    if type(families) is not dict or set(families) != set(FAMILIES):
+        raise AuthorityError("Stage 2 receipt families differ from the registered set")
+    for family in FAMILIES:
+        entry = families[family]
+        if type(entry) is not dict or set(entry) != {"class_a", "class_b"}:
+            raise AuthorityError("Stage 2 receipt family result has unexpected fields")
+        for cls in ("class_a", "class_b"):
+            section = entry[cls]
+            if (
+                type(section) is not dict
+                or section.get("pass") is not True
+                or section.get("failures") != []
+            ):
+                raise AuthorityError("Stage 2 receipt family check did not PASS")
+    return fit_run, bundle, receipt

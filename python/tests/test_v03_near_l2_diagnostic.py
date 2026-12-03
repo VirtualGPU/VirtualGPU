@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -1897,9 +1898,9 @@ def test_geometry_forecast_authorization_and_identity_binding_lifecycle():
 @pytest.mark.parametrize(
     ("mismatch", "expected_error"),
     [
-        ("auth_commit", "share the exact prediction authorization reference"),
-        ("auth_sha", "share the exact prediction authorization reference"),
-        ("identity", "share the exact identity"),
+        ("auth_commit", "Geometry and forecast differ in authorization or identity"),
+        ("auth_sha", "Geometry and forecast differ in authorization or identity"),
+        ("identity", "Geometry and forecast differ in authorization or identity"),
         ("same_deployment", "distinct deployments"),
         ("swapped_deployments", "differs from the prediction authorization"),
     ],
@@ -2068,5 +2069,1093 @@ def test_publish_and_read_geometry_reject_noncanonical_or_mismatched_official_sh
             (out_dir / "v03-geometry-run.json").write_bytes(canonical_json(hand_index))
             with pytest.raises(ValueError, match="official_predictions_sha256 differs"):
                 read_geometry_run(root)
+        finally:
+            root.close()
+
+
+# --- Phase 2 tests: formal -I -S -B entry, strict ordering, real Git & synthetic wheel ---
+
+_FORMAL_INTERPRETER = "/usr/bin/python3.12"
+_SYNTHETIC_CORE_PY = """import json
+from pathlib import Path
+
+def build_info():
+    return json.loads(Path(__file__).with_name("_core_build.json").read_text(encoding="utf-8"))
+
+def diagnose_l2_geometry(kernel_ir_json, profile_json, l2_state="cold"):
+    ir = json.loads(kernel_ir_json)
+    tag = ir["tag"]
+    if tag == "mutate_wheel":
+        marker = Path(__file__).with_name("_tampered_midrun.txt")
+        marker.write_text("tampered\\n", encoding="utf-8")
+    if tag == "explicit":
+        return {
+            "l2_state": l2_state,
+            "status": "unsupported",
+            "reason": "L2 geometry requires inline strided access maps",
+        }
+    if tag == "inband":
+        return {
+            "l2_state": l2_state,
+            "status": "ok",
+            "w1_peak_bytes": 18 * 1024 * 1024,
+            "w2_total_read_bytes": 30 * 1024 * 1024,
+        }
+    return {
+        "l2_state": l2_state,
+        "status": "ok",
+        "w1_peak_bytes": 1024,
+        "w2_total_read_bytes": 2048,
+    }
+"""
+
+_FORMAL_REPO_MODULES = (
+    "validation/holdout.py",
+    "validation/provenance.py",
+    "validation/v02_inputs.py",
+    "validation/v03_approvals.py",
+    "validation/v03_artifacts.py",
+    "validation/v03_geometry.py",
+    "validation/v03_ldmatrix.py",
+    "validation/v03_near_l2_diagnostic.py",
+)
+
+
+def _git_run(cwd: Path, *args: str) -> bytes:
+    import subprocess
+
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(cwd),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Synthetic",
+        "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+        "GIT_COMMITTER_NAME": "Synthetic",
+        "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
+        "GIT_AUTHOR_DATE": "2026-12-03T10:00:00+00:00",
+        "GIT_COMMITTER_DATE": "2026-12-03T10:00:00+00:00",
+    }
+    return subprocess.check_output(["/usr/bin/git", *args], cwd=cwd, env=env)
+
+
+def _probe_interpreter_runtime(interpreter: str):
+    import subprocess
+
+    code = (
+        "import json, platform, sys, sysconfig; "
+        "s=sysconfig.get_path('stdlib'); p=sysconfig.get_path('platstdlib'); "
+        "r=[]; "
+        "[r.append(x) for x in (s, p, p + '/lib-dynload') if x not in r]; "
+        "print(json.dumps({"
+        "'implementation': platform.python_implementation().lower(), "
+        "'version': platform.python_version(), "
+        "'default_sys_path': list(sys.path), "
+        "'stdlib': r}))"
+    )
+    out = subprocess.check_output(
+        [interpreter, "-I", "-S", "-B", "-c", code],
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    return json.loads(out)
+
+
+def _write_synthetic_stage_run(
+    out_dir: Path,
+    stage: str,
+    identity: dict,
+    dep_sha: str,
+    auth_ref: dict,
+    outputs: dict[str, bytes],
+):
+    """Write canonical marker, fixed outputs, and completion index for a synthetic upstream stage."""
+    marker_name = v03_approvals.marker_name(stage, auth_ref["sha256"])
+    marker_doc = {
+        "status": "started",
+        "stage": stage,
+        "timestamp_utc": "2026-12-03T10:02:30.000000+00:00",
+        "identity": identity,
+        "deployment_sha256": dep_sha,
+        "authorization": auth_ref,
+    }
+    marker_raw = canonical_json(marker_doc)
+    (out_dir / marker_name).write_bytes(marker_raw)
+    refs = [{"path": marker_name, "sha256": sha256(marker_raw)}]
+    for name, raw in outputs.items():
+        (out_dir / name).write_bytes(raw)
+        refs.append({"path": name, "sha256": sha256(raw)})
+    refs.sort(key=lambda item: item["path"])
+    index_name = v03_approvals.index_name(stage)
+    index_doc = {
+        "status": "complete",
+        "stage": stage,
+        "timestamp_utc": "2026-12-03T10:02:45.000000+00:00",
+        "identity": identity,
+        "authorization": auth_ref,
+        "deployment_sha256": dep_sha,
+        "artifacts": refs,
+    }
+    index_raw = canonical_json(index_doc)
+    (out_dir / index_name).write_bytes(index_raw)
+    return {"path": index_name, "sha256": sha256(index_raw)}
+
+
+def _build_formal_geometry_env(
+    base: Path,
+    *,
+    stage2_status: str = "PASS",
+    wheel_extra_files: dict[str, bytes] | None = None,
+    import_paths_mode: str = "valid",
+    corrupt_ir: bool = False,
+    noncanonical_official: bool = False,
+    mutate_wheel_midrun: bool = False,
+    wrong_forecast_auth: bool = False,
+    deployment_filename: str = "v03-geometry-deployment.json",
+):
+    """Create a complete synthetic bare+clone Git repo, provisioned O, wheel, and deployment."""
+    interpreter = (
+        _FORMAL_INTERPRETER
+        if Path(_FORMAL_INTERPRETER).exists()
+        else os.path.realpath(sys.executable)
+    )
+    rt = _probe_interpreter_runtime(interpreter)
+    git_sha = sha256(Path("/usr/bin/git").read_bytes())
+    interp_sha = sha256(Path(interpreter).read_bytes())
+
+    upstream = base / "upstream.git"
+    work = base / "work"
+    checkout = base / "checkout"
+    out_dir = base / "public_output"
+    private_dir = base / "private"
+    wheel_dir = base / "wheel"
+    for d in (upstream, work, out_dir, private_dir):
+        d.mkdir(parents=True)
+
+    _git_run(upstream, "init", "--bare", "--initial-branch=main")
+    _git_run(work, "init", "--initial-branch=main")
+    origin_url = f"file://{upstream}"
+    _git_run(work, "remote", "add", "origin", origin_url)
+
+    def write_rel(rel: str, raw: bytes):
+        dest = work / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+
+    # 1. Pre-tag registration commit (DECISIONS-23 A.2: merged before tag).
+    scope_bytes = b"# Synthetic training profile amendment\n"
+    exec_bytes = b"# Synthetic training execution amendment\n"
+    write_rel("validation/v03-training-profile-amendment.md", scope_bytes)
+    write_rel("validation/v03-training-execution-amendment.md", exec_bytes)
+    _git_run(work, "add", ".")
+    _git_run(work, "commit", "-m", "Add pre-tag registrations")
+    reg_commit = _git_run(work, "rev-parse", "HEAD").decode().strip()
+
+    # 2. Prepare synthetic profiles, manifests, AOT audit, release, score approval, toolchain pin.
+    gb10_profile_raw = canonical_ir({"identity": {"name": "gb10-formal-synth"}})
+    rtx_profile_raw = canonical_ir({"identity": {"name": "rtx4070-formal-synth"}})
+    gb10_profile_sha = sha256(gb10_profile_raw)
+    rtx_profile_sha = sha256(rtx_profile_raw)
+
+    wave = {
+        key: {
+            "config_id": f"formal-wave-{count}",
+            "ctas": count,
+            "full_wave_capacity": 96,
+            "resident_ctas_per_sm": 2,
+            "resources": {"registers_per_thread": 72, "static_smem_bytes": 32768},
+        }
+        for key, count in RESIDENT_WAVE.items()
+    }
+    gemm_manifest = {
+        "devices": {
+            "gb10": {"cases": [{"case_id": "g1", "config_ids": ["inband", "small"]}]},
+            "rtx4070": {"cases": [{"case_id": "rg1", "config_ids": ["r0"]}]},
+        }
+    }
+    attn_manifest = {
+        "devices": {
+            "gb10": {"cases": [{"case_id": "a1", "config_ids": ["explicit", "aot_failed"]}]},
+            "rtx4070": {"cases": [{"case_id": "ra1", "config_ids": ["r0"]}]},
+        }
+    }
+    history_raw = canonical_ir({"records": []})
+    gemm_raw = canonical_ir(gemm_manifest)
+    attn_raw = canonical_ir(attn_manifest)
+    aot_doc = {
+        "history_sha256": sha256(history_raw),
+        "manifests": {"gemm": sha256(gemm_raw), "attention": sha256(attn_raw)},
+        "cohorts": {
+            "gb10-gemm": {"cases": {key: {"wave_reference": row} for key, row in wave.items()}}
+        },
+    }
+    aot_raw = canonical_ir(aot_doc)
+    release_doc = {
+        "status": "released",
+        "timestamp_utc": "2026-12-01T10:00:00+00:00",
+        "code_commit": reg_commit,
+        "inputs": {
+            "history": sha256(history_raw),
+            "aot": sha256(aot_raw),
+            "gemm": sha256(gemm_raw),
+            "attention": sha256(attn_raw),
+        },
+        "capture_profiles": {"gb10": {}, "rtx4070": {}},
+    }
+    release_raw = canonical_ir(release_doc)
+    score_approval_doc = {
+        "status": "score_approved",
+        "timestamp_utc": "2026-12-02T10:00:00+00:00",
+        "score_code_commit": reg_commit,
+        "control_ids": ["ldmatrix"],
+        "profiles": {
+            "gb10": {"path": "profiles/gb10-0.23.0.json", "sha256": gb10_profile_sha},
+            "rtx4070": {
+                "path": "validation/v03-prediction-profiles/rtx4070-carry-over.json",
+                "sha256": rtx_profile_sha,
+            },
+        },
+    }
+    score_approval_raw = canonical_ir(score_approval_doc)
+    toolchain_expectation_doc = {
+        "status": "prediction_toolchain_expected",
+        "git": {"executable": "/usr/bin/git", "sha256": git_sha},
+        "core": {"dirty": False, "result_class": "formal"},
+        "python": {"implementation": rt["implementation"], "version": rt["version"]},
+        "startup_flags": {"isolated": True, "no_site": True, "dont_write_bytecode": True},
+        "wheels": [],
+        "assemblers": [],
+        "native_files": [{"role": "interpreter", "sha256": interp_sha}],
+        "environment": dict(diag.PUBLIC_NONPATH_ENV),
+    }
+    toolchain_expectation_raw = canonical_json(toolchain_expectation_doc)
+
+    # Copy real validation modules into synthetic repo, pinning v03_approvals constants to local repo.
+    repo_root = v03_plan.REPO_ROOT
+    for rel in _FORMAL_REPO_MODULES:
+        raw = (repo_root / rel).read_bytes()
+        if rel == "validation/v03_approvals.py":
+            text = raw.decode("utf-8")
+            text = text.replace(
+                'ORIGIN_URL = "https://github.com/VirtualGPU/VirtualGPU.git"',
+                f'ORIGIN_URL = "{origin_url}"',
+            )
+            old_reg_block = text[text.index("REGISTRATIONS = {") : text.index("PROFILES = {")]
+            new_reg_block = (
+                "REGISTRATIONS = {\n"
+                '    "scope": {\n'
+                f'        "commit": "{reg_commit}",\n'
+                '        "path": "validation/v03-training-profile-amendment.md",\n'
+                f'        "sha256": "{sha256(scope_bytes)}",\n'
+                "    },\n"
+                '    "execution": {\n'
+                f'        "commit": "{reg_commit}",\n'
+                '        "path": "validation/v03-training-execution-amendment.md",\n'
+                f'        "sha256": "{sha256(exec_bytes)}",\n'
+                "    },\n"
+                "}\n"
+            )
+            text = text.replace(old_reg_block, new_reg_block, 1)
+            old_prof_block = text[text.index("PROFILES = {") : text.index("_INTERNAL = object()")]
+            new_prof_block = (
+                "PROFILES = {\n"
+                '    "gb10": {\n'
+                '        "path": "profiles/gb10-0.23.0.json",\n'
+                f'        "sha256": "{gb10_profile_sha}",\n'
+                "    },\n"
+                '    "rtx4070": {\n'
+                '        "path": "validation/v03-prediction-profiles/rtx4070-carry-over.json",\n'
+                f'        "sha256": "{rtx_profile_sha}",\n'
+                "    },\n"
+                "}\n"
+            )
+            text = text.replace(old_prof_block, new_prof_block, 1)
+            raw = text.encode("utf-8")
+        write_rel(rel, raw)
+
+    # Synthetic diagnostic Rust sources and virtualgpu Python files at tag.
+    for rs_path in (
+        "crates/vgpu-core/src/from_ir.rs",
+        "crates/vgpu-core/src/l2/mod.rs",
+        "crates/vgpu-core/src/python.rs",
+    ):
+        write_rel(rs_path, f"// synthetic {rs_path}\n".encode())
+    vgpu_init_bytes = b"__version__ = '0.24.0'\n"
+    vgpu_core_bytes = _SYNTHETIC_CORE_PY.encode("utf-8")
+    write_rel("python/virtualgpu/__init__.py", vgpu_init_bytes)
+    write_rel("python/virtualgpu/_core.py", vgpu_core_bytes)
+
+    write_rel("profiles/gb10-0.23.0.json", gb10_profile_raw)
+    write_rel("validation/v03-prediction-profiles/rtx4070-carry-over.json", rtx_profile_raw)
+    write_rel("validation/v03-holdout-history.json", history_raw)
+    write_rel("validation/v03-gemm-holdout.json", gemm_raw)
+    write_rel("validation/v03-attention-holdout.json", attn_raw)
+    write_rel("validation/v03-holdout-aot-audit.json", aot_raw)
+    write_rel("validation/v03-manifest-release.json", release_raw)
+    write_rel("validation/v03-score-approval.json", score_approval_raw)
+    write_rel("validation/v03-prediction-toolchain.json", toolchain_expectation_raw)
+
+    _git_run(work, "add", ".")
+    _git_run(work, "commit", "-m", "Tag v0.3-final synthetic tree")
+    tag_commit = _git_run(work, "rev-parse", "HEAD").decode().strip()
+    _git_run(work, "tag", "-a", "v0.3-final", "-m", "Synthetic v0.3-final tag")
+    tag_object = _git_run(work, "rev-parse", "refs/tags/v0.3-final").decode().strip()
+
+    # 3. Build synthetic core wheel with _core_build.json pinned to tag_commit.
+    wheel_files = {
+        "virtualgpu/__init__.py": vgpu_init_bytes,
+        "virtualgpu/_core.py": vgpu_core_bytes,
+        "virtualgpu/_core_build.json": canonical_json(
+            {"commit": tag_commit, "dirty": False, "result_class": "formal"}
+        ),
+    }
+    if wheel_extra_files:
+        wheel_files.update(wheel_extra_files)
+    core_wheel, wheel_sha, _, _ = _build_synthetic_core_wheel(
+        wheel_dir,
+        files=wheel_files,
+        core_member="virtualgpu/_core.py",
+    )
+
+    # 4. Shared Identity and provisioned public output root O.
+    identity = {
+        "revision": tag_commit,
+        "tag_object": tag_object,
+        "build": {
+            "commit": tag_commit,
+            "dirty": False,
+            "result_class": "formal",
+            "wheel_sha256": wheel_sha,
+        },
+        "profiles": {
+            "gb10": {"path": "profiles/gb10-0.23.0.json", "sha256": gb10_profile_sha},
+            "rtx4070": {
+                "path": "validation/v03-prediction-profiles/rtx4070-carry-over.json",
+                "sha256": rtx_profile_sha,
+            },
+        },
+        "registrations": {
+            "scope": {
+                "commit": reg_commit,
+                "path": "validation/v03-training-profile-amendment.md",
+                "sha256": sha256(scope_bytes),
+            },
+            "execution": {
+                "commit": reg_commit,
+                "path": "validation/v03-training-execution-amendment.md",
+                "sha256": sha256(exec_bytes),
+            },
+        },
+    }
+    root_id_sha = v03_approvals.provision_root(str(out_dir), "public_output")
+    output_root_ref = {"path": str(out_dir), "root_id_sha256": root_id_sha}
+
+    # 5. Publish matrix & fit authorizations + fit outputs & stage2 receipt.
+    fit_code_map = {
+        "validation/v03_historical_fit.py": "1" * 64,
+        "validation/v03_fit_historical.py": "2" * 64,
+        "validation/v03_fit_environment.py": "3" * 64,
+    }
+    comp_code_map = {
+        "validation/v03_fit_checker.py": "4" * 64,
+        "validation/v03_check_fit.py": "5" * 64,
+    }
+    matrix_dep_sha = "a" * 64
+    fit_dep_sha = "b" * 64
+    forecast_dep_sha = "c" * 64
+    matrix_record = {
+        "status": "matrix_approved",
+        "timestamp_utc": "2026-12-03T10:01:00.000000+00:00",
+        **identity,
+        "output_names": v03_approvals.output_names("matrix"),
+        "historical_inputs_sha256": "6" * 64,
+        "fit_code_sha256": fit_code_map,
+        "comparison_code_sha256": comp_code_map,
+        "environment_expectation": {
+            "path": "validation/v03-fit-environment.json",
+            "sha256": "7" * 64,
+        },
+        "build_receipt": {"path": "v03-fit-build-receipt.json", "sha256": "8" * 64},
+        "deployment_sha256": matrix_dep_sha,
+    }
+    matrix_raw = canonical_json(matrix_record)
+    write_rel("validation/v03-approvals/matrix.json", matrix_raw)
+    _git_run(work, "add", "validation/v03-approvals/matrix.json")
+    _git_run(work, "commit", "-m", "Approve matrix")
+
+    fit_record = {
+        "status": "fit_approved",
+        "timestamp_utc": "2026-12-03T10:02:00.000000+00:00",
+        **identity,
+        "output_names": v03_approvals.output_names("fit"),
+        "matrix_run": {"path": "v03-matrix-run.json", "sha256": "9" * 64},
+        "matrix": {"path": "v03-fit-matrix.json", "sha256": "1" * 64},
+        "row_inventory": {"path": "v03-fit-row-inventory.json", "sha256": "2" * 64},
+        "stage1_receipt": {"path": "v03-fit-stage1-receipt.json", "sha256": "3" * 64},
+        "deployment_sha256": fit_dep_sha,
+    }
+    fit_raw = canonical_json(fit_record)
+    write_rel("validation/v03-approvals/fit.json", fit_raw)
+    _git_run(work, "add", "validation/v03-approvals/fit.json")
+    _git_run(work, "commit", "-m", "Approve fit")
+    fit_commit = _git_run(work, "rev-parse", "HEAD").decode().strip()
+    fit_auth_ref = {
+        "path": "validation/v03-approvals/fit.json",
+        "commit": fit_commit,
+        "sha256": sha256(fit_raw),
+    }
+
+    # Seed fit_run + fit bundle + fit environment receipt + stage2 receipt in O.
+    fit_env_raw = canonical_json({"status": "observed"})
+    fit_env_ref = {
+        "path": "v03-fit-environment-receipt.json",
+        "sha256": sha256(fit_env_raw),
+    }
+    fit_bundle_doc = {
+        "identity": identity,
+        "historical_inputs_sha256": matrix_record["historical_inputs_sha256"],
+        "fit_code_sha256": fit_code_map,
+        "matrix": fit_record["matrix"],
+        "row_inventory": fit_record["row_inventory"],
+        "environment_receipt": fit_env_ref,
+        "build_receipt": matrix_record["build_receipt"],
+        "sources": {},
+        "settings": {},
+        "fits": {"gemm": {}, "attention": {}},
+    }
+    fit_bundle_raw = canonical_json(fit_bundle_doc)
+    fit_run_ref = _write_synthetic_stage_run(
+        out_dir,
+        "fit",
+        identity,
+        fit_dep_sha,
+        fit_auth_ref,
+        {
+            "v03-fit-bundle.json": fit_bundle_raw,
+            "v03-fit-environment-receipt.json": fit_env_raw,
+        },
+    )
+    fits_ref = {"path": "v03-fit-bundle.json", "sha256": sha256(fit_bundle_raw)}
+
+    stage2_doc = {
+        "identity": identity,
+        "timestamp_utc": "2026-12-03T10:03:00.000000+00:00",
+        "status": stage2_status,
+        "authorization": fit_auth_ref,
+        "deployment_sha256": fit_dep_sha,
+        "comparison_code_sha256": comp_code_map,
+        "private_environment_sha256": "d" * 64,
+        "stage": 2,
+        "matrix_run": fit_record["matrix_run"],
+        "fit_run": fit_run_ref,
+        "matrix": fit_record["matrix"],
+        "row_inventory": fit_record["row_inventory"],
+        "fits": fits_ref,
+        "stage1_receipt": fit_record["stage1_receipt"],
+        "environment_receipt": fit_env_ref,
+        "epsilon": "0.000001",
+        "penalty": "1.0",
+        "families": {
+            family: {
+                "class_a": {"pass": stage2_status == "PASS", "checked_rows": 1, "failures": []},
+                "class_b": {"pass": stage2_status == "PASS", "checked_rows": 1, "failures": []},
+            }
+            for family in ("gemm", "attention")
+        },
+    }
+    stage2_raw = canonical_json(stage2_doc)
+    (out_dir / "v03-fit-stage2-receipt.json").write_bytes(stage2_raw)
+    stage2_ref = {"path": "v03-fit-stage2-receipt.json", "sha256": sha256(stage2_raw)}
+
+    # 6. Write private geometry deployment outside checkout and O.
+    reviewed_sources = sorted(
+        [
+            {
+                "module": rel.removesuffix(".py").replace("/", "."),
+                "path": rel,
+                "sha256": sha256((work / rel).read_bytes()),
+            }
+            for rel in _FORMAL_REPO_MODULES
+        ],
+        key=lambda row: row["module"],
+    )
+    default_paths = list(rt["default_sys_path"])
+    if import_paths_mode == "valid":
+        import_paths = [*default_paths, core_wheel["root"], str(checkout)]
+    elif import_paths_mode == "checkout_first":
+        import_paths = [str(checkout), *default_paths, core_wheel["root"]]
+    elif import_paths_mode == "wheel_last":
+        import_paths = [*default_paths, str(checkout), core_wheel["root"]]
+    elif import_paths_mode == "extra_path":
+        extra_dir = base / "extra_import"
+        extra_dir.mkdir(exist_ok=True)
+        import_paths = [*default_paths, core_wheel["root"], str(extra_dir), str(checkout)]
+    else:
+        raise ValueError(import_paths_mode)
+
+    deployment_doc = {
+        "stage": "geometry",
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "output_root": output_root_ref,
+        "checkout": str(checkout),
+        "input_roots": {},
+        "environment": {
+            "core": core_wheel,
+            "interpreter": {"path": interpreter},
+            "repository": {"root": str(checkout), "revision": tag_commit},
+            "standard_library": {"roots": rt["stdlib"]},
+            "reviewed_sources": reviewed_sources,
+            "import_paths": import_paths,
+        },
+    }
+    deployment_raw = canonical_json(deployment_doc)
+    deployment_path = private_dir / deployment_filename
+    deployment_path.write_bytes(deployment_raw)
+    geometry_dep_sha = sha256(deployment_raw)
+
+    # 7. Publish prediction authorization on main and push to bare upstream.
+    pred_record = {
+        "status": "prediction_approved",
+        "timestamp_utc": "2026-12-03T10:04:00.000000+00:00",
+        **identity,
+        "outputs": {
+            "forecast": v03_approvals.output_names("forecast"),
+            "geometry": v03_approvals.output_names("geometry"),
+        },
+        "release_sha256": sha256(release_raw),
+        "score_approval_sha256": sha256(score_approval_raw),
+        "fit_run": fit_run_ref,
+        "fits": fits_ref,
+        "stage2_receipt": stage2_ref,
+        "toolchain_expectation_sha256": sha256(toolchain_expectation_raw),
+        "deployments": {"forecast": forecast_dep_sha, "geometry": geometry_dep_sha},
+    }
+    pred_raw = canonical_json(pred_record)
+    write_rel("validation/v03-approvals/prediction.json", pred_raw)
+    _git_run(work, "add", "validation/v03-approvals/prediction.json")
+    _git_run(work, "commit", "-m", "Approve prediction")
+    pred_commit = _git_run(work, "rev-parse", "HEAD").decode().strip()
+    pred_auth_ref = {
+        "path": "validation/v03-approvals/prediction.json",
+        "commit": pred_commit,
+        "sha256": sha256(pred_raw),
+    }
+
+    _git_run(work, "push", "origin", "main", "--tags")
+    _git_run(base, "clone", origin_url, str(checkout))
+    _git_run(checkout, "checkout", "--quiet", "v0.3-final")
+
+    # 8. Seed completed forecast run and IR files in O.
+    tag_inband = "mutate_wheel" if mutate_wheel_midrun else "inband"
+    ir_inband, ir_inband_path = _write_ir(out_dir, {"kind": "gemm", "tag": tag_inband})
+    ir_small, _ = _write_ir(out_dir, {"kind": "gemm", "tag": "small"})
+    ir_explicit, _ = _write_ir(out_dir, {"kind": "attention", "tag": "explicit"})
+    ir_rtx, _ = _write_ir(out_dir, {"kind": "gemm", "tag": "rtx"})
+    if corrupt_ir:
+        ir_inband_path.write_bytes(b'{"corrupted":true}')
+
+    official_doc = {
+        "role": "official",
+        "id": "official",
+        "revision": tag_commit,
+        "tag_object": tag_object,
+        "build": {"commit": tag_commit, "dirty": False, "result_class": "formal"},
+        "prediction_code_commit": reg_commit,
+        "profiles": identity["profiles"],
+        "inputs": release_doc["inputs"],
+        "ir": {
+            "gb10-gemm": {
+                "g1": {
+                    "inband": {"status": "ok", "sha256": ir_inband},
+                    "small": {"status": "ok", "sha256": ir_small},
+                }
+            },
+            "gb10-attention": {
+                "a1": {
+                    "explicit": {"status": "ok", "sha256": ir_explicit},
+                    "aot_failed": {
+                        "status": "failed",
+                        "stage": "capture_aot",
+                        "reason": "synthetic failure",
+                    },
+                }
+            },
+            "rtx4070-gemm": {"rg1": {"r0": {"status": "ok", "sha256": ir_rtx}}},
+            "rtx4070-attention": {"ra1": {"r0": {"status": "ok", "sha256": ir_rtx}}},
+        },
+    }
+    official_raw = (
+        (json.dumps(official_doc, indent=2, sort_keys=True) + "\n").encode("ascii")
+        if noncanonical_official
+        else canonical_json(official_doc)
+    )
+    forecast_auth_used = deepcopy(pred_auth_ref)
+    if wrong_forecast_auth:
+        forecast_auth_used["sha256"] = "0" * 64
+    _write_synthetic_stage_run(
+        out_dir,
+        "forecast",
+        identity,
+        forecast_dep_sha,
+        forecast_auth_used,
+        {
+            OFFICIAL_PREDICTIONS_NAME: official_raw,
+            "v03-sensitivity.json": canonical_json({"role": "sensitivity"}),
+            "v03-ldmatrix-control.json": canonical_json({"role": "control"}),
+            "v03-prediction-toolchain-receipt.json": canonical_json({"status": "observed"}),
+        },
+    )
+
+    return {
+        "interpreter": interpreter,
+        "checkout": checkout,
+        "entry": checkout / "validation" / "v03_near_l2_diagnostic.py",
+        "out_dir": out_dir,
+        "output_root_ref": output_root_ref,
+        "deployment_path": deployment_path,
+        "pred_auth_ref": pred_auth_ref,
+        "pred_record": pred_record,
+        "identity": identity,
+        "geometry_dep_sha": geometry_dep_sha,
+        "env": {**diag.PUBLIC_NONPATH_ENV, "PATH": "/usr/bin:/bin"},
+    }
+
+
+def _run_formal_cli(fx, *, flags=("-I", "-S", "-B"), env=None, deployment_path=None):
+    import subprocess
+
+    cmd = [
+        fx["interpreter"],
+        *flags,
+        str(fx["entry"]),
+        "--deployment",
+        str(fx["deployment_path"] if deployment_path is None else deployment_path),
+    ]
+    return subprocess.run(
+        cmd,
+        env=fx["env"] if env is None else env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_formal_geometry_cli_end_to_end_and_no_retry_under_real_ISB(monkeypatch):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-e2e-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base)
+        monkeypatch.setattr(v03_approvals, "PROFILES", fx["identity"]["profiles"])
+        before_forecast_files = {
+            name: sha256((fx["out_dir"] / name).read_bytes())
+            for name in (
+                OFFICIAL_PREDICTIONS_NAME,
+                "v03-sensitivity.json",
+                "v03-ldmatrix-control.json",
+                "v03-prediction-toolchain-receipt.json",
+                "v03-forecast-run.json",
+            )
+        }
+
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+        assert proc.stdout == ""
+        assert proc.stderr == ""
+
+        marker_name = v03_approvals.marker_name("geometry", fx["pred_auth_ref"]["sha256"])
+        assert (fx["out_dir"] / marker_name).is_file()
+        assert (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+        assert (fx["out_dir"] / "v03-geometry-run.json").is_file()
+        assert (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).stat().st_mode & 0o777 == 0o444
+
+        # Verify completed run & canonical geometry output via read_geometry_run.
+        root = v03_approvals.open_root(fx["output_root_ref"], "public_output")
+        try:
+            geom_run, _, artifact = read_geometry_run(
+                root,
+                authorization=fx["pred_auth_ref"],
+                identity=fx["identity"],
+                geometry_deployment_sha256=fx["geometry_dep_sha"],
+                prediction_authorization=fx["pred_record"],
+            )
+        finally:
+            root.close()
+
+        assert geom_run.stage == "geometry"
+        assert artifact["configuration_counts"] == {"gemm": 2, "attention": 2}
+        assert len(artifact["w1_w2_hits"]) == 4
+        assert artifact["rows"]["attention"]["a1"]["explicit"]["warm"]["w1"] == {
+            "status": "uncomputable",
+            "reason": UNCOMPUTABLE_REASON,
+        }
+        assert artifact["rows"]["attention"]["a1"]["aot_failed"]["cold"]["w1"] == {
+            "status": "missing",
+            "reason": "official IR missing (capture_aot): synthetic failure",
+        }
+
+        # Upstream forecast artifacts remain strictly untouched.
+        for name, digest in before_forecast_files.items():
+            assert sha256((fx["out_dir"] / name).read_bytes()) == digest
+
+        # Re-running must refuse immediately at marker reservation without overwriting or leaking paths.
+        second = _run_formal_cli(fx)
+        assert second.returncode == 1
+        assert second.stdout == ""
+        assert second.stderr == "Formal geometry failed: marker\n"
+        assert temp not in second.stderr
+
+
+@pytest.mark.parametrize("bad_flags", [("-S", "-B"), ("-I", "-B"), ("-I", "-S"), ()])
+def test_formal_geometry_cli_rejects_missing_ISB_flags_with_fixed_stderr(bad_flags):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-flags-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base)
+        proc = _run_formal_cli(fx, flags=bad_flags)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: bootstrap\n"
+        assert "Traceback" not in proc.stderr
+        assert temp not in proc.stderr
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_rule"),
+    [
+        ({"stage2_status": "FAIL"}, "prerequisites"),
+        ({"wrong_forecast_auth": True}, "prerequisites"),
+        ({"import_paths_mode": "checkout_first"}, "environment_before"),
+        ({"import_paths_mode": "wheel_last"}, "environment_before"),
+        ({"import_paths_mode": "extra_path"}, "environment_before"),
+        ({"wheel_extra_files": {"validation/__init__.py": b"# shadow\n"}}, "environment_before"),
+        ({"deployment_filename": "wrong-name.json"}, "deployment"),
+    ],
+)
+def test_formal_geometry_pre_marker_failures_leave_no_marker_and_fixed_stderr(
+    kwargs, expected_rule
+):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-pre-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base, **kwargs)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == f"Formal geometry failed: {expected_rule}\n"
+        assert "Traceback" not in proc.stderr
+        assert temp not in proc.stderr
+        # Pre-marker failures never create a geometry marker, artifact, or index.
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+        assert not (fx["out_dir"] / "v03-geometry-run.json").exists()
+
+
+def test_formal_geometry_rejects_wrong_nonpath_env_and_checkout_shadow_stdlib():
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-env-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base)
+
+        # Wrong fixed non-path environment variable fails before marker.
+        bad_env = dict(fx["env"], TZ="America/New_York")
+        proc = _run_formal_cli(fx, env=bad_env)
+        assert proc.returncode == 1
+        assert proc.stderr == "Formal geometry failed: environment_before\n"
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+
+        # DECISIONS-17A: shadowing json.py in checkout must NOT execute during bootstrap;
+        # stdlib json loads first, and untracked json.py is caught cleanly at authority (dirty checkout).
+        shadow_json = fx["checkout"] / "json.py"
+        shadow_json.write_text('raise RuntimeError("SHADOW_EXECUTED")\n', encoding="utf-8")
+        proc_shadow = _run_formal_cli(fx)
+        assert proc_shadow.returncode == 1
+        assert proc_shadow.stderr == "Formal geometry failed: authority\n"
+        assert "SHADOW_EXECUTED" not in proc_shadow.stderr
+        assert "Traceback" not in proc_shadow.stderr
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_rule"),
+    [
+        ({"corrupt_ir": True}, "diagnostic"),
+        ({"noncanonical_official": True}, "official_archive"),
+        ({"mutate_wheel_midrun": True}, "environment_after"),
+    ],
+)
+def test_formal_geometry_post_marker_failures_keep_marker_without_index_or_retry(
+    kwargs, expected_rule
+):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-post-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base, **kwargs)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == f"Formal geometry failed: {expected_rule}\n"
+        assert "Traceback" not in proc.stderr
+        assert temp not in proc.stderr
+
+        # Marker MUST be preserved; completion index and geometry artifact MUST NOT exist.
+        marker_name = v03_approvals.marker_name("geometry", fx["pred_auth_ref"]["sha256"])
+        assert (fx["out_dir"] / marker_name).is_file()
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+        assert not (fx["out_dir"] / "v03-geometry-run.json").exists()
+
+        if kwargs.get("mutate_wheel_midrun"):
+            # Even before restoring the wheel, environment_before refuses the tampered wheel.
+            assert _run_formal_cli(fx).stderr == "Formal geometry failed: environment_before\n"
+            # Restoring the unpacked wheel STILL cannot retry because the marker is preserved.
+            tampered_file = base / "wheel" / "unpacked" / "virtualgpu" / "_tampered_midrun.txt"
+            tampered_file.unlink()
+
+        # Re-running does NOT retry; immediately refused at marker reservation.
+        retry = _run_formal_cli(fx)
+        assert retry.returncode == 1
+        assert retry.stderr == "Formal geometry failed: marker\n"
+
+
+def test_pre_auth_import_isolation_rejects_forbidden_third_party_and_early_repo_modules():
+    checkout = "/tmp/synth-checkout"
+    for forbidden in ("numpy", "torch", "triton", "virtualgpu", "virtualgpu._core"):
+        with pytest.raises(ValueError, match="Forbidden module loaded before authorization"):
+            diag._require_pre_auth_isolation(checkout, {forbidden: SimpleNamespace()})
+
+    with pytest.raises(
+        ValueError, match="Unexpected repository module loaded before authorization"
+    ):
+        diag._require_pre_auth_isolation(
+            checkout,
+            {"validation.v03_plan": SimpleNamespace(__file__=f"{checkout}/validation/v03_plan.py")},
+        )
+
+    # Allowed pre-auth stdlib-only repository modules + entry __main__ pass cleanly.
+    diag._require_pre_auth_isolation(
+        checkout,
+        {
+            "__main__": SimpleNamespace(
+                __file__=f"{checkout}/validation/v03_near_l2_diagnostic.py"
+            ),
+            "validation.v03_approvals": SimpleNamespace(
+                __file__=f"{checkout}/validation/v03_approvals.py"
+            ),
+            "validation.v03_artifacts": SimpleNamespace(
+                __file__=f"{checkout}/validation/v03_artifacts.py"
+            ),
+            "validation.holdout": SimpleNamespace(__file__=f"{checkout}/validation/holdout.py"),
+        },
+    )
+
+
+def test_import_paths_reject_existing_standard_zip_per_decisions_23():
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-zip-") as temp:
+        base = Path(temp)
+        lib_parent = base / "lib"
+        stdlib_dir = lib_parent / "python3.12"
+        dynload_dir = stdlib_dir / "lib-dynload"
+        wheel_root = base / "wheel_root"
+        checkout = base / "checkout"
+        for d in (stdlib_dir, dynload_dir, wheel_root, checkout):
+            d.mkdir(parents=True)
+        zip_path = lib_parent / f"python{sys.version_info[0]}{sys.version_info[1]}.zip"
+        default_paths = [str(zip_path), str(stdlib_dir), str(dynload_dir)]
+        approved = [*default_paths, str(wheel_root), str(checkout)]
+
+        # Absent conventional zip passes.
+        diag._verify_geometry_import_paths(
+            approved,
+            default_paths,
+            str(wheel_root),
+            str(checkout),
+            [str(stdlib_dir), str(dynload_dir)],
+        )
+
+        # Existing file at conventional zip path must be rejected (DECISIONS-23 A.1).
+        zip_path.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        with pytest.raises(v03_approvals.AuthorityError, match="standard archive entry exists"):
+            diag._verify_geometry_import_paths(
+                approved,
+                default_paths,
+                str(wheel_root),
+                str(checkout),
+                [str(stdlib_dir), str(dynload_dir)],
+            )
+
+
+def test_stdlib_wheel_and_ir_helpers_match_shared_toolchain_and_archives():
+    import tempfile
+
+    from validation import v03_archives, v03_toolchain
+
+    assert diag._GEOMETRY_REVIEWED_CLOSURE <= set(v03_plan.SCORE_CODE)
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-parity-") as temp:
+        base = Path(temp) / "wheel"
+        core_wheel, wheel_sha, formal_core, _ = _build_synthetic_core_wheel(base)
+        module_files = tuple(tuple(row) for row in core_wheel["modules"])
+        pin = v03_toolchain.WheelPin(
+            archive=Path(core_wheel["archive"]),
+            sha256=wheel_sha,
+            root=Path(core_wheel["root"]),
+            distribution=core_wheel["distribution"],
+            version=core_wheel["version"],
+            module_files=module_files,
+        )
+        assert (
+            diag._verify_wheel_pin_stdlib(
+                core_wheel["archive"],
+                wheel_sha,
+                core_wheel["root"],
+                core_wheel["distribution"],
+                core_wheel["version"],
+                module_files,
+            )
+            == pin.verify()
+        )
+        pkg_mod = SimpleNamespace(
+            __file__=str(Path(core_wheel["root"]) / "virtualgpu/__init__.py"),
+            __path__=[str(Path(core_wheel["root"]) / "virtualgpu")],
+        )
+        modules = {"virtualgpu": pkg_mod, "virtualgpu._core": formal_core}
+        paths = [core_wheel["root"]]
+        v03_toolchain.verify_imports((pin,), modules, paths, paths)
+        diag._verify_wheel_imports_stdlib(core_wheel["root"], module_files, modules, paths, paths)
+
+        build = {"commit": REVISION, "dirty": False, "result_class": "formal"}
+        assert diag._formal_build_stdlib(build, REVISION) == v03_toolchain.formal_build(
+            build, REVISION
+        )
+
+        inv = {"gb10-gemm": {"c1": {"case_id": "c1", "config_ids": ["k1"]}}}
+        bindings = {"gb10-gemm": {"c1": {"k1": {"status": "ok", "sha256": "a" * 64}}}}
+        v03_archives.checked_ir_bindings(bindings, inv)
+        diag._checked_ir_bindings_stdlib(bindings, inv)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "stage2_fail_status",
+        "stage2_wrong_stage",
+        "stage2_wrong_epsilon",
+        "stage2_family_fail",
+        "stage2_wrong_matrix_ref",
+        "stage2_noncanonical",
+        "bundle_wrong_build_receipt",
+        "bundle_noncanonical",
+    ],
+)
+def test_verify_fit_prerequisites_rejects_invalid_metadata_or_binding_graph(monkeypatch, mutation):
+    import tempfile
+
+    from validation.v03_geometry import verify_fit_prerequisites
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-fitreq-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base)
+        monkeypatch.setattr(v03_approvals, "PROFILES", fx["identity"]["profiles"])
+
+        out_dir = fx["out_dir"]
+        stage2_path = out_dir / "v03-fit-stage2-receipt.json"
+        bundle_path = out_dir / "v03-fit-bundle.json"
+        stage2_doc = json.loads(stage2_path.read_bytes())
+        bundle_doc = json.loads(bundle_path.read_bytes())
+
+        # Reconstruct synthetic Authority view matching the fixture's authorizations.
+        matrix_doc = json.loads(
+            _git_run(base / "work", "show", "main:validation/v03-approvals/matrix.json")
+        )
+        fit_raw = _git_run(base / "work", "show", "main:validation/v03-approvals/fit.json")
+        fit_doc = json.loads(fit_raw)
+        pred_record = deepcopy(fx["pred_record"])
+        fit_auth_ref = stage2_doc["authorization"]
+
+        if mutation == "stage2_fail_status":
+            stage2_doc["status"] = "FAIL"
+            raw = canonical_json(stage2_doc)
+            stage2_path.write_bytes(raw)
+            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+        elif mutation == "stage2_wrong_stage":
+            stage2_doc["stage"] = 1
+            raw = canonical_json(stage2_doc)
+            stage2_path.write_bytes(raw)
+            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+        elif mutation == "stage2_wrong_epsilon":
+            stage2_doc["epsilon"] = "0.01"
+            raw = canonical_json(stage2_doc)
+            stage2_path.write_bytes(raw)
+            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+        elif mutation == "stage2_family_fail":
+            stage2_doc["families"]["gemm"]["class_b"]["pass"] = False
+            raw = canonical_json(stage2_doc)
+            stage2_path.write_bytes(raw)
+            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+        elif mutation == "stage2_wrong_matrix_ref":
+            stage2_doc["matrix"] = {"path": "v03-fit-matrix.json", "sha256": "0" * 64}
+            raw = canonical_json(stage2_doc)
+            stage2_path.write_bytes(raw)
+            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+        elif mutation == "stage2_noncanonical":
+            raw = (json.dumps(stage2_doc, indent=2, sort_keys=True) + "\n").encode("ascii")
+            stage2_path.write_bytes(raw)
+            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+        elif mutation == "bundle_wrong_build_receipt":
+            bundle_doc["build_receipt"] = {
+                "path": "v03-fit-build-receipt.json",
+                "sha256": "0" * 64,
+            }
+            bundle_raw = canonical_json(bundle_doc)
+            fit_env_raw = (out_dir / "v03-fit-environment-receipt.json").read_bytes()
+            fit_run_ref = _write_synthetic_stage_run(
+                out_dir,
+                "fit",
+                fx["identity"],
+                fit_doc["deployment_sha256"],
+                fit_auth_ref,
+                {
+                    "v03-fit-bundle.json": bundle_raw,
+                    "v03-fit-environment-receipt.json": fit_env_raw,
+                },
+            )
+            pred_record["fit_run"] = fit_run_ref
+            pred_record["fits"] = {"path": "v03-fit-bundle.json", "sha256": sha256(bundle_raw)}
+        elif mutation == "bundle_noncanonical":
+            bundle_raw = (json.dumps(bundle_doc, indent=2, sort_keys=True) + "\n").encode("ascii")
+            fit_env_raw = (out_dir / "v03-fit-environment-receipt.json").read_bytes()
+            fit_run_ref = _write_synthetic_stage_run(
+                out_dir,
+                "fit",
+                fx["identity"],
+                fit_doc["deployment_sha256"],
+                fit_auth_ref,
+                {
+                    "v03-fit-bundle.json": bundle_raw,
+                    "v03-fit-environment-receipt.json": fit_env_raw,
+                },
+            )
+            pred_record["fit_run"] = fit_run_ref
+            pred_record["fits"] = {"path": "v03-fit-bundle.json", "sha256": sha256(bundle_raw)}
+
+        authority_view = SimpleNamespace(
+            record=pred_record,
+            identity=fx["identity"],
+            authorizations={
+                "matrix": (matrix_doc, {}),
+                "fit": (fit_doc, fit_auth_ref),
+                "prediction": (pred_record, fx["pred_auth_ref"]),
+            },
+        )
+        root = v03_approvals.open_root(fx["output_root_ref"], "public_output")
+        try:
+            with pytest.raises(v03_approvals.AuthorityError):
+                verify_fit_prerequisites(root, authority_view)
         finally:
             root.close()
