@@ -1,7 +1,7 @@
 """Prepare historical fit inputs under the proposed matrix rules.
 
-The transport, authority and environment entry points are separate. This
-module has no CLI. Candidate matrix code is exercised on synthetic data.
+The isolated file entry provides the matrix and fit commands. Shared
+authority and environment checks run before the commands use their inputs.
 """
 
 import argparse
