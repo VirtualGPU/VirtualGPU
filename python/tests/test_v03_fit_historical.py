@@ -500,6 +500,37 @@ def test_manifest_mismatch_precedes_legacy_verifier(tmp_path, monkeypatch, fault
         workflow._bound_copy(tmp_path, names, receipts)
 
 
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_manifest_directory_cleanup_preserves_the_first_error(tmp_path, monkeypatch, read_fails):
+    from validation.v03_artifacts import ReleaseFailed
+
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    close = os.close
+    closes = []
+
+    def read(descriptor, name):
+        assert (descriptor, name) == (directory, "SHA256SUMS")
+        if read_fails:
+            raise ValueError("Synthetic manifest could not be read")
+        return b"{}", None
+
+    def fail_close(descriptor):
+        assert descriptor == directory
+        closes.append(descriptor)
+        close(descriptor)
+        raise OSError("Synthetic release error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, "open_directory", lambda _: directory)
+        patch.setattr(workflow, "read_regular", read)
+        patch.setattr(os, "close", fail_close)
+        error = ValueError if read_fails else ReleaseFailed
+        reason = "manifest could not be read" if read_fails else "directory could not be closed"
+        with pytest.raises(error, match=reason):
+            workflow._declared_copy(tmp_path)
+    assert closes == [directory]
+
+
 def test_planned_synthetic_copy_uses_legacy_verifier(tmp_path, monkeypatch):
     from validation import v03_historical_inputs as legacy
 
@@ -862,9 +893,37 @@ def test_retry_uses_numbered_slot_later_receipt_and_published_digest(monkeypatch
         workflow._verify_retry(seal, retry, digest)
 
 
+def test_inventory_collision_during_publish_leaves_the_completed_matrix(tmp_path, monkeypatch):
+    matrix = "v03-fit-matrix.json"
+    inventory = "v03-fit-row-inventory.json"
+    link = os.link
+
+    def competing_link(source, target, **kwargs):
+        if target == inventory:
+            (tmp_path / inventory).write_bytes(b"competing output")
+        link(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "link", competing_link)
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileExistsError):
+            workflow.publish_matrix_artifacts(directory, (b'{"matrix":1}\n', b'{"inventory":2}\n'))
+    finally:
+        os.close(directory)
+    assert (tmp_path / matrix).read_bytes() == b'{"matrix":1}\n'
+    assert (tmp_path / inventory).read_bytes() == b"competing output"
+    assert {path.name for path in tmp_path.iterdir()} == {matrix, inventory}
+
+
 def test_k15_freeze_identity_is_checked_before_legacy_blob_reads():
     class History:
         pin = "f" * 40
+
+        def __init__(self, observed_tag):
+            self.observed_tag = observed_tag
+
+        def legacy_tag(self):
+            return self.observed_tag
 
         def reaches(self, descendant, ancestor):
             assert descendant == self.pin
@@ -878,9 +937,9 @@ def test_k15_freeze_identity_is_checked_before_legacy_blob_reads():
 
     tag = ("ea2ced7e13023f528b859e7ad8860f9373d773e8", "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a")
     with pytest.raises(ValueError, match="tag identity differs"):
-        workflow._fixed_v02_metadata(History(), ("a" * 40, tag[1]))
+        workflow._fixed_v02_metadata(History(("a" * 40, tag[1])))
     with pytest.raises(ValueError, match="freeze Git identity differs"):
-        workflow._fixed_v02_metadata(History(), tag)
+        workflow._fixed_v02_metadata(History(tag))
 
 
 @pytest.mark.parametrize("reachable", [True, False])
@@ -958,13 +1017,13 @@ def test_legacy_tag_observation_is_consumed_through_synthetic_history(monkeypatc
 
     history = History()
     if reachable:
-        assert workflow._fixed_v02_metadata(history, history.legacy_tag()) == (
+        assert workflow._fixed_v02_metadata(history) == (
             freeze,
             profile_bytes,
         )
     else:
         with pytest.raises(ValueError, match="tag identity differs"):
-            workflow._fixed_v02_metadata(history, history.legacy_tag())
+            workflow._fixed_v02_metadata(history)
 
 
 def test_r05_gemm_uses_registered_artifact_projection(monkeypatch):

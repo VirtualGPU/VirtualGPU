@@ -27,12 +27,17 @@ from validation.v02_score import (
 )
 from validation.v03_approvals import PROFILES
 from validation.v03_artifacts import (
+    ReleaseFailed,
+    Releases,
     open_archive,
     open_directory,
     publish_exclusive,
     read_regular,
     strict_json,
     unique_object,
+)
+from validation.v03_artifacts import (
+    canonical_json as matrix_json,
 )
 from validation.v03_fits import SOURCES
 from validation.v03_historical_features import (
@@ -224,11 +229,11 @@ def report_plan(history):
 
 def _declared_copy(root):
     """R01: read and verify only the manifest before deriving input names."""
-    directory = open_directory(os.fspath(root))
-    try:
+    with Releases(
+        lambda: ReleaseFailed("Historical manifest directory could not be closed")
+    ) as held:
+        directory = held.acquire(open_directory, os.fspath(root))
         raw, _ = read_regular(directory, "SHA256SUMS")
-    finally:
-        os.close(directory)
     if sha256(raw).hexdigest() != MANIFEST_SHA256:
         raise ValueError("Historical manifest SHA-256 mismatch")
     files = {}
@@ -741,7 +746,7 @@ def matrix_artifact_bytes(matrix, inventory, *, identity, fit_code_sha256, envir
     }
     shared = {"identity": identity, "historical_inputs_sha256": MANIFEST_SHA256}
     return (
-        canonical_json(
+        matrix_json(
             {
                 **shared,
                 "fit_code_sha256": fit_code_sha256,
@@ -749,12 +754,15 @@ def matrix_artifact_bytes(matrix, inventory, *, identity, fit_code_sha256, envir
                 "families": ordered,
             }
         ),
-        canonical_json({**shared, "families": ordered_inventory}),
+        matrix_json({**shared, "families": ordered_inventory}),
     )
 
 
 def publish_matrix_artifacts(directory, artifacts):
-    """Publish precomputed canonical bytes under the fixed names, without an index."""
+    """Publish under the fixed names, propagating collisions and interruptions.
+
+    If the second write fails, preserve the first artifact as evidence.
+    """
     matrix_raw, inventory_raw = artifacts
     publish_exclusive(directory, "v03-fit-matrix.json", matrix_raw)
     publish_exclusive(directory, "v03-fit-row-inventory.json", inventory_raw)
@@ -780,13 +788,9 @@ def _public_blob_json(history, revision, path, digest):
     return raw, _historical_json(raw, digest)
 
 
-def _fixed_v02_metadata(history, legacy_tag):
-    """K15: consume the single-reader pinned annotated tag evidence.
-
-    The legacy tag is an observation from the verified local history
-    reader, not a user-supplied revision selector. Wiring the formal
-    authority callback is outside this preparation layer.
-    """
+def _fixed_v02_metadata(history):
+    """K15: resolve the v0.2 tag using the existing authority callback reader."""
+    legacy_tag = history.legacy_tag()
     if legacy_tag != (_V02_TAG, _V02_COMMIT) or not history.reaches(history.pin, _V02_COMMIT):
         raise ValueError("Historical v0.2 tag identity differs")
     entry = history.entry(history.pin, _V02_FREEZE)
@@ -1103,7 +1107,7 @@ def _ir_case_rows(source, case, configs, grouped, irs, manifest_raw, suite_raw, 
     return rows
 
 
-def _planned_sources(history, revision, history_sha, legacy_tag):
+def _planned_sources(history, revision, history_sha):
     """Resolve the allowed public metadata and the exact report/IR input plan.
 
     The caller supplies the verified v0.3 tag and published history from
@@ -1116,7 +1120,7 @@ def _planned_sources(history, revision, history_sha, legacy_tag):
         history_sha,
     )
     slots, filenames = report_plan(registered)
-    freeze, profiles = _fixed_v02_metadata(history, legacy_tag)
+    freeze, profiles = _fixed_v02_metadata(history)
     sources = {}
     sealed_digests = {}
     ir_keys = set()
@@ -1195,10 +1199,10 @@ def _planned_sources(history, revision, history_sha, legacy_tag):
     )
 
 
-def _verified_matrix_inputs(root, history, revision, history_sha, legacy_tag):
+def _verified_matrix_inputs(root, history, revision, history_sha):
     """Read the manifest, derive the public plan and only then admit members."""
     declared = _declared_copy(root)
-    public_plan = _planned_sources(history, revision, history_sha, legacy_tag)
+    public_plan = _planned_sources(history, revision, history_sha)
     filenames, receipts = public_plan[3:5]
     return _bound_copy(root, filenames, receipts, declared=declared), public_plan
 
