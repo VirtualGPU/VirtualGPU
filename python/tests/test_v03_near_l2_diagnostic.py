@@ -2375,6 +2375,7 @@ def _build_formal_geometry_env(
     official_drop_fields: tuple[str, ...] = (),
     score_approval_timestamp: str = "2026-12-02T10:00:00Z",
     deployment_env_mutator=None,
+    fit_env_mutator=None,
 ):
     """Create a complete synthetic bare+clone Git repo, provisioned O, wheels, and deployment."""
     interpreter = (
@@ -2637,6 +2638,9 @@ def _build_formal_geometry_env(
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
         "dependency_wheels": dep_pins,
     }
+    if fit_env_mutator is not None:
+        fit_env_mutator(fit_environment_doc, dep_private, deps_dir)
+        dep_private.sort(key=lambda item: item["root"])
     fit_environment_raw = canonical_json(fit_environment_doc)
     write_rel("validation/v03-prediction-toolchain.json", toolchain_expectation_raw)
     write_rel("validation/v03-fit-environment.json", fit_environment_raw)
@@ -4581,6 +4585,284 @@ def test_formal_geometry_decisions_29c_rejects_before_opening_any_wheel_and_allo
 
     with tempfile.TemporaryDirectory(prefix="v03-geom-29c-ok-") as temp:
         fx = _build_formal_geometry_env(Path(temp), deployment_env_mutator=relocate_shared_prefix)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == ""
+        assert proc.stderr == ""
+        assert (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+
+# --- DECISIONS-29D tests: dependency distribution names (exact + PEP 503) and role rules ---
+
+
+def test_decisions_29d_dependency_names_and_roles_unit():
+    """Unit checks for PEP 503 normalization, reserved names, exact matching, and role constraints."""
+    from unittest.mock import patch
+
+    assert diag._normalize_distribution_name("NumPy") == "numpy"
+    assert diag._normalize_distribution_name("VirtualGPU") == "virtualgpu"
+    assert diag._normalize_distribution_name("rpds_py") == "rpds-py"
+    assert diag._normalize_distribution_name("RPDS.._--py") == "rpds-py"
+    assert diag._normalize_distribution_name("num_py") == "num-py"
+    assert diag._normalize_distribution_name("virtual_gpu") == "virtual-gpu"
+
+    def make_fit_env_raw(dep_rows):
+        doc = {
+            "python": {
+                "implementation": "cpython",
+                "version": "3.12.3",
+                "executable_sha256": "0" * 64,
+            },
+            "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
+            "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+            "libraries": {"libm": "3" * 64},
+            "openblas_version": "0.3.29",
+            "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+            "dependency_wheels": dep_rows,
+        }
+        raw = canonical_json(doc)
+        return raw, sha256(raw)
+
+    def pin_row(dist, roles=()):
+        return {
+            "distribution": dist,
+            "version": "1.0.0",
+            "wheel_sha256": "a" * 64,
+            "roles": list(roles),
+        }
+
+    # Positive: mixed-case / underscore names that are PEP 503 distinct and not numpy/virtualgpu.
+    ok_rows = sorted(
+        [
+            pin_row(
+                "Foo_Bar",
+                [{"distribution": "Foo_Bar", "member": "foo_bar/_ext.so", "sha256": "b" * 64}],
+            ),
+            pin_row("num_py"),
+            pin_row("virtual_gpu"),
+        ],
+        key=lambda row: row["distribution"],
+    )
+    raw, digest = make_fit_env_raw(ok_rows)
+    parsed = diag._load_fit_dependency_wheel_pins(raw, digest)
+    assert set(parsed) == {"Foo_Bar", "num_py", "virtual_gpu"}
+
+    # Negative tagged pins: role distribution mismatch (including PEP 503 equivalent spelling!).
+    for bad_role_dist in ("rpds_py", "other-pkg"):
+        bad_raw, bad_sha = make_fit_env_raw(
+            [
+                pin_row(
+                    "rpds-py",
+                    [
+                        {
+                            "distribution": bad_role_dist,
+                            "member": "rpds/rpds.so",
+                            "sha256": "b" * 64,
+                        }
+                    ],
+                )
+            ]
+        )
+        with pytest.raises(ValueError, match="invalid fields"):
+            diag._load_fit_dependency_wheel_pins(bad_raw, bad_sha)
+
+    # Negative tagged pins: duplicate identical role OR duplicate member with different sha256.
+    for bad_roles in (
+        [
+            {"distribution": "rpds-py", "member": "rpds/rpds.so", "sha256": "b" * 64},
+            {"distribution": "rpds-py", "member": "rpds/rpds.so", "sha256": "b" * 64},
+        ],
+        [
+            {"distribution": "rpds-py", "member": "rpds/rpds.so", "sha256": "b" * 64},
+            {"distribution": "rpds-py", "member": "rpds/rpds.so", "sha256": "c" * 64},
+        ],
+    ):
+        bad_raw, bad_sha = make_fit_env_raw([pin_row("rpds-py", bad_roles)])
+        with pytest.raises(ValueError, match="unique members"):
+            diag._load_fit_dependency_wheel_pins(bad_raw, bad_sha)
+
+    # Negative tagged pins: PEP 503 normalized duplicates.
+    for pair in (
+        ("JsonSchema", "jsonschema"),
+        ("rpds-py", "rpds_py"),
+        ("foo-bar", "foo..__bar"),
+    ):
+        bad_raw, bad_sha = make_fit_env_raw(
+            sorted([pin_row(pair[0]), pin_row(pair[1])], key=lambda r: r["distribution"])
+        )
+        with pytest.raises(ValueError, match="Duplicate PEP 503 normalized distribution"):
+            diag._load_fit_dependency_wheel_pins(bad_raw, bad_sha)
+
+    # Negative tagged pins: reserved distributions (numpy / virtualgpu in any case).
+    for reserved in ("numpy", "NumPy", "NUMPY", "virtualgpu", "VirtualGPU"):
+        bad_raw, bad_sha = make_fit_env_raw([pin_row(reserved)])
+        with pytest.raises(ValueError, match="Reserved distribution name"):
+            diag._load_fit_dependency_wheel_pins(bad_raw, bad_sha)
+
+    # Private dependency_wheels checks reject BEFORE opening any wheel.
+    with patch.object(
+        diag, "read_private_file", side_effect=AssertionError("must not open wheel archive")
+    ):
+        # Exact duplicate distribution in private list.
+        with pytest.raises(ValueError, match="must be unique"):
+            diag._verify_dependency_wheels(
+                [
+                    {
+                        "distribution": "jsonschema",
+                        "wheel": "/nonexistent/a.whl",
+                        "root": "/nonexistent/r1",
+                    },
+                    {
+                        "distribution": "jsonschema",
+                        "wheel": "/nonexistent/b.whl",
+                        "root": "/nonexistent/r2",
+                    },
+                ],
+                {"jsonschema": pin_row("jsonschema")},
+                "/nonexistent/core",
+                "/nonexistent/checkout",
+            )
+        # PEP 503 normalized duplicate in private list.
+        with pytest.raises(ValueError, match="Duplicate PEP 503 normalized distribution"):
+            diag._verify_dependency_wheels(
+                [
+                    {
+                        "distribution": "rpds-py",
+                        "wheel": "/nonexistent/a.whl",
+                        "root": "/nonexistent/r1",
+                    },
+                    {
+                        "distribution": "rpds_py",
+                        "wheel": "/nonexistent/b.whl",
+                        "root": "/nonexistent/r2",
+                    },
+                ],
+                {"rpds-py": pin_row("rpds-py"), "rpds_py": pin_row("rpds_py")},
+                "/nonexistent/core",
+                "/nonexistent/checkout",
+            )
+        # Reserved distribution name in private list.
+        for reserved in ("numpy", "NumPy", "virtualgpu", "VirtualGPU"):
+            with pytest.raises(ValueError, match="Reserved distribution name"):
+                diag._verify_dependency_wheels(
+                    [
+                        {
+                            "distribution": reserved,
+                            "wheel": "/nonexistent/a.whl",
+                            "root": "/nonexistent/r1",
+                        }
+                    ],
+                    {reserved: pin_row(reserved)},
+                    "/nonexistent/core",
+                    "/nonexistent/checkout",
+                )
+        # Exact spelling comparison between pin and private record (PEP 503 equivalent must NOT match).
+        with pytest.raises(ValueError, match="distribution set differs"):
+            diag._verify_dependency_wheels(
+                [
+                    {
+                        "distribution": "rpds_py",
+                        "wheel": "/nonexistent/a.whl",
+                        "root": "/nonexistent/r1",
+                    }
+                ],
+                {"rpds-py": pin_row("rpds-py")},
+                "/nonexistent/core",
+                "/nonexistent/checkout",
+            )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "role_dist_mismatch_pep503",
+        "role_identical_duplicate",
+        "role_same_member_diff_sha",
+        "pep503_duplicate_pair",
+        "reserved_numpy_mixed_case",
+        "reserved_virtualgpu_mixed_case",
+        "pin_private_spelling_mismatch",
+    ],
+)
+def test_formal_geometry_decisions_29d_rejected_e2e(case):
+    """End-to-end -I -S -B CLI rejects every DECISIONS-29D violation with fixed error."""
+    import tempfile
+
+    def mutate_fit(fit_doc, dep_private, deps_dir):
+        rows = fit_doc["dependency_wheels"]
+        rpds_row = next(r for r in rows if r["distribution"] == "rpds-py")
+        if case == "role_dist_mismatch_pep503":
+            rpds_row["roles"][0]["distribution"] = "rpds_py"
+        elif case == "role_identical_duplicate":
+            rpds_row["roles"].append(dict(rpds_row["roles"][0]))
+        elif case == "role_same_member_diff_sha":
+            dup = dict(rpds_row["roles"][0])
+            dup["sha256"] = "f" * 64
+            rpds_row["roles"].append(dup)
+        elif case == "pep503_duplicate_pair":
+            extra_pin, extra_priv = _build_synthetic_dependency_wheel(
+                deps_dir / "rpds_dup",
+                distribution="rpds_py",
+                version="1.0.0",
+                files={"rpds_dup/__init__.py": b"X = 1\n"},
+            )
+            rows.append(extra_pin)
+            rows.sort(key=lambda r: r["distribution"])
+            dep_private.append(extra_priv)
+        elif case == "reserved_numpy_mixed_case":
+            extra_pin, extra_priv = _build_synthetic_dependency_wheel(
+                deps_dir / "fake_numpy",
+                distribution="NumPy",
+                version="1.0.0",
+                files={"not_numpy/__init__.py": b"X = 1\n"},
+            )
+            rows.append(extra_pin)
+            rows.sort(key=lambda r: r["distribution"])
+            dep_private.append(extra_priv)
+        elif case == "reserved_virtualgpu_mixed_case":
+            extra_pin, extra_priv = _build_synthetic_dependency_wheel(
+                deps_dir / "fake_vgpu",
+                distribution="VirtualGPU",
+                version="1.0.0",
+                files={"not_vgpu/__init__.py": b"X = 1\n"},
+            )
+            rows.append(extra_pin)
+            rows.sort(key=lambda r: r["distribution"])
+            dep_private.append(extra_priv)
+        elif case == "pin_private_spelling_mismatch":
+            for entry in dep_private:
+                if entry["distribution"] == "rpds-py":
+                    entry["distribution"] = "rpds_py"
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-29d-") as temp:
+        fx = _build_formal_geometry_env(Path(temp), fit_env_mutator=mutate_fit)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: environment_before\n"
+        assert "Traceback" not in proc.stderr
+        assert temp not in proc.stderr
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+def test_formal_geometry_decisions_29d_allows_non_reserved_underscore_name_e2e():
+    """Positive e2e: dependency named num_py (normalizes to num-py, not numpy) passes cleanly."""
+    import tempfile
+
+    def add_non_reserved_dep(fit_doc, dep_private, deps_dir):
+        extra_pin, extra_priv = _build_synthetic_dependency_wheel(
+            deps_dir / "num_py_pkg",
+            distribution="num_py",
+            version="1.0.0",
+            files={"num_py_helper/__init__.py": b"OK = True\n"},
+        )
+        fit_doc["dependency_wheels"].append(extra_pin)
+        fit_doc["dependency_wheels"].sort(key=lambda r: r["distribution"])
+        dep_private.append(extra_priv)
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-29d-ok-") as temp:
+        fx = _build_formal_geometry_env(Path(temp), fit_env_mutator=add_non_reserved_dep)
         proc = _run_formal_cli(fx)
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout == ""

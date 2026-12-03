@@ -851,8 +851,17 @@ def _verify_wheel_interpreter_tag(
         )
 
 
+_PEP503_RUN_RE = re.compile(r"[-_.]+")
+_RESERVED_DEPENDENCY_DISTRIBUTIONS = frozenset({"numpy", "virtualgpu"})
+
+
+def _normalize_distribution_name(name):
+    """PEP 503 distribution name normalization: lowercase; runs of '-', '_', '.' -> '-'."""
+    return _PEP503_RUN_RE.sub("-", name).lower()
+
+
 def _load_fit_dependency_wheel_pins(raw, expected_sha256):
-    """Read dependency_wheels pins from tagged validation/v03-fit-environment.json (DECISIONS-29A/29B)."""
+    """Read dependency_wheels pins from tagged validation/v03-fit-environment.json (DECISIONS-29A/29B/29D)."""
     from validation.v03_artifacts import read_canonical as _read_canonical
 
     require_digest(expected_sha256, "Fit environment expectation")
@@ -868,6 +877,7 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
         raise ValueError("Fit environment expectation dependency_wheels must be a list")
     by_dist = {}
     seen_dists = []
+    seen_normalized = set()
     for row in dep_pins:
         if type(row) is not dict or set(row) != {
             "distribution",
@@ -892,6 +902,16 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
             raise ValueError(
                 "Dependency wheel pin has invalid distribution, version, digest, or roles"
             )
+        norm_dist = _normalize_distribution_name(dist)
+        if norm_dist in _RESERVED_DEPENDENCY_DISTRIBUTIONS:
+            raise ValueError(
+                f"Reserved distribution name is disallowed in dependency_wheels: {dist}"
+            )
+        if norm_dist in seen_normalized:
+            raise ValueError(
+                f"Duplicate PEP 503 normalized distribution in dependency_wheels: {dist}"
+            )
+        seen_normalized.add(norm_dist)
         seen_members = set()
         for role in roles:
             if type(role) is not dict or set(role) != {"distribution", "member", "sha256"}:
@@ -979,6 +999,7 @@ def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout)
     seen_roots = []
     seen_wheels = []
     seen_dists = set()
+    seen_normalized = set()
     for entry in private_deps:
         if type(entry) is not dict or set(entry) != {"distribution", "wheel", "root"}:
             raise ValueError(
@@ -1000,7 +1021,17 @@ def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout)
             raise ValueError("Dependency wheel root must be distinct from core wheel and checkout")
         if dist in seen_dists:
             raise ValueError("Dependency wheel distributions must be unique")
+        norm_dist = _normalize_distribution_name(dist)
+        if norm_dist in _RESERVED_DEPENDENCY_DISTRIBUTIONS:
+            raise ValueError(
+                f"Reserved distribution name is disallowed in dependency_wheels: {dist}"
+            )
+        if norm_dist in seen_normalized:
+            raise ValueError(
+                f"Duplicate PEP 503 normalized distribution in dependency_wheels: {dist}"
+            )
         seen_dists.add(dist)
+        seen_normalized.add(norm_dist)
         seen_roots.append(root)
         seen_wheels.append(wheel)
     if seen_roots != sorted(set(seen_roots)):
