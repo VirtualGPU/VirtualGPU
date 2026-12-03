@@ -1,25 +1,37 @@
 """Test the G4 near-L2 geometry reader and artifact builder with synthetic inputs."""
 
+import ast
+import base64
+import hashlib
 import json
 import os
+import stat
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from zipfile import ZipFile, ZipInfo
 
 import pytest
 
+from validation import v03_approvals, v03_plan, v03_predict, v03_score
 from validation import v03_near_l2_diagnostic as diag
-from validation import v03_plan, v03_predict, v03_score
 from validation.holdout import sha256
+from validation.v03_artifacts import canonical_json
 from validation.v03_dependencies import APPROVED_SITES, import_closure
 from validation.v03_geometry import (
     DIAGNOSTIC_SOURCES,
+    GEOMETRY_ARTIFACT_NAME,
     HIGH_BYTES,
     LOW_BYTES,
     NEAR_L2_29,
+    OFFICIAL_PREDICTIONS_NAME,
     RESIDENT_WAVE,
     UNCOMPUTABLE_REASON,
     official_ir_unavailable,
+    publish_geometry_index,
+    read_geometry_artifact,
+    read_geometry_run,
+    reserve_geometry_marker,
     verify_geometry,
     verify_geometry_before_release,
 )
@@ -71,7 +83,19 @@ def _build_fixture(tmp_path: Path):
     rtx_gemm_ir, _ = _write_ir(root, {"kind": "gemm", "tag": "rtx"})
     rtx_attn_ir, _ = _write_ir(root, {"kind": "attention", "tag": "rtx"})
 
-    wave = {key: {"ctas": count, "full_wave_capacity": 96} for key, count in RESIDENT_WAVE.items()}
+    wave = {
+        key: {
+            "config_id": f"wave-cfg-{count}",
+            "ctas": count,
+            "full_wave_capacity": 96,
+            "resident_ctas_per_sm": 2,
+            "resources": {
+                "registers_per_thread": 64,
+                "static_smem_bytes": 49152,
+            },
+        }
+        for key, count in RESIDENT_WAVE.items()
+    }
     inputs = {
         "gemm": {
             "devices": {
@@ -682,13 +706,101 @@ def test_rejects_bad_official_identity_and_bad_resident_wave(tmp_path):
         )
 
 
+def _build_synthetic_core_wheel(
+    base_dir: Path,
+    *,
+    distribution: str = "virtualgpu",
+    version: str = "0.24.0",
+    files: dict[str, bytes] | None = None,
+    core_member: str = "virtualgpu/_core.cpython-312-x86_64-linux-gnu.so",
+    modules: list[list[str]] | None = None,
+    tamper_record: dict[str, tuple[str, str]] | None = None,
+):
+    """Create a real synthetic wheel zip with valid METADATA/RECORD and identical unpacked root."""
+    if files is None:
+        files = {
+            "virtualgpu/__init__.py": b"__version__ = '0.24.0'\n",
+            "virtualgpu/api.py": b"API = 1\n",
+            core_member: b"\x7fELFsynthetic-core-binary",
+        }
+    dist_info = f"{distribution}-{version}.dist-info"
+    metadata_name = f"{dist_info}/METADATA"
+    wheel_meta_name = f"{dist_info}/WHEEL"
+    record_name = f"{dist_info}/RECORD"
+
+    all_files = dict(files)
+    all_files[metadata_name] = (
+        f"Metadata-Version: 2.1\nName: {distribution}\nVersion: {version}\n".encode()
+    )
+    all_files[wheel_meta_name] = (
+        b"Wheel-Version: 1.0\nGenerator: synthetic\nRoot-Is-Purelib: false\nTag: cp312-cp312-linux_x86_64\n"
+    )
+
+    record_lines = []
+    for name in sorted(all_files):
+        raw = all_files[name]
+        if tamper_record and name in tamper_record:
+            digest_text, size_text = tamper_record[name]
+        else:
+            b64 = (
+                base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+            )
+            digest_text = f"sha256={b64}"
+            size_text = str(len(raw))
+        record_lines.append(f"{name},{digest_text},{size_text}")
+    record_lines.append(f"{record_name},,")
+    all_files[record_name] = ("\n".join(record_lines) + "\n").encode()
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    archive = base_dir / f"{distribution}-{version}-cp312-cp312-linux_x86_64.whl"
+    root = base_dir / "unpacked"
+    root.mkdir(parents=True, exist_ok=True)
+
+    with ZipFile(archive, "w") as zf:
+        for name in sorted(all_files):
+            raw = all_files[name]
+            info = ZipInfo(name)
+            mode = 0o755 if name.endswith(".so") else 0o644
+            info.external_attr = (stat.S_IFREG | mode) << 16
+            zf.writestr(info, raw)
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+            os.chmod(dest, mode)
+
+    wheel_sha = sha256(archive.read_bytes())
+    if modules is None:
+        modules = [
+            ["virtualgpu", "virtualgpu/__init__.py"],
+            ["virtualgpu._core", core_member],
+        ]
+    core_wheel = {
+        "distribution": distribution,
+        "version": version,
+        "archive": str(archive),
+        "root": str(root),
+        "modules": modules,
+    }
+    tagged_py = {
+        f"python/{name}": raw
+        for name, raw in files.items()
+        if name.startswith("virtualgpu/") and name.endswith(".py")
+    }
+    formal_core = SimpleNamespace(
+        __file__=str(root / core_member),
+        build_info=lambda: {"commit": REVISION, "dirty": False, "result_class": "formal"},
+    )
+    return core_wheel, wheel_sha, formal_core, tagged_py
+
+
 def test_verify_diagnostic_checkout_checks_tag_build_profile_and_sources(tmp_path, monkeypatch):
     repo_root = tmp_path / "repo"
     profile_path, _ = v03_score.PREDICTION_PROFILES["gb10"]
     profile_bytes = canonical_ir({"identity": {"name": "gb10-tagged"}})
     profile_sha = sha256(profile_bytes)
     rtx_path, rtx_sha = v03_score.PREDICTION_PROFILES["rtx4070"]
-    tagged_files = {profile_path: profile_bytes}
+    core_wheel, wheel_sha, formal_core, tagged_py = _build_synthetic_core_wheel(tmp_path / "wheel")
+    tagged_files = {profile_path: profile_bytes, **tagged_py}
     for rel in DIAGNOSTIC_SOURCES:
         path = repo_root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -717,7 +829,6 @@ def test_verify_diagnostic_checkout_checks_tag_build_profile_and_sources(tmp_pat
     monkeypatch.setattr(diag, "verify_score_approval", lambda *args: SCORE_COMMIT)
     monkeypatch.setattr(diag, "require_reviewed_code", lambda code, capture: REVISION)
     monkeypatch.setattr(diag, "verify_prediction_profiles", lambda rev, profs: None)
-    monkeypatch.setattr(diag, "require_tagged_core", lambda core, rev: None)
 
     def fake_git(*args):
         if args == ("rev-parse", f"refs/tags/{v03_score.TAG}"):
@@ -730,32 +841,35 @@ def test_verify_diagnostic_checkout_checks_tag_build_profile_and_sources(tmp_pat
 
     monkeypatch.setattr(diag, "git", fake_git)
 
-    formal_core = SimpleNamespace(
-        build_info=lambda: {"commit": REVISION, "dirty": False, "result_class": "formal"}
-    )
     checked = diag.verify_diagnostic_checkout(
         "main",
         {"inputs": {}},
         RELEASE_SHA,
         formal_core,
+        core_wheel,
+        wheel_sha,
         repo_root=repo_root,
     )
     assert checked["revision"] == REVISION
     assert checked["tag_object"] == TAG_OBJECT
+    assert checked["wheel_sha256"] == wheel_sha
     assert checked["gb10_profile_sha256"] == profile_sha
     assert checked["diagnostic_sources_sha256"] == {
         rel: sha256(tagged_files[rel]) for rel in DIAGNOSTIC_SOURCES
     }
 
     dirty_core = SimpleNamespace(
-        build_info=lambda: {"commit": REVISION, "dirty": True, "result_class": "diagnostic"}
+        __file__=formal_core.__file__,
+        build_info=lambda: {"commit": REVISION, "dirty": True, "result_class": "diagnostic"},
     )
-    with pytest.raises(ValueError, match="dirty or classified as diagnostic"):
+    with pytest.raises(ValueError, match="expected the formal build"):
         diag.verify_diagnostic_checkout(
             "main",
             {"inputs": {}},
             RELEASE_SHA,
             dirty_core,
+            core_wheel,
+            wheel_sha,
             repo_root=repo_root,
         )
 
@@ -766,6 +880,8 @@ def test_verify_diagnostic_checkout_checks_tag_build_profile_and_sources(tmp_pat
             {"inputs": {}},
             RELEASE_SHA,
             formal_core,
+            core_wheel,
+            wheel_sha,
             repo_root=repo_root,
         )
 
@@ -1014,7 +1130,8 @@ def _patch_checkout_for_profile_bytes(tmp_path, monkeypatch, profile_bytes: byte
     profile_path, _ = v03_score.PREDICTION_PROFILES["gb10"]
     profile_sha = sha256(profile_bytes)
     rtx_path, rtx_sha = v03_score.PREDICTION_PROFILES["rtx4070"]
-    tagged_files = {profile_path: profile_bytes}
+    core_wheel, wheel_sha, formal_core, tagged_py = _build_synthetic_core_wheel(tmp_path / "wheel")
+    tagged_files = {profile_path: profile_bytes, **tagged_py}
     for rel in DIAGNOSTIC_SOURCES:
         path = repo_root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1043,7 +1160,6 @@ def _patch_checkout_for_profile_bytes(tmp_path, monkeypatch, profile_bytes: byte
     monkeypatch.setattr(diag, "verify_score_approval", lambda *args: SCORE_COMMIT)
     monkeypatch.setattr(diag, "require_reviewed_code", lambda code, capture: REVISION)
     monkeypatch.setattr(diag, "verify_prediction_profiles", lambda rev, profs: None)
-    monkeypatch.setattr(diag, "require_tagged_core", lambda core, rev: None)
 
     def fake_git(*args):
         if args == ("rev-parse", f"refs/tags/{v03_score.TAG}"):
@@ -1055,10 +1171,7 @@ def _patch_checkout_for_profile_bytes(tmp_path, monkeypatch, profile_bytes: byte
         raise AssertionError(f"unexpected git call: {args}")
 
     monkeypatch.setattr(diag, "git", fake_git)
-    formal_core = SimpleNamespace(
-        build_info=lambda: {"commit": REVISION, "dirty": False, "result_class": "formal"}
-    )
-    return repo_root, formal_core, profile_sha
+    return repo_root, formal_core, core_wheel, wheel_sha, profile_sha
 
 
 @pytest.mark.parametrize(
@@ -1110,13 +1223,17 @@ def test_rejects_bom_utf16_utf32_and_invalid_utf8_across_official_ir_and_profile
     assert digest not in str(ir_exc.value)
 
     # 3. Tagged GB10 profile reading path in verify_diagnostic_checkout (matching SHA).
-    repo_root, formal_core, _ = _patch_checkout_for_profile_bytes(tmp_path, monkeypatch, raw)
+    repo_root, formal_core, core_wheel, wheel_sha, _ = _patch_checkout_for_profile_bytes(
+        tmp_path, monkeypatch, raw
+    )
     with pytest.raises(ValueError) as profile_exc:
         diag.verify_diagnostic_checkout(
             "main",
             {"inputs": {}},
             RELEASE_SHA,
             formal_core,
+            core_wheel,
+            wheel_sha,
             repo_root=repo_root,
         )
     assert str(profile_exc.value) == "Invalid JSON"
@@ -1144,7 +1261,7 @@ def test_accepts_valid_utf8_across_official_ir_and_profile(tmp_path, monkeypatch
 
     # 3. Profile checkout reader accepts valid UTF-8 bytes (including multi-byte UTF-8 text).
     utf8_profile = b'{"identity":{"name":"gb10-caf\xc3\xa9"}}'
-    repo_root, formal_core, profile_sha = _patch_checkout_for_profile_bytes(
+    repo_root, formal_core, core_wheel, wheel_sha, profile_sha = _patch_checkout_for_profile_bytes(
         tmp_path, monkeypatch, utf8_profile
     )
     checked = diag.verify_diagnostic_checkout(
@@ -1152,7 +1269,804 @@ def test_accepts_valid_utf8_across_official_ir_and_profile(tmp_path, monkeypatch
         {"inputs": {}},
         RELEASE_SHA,
         formal_core,
+        core_wheel,
+        wheel_sha,
         repo_root=repo_root,
     )
     assert checked["gb10_profile_sha256"] == profile_sha
     assert checked["gb10_profile_text"] == '{"identity":{"name":"gb10-caf\u00e9"}}'
+
+
+# --- Phase 1 tests: core wheel, 7-key & WaveReference, canonical bytes, DECISIONS-19 #4 ---
+
+
+def test_geometry_never_depends_on_require_tagged_core_while_scorer_keeps_it():
+    for rel in ("validation/v03_geometry.py", "validation/v03_near_l2_diagnostic.py"):
+        source = (v03_plan.REPO_ROOT / rel).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, ast.alias):
+                names.add(node.name)
+                if node.asname:
+                    names.add(node.asname)
+        assert "require_tagged_core" not in names
+
+    scorer_source = (v03_plan.REPO_ROOT / "validation/v03_score.py").read_text(encoding="utf-8")
+    scorer_tree = ast.parse(scorer_source)
+    scorer_defs = {node.name for node in ast.walk(scorer_tree) if isinstance(node, ast.FunctionDef)}
+    scorer_calls = {
+        node.func.id
+        for node in ast.walk(scorer_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "require_tagged_core" in scorer_defs
+    assert "require_tagged_core" in scorer_calls
+
+
+def test_verify_geometry_core_wheel_accepts_valid_wheel_and_imports():
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-wheel-") as temp:
+        base = Path(temp) / "wheel"
+        core_wheel, wheel_sha, formal_core, tagged_py = _build_synthetic_core_wheel(base)
+        pkg_mod = SimpleNamespace(
+            __file__=str(Path(core_wheel["root"]) / "virtualgpu/__init__.py"),
+            __path__=[str(Path(core_wheel["root"]) / "virtualgpu")],
+        )
+        api_mod = SimpleNamespace(__file__=str(Path(core_wheel["root"]) / "virtualgpu/api.py"))
+        loaded = {
+            "virtualgpu": pkg_mod,
+            "virtualgpu._core": formal_core,
+            "virtualgpu.api": api_mod,
+        }
+        import_paths = [core_wheel["root"], str(Path(temp) / "checkout")]
+
+        verified = diag.verify_geometry_core_wheel(
+            core_wheel,
+            wheel_sha,
+            formal_core,
+            REVISION,
+            lambda commit, path: tagged_py[path],
+            modules=loaded,
+            import_paths=import_paths,
+            expected_import_paths=list(import_paths),
+        )
+        assert verified["distribution"] == "virtualgpu"
+        assert verified["version"] == "0.24.0"
+        assert verified["wheel_sha256"] == wheel_sha
+        assert verified["core_file"] == formal_core.__file__
+        assert verified["build"] == {"commit": REVISION, "dirty": False, "result_class": "formal"}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_error"),
+    [
+        ("archive_sha_mismatch", "Wheel archive SHA-256 mismatch"),
+        ("archive_symlink", "A required file is missing or is a link"),
+        ("root_symlink", "A private directory is missing or reached through a link"),
+        ("record_digest_mismatch", "Wheel RECORD digest or size mismatch"),
+        ("unpacked_tampered", "Unpacked wheel file tree, mode or bytes differ"),
+        ("extra_unpacked_file", "Unpacked wheel file tree, mode or bytes differ"),
+        ("validation_package", "must not contain a validation package or module"),
+        ("validation_module", "must not contain a validation package or module"),
+        ("virtualgpu_py_mismatch", "Wheel Python source differs from tagged"),
+        ("missing_virtualgpu_init", "must include virtualgpu/__init__.py"),
+        (
+            "loaded_core_wrong_file",
+            "Loaded virtualgpu._core file differs from the verified core wheel",
+        ),
+        ("loaded_core_missing_build_info", "lacks callable build_info"),
+        ("dirty_build", "expected the formal build"),
+        ("diagnostic_build", "expected the formal build"),
+        ("wrong_commit_build", "expected the formal build"),
+        ("extra_build_key", "expected the formal build"),
+        ("missing_core_binding", "must bind virtualgpu._core"),
+        ("sys_modules_mismatch", "sys.modules binding"),
+        ("wrong_import_paths", "Unreviewed Python import path"),
+    ],
+)
+def test_verify_geometry_core_wheel_rejects_invalid_wheel_or_core(case, expected_error):
+    import tempfile
+
+    core_member = "virtualgpu/_core.cpython-312-x86_64-linux-gnu.so"
+    with tempfile.TemporaryDirectory(prefix="v03-geom-wheel-") as temp:
+        base = Path(temp) / "wheel"
+        files = {
+            "virtualgpu/__init__.py": b"__version__ = '0.24.0'\n",
+            "virtualgpu/api.py": b"API = 1\n",
+            core_member: b"\x7fELFsynthetic-core-binary",
+        }
+        tamper_record = None
+        modules_binding = None
+
+        if case == "record_digest_mismatch":
+            tamper_record = {core_member: ("sha256=" + "A" * 43, str(len(files[core_member])))}
+        elif case == "validation_package":
+            files["validation/__init__.py"] = b"# shadow package\n"
+        elif case == "validation_module":
+            files["validation.py"] = b"# shadow module\n"
+        elif case == "missing_virtualgpu_init":
+            del files["virtualgpu/__init__.py"]
+            modules_binding = [["virtualgpu._core", core_member]]
+        elif case == "missing_core_binding":
+            modules_binding = [["virtualgpu", "virtualgpu/__init__.py"]]
+
+        core_wheel, wheel_sha, formal_core, tagged_py = _build_synthetic_core_wheel(
+            base,
+            files=files,
+            core_member=core_member,
+            modules=modules_binding,
+            tamper_record=tamper_record,
+        )
+        root = Path(core_wheel["root"])
+        pkg_mod = SimpleNamespace(
+            __file__=str(root / "virtualgpu/__init__.py"),
+            __path__=[str(root / "virtualgpu")],
+        )
+        loaded_modules = None
+        import_paths = None
+        expected_import_paths = None
+
+        if case == "archive_sha_mismatch":
+            wheel_sha = "0" * 64
+        elif case == "archive_symlink":
+            link = base / "alias.whl"
+            os.symlink(core_wheel["archive"], link)
+            core_wheel["archive"] = str(link)
+        elif case == "root_symlink":
+            link = base / "alias_root"
+            os.symlink(core_wheel["root"], link)
+            core_wheel["root"] = str(link)
+        elif case == "unpacked_tampered":
+            (root / core_member).write_bytes(b"\x7fELFtampered-core-binary")
+        elif case == "extra_unpacked_file":
+            (root / "virtualgpu/injected.py").write_bytes(b"EVIL = 1\n")
+        elif case == "virtualgpu_py_mismatch":
+            tagged_py["python/virtualgpu/api.py"] = b"API = 2\n"
+        elif case == "loaded_core_wrong_file":
+            checkout_so = Path(temp) / "checkout" / "virtualgpu" / "_core.so"
+            checkout_so.parent.mkdir(parents=True, exist_ok=True)
+            checkout_so.write_bytes(files[core_member])
+            formal_core = SimpleNamespace(
+                __file__=str(checkout_so),
+                build_info=formal_core.build_info,
+            )
+        elif case == "loaded_core_missing_build_info":
+            formal_core = SimpleNamespace(__file__=formal_core.__file__)
+        elif case == "dirty_build":
+            formal_core = SimpleNamespace(
+                __file__=formal_core.__file__,
+                build_info=lambda: {"commit": REVISION, "dirty": True, "result_class": "formal"},
+            )
+        elif case == "diagnostic_build":
+            formal_core = SimpleNamespace(
+                __file__=formal_core.__file__,
+                build_info=lambda: {
+                    "commit": REVISION,
+                    "dirty": False,
+                    "result_class": "diagnostic",
+                },
+            )
+        elif case == "wrong_commit_build":
+            formal_core = SimpleNamespace(
+                __file__=formal_core.__file__,
+                build_info=lambda: {"commit": "a" * 40, "dirty": False, "result_class": "formal"},
+            )
+        elif case == "extra_build_key":
+            formal_core = SimpleNamespace(
+                __file__=formal_core.__file__,
+                build_info=lambda: {
+                    "commit": REVISION,
+                    "dirty": False,
+                    "result_class": "formal",
+                    "extra": 1,
+                },
+            )
+        elif case == "sys_modules_mismatch":
+            other_core = SimpleNamespace(
+                __file__=formal_core.__file__,
+                build_info=formal_core.build_info,
+            )
+            loaded_modules = {"virtualgpu": pkg_mod, "virtualgpu._core": other_core}
+            import_paths = [core_wheel["root"]]
+            expected_import_paths = [core_wheel["root"]]
+        elif case == "wrong_import_paths":
+            loaded_modules = {"virtualgpu": pkg_mod, "virtualgpu._core": formal_core}
+            import_paths = [core_wheel["root"], "/unapproved/path"]
+            expected_import_paths = [core_wheel["root"]]
+
+        with pytest.raises(ValueError, match=expected_error):
+            diag.verify_geometry_core_wheel(
+                core_wheel,
+                wheel_sha,
+                formal_core,
+                REVISION,
+                lambda commit, path: tagged_py[path],
+                modules=loaded_modules,
+                import_paths=import_paths,
+                expected_import_paths=expected_import_paths,
+            )
+
+
+def test_verify_geometry_requires_exact_seven_top_level_keys(tmp_path):
+    fx = _build_fixture(tmp_path)
+    artifact = diag.build_geometry_artifact(
+        fx["root"],
+        fx["official"],
+        fx["official_sha"],
+        fx["inputs"],
+        fx["release_inputs"],
+        fx["checkout"],
+        fx["diagnose"],
+    )
+    freeze_view = {
+        "revision": REVISION,
+        "profiles": fx["checkout"]["profiles"],
+        "predictions": {"sha256": fx["official_sha"]},
+    }
+    sources = fx["checkout"]["diagnostic_sources_sha256"]
+
+    extra = deepcopy(artifact)
+    extra["unexpected"] = True
+    with pytest.raises(ValueError, match="exact seven registered keys"):
+        verify_geometry(
+            extra, freeze_view, fx["inputs"], fx["release_inputs"], fx["official"], sources
+        )
+
+    for key in list(artifact):
+        missing = deepcopy(artifact)
+        del missing[key]
+        with pytest.raises(ValueError, match="exact seven registered keys"):
+            verify_geometry(
+                missing, freeze_view, fx["inputs"], fx["release_inputs"], fx["official"], sources
+            )
+
+    with pytest.raises(ValueError, match="exact seven registered keys"):
+        verify_geometry(
+            [], freeze_view, fx["inputs"], fx["release_inputs"], fx["official"], sources
+        )
+
+
+def test_verify_geometry_wave_reference_whole_object_and_no_hardcoded_resources(tmp_path):
+    fx = _build_fixture(tmp_path)
+    # Non-hardcoded arbitrary resource values matching public AOT must be accepted.
+    custom_inputs = deepcopy(fx["inputs"])
+    for idx, (key, count) in enumerate(RESIDENT_WAVE.items()):
+        custom_inputs["aot"]["cohorts"]["gb10-gemm"]["cases"][key]["wave_reference"] = {
+            "config_id": f"custom-wave-{idx}",
+            "ctas": count,
+            "full_wave_capacity": 96,
+            "resident_ctas_per_sm": 3 + idx,
+            "resources": {
+                "registers_per_thread": 111 + idx,
+                "static_smem_bytes": 12345 + idx * 100,
+            },
+        }
+    artifact = diag.build_geometry_artifact(
+        fx["root"],
+        fx["official"],
+        fx["official_sha"],
+        custom_inputs,
+        fx["release_inputs"],
+        fx["checkout"],
+        fx["diagnose"],
+    )
+    assert artifact["resident_wave"]["v03-gb10-wave-exact"]["resources"] == {
+        "registers_per_thread": 112,
+        "static_smem_bytes": 12445,
+    }
+
+    freeze_view = {
+        "revision": REVISION,
+        "profiles": fx["checkout"]["profiles"],
+        "predictions": {"sha256": fx["official_sha"]},
+    }
+    sources = fx["checkout"]["diagnostic_sources_sha256"]
+
+    # Mutating any single WaveReference field in artifact must be rejected.
+    for mutate in (
+        lambda w: w.__setitem__("config_id", "wrong-cfg"),
+        lambda w: w.__setitem__("resident_ctas_per_sm", 99),
+        lambda w: w["resources"].__setitem__("registers_per_thread", 1),
+        lambda w: w["resources"].__setitem__("static_smem_bytes", 1),
+        lambda w: w.__setitem__("extra", 0),
+        lambda w: w["resources"].__setitem__("extra", 0),
+        lambda w: w.__setitem__("resident_ctas_per_sm", True),
+        lambda w: w.__setitem__("full_wave_capacity", 96.0),
+    ):
+        tampered = deepcopy(artifact)
+        mutate(tampered["resident_wave"]["v03-gb10-wave-exact"])
+        with pytest.raises(ValueError):
+            verify_geometry(
+                tampered,
+                freeze_view,
+                custom_inputs,
+                fx["release_inputs"],
+                fx["official"],
+                sources,
+            )
+
+    # Legacy 2-key stub and flat 6-key WaveReference must both be rejected.
+    for bad_wave in (
+        {"ctas": 96, "full_wave_capacity": 96},
+        {
+            "config_id": "flat",
+            "ctas": 96,
+            "full_wave_capacity": 96,
+            "resident_ctas_per_sm": 2,
+            "registers_per_thread": 64,
+            "static_smem_bytes": 49152,
+        },
+    ):
+        bad_inputs = deepcopy(custom_inputs)
+        bad_inputs["aot"]["cohorts"]["gb10-gemm"]["cases"]["v03-gb10-wave-exact"][
+            "wave_reference"
+        ] = bad_wave
+        bad_artifact = deepcopy(artifact)
+        bad_artifact["resident_wave"]["v03-gb10-wave-exact"] = bad_wave
+        with pytest.raises(ValueError, match="exact five registered keys"):
+            verify_geometry(
+                bad_artifact,
+                freeze_view,
+                bad_inputs,
+                fx["release_inputs"],
+                fx["official"],
+                sources,
+            )
+
+
+@pytest.mark.parametrize("bad_reason", ["", "   ", "\t\n", None, 123, ["err"]])
+def test_official_failed_rejects_blank_or_non_string_reason(bad_reason):
+    with pytest.raises(ValueError, match="non-empty string reason"):
+        official_ir_unavailable({"status": "failed", "stage": "capture_aot", "reason": bad_reason})
+
+
+def test_official_ok_rejects_whitespace_unsupported_reason_and_uncomputable_misclassification(
+    tmp_path,
+):
+    fx = _build_fixture(tmp_path)
+
+    def blank_unsupported(ir_text: str, profile_text: str, l2_state: str = "cold"):
+        parsed = json.loads(ir_text)
+        if parsed["tag"] == "smem":
+            return {"l2_state": l2_state, "status": "unsupported", "reason": "   \t"}
+        return fx["diagnose"](ir_text, profile_text, l2_state)
+
+    with pytest.raises(ValueError, match="non-empty reason"):
+        diag.build_geometry_artifact(
+            fx["root"],
+            fx["official"],
+            fx["official_sha"],
+            fx["inputs"],
+            fx["release_inputs"],
+            fx["checkout"],
+            blank_unsupported,
+        )
+
+    artifact = diag.build_geometry_artifact(
+        fx["root"],
+        fx["official"],
+        fx["official_sha"],
+        fx["inputs"],
+        fx["release_inputs"],
+        fx["checkout"],
+        fx["diagnose"],
+    )
+    freeze_view = {
+        "revision": REVISION,
+        "profiles": fx["checkout"]["profiles"],
+        "predictions": {"sha256": fx["official_sha"]},
+    }
+    sources = fx["checkout"]["diagnostic_sources_sha256"]
+
+    # Whitespace-only unsupported reason rejected even after rehash.
+    blank_row = deepcopy(artifact)
+    blank_row["rows"]["attention"]["attn-case-1"]["core_unsupported"]["warm"] = {
+        "w1": {"status": "unsupported", "reason": "   "},
+        "w2": {"status": "unsupported", "reason": "   "},
+    }
+    blank_row["result_sha256"] = sha256(canonical_ir(blank_row["rows"]))
+    with pytest.raises(ValueError, match="unavailable geometry reason"):
+        verify_geometry(
+            blank_row, freeze_view, fx["inputs"], fx["release_inputs"], fx["official"], sources
+        )
+
+    # Official ok with unsupported using fixed UNCOMPUTABLE_REASON rejected even after rehash.
+    misclassified = deepcopy(artifact)
+    misclassified["rows"]["attention"]["attn-case-1"]["core_unsupported"]["warm"] = {
+        "w1": {"status": "unsupported", "reason": UNCOMPUTABLE_REASON},
+        "w2": {"status": "unsupported", "reason": UNCOMPUTABLE_REASON},
+    }
+    misclassified["result_sha256"] = sha256(canonical_ir(misclassified["rows"]))
+    with pytest.raises(ValueError, match="must be classified as uncomputable"):
+        verify_geometry(
+            misclassified,
+            freeze_view,
+            fx["inputs"],
+            fx["release_inputs"],
+            fx["official"],
+            sources,
+        )
+
+
+def test_geometry_canonical_bytes_roundtrip_and_strict_rejection():
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-canon-") as temp:
+        base = Path(temp)
+        fx = _build_fixture(base)
+        artifact = diag.build_geometry_artifact(
+            fx["root"],
+            fx["official"],
+            fx["official_sha"],
+            fx["inputs"],
+            fx["release_inputs"],
+            fx["checkout"],
+            fx["diagnose"],
+        )
+        out_path = fx["root"] / GEOMETRY_ARTIFACT_NAME
+        diag.write_geometry_artifact(out_path, artifact)
+
+        raw = out_path.read_bytes()
+        expected_canonical = (
+            json.dumps(artifact, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+                "ascii"
+            )
+            + b"\n"
+        )
+        assert raw == expected_canonical
+        assert raw.endswith(b"\n") and not raw.endswith(b"\n\n")
+        assert out_path.stat().st_mode & 0o777 == 0o444
+
+        # Canonical reader accepts exact bytes.
+        assert read_geometry_artifact(fx["root"], GEOMETRY_ARTIFACT_NAME, sha256(raw)) == artifact
+
+        # Official archive reader enforces canonical bytes when canonical=True.
+        canon_official = canonical_json(fx["official"])
+        (fx["root"] / "v03-predictions.json").write_bytes(canon_official)
+        assert (
+            diag.read_official_archive(
+                fx["root"], "v03-predictions.json", sha256(canon_official), canonical=True
+            )
+            == fx["official"]
+        )
+        with pytest.raises(ValueError, match="not canonical"):
+            diag.read_official_archive(
+                fx["root"], "official.json", fx["official_sha"], canonical=True
+            )
+
+        # Parent symlink is rejected by write_geometry_artifact.
+        symlink_dir = base / "symlink_dir"
+        os.symlink(fx["root"], symlink_dir)
+        with pytest.raises(ValueError, match="missing or reached through a link"):
+            diag.write_geometry_artifact(symlink_dir / "other.json", artifact)
+
+        # Dangling symlink destination is refused without overwrite.
+        dangling = fx["root"] / "dangling.json"
+        os.symlink(base / "nonexistent", dangling)
+        with pytest.raises(FileExistsError):
+            diag.write_geometry_artifact(dangling, artifact)
+
+        # Non-canonical encodings must be rejected by both read_geometry_artifact and
+        # verify_geometry_before_release even when SHA-256 matches.
+        non_canonical_variants = [
+            ("missing_lf", expected_canonical[:-1]),
+            ("double_lf", expected_canonical + b"\n"),
+            ("indented", (json.dumps(artifact, indent=2, sort_keys=True) + "\n").encode("ascii")),
+            ("spaces", (json.dumps(artifact, sort_keys=True) + "\n").encode("ascii")),
+            ("utf8_bom", b"\xef\xbb\xbf" + expected_canonical),
+            ("utf16", expected_canonical.decode("ascii").encode("utf-16")),
+            ("duplicate_key", b'{"a":1,"a":1}\n'),
+            ("non_finite", b'{"a":NaN}\n'),
+        ]
+        for label, bad_raw in non_canonical_variants:
+            name = f"bad-{label}.json"
+            (fx["root"] / name).write_bytes(bad_raw)
+            digest = sha256(bad_raw)
+            with pytest.raises(ValueError):
+                read_geometry_artifact(fx["root"], name, digest)
+            freeze = {
+                "revision": REVISION,
+                "profiles": fx["checkout"]["profiles"],
+                "predictions": {"path": "official.json", "sha256": fx["official_sha"]},
+                "near_l2": {"path": name, "sha256": digest},
+            }
+            with pytest.raises(ValueError):
+                verify_geometry_before_release(
+                    fx["root"],
+                    freeze,
+                    fx["inputs"],
+                    fx["release_inputs"],
+                    fx["official"],
+                    fx["checkout"]["diagnostic_sources_sha256"],
+                )
+
+
+def _sample_identity(wheel_sha="7" * 64):
+    return {
+        "revision": REVISION,
+        "tag_object": TAG_OBJECT,
+        "build": {
+            "commit": REVISION,
+            "dirty": False,
+            "result_class": "formal",
+            "wheel_sha256": wheel_sha,
+        },
+        "profiles": deepcopy(v03_approvals.PROFILES),
+        "registrations": {
+            name: {"commit": "a" * 40, "path": path, "sha256": "6" * 64}
+            for name, path in v03_approvals.REGISTRATION_PATHS.items()
+        },
+    }
+
+
+def _seed_forecast_run(
+    root, out_dir, identity, auth_ref, forecast_deployment_sha, official_payload
+):
+    """Create a complete valid forecast run inside a provisioned VerifiedRoot."""
+    forecast_marker = v03_approvals.reserve_marker(
+        root, "forecast", identity, forecast_deployment_sha, auth_ref
+    )
+    official_raw = canonical_json(official_payload)
+    for name, raw in (
+        (OFFICIAL_PREDICTIONS_NAME, official_raw),
+        ("v03-sensitivity.json", canonical_json({"role": "sensitivity"})),
+        ("v03-ldmatrix-control.json", canonical_json({"role": "control"})),
+        ("v03-prediction-toolchain-receipt.json", canonical_json({"status": "observed"})),
+    ):
+        (out_dir / name).write_bytes(raw)
+    v03_approvals.publish_index(root, "forecast", forecast_marker)
+    return v03_approvals.read_run(root, "forecast"), sha256(official_raw)
+
+
+def _minimal_geometry_payload(identity, official_sha):
+    return {
+        "inputs": {
+            "revision": identity["revision"],
+            "profile_sha256": identity["profiles"]["gb10"]["sha256"],
+            "official_predictions_sha256": official_sha,
+        }
+    }
+
+
+def test_geometry_forecast_authorization_and_identity_binding_lifecycle():
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-bind-") as temp:
+        out_dir = Path(temp) / "output"
+        out_dir.mkdir()
+        root_id_sha = v03_approvals.provision_root(str(out_dir), "public_output")
+        root = v03_approvals.open_root(
+            {"path": str(out_dir), "root_id_sha256": root_id_sha}, "public_output"
+        )
+        try:
+            identity = _sample_identity()
+            auth_ref = {
+                "commit": "1" * 40,
+                "path": "validation/v03-approvals/prediction.json",
+                "sha256": "2" * 64,
+            }
+            forecast_dep = "3" * 64
+            geometry_dep = "4" * 64
+            prediction_auth = {"deployments": {"forecast": forecast_dep, "geometry": geometry_dep}}
+
+            forecast_run, official_sha = _seed_forecast_run(
+                root, out_dir, identity, auth_ref, forecast_dep, {"role": "official"}
+            )
+            artifact = _minimal_geometry_payload(identity, official_sha)
+
+            # 1. Creation (distinct deployments, shared auth & identity) succeeds.
+            marker = reserve_geometry_marker(
+                root,
+                identity,
+                geometry_dep,
+                auth_ref,
+                forecast_run,
+                prediction_authorization=prediction_auth,
+            )
+            # 2. Canonical artifact publication + completion index publication succeeds.
+            diag.publish_geometry_artifact(root, artifact)
+            index_ref = publish_geometry_index(
+                root, marker, prediction_authorization=prediction_auth
+            )
+            # 3. Completed run reading succeeds and returns verified artifact.
+            geom_run, read_forecast, read_artifact = read_geometry_run(
+                root,
+                expected_sha256=index_ref["sha256"],
+                authorization=auth_ref,
+                identity=identity,
+                geometry_deployment_sha256=geometry_dep,
+                prediction_authorization=prediction_auth,
+            )
+            assert (
+                geom_run.index["authorization"] == read_forecast.index["authorization"] == auth_ref
+            )
+            assert geom_run.index["identity"] == read_forecast.index["identity"] == identity
+            assert geom_run.index["deployment_sha256"] == geometry_dep
+            assert read_forecast.index["deployment_sha256"] == forecast_dep
+            assert read_artifact == artifact
+        finally:
+            root.close()
+
+
+@pytest.mark.parametrize(
+    ("mismatch", "expected_error"),
+    [
+        ("auth_commit", "share the exact prediction authorization reference"),
+        ("auth_sha", "share the exact prediction authorization reference"),
+        ("identity", "share the exact identity"),
+        ("same_deployment", "distinct deployments"),
+        ("swapped_deployments", "differs from the prediction authorization"),
+    ],
+)
+def test_decisions_19_geometry_forecast_mismatch_rejected_at_create_publish_and_read(
+    mismatch, expected_error
+):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d19-") as temp:
+        out_dir = Path(temp) / "output"
+        out_dir.mkdir()
+        root_id_sha = v03_approvals.provision_root(str(out_dir), "public_output")
+        root = v03_approvals.open_root(
+            {"path": str(out_dir), "root_id_sha256": root_id_sha}, "public_output"
+        )
+        try:
+            forecast_identity = _sample_identity(wheel_sha="7" * 64)
+            forecast_auth = {
+                "commit": "1" * 40,
+                "path": "validation/v03-approvals/prediction.json",
+                "sha256": "2" * 64,
+            }
+            forecast_dep = "3" * 64
+            geometry_dep = "4" * 64
+            prediction_auth = {"deployments": {"forecast": forecast_dep, "geometry": geometry_dep}}
+            forecast_run, official_sha = _seed_forecast_run(
+                root,
+                out_dir,
+                forecast_identity,
+                forecast_auth,
+                forecast_dep,
+                {"role": "official"},
+            )
+
+            geom_identity = deepcopy(forecast_identity)
+            geom_auth = deepcopy(forecast_auth)
+            geom_dep = geometry_dep
+            if mismatch == "auth_commit":
+                geom_auth["commit"] = "9" * 40
+            elif mismatch == "auth_sha":
+                geom_auth["sha256"] = "9" * 64
+            elif mismatch == "identity":
+                geom_identity["build"]["wheel_sha256"] = "8" * 64
+            elif mismatch == "same_deployment":
+                geom_dep = forecast_dep
+            elif mismatch == "swapped_deployments":
+                prediction_auth = {
+                    "deployments": {"forecast": geometry_dep, "geometry": forecast_dep}
+                }
+
+            # A. Rejected at marker creation.
+            with pytest.raises(v03_approvals.AuthorityError, match=expected_error):
+                reserve_geometry_marker(
+                    root,
+                    geom_identity,
+                    geom_dep,
+                    geom_auth,
+                    forecast_run,
+                    prediction_authorization=prediction_auth,
+                )
+
+            # B. Bypass creation by writing hand-crafted valid canonical marker + geometry bytes:
+            # publish_geometry_index MUST still reject before publishing v03-geometry-run.json.
+            marker_name = v03_approvals.marker_name("geometry", geom_auth["sha256"])
+            hand_marker = {
+                "status": "started",
+                "stage": "geometry",
+                "timestamp_utc": "2026-12-03T10:00:00.000000+00:00",
+                "identity": geom_identity,
+                "deployment_sha256": geom_dep,
+                "authorization": geom_auth,
+                "forecast_run": forecast_run.reference,
+            }
+            marker_raw = canonical_json(hand_marker)
+            (out_dir / marker_name).write_bytes(marker_raw)
+            artifact_raw = canonical_json(_minimal_geometry_payload(geom_identity, official_sha))
+            (out_dir / GEOMETRY_ARTIFACT_NAME).write_bytes(artifact_raw)
+            marker_ref = {"path": marker_name, "sha256": sha256(marker_raw)}
+
+            with pytest.raises(v03_approvals.AuthorityError, match=expected_error):
+                publish_geometry_index(root, marker_ref, prediction_authorization=prediction_auth)
+            assert not (out_dir / "v03-geometry-run.json").exists()
+
+            # C. Bypass publication too by writing a hand-crafted valid canonical completion index:
+            # read_geometry_run MUST still reject!
+            artifacts = sorted(
+                [
+                    {"path": marker_name, "sha256": sha256(marker_raw)},
+                    {"path": GEOMETRY_ARTIFACT_NAME, "sha256": sha256(artifact_raw)},
+                ],
+                key=lambda item: item["path"],
+            )
+            hand_index = {
+                "status": "complete",
+                "stage": "geometry",
+                "timestamp_utc": "2026-12-03T10:05:00.000000+00:00",
+                "identity": geom_identity,
+                "authorization": geom_auth,
+                "deployment_sha256": geom_dep,
+                "artifacts": artifacts,
+            }
+            (out_dir / "v03-geometry-run.json").write_bytes(canonical_json(hand_index))
+
+            with pytest.raises(v03_approvals.AuthorityError, match=expected_error):
+                read_geometry_run(root, prediction_authorization=prediction_auth)
+        finally:
+            root.close()
+
+
+def test_publish_and_read_geometry_reject_noncanonical_or_mismatched_official_sha():
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-art-") as temp:
+        out_dir = Path(temp) / "output"
+        out_dir.mkdir()
+        root_id_sha = v03_approvals.provision_root(str(out_dir), "public_output")
+        root = v03_approvals.open_root(
+            {"path": str(out_dir), "root_id_sha256": root_id_sha}, "public_output"
+        )
+        try:
+            identity = _sample_identity()
+            auth_ref = {
+                "commit": "1" * 40,
+                "path": "validation/v03-approvals/prediction.json",
+                "sha256": "2" * 64,
+            }
+            forecast_dep = "3" * 64
+            geometry_dep = "4" * 64
+            forecast_run, official_sha = _seed_forecast_run(
+                root, out_dir, identity, auth_ref, forecast_dep, {"role": "official"}
+            )
+            marker = reserve_geometry_marker(root, identity, geometry_dep, auth_ref, forecast_run)
+
+            # 1. Non-canonical geometry artifact rejected at publish.
+            artifact = _minimal_geometry_payload(identity, official_sha)
+            non_canon = (json.dumps(artifact, indent=2, sort_keys=True) + "\n").encode("ascii")
+            (out_dir / GEOMETRY_ARTIFACT_NAME).write_bytes(non_canon)
+            with pytest.raises(v03_approvals.AuthorityError, match="not canonical"):
+                publish_geometry_index(root, marker)
+
+            # 2. Mismatched official_predictions_sha256 rejected at publish and read.
+            wrong_art = _minimal_geometry_payload(identity, "0" * 64)
+            wrong_raw = canonical_json(wrong_art)
+            (out_dir / GEOMETRY_ARTIFACT_NAME).write_bytes(wrong_raw)
+            with pytest.raises(ValueError, match="official_predictions_sha256 differs"):
+                publish_geometry_index(root, marker)
+
+            # Bypass publish and write valid index pointing to wrong_raw -> read_geometry_run rejects.
+            marker_raw = (out_dir / marker["path"]).read_bytes()
+            hand_index = {
+                "status": "complete",
+                "stage": "geometry",
+                "timestamp_utc": "2026-12-03T10:05:00.000000+00:00",
+                "identity": identity,
+                "authorization": auth_ref,
+                "deployment_sha256": geometry_dep,
+                "artifacts": sorted(
+                    [
+                        {"path": marker["path"], "sha256": sha256(marker_raw)},
+                        {"path": GEOMETRY_ARTIFACT_NAME, "sha256": sha256(wrong_raw)},
+                    ],
+                    key=lambda item: item["path"],
+                ),
+            }
+            (out_dir / "v03-geometry-run.json").write_bytes(canonical_json(hand_index))
+            with pytest.raises(ValueError, match="official_predictions_sha256 differs"):
+                read_geometry_run(root)
+        finally:
+            root.close()

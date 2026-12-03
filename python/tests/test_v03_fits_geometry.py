@@ -7,6 +7,7 @@ import pytest
 
 from validation import v03_plan
 from validation.holdout import sha256
+from validation.v03_artifacts import canonical_json
 from validation.v03_fits import (
     APPROVED_STATUS,
     FEATURE_WIDTHS,
@@ -296,7 +297,16 @@ def geometry_package(tmp_path):
         }
         for family in FEATURE_WIDTHS
     }
-    wave = {key: {"ctas": count, "full_wave_capacity": 96} for key, count in RESIDENT_WAVE.items()}
+    wave = {
+        key: {
+            "config_id": f"cfg-{count}",
+            "ctas": count,
+            "full_wave_capacity": 96,
+            "resident_ctas_per_sm": 2,
+            "resources": {"registers_per_thread": 64, "static_smem_bytes": 49152},
+        }
+        for key, count in RESIDENT_WAVE.items()
+    }
     suite["aot"] = {
         "cohorts": {
             "gb10-gemm": {"cases": {key: {"wave_reference": row} for key, row in wave.items()}}
@@ -402,7 +412,7 @@ def geometry_package(tmp_path):
 
     def write():
         report["result_sha256"] = sha256(canonical_ir(report["rows"]))
-        payload = canonical_ir(report)
+        payload = canonical_json(report)
         (tmp_path / "geometry.json").write_bytes(payload)
         freeze["near_l2"] = {"path": "geometry.json", "sha256": sha256(payload)}
 

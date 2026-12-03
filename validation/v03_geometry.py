@@ -5,11 +5,37 @@ import json
 from validation.holdout import sha256
 from validation.v02_inputs import TARGETS
 from validation.v02_score import CACHES, require_digest
-from validation.v03_artifacts import load_archives
+from validation.v03_approvals import (
+    AuthorityError,
+    Run,
+    checked_identity,
+    publish_index,
+    read_run,
+    require_bound_run,
+    reserve_marker,
+)
+from validation.v03_artifacts import open_archive, read_canonical, read_regular, strict_json
 from validation.v03_forecast_rows import SHARED_FAILURE_STAGES
 from validation.v03_ldmatrix import canonical_ir
 from validation.v03_plan import FAMILIES
 
+GEOMETRY_ARTIFACT_NAME = "v03-near-l2-geometry.json"
+OFFICIAL_PREDICTIONS_NAME = "v03-predictions.json"
+GEOMETRY_TOP_LEVEL_KEYS = frozenset(
+    {
+        "inputs",
+        "result_sha256",
+        "rows",
+        "configuration_counts",
+        "w1_w2_hits",
+        "resident_wave",
+        "near_l2_issue_29",
+    }
+)
+WAVE_REFERENCE_KEYS = frozenset(
+    {"config_id", "ctas", "full_wave_capacity", "resident_ctas_per_sm", "resources"}
+)
+WAVE_RESOURCE_KEYS = frozenset({"registers_per_thread", "static_smem_bytes"})
 DIAGNOSTIC_SOURCES = (
     "crates/vgpu-core/src/from_ir.rs",
     "crates/vgpu-core/src/l2/mod.rs",
@@ -39,6 +65,39 @@ def diagnostic_source_digests(revision, read_tagged_file):
     return {path: sha256(read_tagged_file(revision, path)) for path in DIAGNOSTIC_SOURCES}
 
 
+def checked_wave_reference(record):
+    """Validate one complete WaveReference object without hard-coding resource values."""
+    if type(record) is not dict or set(record) != WAVE_REFERENCE_KEYS:
+        raise ValueError("WaveReference must contain the exact five registered keys")
+    if not isinstance(record["config_id"], str) or not record["config_id"].strip():
+        raise ValueError("WaveReference config_id must be a non-empty string")
+    for field in ("ctas", "full_wave_capacity", "resident_ctas_per_sm"):
+        if type(record[field]) is not int:
+            raise ValueError(f"WaveReference {field} must be an integer")
+    resources = record["resources"]
+    if type(resources) is not dict or set(resources) != WAVE_RESOURCE_KEYS:
+        raise ValueError("WaveReference resources must contain the exact two registered keys")
+    for field in ("registers_per_thread", "static_smem_bytes"):
+        if type(resources[field]) is not int:
+            raise ValueError(f"WaveReference resources.{field} must be an integer")
+    return record
+
+
+def resident_wave_triplet(inputs):
+    """Extract and validate the complete public AOT wave_reference triplet."""
+    cases = inputs["aot"]["cohorts"]["gb10-gemm"]["cases"]
+    triplet = {}
+    for key, count in RESIDENT_WAVE.items():
+        case = cases.get(key)
+        if type(case) is not dict or "wave_reference" not in case:
+            raise ValueError("Public AOT audit lacks a registered resident-wave case")
+        record = checked_wave_reference(case["wave_reference"])
+        if record["ctas"] != count or record["full_wave_capacity"] != 96:
+            raise ValueError("Public AOT audit differs from the registered resident-wave triplet")
+        triplet[key] = record
+    return triplet
+
+
 def _format_official_reason(reason):
     if isinstance(reason, str):
         if reason.strip():
@@ -51,6 +110,8 @@ def _format_official_reason(reason):
 
 def official_ir_unavailable(ir_record):
     """Map a non-ok official IR binding to its unique expected geometry metric record."""
+    if type(ir_record) is not dict:
+        raise ValueError("Official IR binding must be a JSON object")
     status = ir_record.get("status")
     if status == "unsupported":
         return {"status": "unsupported", "reason": _format_official_reason(ir_record.get("reason"))}
@@ -66,6 +127,8 @@ def official_ir_unavailable(ir_record):
 
 
 def _metric(entry):
+    if type(entry) is not dict or "status" not in entry:
+        raise ValueError("Expected an explicit geometry metric object")
     status = entry["status"]
     if status == "ok":
         if (
@@ -79,14 +142,14 @@ def _metric(entry):
         status not in NOT_AVAILABLE
         or set(entry) != {"status", "reason"}
         or not isinstance(entry["reason"], str)
-        or not entry["reason"]
+        or not entry["reason"].strip()
     ):
         raise ValueError("Expected an explicit unavailable geometry reason")
     return False
 
 
 def _validate_cache_pair(metrics, ir):
-    if set(metrics) != {"w1", "w2"}:
+    if type(metrics) is not dict or set(metrics) != {"w1", "w2"}:
         raise ValueError("Both model footprints must be reported explicitly")
     in_band = {metric: _metric(metrics[metric]) for metric in ("w1", "w2")}
     w1, w2 = metrics["w1"], metrics["w2"]
@@ -113,6 +176,8 @@ def _validate_cache_pair(metrics, ir):
 
 
 def _coverage(rows, inputs, official_ir):
+    if type(rows) is not dict:
+        raise ValueError("Geometry rows must be a JSON object")
     expected = {
         family: {
             case["case_id"]: set(case["config_ids"])
@@ -124,16 +189,16 @@ def _coverage(rows, inputs, official_ir):
         raise ValueError("Geometry must cover both GB10 families")
     result = []
     for family, cases in expected.items():
-        if rows[family].keys() != cases.keys():
+        if type(rows[family]) is not dict or rows[family].keys() != cases.keys():
             raise ValueError("Geometry case coverage differs from the manifest")
         for case, keys in cases.items():
             records = rows[family][case]
-            if set(records) != keys:
+            if type(records) is not dict or set(records) != keys:
                 raise ValueError("Geometry configuration coverage differs from the manifest")
             for config in sorted(keys):
                 record = records[config]
                 ir = official_ir[f"gb10-{family}"][case][config]
-                if set(record) != set(CACHES):
+                if type(record) is not dict or set(record) != set(CACHES):
                     raise ValueError("Geometry must cover both cache regimes")
                 for cache in CACHES:
                     in_band = _validate_cache_pair(record[cache], ir)
@@ -152,6 +217,8 @@ def _coverage(rows, inputs, official_ir):
 
 
 def verify_geometry(artifact, freeze, inputs, release_inputs, official, sources):
+    if type(artifact) is not dict or set(artifact) != GEOMETRY_TOP_LEVEL_KEYS:
+        raise ValueError("Near-L2 geometry artifact must contain the exact seven registered keys")
     if set(sources) != set(DIAGNOSTIC_SOURCES):
         raise ValueError("Incomplete tagged near-L2 diagnostic sources")
     for digest in sources.values():
@@ -166,38 +233,247 @@ def verify_geometry(artifact, freeze, inputs, release_inputs, official, sources)
         "profile_sha256": freeze["profiles"]["gb10"]["sha256"],
         "official_predictions_sha256": freeze["predictions"]["sha256"],
     }
-    if artifact.get("inputs") != expected:
+    if artifact["inputs"] != expected:
         raise ValueError("Near-L2 geometry inputs differ from the frozen official inputs")
-    require_digest(artifact.get("result_sha256"), "Near-L2 results")
+    require_digest(artifact["result_sha256"], "Near-L2 results")
     rows = artifact["rows"]
     if artifact["result_sha256"] != sha256(canonical_ir(rows)):
         raise ValueError("Near-L2 result digest mismatch")
     hits = _coverage(rows, inputs, official["ir"])
     counts = {family: sum(map(len, cases.values())) for family, cases in rows.items()}
-    if artifact.get("configuration_counts") != counts:
+    if artifact["configuration_counts"] != counts:
         raise ValueError("Near-L2 configuration counts differ from the manifest")
-    if artifact.get("w1_w2_hits") != hits:
+    if artifact["w1_w2_hits"] != hits:
         raise ValueError("Near-L2 flags differ from the registered closed band")
-    triplet = {
-        key: inputs["aot"]["cohorts"]["gb10-gemm"]["cases"][key]["wave_reference"]
-        for key in RESIDENT_WAVE
-    }
-    if any(
-        triplet[key]["ctas"] != count or triplet[key]["full_wave_capacity"] != 96
-        for key, count in RESIDENT_WAVE.items()
-    ):
-        raise ValueError("Public AOT audit differs from the registered resident-wave triplet")
-    if artifact.get("resident_wave") != triplet:
+    triplet = resident_wave_triplet(inputs)
+    resident_wave = artifact["resident_wave"]
+    if type(resident_wave) is not dict or set(resident_wave) != set(RESIDENT_WAVE):
         raise ValueError("Near-L2 resident-wave summary differs from the public AOT audit")
-    if artifact.get("near_l2_issue_29") != NEAR_L2_29:
+    for key in RESIDENT_WAVE:
+        checked_wave_reference(resident_wave[key])
+    if resident_wave != triplet:
+        raise ValueError("Near-L2 resident-wave summary differs from the public AOT audit")
+    if artifact["near_l2_issue_29"] != NEAR_L2_29:
         raise ValueError("Near-L2 issue 29 list differs from the registration")
     return artifact
+
+
+def read_geometry_artifact(root, relative, expected_sha256):
+    """Read a geometry artifact once without symlinks, verifying SHA-256 and canonical bytes."""
+    require_digest(expected_sha256, "Near-L2 geometry")
+    with open_archive(root, relative) as (stream, _):
+        raw = stream.read()
+    if sha256(raw) != expected_sha256:
+        raise ValueError("near_l2: archive SHA-256 mismatch")
+    record = read_canonical(raw)
+    if type(record) is not dict:
+        raise ValueError("near_l2: expected a JSON object")
+    return record
 
 
 def verify_geometry_before_release(root, freeze, inputs, release_inputs, official, sources):
     if "near_l2" not in freeze:
         raise ValueError("The freeze has no independent near-L2 artifact")
-    records = load_archives(root, {"official": freeze["predictions"], "near_l2": freeze["near_l2"]})
-    if records["official"] != official:
+    official_ref = freeze.get("predictions")
+    near_l2_ref = freeze["near_l2"]
+    for role, reference in (("official", official_ref), ("near_l2", near_l2_ref)):
+        if type(reference) is not dict or reference.keys() != {"path", "sha256"}:
+            raise ValueError(f"{role}: expected an archive path and SHA-256")
+    with (
+        open_archive(root, official_ref["path"]) as (official_stream, official_id),
+        open_archive(root, near_l2_ref["path"]) as (geometry_stream, geometry_id),
+    ):
+        if official_ref["path"] == near_l2_ref["path"] or official_id == geometry_id:
+            raise ValueError("Multiple archive roles refer to the same path or file")
+        official_raw = official_stream.read()
+        geometry_raw = geometry_stream.read()
+    if sha256(official_raw) != official_ref["sha256"]:
+        raise ValueError("official: archive SHA-256 mismatch")
+    if sha256(geometry_raw) != near_l2_ref["sha256"]:
+        raise ValueError("near_l2: archive SHA-256 mismatch")
+    if strict_json(official_raw) != official:
         raise ValueError("Official archive differs from the geometry binding")
-    return verify_geometry(records["near_l2"], freeze, inputs, release_inputs, official, sources)
+    artifact = read_canonical(geometry_raw)
+    return verify_geometry(artifact, freeze, inputs, release_inputs, official, sources)
+
+
+def verify_geometry_forecast_binding(
+    forecast_run,
+    *,
+    authorization,
+    identity,
+    geometry_deployment_sha256,
+    forecast_run_ref=None,
+    prediction_authorization=None,
+    geometry_artifact=None,
+):
+    """Verify that geometry and forecast share the exact prediction authorization and identity.
+
+    Used across marker reservation, completion index publication, and completed run reading.
+    Forecast and geometry deployments remain distinct and are checked against the prediction
+    authorization when supplied; this helper never requires their deployment digests to match.
+    """
+    if not isinstance(forecast_run, Run) or forecast_run.stage != "forecast":
+        raise AuthorityError("Geometry requires a verified forecast run")
+    checked_identity(identity)
+    require_digest(geometry_deployment_sha256, "Geometry deployment")
+    if forecast_run.index["authorization"] != authorization:
+        raise AuthorityError(
+            "Geometry and forecast must share the exact prediction authorization reference"
+        )
+    if forecast_run.index["identity"] != identity:
+        raise AuthorityError("Geometry and forecast must share the exact identity")
+    if forecast_run_ref is not None and forecast_run.reference != forecast_run_ref:
+        raise AuthorityError(
+            "Geometry marker forecast_run differs from the verified forecast index"
+        )
+    forecast_deployment = forecast_run.index["deployment_sha256"]
+    if forecast_deployment == geometry_deployment_sha256:
+        raise AuthorityError("Geometry and forecast must use distinct deployments")
+    if prediction_authorization is not None:
+        if (
+            type(prediction_authorization) is not dict
+            or type(prediction_authorization.get("deployments")) is not dict
+            or set(prediction_authorization["deployments"]) != {"forecast", "geometry"}
+        ):
+            raise AuthorityError(
+                "Prediction authorization must bind forecast and geometry deployments"
+            )
+        deployments = prediction_authorization["deployments"]
+        if (
+            forecast_deployment != deployments["forecast"]
+            or geometry_deployment_sha256 != deployments["geometry"]
+        ):
+            raise AuthorityError(
+                "Forecast or geometry deployment differs from the prediction authorization"
+            )
+        require_bound_run(forecast_run, authorization, deployments["forecast"], identity)
+    if geometry_artifact is not None:
+        if type(geometry_artifact) is not dict or type(geometry_artifact.get("inputs")) is not dict:
+            raise ValueError("Geometry artifact inputs must be a JSON object")
+        if OFFICIAL_PREDICTIONS_NAME not in forecast_run.outputs:
+            raise AuthorityError("Forecast run is missing the official predictions archive")
+        official_sha = sha256(forecast_run.outputs[OFFICIAL_PREDICTIONS_NAME])
+        listed = [
+            entry["sha256"]
+            for entry in forecast_run.index["artifacts"]
+            if entry["path"] == OFFICIAL_PREDICTIONS_NAME
+        ]
+        if listed != [official_sha]:
+            raise AuthorityError("Forecast index official predictions digest mismatch")
+        if geometry_artifact["inputs"].get("official_predictions_sha256") != official_sha:
+            raise ValueError("Geometry artifact official_predictions_sha256 differs from forecast")
+        if geometry_artifact["inputs"].get("revision") != identity["revision"]:
+            raise ValueError("Geometry artifact revision differs from the bound identity")
+        if (
+            geometry_artifact["inputs"].get("profile_sha256")
+            != identity["profiles"]["gb10"]["sha256"]
+        ):
+            raise ValueError("Geometry artifact profile_sha256 differs from the bound identity")
+
+
+def reserve_geometry_marker(
+    root,
+    identity,
+    geometry_deployment_sha256,
+    authorization,
+    forecast_run,
+    *,
+    prediction_authorization=None,
+):
+    """Reserve the geometry attempt marker only when forecast shares authorization and identity."""
+    verify_geometry_forecast_binding(
+        forecast_run,
+        authorization=authorization,
+        identity=identity,
+        geometry_deployment_sha256=geometry_deployment_sha256,
+        prediction_authorization=prediction_authorization,
+    )
+    return reserve_marker(
+        root,
+        "geometry",
+        identity,
+        geometry_deployment_sha256,
+        authorization,
+        forecast=forecast_run,
+    )
+
+
+def publish_geometry_index(root, marker, *, prediction_authorization=None):
+    """Publish the geometry completion index after verifying marker, artifact, and forecast binding."""
+    if (
+        type(marker) is not dict
+        or set(marker) != {"path", "sha256"}
+        or type(marker["path"]) is not str
+        or not marker["path"].startswith(".v03-geometry-")
+    ):
+        raise AuthorityError("Index: expected a geometry attempt marker reference")
+    try:
+        marker_raw, _ = read_regular(root.descriptor, marker["path"])
+        started = read_canonical(marker_raw)
+    except ValueError:
+        raise AuthorityError("Index: geometry attempt marker is missing or not canonical") from None
+    if sha256(marker_raw) != marker["sha256"]:
+        raise AuthorityError("Index: the attempt marker belongs to another attempt")
+    if (
+        type(started) is not dict
+        or not {"authorization", "identity", "deployment_sha256", "forecast_run"} <= set(started)
+        or type(started["forecast_run"]) is not dict
+        or set(started["forecast_run"]) != {"path", "sha256"}
+    ):
+        raise AuthorityError("Index: malformed geometry attempt marker")
+    try:
+        artifact_raw, _ = read_regular(root.descriptor, GEOMETRY_ARTIFACT_NAME)
+        artifact = read_canonical(artifact_raw)
+    except ValueError:
+        raise AuthorityError("Index: geometry artifact is missing or not canonical") from None
+    forecast_run = read_run(root, "forecast", started["forecast_run"]["sha256"])
+    verify_geometry_forecast_binding(
+        forecast_run,
+        authorization=started["authorization"],
+        identity=started["identity"],
+        geometry_deployment_sha256=started["deployment_sha256"],
+        forecast_run_ref=started["forecast_run"],
+        prediction_authorization=prediction_authorization,
+        geometry_artifact=artifact,
+    )
+    return publish_index(root, "geometry", marker)
+
+
+def read_geometry_run(
+    root,
+    *,
+    expected_sha256=None,
+    authorization=None,
+    identity=None,
+    geometry_deployment_sha256=None,
+    prediction_authorization=None,
+):
+    """Read a completed geometry run once and verify canonical artifact and forecast binding."""
+    geometry_run = read_run(root, "geometry", expected_sha256=expected_sha256)
+    forecast_run = read_run(root, "forecast", geometry_run.marker["forecast_run"]["sha256"])
+    try:
+        artifact = read_canonical(geometry_run.outputs[GEOMETRY_ARTIFACT_NAME])
+    except ValueError:
+        raise AuthorityError("Index: geometry artifact is not canonical JSON") from None
+    verify_geometry_forecast_binding(
+        forecast_run,
+        authorization=geometry_run.index["authorization"],
+        identity=geometry_run.index["identity"],
+        geometry_deployment_sha256=geometry_run.index["deployment_sha256"],
+        forecast_run_ref=geometry_run.marker["forecast_run"],
+        prediction_authorization=prediction_authorization,
+        geometry_artifact=artifact,
+    )
+    if authorization is not None or identity is not None or geometry_deployment_sha256 is not None:
+        require_bound_run(
+            geometry_run,
+            geometry_run.index["authorization"] if authorization is None else authorization,
+            (
+                geometry_run.index["deployment_sha256"]
+                if geometry_deployment_sha256 is None
+                else geometry_deployment_sha256
+            ),
+            geometry_run.index["identity"] if identity is None else identity,
+        )
+    return geometry_run, forecast_run, artifact
