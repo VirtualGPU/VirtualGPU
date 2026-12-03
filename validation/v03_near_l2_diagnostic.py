@@ -919,11 +919,65 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
     return by_dist
 
 
+def _path_is_equal_or_inside(path_str, root_str):
+    """Return True iff normalized POSIX path_str equals or lies inside root_str (component-wise)."""
+    path_parts = PurePosixPath(path_str).parts
+    root_parts = PurePosixPath(root_str).parts
+    return len(path_parts) >= len(root_parts) and path_parts[: len(root_parts)] == root_parts
+
+
+def _check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots):
+    """Enforce DECISIONS-29C item 1 on normalized POSIX wheel paths and roots (component-wise)."""
+    if len(set(wheel_paths)) != len(wheel_paths):
+        raise ValueError("Wheel archive paths must be pairwise distinct")
+    for index, root_a in enumerate(wheel_roots):
+        for root_b in wheel_roots[index + 1 :]:
+            if _path_is_equal_or_inside(root_a, root_b) or _path_is_equal_or_inside(root_b, root_a):
+                raise ValueError(
+                    "Wheel roots must not equal, contain, or lie inside another wheel root"
+                )
+    for wheel_path in wheel_paths:
+        for wheel_root in wheel_roots:
+            if _path_is_equal_or_inside(wheel_path, wheel_root):
+                raise ValueError("Wheel archive path must not equal or lie inside any wheel root")
+
+
+def _verify_geometry_wheel_path_relations(core_wheel, private_deps):
+    """Enforce DECISIONS-29C item 1 on normalized wheel paths and roots BEFORE opening any wheel."""
+    if type(core_wheel) is not dict or set(core_wheel) != CORE_WHEEL_KEYS:
+        raise ValueError("Core wheel binding must contain the exact five registered keys")
+    core_archive = core_wheel["archive"]
+    core_root = core_wheel["root"]
+    if not private_path(core_archive) or not private_path(core_root):
+        raise ValueError("Core wheel archive and root must be canonical private paths")
+    if type(private_deps) is not list:
+        raise ValueError("GeometryEnvironment dependency_wheels must be a list")
+
+    wheel_paths = [core_archive]
+    wheel_roots = [core_root]
+    for entry in private_deps:
+        if type(entry) is not dict or set(entry) != {"distribution", "wheel", "root"}:
+            raise ValueError(
+                "Dependency wheel entry must contain exact keys distribution, wheel, root"
+            )
+        wheel = entry["wheel"]
+        root = entry["root"]
+        if not private_path(wheel) or not private_path(root):
+            raise ValueError(
+                "Dependency wheel entry has invalid distribution or non-canonical paths"
+            )
+        wheel_paths.append(wheel)
+        wheel_roots.append(root)
+
+    _check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots)
+
+
 def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout):
     """Verify every private dependency wheel against the single tagged fit-environment pin set."""
     if type(private_deps) is not list:
         raise ValueError("GeometryEnvironment dependency_wheels must be a list")
     seen_roots = []
+    seen_wheels = []
     seen_dists = set()
     for entry in private_deps:
         if type(entry) is not dict or set(entry) != {"distribution", "wheel", "root"}:
@@ -948,8 +1002,10 @@ def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout)
             raise ValueError("Dependency wheel distributions must be unique")
         seen_dists.add(dist)
         seen_roots.append(root)
+        seen_wheels.append(wheel)
     if seen_roots != sorted(set(seen_roots)):
         raise ValueError("GeometryEnvironment dependency_wheels must be unique and sorted by root")
+    _check_wheel_path_and_root_disjointness(seen_wheels, [core_root, *seen_roots])
     if seen_dists != set(pinned_by_dist):
         raise ValueError(
             "GeometryEnvironment dependency_wheels distribution set differs from the tagged pin set"
@@ -1042,6 +1098,8 @@ def _verify_core_wheel_archive_and_tree(
         raise ValueError("Core wheel distribution and version must be non-empty strings")
     if not private_path(archive) or not private_path(root):
         raise ValueError("Core wheel archive and root must be canonical private paths")
+    if _path_is_equal_or_inside(archive, root):
+        raise ValueError("Wheel archive path must not equal or lie inside any wheel root")
     module_files = _checked_core_wheel_modules(core_wheel["modules"])
 
     archive_raw = read_private_file(archive)
@@ -1714,6 +1772,9 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
             if commit != authority.revision or path not in tag_blobs:
                 raise ValueError(f"Missing tagged blob: {path}")
             return tag_blobs[path]
+
+        # Enforce DECISIONS-29C wheel path/root relations BEFORE opening any wheel file or directory.
+        _verify_geometry_wheel_path_relations(core_wheel, dep_wheels)
 
         # Verify core wheel and all dependency wheels (RECORD, tags, native roles, DECISIONS-17B #2)
         # BEFORE modifying sys.path or importing virtualgpu.

@@ -2374,6 +2374,7 @@ def _build_formal_geometry_env(
     drift_score_code_after_approval: bool = False,
     official_drop_fields: tuple[str, ...] = (),
     score_approval_timestamp: str = "2026-12-02T10:00:00Z",
+    deployment_env_mutator=None,
 ):
     """Create a complete synthetic bare+clone Git repo, provisioned O, wheels, and deployment."""
     interpreter = (
@@ -2866,6 +2867,8 @@ def _build_formal_geometry_env(
             "import_paths": import_paths,
         },
     }
+    if deployment_env_mutator is not None:
+        deployment_env_mutator(deployment_doc["environment"], base)
     deployment_raw = canonical_json(deployment_doc)
     deployment_path = private_dir / deployment_filename
     deployment_path.write_bytes(deployment_raw)
@@ -4175,3 +4178,411 @@ def test_legacy_score_approval_timestamp_parity_with_v02_score():
         )
         proc = _run_formal_cli(fx)
         assert proc.returncode == 0, proc.stderr
+
+
+# --- DECISIONS-29C item 1 tests: wheel path & root disjointness before opening any wheel ---
+
+
+def test_decisions_29c_wheel_path_and_root_relations_unit():
+    """Unit checks for component-wise normalized path/root rules without filesystem access."""
+    from unittest.mock import patch
+
+    def make_core(archive, root):
+        return {
+            "distribution": "virtualgpu",
+            "version": "0.24.0",
+            "archive": archive,
+            "root": root,
+            "modules": [["virtualgpu._core", "virtualgpu/_core.py"]],
+        }
+
+    # Positive: shared string prefixes with distinct path components must NOT false-positive.
+    good_core = make_core("/nonexistent/wroot_core.whl", "/nonexistent/wroot")
+    good_deps = [
+        {
+            "distribution": "jsonschema",
+            "wheel": "/nonexistent/wroot_dep1.whl",
+            "root": "/nonexistent/wroot_dep1",
+        },
+        {
+            "distribution": "rpds-py",
+            "wheel": "/nonexistent/wroot_dep1_extra_pkg.whl",
+            "root": "/nonexistent/wroot_dep1_extra",
+        },
+    ]
+    diag._verify_geometry_wheel_path_relations(good_core, good_deps)
+    # Also positive when a wheel sits in a sibling dir sharing the root string prefix.
+    diag._verify_geometry_wheel_path_relations(
+        make_core("/nonexistent/wroot2/core.whl", "/nonexistent/wroot"),
+        [
+            {
+                "distribution": "jsonschema",
+                "wheel": "/nonexistent/wroot_dep1_wheels/js.whl",
+                "root": "/nonexistent/wroot_dep1",
+            }
+        ],
+    )
+
+    # Negative 1: duplicate wheel archive paths.
+    for core, deps in (
+        (
+            make_core("/nonexistent/shared.whl", "/nonexistent/core_root"),
+            [
+                {
+                    "distribution": "jsonschema",
+                    "wheel": "/nonexistent/shared.whl",
+                    "root": "/nonexistent/dep1_root",
+                }
+            ],
+        ),
+        (
+            make_core("/nonexistent/core.whl", "/nonexistent/core_root"),
+            [
+                {
+                    "distribution": "jsonschema",
+                    "wheel": "/nonexistent/dup.whl",
+                    "root": "/nonexistent/dep1_root",
+                },
+                {
+                    "distribution": "rpds-py",
+                    "wheel": "/nonexistent/dup.whl",
+                    "root": "/nonexistent/dep2_root",
+                },
+            ],
+        ),
+    ):
+        with pytest.raises(ValueError, match="pairwise distinct"):
+            diag._verify_geometry_wheel_path_relations(core, deps)
+
+    # Negative 2: equal, containing, or nested wheel roots.
+    for core, deps in (
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/r"),
+            [
+                {
+                    "distribution": "jsonschema",
+                    "wheel": "/nonexistent/d.whl",
+                    "root": "/nonexistent/r",
+                }
+            ],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/r"),
+            [
+                {
+                    "distribution": "jsonschema",
+                    "wheel": "/nonexistent/d.whl",
+                    "root": "/nonexistent/r/sub",
+                }
+            ],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/r/sub"),
+            [
+                {
+                    "distribution": "jsonschema",
+                    "wheel": "/nonexistent/d.whl",
+                    "root": "/nonexistent/r",
+                }
+            ],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [
+                {"distribution": "a", "wheel": "/nonexistent/a.whl", "root": "/nonexistent/dep"},
+                {"distribution": "b", "wheel": "/nonexistent/b.whl", "root": "/nonexistent/dep"},
+            ],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [
+                {"distribution": "a", "wheel": "/nonexistent/a.whl", "root": "/nonexistent/dep"},
+                {
+                    "distribution": "b",
+                    "wheel": "/nonexistent/b.whl",
+                    "root": "/nonexistent/dep/sub",
+                },
+            ],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [
+                {
+                    "distribution": "a",
+                    "wheel": "/nonexistent/a.whl",
+                    "root": "/nonexistent/dep/sub",
+                },
+                {"distribution": "b", "wheel": "/nonexistent/b.whl", "root": "/nonexistent/dep"},
+            ],
+        ),
+    ):
+        with pytest.raises(ValueError, match="must not equal, contain, or lie inside"):
+            diag._verify_geometry_wheel_path_relations(core, deps)
+
+    # Negative 3: wheel archive path equals or lies inside any wheel root.
+    for core, deps in (
+        (make_core("/nonexistent/r", "/nonexistent/r"), []),
+        (make_core("/nonexistent/r/core.whl", "/nonexistent/r"), []),
+        (
+            make_core("/nonexistent/dep/core.whl", "/nonexistent/core_root"),
+            [{"distribution": "a", "wheel": "/nonexistent/a.whl", "root": "/nonexistent/dep"}],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [{"distribution": "a", "wheel": "/nonexistent/core_root", "root": "/nonexistent/dep"}],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [
+                {
+                    "distribution": "a",
+                    "wheel": "/nonexistent/core_root/a.whl",
+                    "root": "/nonexistent/dep",
+                }
+            ],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [{"distribution": "a", "wheel": "/nonexistent/dep", "root": "/nonexistent/dep"}],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [{"distribution": "a", "wheel": "/nonexistent/dep/a.whl", "root": "/nonexistent/dep"}],
+        ),
+        (
+            make_core("/nonexistent/c.whl", "/nonexistent/core_root"),
+            [
+                {
+                    "distribution": "a",
+                    "wheel": "/nonexistent/dep2/a.whl",
+                    "root": "/nonexistent/dep1",
+                },
+                {"distribution": "b", "wheel": "/nonexistent/b.whl", "root": "/nonexistent/dep2"},
+            ],
+        ),
+    ):
+        with pytest.raises(ValueError, match="must not equal or lie inside any wheel root"):
+            diag._verify_geometry_wheel_path_relations(core, deps)
+
+    # Direct helper guards reject BEFORE opening any wheel file or directory.
+    with (
+        patch.object(
+            diag, "read_private_file", side_effect=AssertionError("must not open wheel archive")
+        ),
+        patch.object(
+            diag, "open_directory", side_effect=AssertionError("must not open wheel root")
+        ),
+    ):
+        with pytest.raises(ValueError, match="must not equal or lie inside any wheel root"):
+            diag._verify_core_wheel_archive_and_tree(
+                make_core("/nonexistent/r/core.whl", "/nonexistent/r"),
+                "0" * 64,
+                "1" * 40,
+                lambda c, p: b"",
+            )
+        with pytest.raises(ValueError, match="must not equal, contain, or lie inside"):
+            diag._verify_dependency_wheels(
+                [
+                    {
+                        "distribution": "jsonschema",
+                        "wheel": "/nonexistent/js.whl",
+                        "root": "/nonexistent/core_root/nested",
+                    }
+                ],
+                {
+                    "jsonschema": {
+                        "distribution": "jsonschema",
+                        "version": "1",
+                        "wheel_sha256": "0" * 64,
+                        "roles": [],
+                    }
+                },
+                "/nonexistent/core_root",
+                "/nonexistent/checkout",
+            )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "core_archive_eq_dep_wheel",
+        "dep_wheels_equal",
+        "dep_root_inside_core_root",
+        "core_root_inside_dep_root",
+        "dep2_root_inside_dep1_root",
+        "core_archive_inside_core_root",
+        "dep_wheel_inside_core_root",
+        "dep1_wheel_inside_dep2_root",
+    ],
+)
+def test_formal_geometry_decisions_29c_wheel_path_relations_rejected_e2e(case):
+    """End-to-end -I -S -B CLI rejects every DECISIONS-29C violation BEFORE opening any wheel."""
+    import shutil
+    import tempfile
+
+    def mutate_env(env, base):
+        core = env["core"]
+        deps = env["dependency_wheels"]
+        if case == "core_archive_eq_dep_wheel":
+            deps[0]["wheel"] = core["archive"]
+        elif case == "dep_wheels_equal":
+            deps[1]["wheel"] = deps[0]["wheel"]
+        elif case == "dep_root_inside_core_root":
+            nested = Path(core["root"]) / "nested_dep"
+            shutil.copytree(deps[0]["root"], nested)
+            deps[0]["root"] = str(nested)
+        elif case == "core_root_inside_dep_root":
+            nested = Path(deps[0]["root"]) / "nested_core"
+            shutil.copytree(core["root"], nested)
+            core["root"] = str(nested)
+        elif case == "dep2_root_inside_dep1_root":
+            nested = Path(deps[0]["root"]) / "nested_dep2"
+            shutil.copytree(deps[1]["root"], nested)
+            deps[1]["root"] = str(nested)
+        elif case == "core_archive_inside_core_root":
+            inside = Path(core["root"]) / "core.whl"
+            shutil.copy2(core["archive"], inside)
+            core["archive"] = str(inside)
+        elif case == "dep_wheel_inside_core_root":
+            inside = Path(core["root"]) / "dep.whl"
+            shutil.copy2(deps[0]["wheel"], inside)
+            deps[0]["wheel"] = str(inside)
+        elif case == "dep1_wheel_inside_dep2_root":
+            inside = Path(deps[1]["root"]) / "dep1.whl"
+            shutil.copy2(deps[0]["wheel"], inside)
+            deps[0]["wheel"] = str(inside)
+        deps.sort(key=lambda item: item["root"])
+        # Recompute import_paths with updated roots so only DECISIONS-29C triggers rejection.
+        old_tail = env["import_paths"][-1]
+        default_prefix = env["import_paths"][: -(1 + len(deps) + 1)]
+        env["import_paths"] = [
+            *default_prefix,
+            core["root"],
+            *[item["root"] for item in deps],
+            old_tail,
+        ]
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-29c-") as temp:
+        fx = _build_formal_geometry_env(Path(temp), deployment_env_mutator=mutate_env)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: environment_before\n"
+        assert "Traceback" not in proc.stderr
+        assert temp not in proc.stderr
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+def test_formal_geometry_decisions_29c_rejects_before_opening_any_wheel_and_allows_shared_prefix():
+    """Verify (1) path-relation failure happens before any wheel open and (2) shared string prefixes pass."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    # (1) Prove formal entry rejects BEFORE opening core archive or any dependency wheel.
+    def make_unopenable_nested_env(env, base):
+        # Replace core archive with a non-existent path AND place dep[0].wheel inside core.root:
+        # if core archive were opened first, read_private_file would fail before checking relations.
+        env["core"]["archive"] = str(base / "does-not-exist-core.whl")
+        env["dependency_wheels"][0]["wheel"] = f"{env['core']['root']}/does-not-exist-dep.whl"
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-29c-order-") as temp:
+        fx = _build_formal_geometry_env(
+            Path(temp), deployment_env_mutator=make_unopenable_nested_env
+        )
+        # Run in an isolated -I -S -B subprocess executing the script as __main__-like namespace
+        # with read_private_file & open_directory spied to prove zero wheel opens occur before rejection.
+        probe = (
+            "import sys\n"
+            "checkout, dep_path = sys.argv[1], sys.argv[2]\n"
+            "entry = f'{checkout}/validation/v03_near_l2_diagnostic.py'\n"
+            "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+            "ns = {'__name__': '__main__', '__file__': entry}\n"
+            "exec(compile(src, entry, 'exec'), ns)\n"
+            "opened = []\n"
+            "rel_errors = []\n"
+            "orig_rel = ns['_verify_geometry_wheel_path_relations']\n"
+            "def spy_rel(core_wheel, deps):\n"
+            "    try:\n"
+            "        return orig_rel(core_wheel, deps)\n"
+            "    except ValueError as err:\n"
+            "        rel_errors.append(str(err))\n"
+            "        raise\n"
+            "ns['_verify_geometry_wheel_path_relations'] = spy_rel\n"
+            "orig_load_post = ns['_load_post_auth_modules']\n"
+            "def wrapped_load_post():\n"
+            "    orig_load_post()\n"
+            "    orig_read = ns['read_private_file']\n"
+            "    orig_open = ns['open_directory']\n"
+            "    def spy_read(p):\n"
+            "        opened.append(('read', p))\n"
+            "        return orig_read(p)\n"
+            "    def spy_open(p):\n"
+            "        opened.append(('open', p))\n"
+            "        return orig_open(p)\n"
+            "    ns['read_private_file'] = spy_read\n"
+            "    ns['open_directory'] = spy_open\n"
+            "ns['_load_post_auth_modules'] = wrapped_load_post\n"
+            "try:\n"
+            "    ns['run_formal_geometry'](dep_path, entry_file=entry)\n"
+            "except ns['GeometryRuleError'] as exc:\n"
+            "    assert str(exc) == 'Formal geometry failed: environment_before', str(exc)\n"
+            "    assert len(rel_errors) == 1 and 'must not equal or lie inside any wheel root' in rel_errors[0], rel_errors\n"
+            "    assert not any('.whl' in p or '/wheel/' in p or '/deps/' in p for _, p in opened), opened\n"
+            "else:\n"
+            "    raise AssertionError('Expected environment_before failure')\n"
+        )
+        proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                probe,
+                str(fx["checkout"]),
+                str(fx["deployment_path"]),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    # (2) Positive end-to-end -I -S -B CLI: wheel roots and archives share literal string prefixes
+    #     (.../wroot, .../wroot_js, .../wroot_rpds, .../wroot_core.whl) with distinct path components.
+    def relocate_shared_prefix(env, base):
+        core = env["core"]
+        deps = env["dependency_wheels"]
+        new_core_root = base / "wroot"
+        new_core_whl = base / "wroot_core.whl"
+        shutil.move(core["root"], new_core_root)
+        shutil.move(core["archive"], new_core_whl)
+        core["root"] = str(new_core_root)
+        core["archive"] = str(new_core_whl)
+        for idx, item in enumerate(deps):
+            tag = "js" if item["distribution"] == "jsonschema" else f"dep{idx}"
+            new_root = base / f"wroot_{tag}"
+            new_whl = base / f"wroot_{tag}_archive.whl"
+            shutil.move(item["root"], new_root)
+            shutil.move(item["wheel"], new_whl)
+            item["root"] = str(new_root)
+            item["wheel"] = str(new_whl)
+        deps.sort(key=lambda item: item["root"])
+        old_tail = env["import_paths"][-1]
+        default_prefix = env["import_paths"][: -(1 + len(deps) + 1)]
+        env["import_paths"] = [
+            *default_prefix,
+            core["root"],
+            *[item["root"] for item in deps],
+            old_tail,
+        ]
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-29c-ok-") as temp:
+        fx = _build_formal_geometry_env(Path(temp), deployment_env_mutator=relocate_shared_prefix)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == ""
+        assert proc.stderr == ""
+        assert (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
