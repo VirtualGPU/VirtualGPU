@@ -3439,7 +3439,6 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
         raise CheckError(f"{label}.dependency_wheels: expected list")
     prev_dep_root: str | None = None
     seen_dep_dists: set[str] = set()
-    seen_dep_wheels: set[str] = set()
     dep_roots: list[str] = []
     for idx, dw_raw in enumerate(dep_wheels):
         dw = _require_exact_keys(
@@ -3455,11 +3454,8 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
             raise CheckError(f"{label}.dependency_wheels: must be strictly sorted by unique root")
         if dw["distribution"] in seen_dep_dists:
             raise CheckError(f"{label}.dependency_wheels: duplicate distribution rejected")
-        if dw["wheel"] in seen_dep_wheels:
-            raise CheckError(f"{label}.dependency_wheels: duplicate wheel path rejected")
         prev_dep_root = dw["root"]
         seen_dep_dists.add(dw["distribution"])
-        seen_dep_wheels.add(dw["wheel"])
         dep_roots.append(dw["root"])
 
     libs = rec["libraries"]
@@ -3484,10 +3480,22 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
         if _has_site_or_dist_packages(parts):
             raise CheckError(f"{label}.standard_library.roots: site-packages/dist-packages rejected")
 
+    # DECISIONS-29C §1: wheel archive uniqueness, root non-overlap, and archive-outside-root (normalized path prefix)
+    all_wheel_archives = [rec["numpy_wheel"], fw["archive"], *(dw["wheel"] for dw in dep_wheels)]
+    if len(set(all_wheel_archives)) != len(all_wheel_archives):
+        raise CheckError(f"{label}: wheel archive paths must be pairwise distinct")
+
     all_wheel_roots = [rec["numpy_root"], fw["root"], *dep_roots]
     wheel_roots = set(all_wheel_roots)
-    if len(wheel_roots) != len(all_wheel_roots):
-        raise CheckError(f"{label}: wheel roots must be distinct")
+    for i in range(len(all_wheel_roots)):
+        for j in range(i + 1, len(all_wheel_roots)):
+            if _paths_overlap(all_wheel_roots[i], all_wheel_roots[j]):
+                raise CheckError(f"{label}: wheel roots must be distinct and non-overlapping")
+
+    for arch in all_wheel_archives:
+        for wroot in all_wheel_roots:
+            if arch == wroot or arch.startswith(wroot + "/"):
+                raise CheckError(f"{label}: wheel archive path must not equal or lie inside any wheel root")
 
     imp = rec["import_paths"]
     if type(imp) is not list or not imp:

@@ -4565,7 +4565,7 @@ def test_decisions29_dependency_wheels_and_import_paths(
         (lambda r: r.__setitem__("dependency_wheels", [
             {"distribution": "attrs", "wheel": str(tmp_path / "same.whl"), "root": str(dep_a)},
             {"distribution": "jsonschema", "wheel": str(tmp_path / "same.whl"), "root": str(dep_b)},
-        ]), "duplicate wheel path"),
+        ]), "wheel archive paths must be pairwise distinct"),
         (lambda r: r.__setitem__("dependency_wheels", [
             {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(np_root)},
         ]), "wheel roots must be distinct"),
@@ -4654,6 +4654,11 @@ class _FaultSelector:
         return self._real.register(fileobj, *args, **kwargs)
 
     def unregister(self, fileobj):
+        if self._mode == "unregister_stdin" and fileobj is self._stdin:
+            self._unreg_calls += 1
+            if self._unreg_calls > 5:
+                raise AssertionError("infinite loop in selector unregister_stdin when guard disabled")
+            raise KeyError("injected unregister_stdin failure")
         if self._mode == "unregister_pipe" and fileobj is not self._stdin:
             self._unreg_calls += 1
             if self._unreg_calls > 5:
@@ -4711,6 +4716,7 @@ _FAKE_BATCH_OID = hashlib.sha1(b"blob 3\0abc").hexdigest()
         ("R193", "cannot inspect packed-refs"),
         ("R197", "Failed to launch offline Git subprocess"),
         ("R199", "Failed to launch git cat-file --batch subprocess"),
+        ("R207", "failed inspecting forbidden repository entry"),
         ("R268", "Failed inspecting held repository directory descriptors"),
         ("F205", "Failed writing request to git cat-file --batch"),
         ("F206", "Short zero write to git cat-file --batch stdin"),
@@ -4719,6 +4725,9 @@ _FAKE_BATCH_OID = hashlib.sha1(b"blob 3\0abc").hexdigest()
         ("F230", "I/O error draining git cat-file --batch"),
         ("F231", "Selector error unregistering pipe on close"),
         ("F234", "Failed waiting for git cat-file --batch exit"),
+        ("F251", "Selector setup error for git cat-file --batch"),
+        ("F257", "Selector error unregistering stdin"),
+        ("F259", "Selector error unregistering pipe"),
     ],
 )
 def test_b1_fault_injection_31_oserror_and_io_guards(
@@ -4846,7 +4855,7 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
                     )
         return
 
-    if case_id in ("R166", "R168", "R169", "R172", "R174", "R176", "R177", "R184", "R188", "R193"):
+    if case_id in ("R166", "R168", "R169", "R172", "R174", "R176", "R177", "R184", "R188", "R193", "R207"):
         repo = tmp_path / f"repo_{case_id}"
         _init_formal_temp_repo(repo)
         c1 = _commit_file(repo, "a.txt", b"a\n", "c1")
@@ -4862,6 +4871,7 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
             "R184": ("open", "_admit_repository_open", errno.EMFILE, first_is("objects")),
             "R188": ("open", "_admit_repository_open", errno.EMFILE, first_is("refs")),
             "R193": ("lstat", "_admit_repository_open", errno.EIO, first_is("packed-refs")),
+            "R207": ("lstat", "_check_no_entry", errno.EIO, first_is("alternates")),
         }[case_id]
         attr, caller, code, pred = spec
         with _inject_for_caller(os, attr, caller, _boom_oserror(code), pred):
@@ -4899,14 +4909,37 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
                 entry._CatFileBatch(str(tmp_path))
         return
 
-    # _CatFileBatch cases: F205, F206, F208, F228, F230, F231, F234
-    body = "sys.stdin.buffer.readline()\ntime.sleep(8)\n" if case_id == "F206" else _FAKE_BATCH_GOOD_BODY
+    # _CatFileBatch cases: F205, F206, F208, F228, F230, F231, F234, F251, F257, F259
+    if case_id == "F206":
+        body = "sys.stdin.buffer.readline()\ntime.sleep(8)\n"
+    elif case_id == "F259":
+        body = "sys.stdin.buffer.readline()\nsys.exit(0)\n"
+    else:
+        body = _FAKE_BATCH_GOOD_BODY
     fake_git = _make_fake_batch_script(tmp_path, body)
     with monkeypatch.context() as mp:
         mp.setattr(entry, "FORMAL_GIT_EXECUTABLE", str(fake_git))
         batch = entry._CatFileBatch(str(tmp_path))
         try:
-            if case_id == "F205":
+            if case_id == "F251":
+                with _inject_for_caller(
+                    selectors, "DefaultSelector", "_pump_io", lambda r, _a, _k: _FaultSelector(r(), "register", batch._proc.stdin)
+                ):
+                    with pytest.raises(entry.CheckError, match=expected_msg):
+                        batch.read_object(_FAKE_BATCH_OID)
+            elif case_id == "F257":
+                with _inject_for_caller(
+                    selectors, "DefaultSelector", "_pump_io", lambda r, _a, _k: _FaultSelector(r(), "unregister_stdin", batch._proc.stdin)
+                ):
+                    with pytest.raises(entry.CheckError, match=expected_msg):
+                        batch.read_object(_FAKE_BATCH_OID)
+            elif case_id == "F259":
+                with _inject_for_caller(
+                    selectors, "DefaultSelector", "_pump_io", lambda r, _a, _k: _FaultSelector(r(), "unregister_pipe", batch._proc.stdin)
+                ):
+                    with pytest.raises(entry.CheckError, match=expected_msg):
+                        batch.read_object(_FAKE_BATCH_OID)
+            elif case_id == "F205":
                 with _inject_for_caller(os, "write", "_pump_io", _boom_oserror(errno.EPIPE)):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         batch.read_object(_FAKE_BATCH_OID)
@@ -5705,3 +5738,123 @@ def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
                 bad_dep["runtime"]["dependency_wheels"] = bad_dw
             with pytest.raises(entry.CheckError, match=msg):
                 entry.observe_and_verify_checker_environment(env_valid, bad_dep)
+
+
+def test_r4_b1_a548_f264_and_decisions29c_wheel_disjointness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 14 r4 B1 (A548, F264) and DECISIONS-29C §1 wheel archive/root disjointness."""
+    # 1. A548: maxima.e negative or non-decimal rejected with fixed CheckError message
+    s2_base = _base_stage2_receipt()
+    for bad_e in ("-1", "-0.5", "abc", "NaN"):
+        bs2 = copy.deepcopy(s2_base)
+        bs2["families"]["gemm"]["class_b"]["maxima"]["e"] = bad_e
+        with pytest.raises(entry.CheckError, match=r"stage2_receipt\.families\.gemm\.class_b\.maxima\.e"):
+            entry.validate_stage2_receipt(bs2)
+
+    # 2. F264: header declares size over GIT_STDOUT_LIMIT without sending payload -> must fail in <2s
+    fake_git = _make_fake_batch_script(
+        tmp_path,
+        "oid = sys.stdin.buffer.readline().strip()\n"
+        "out.write(oid + b' blob 999999\\n'); out.flush()\n"
+        "time.sleep(8)\n",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "FORMAL_GIT_EXECUTABLE", str(fake_git))
+        mp.setattr(entry, "GIT_STDOUT_LIMIT", 4096)
+        batch = entry._CatFileBatch(str(tmp_path))
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(entry.CheckError, match="exceeded 64 MiB limit"):
+                batch.read_object("a" * 40)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 2.0, f"F264 waited too long ({elapsed:.2f}s)"
+            assert batch._failed is True
+            batch._proc.wait(timeout=3.0)
+            assert batch._proc.returncode is not None
+        finally:
+            try:
+                batch.close()
+            except entry.CheckError:
+                pass
+
+    # 3. DECISIONS-29C §1: normalized component-wise wheel archive uniqueness, root non-overlap, archive-outside-root
+    # Positive: sibling names sharing a string prefix (/w/root vs /w/root2, archive /w/root2.whl) are disjoint and accepted
+    rt_ok = {
+        "interpreter": NO_SYMLINK_PYTHON,
+        "numpy_wheel": "/tmp/d29c/root.whl",
+        "numpy_root": "/tmp/d29c/root",
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "0.3.0",
+            "archive": "/tmp/d29c/root2.whl",
+            "root": "/tmp/d29c/root2",
+            "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
+        },
+        "dependency_wheels": [
+            {"distribution": "attrs", "wheel": "/tmp/d29c/root3.whl", "root": "/tmp/d29c/root3"},
+            {"distribution": "jsonschema", "wheel": "/tmp/d29c/root30.whl", "root": "/tmp/d29c/root30"},
+        ],
+        "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
+        "import_paths": [
+            *NO_SYMLINK_PROBE["sys_path"],
+            "/tmp/d29c/root",
+            "/tmp/d29c/root2",
+            "/tmp/d29c/root3",
+            "/tmp/d29c/root30",
+            "/tmp/d29c/co",
+        ],
+        "expectation": f"/tmp/d29c/{SPEC_PRIVATE_RUNTIME_FILENAME}",
+        "runtime_expectation_sha256": "4" * 64,
+    }
+    entry._validate_fit_runtime_paths(rt_ok, label="rt")
+
+    # Negative: pairwise archive collisions
+    for mut in (
+        lambda r: r["formal_wheel"].__setitem__("archive", r["numpy_wheel"]),
+        lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["numpy_wheel"]),
+        lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["formal_wheel"]["archive"]),
+        lambda r: r["dependency_wheels"][1].__setitem__("wheel", r["dependency_wheels"][0]["wheel"]),
+    ):
+        bad = copy.deepcopy(rt_ok)
+        mut(bad)
+        with pytest.raises(entry.CheckError, match="wheel archive paths must be pairwise distinct"):
+            entry._validate_fit_runtime_paths(bad, label="rt")
+
+    # Negative: wheel root overlap (nested or equal)
+    for mut in (
+        lambda r: (
+            r["dependency_wheels"][0].__setitem__("root", "/tmp/d29c/root/sub"),
+            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root", "/tmp/d29c/root2", "/tmp/d29c/root/sub", "/tmp/d29c/root30", "/tmp/d29c/co"]),
+        ),
+        lambda r: (
+            r.__setitem__("numpy_root", "/tmp/d29c/root3/sub"),
+            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root3/sub", "/tmp/d29c/root2", "/tmp/d29c/root3", "/tmp/d29c/root30", "/tmp/d29c/co"]),
+        ),
+        lambda r: (
+            r["formal_wheel"].__setitem__("root", "/tmp/d29c/root/fw"),
+            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root", "/tmp/d29c/root/fw", "/tmp/d29c/root3", "/tmp/d29c/root30", "/tmp/d29c/co"]),
+        ),
+        lambda r: (
+            r["dependency_wheels"][1].__setitem__("root", "/tmp/d29c/root3/nested"),
+            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root", "/tmp/d29c/root2", "/tmp/d29c/root3", "/tmp/d29c/root3/nested", "/tmp/d29c/co"]),
+        ),
+    ):
+        bad = copy.deepcopy(rt_ok)
+        mut(bad)
+        with pytest.raises(entry.CheckError, match="wheel roots must be distinct and non-overlapping"):
+            entry._validate_fit_runtime_paths(bad, label="rt")
+
+    # Negative: wheel archive equals or lies inside any wheel root
+    for mut in (
+        lambda r: r.__setitem__("numpy_wheel", r["numpy_root"]),
+        lambda r: r.__setitem__("numpy_wheel", r["numpy_root"] + "/numpy.whl"),
+        lambda r: r["formal_wheel"].__setitem__("archive", r["dependency_wheels"][0]["root"] + "/vgpu.whl"),
+        lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["dependency_wheels"][0]["root"]),
+        lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["formal_wheel"]["root"] + "/attrs.whl"),
+    ):
+        bad = copy.deepcopy(rt_ok)
+        mut(bad)
+        with pytest.raises(entry.CheckError, match="wheel archive path must not equal or lie inside any wheel root"):
+            entry._validate_fit_runtime_paths(bad, label="rt")
