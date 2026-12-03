@@ -4868,3 +4868,125 @@ def test_formal_geometry_decisions_29d_allows_non_reserved_underscore_name_e2e()
         assert proc.stdout == ""
         assert proc.stderr == ""
         assert (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+
+# --- 64-bit x86_64 interpreter & closed x86_64 platform tag tests ---
+
+
+def test_geometry_requires_64bit_x86_64_interpreter_and_rejects_32bit_userspace():
+    """Reject 32-bit CPython userspace on 64-bit x86_64 kernel and any non-x86_64 architecture."""
+    import subprocess
+    import tempfile
+    from unittest.mock import patch
+
+    base_kw = {
+        "py_major": 3,
+        "py_minor": 12,
+        "is_cpython": True,
+        "plat_system": "linux",
+        "glibc_version": (2, 39),
+    }
+
+    # 11's counterexample: simulated 32-bit CPython userspace on a 64-bit x86_64 Linux kernel.
+    with (
+        patch.object(diag.platform, "machine", return_value="x86_64"),
+        patch.object(sys, "maxsize", 2**31 - 1),
+    ):
+        for tag in (
+            "cp312-cp312-linux_x86_64",
+            "cp312-cp312-manylinux_2_17_x86_64",
+            "cp312-cp312-manylinux2014_x86_64",
+            "cp312-abi3-linux_x86_64",
+            "cp312-cp312-linux_i686",
+            "py3-none-any",
+            "py312-none-any",
+        ):
+            assert not diag._wheel_tag_compatible(tag, **base_kw), tag
+        with pytest.raises(ValueError, match="64-bit x86_64 Linux interpreter"):
+            diag._require_approved_x86_64_interpreter()
+        with pytest.raises(ValueError, match="64-bit x86_64 Linux interpreter"):
+            diag._verify_wheel_interpreter_tag(b"not-opened-before-width-check", **base_kw)
+
+    # Generic non-x86_64 architectures (even 64-bit aarch64) are disallowed; no generic <arch>.
+    for bad_arch, bad_tag in (
+        ("aarch64", "cp312-cp312-linux_aarch64"),
+        ("aarch64", "cp312-cp312-manylinux_2_17_aarch64"),
+        ("aarch64", "py3-none-any"),
+        ("i686", "cp312-cp312-linux_i686"),
+        ("riscv64", "cp312-cp312-linux_riscv64"),
+    ):
+        assert not diag._wheel_tag_compatible(
+            bad_tag, **base_kw, machine=bad_arch, maxsize=2**63 - 1
+        ), (bad_arch, bad_tag)
+        with pytest.raises(ValueError, match="64-bit x86_64 Linux interpreter"):
+            diag._verify_wheel_interpreter_tag(
+                b"not-opened", **base_kw, machine=bad_arch, maxsize=2**63 - 1
+            )
+
+    # Non-64-bit maxsize values are refused even on x86_64.
+    for bad_maxsize in (2**31 - 1, 0, 2**63):
+        assert not diag._wheel_tag_compatible(
+            "cp312-cp312-linux_x86_64", **base_kw, machine="x86_64", maxsize=bad_maxsize
+        ), bad_maxsize
+
+    # Positive: 64-bit x86_64 Linux accepts only x86_64 and pure-Python tags.
+    for ok_tag in (
+        "py3-none-any",
+        "py312-none-any",
+        "cp312-cp312-linux_x86_64",
+        "cp312-cp312-manylinux1_x86_64",
+        "cp312-cp312-manylinux2010_x86_64",
+        "cp312-cp312-manylinux2014_x86_64",
+        "cp312-cp312-manylinux_2_5_x86_64",
+        "cp312-cp312-manylinux_2_17_x86_64",
+        "cp38-abi3-manylinux_2_17_x86_64",
+    ):
+        assert diag._wheel_tag_compatible(ok_tag, **base_kw, machine="x86_64", maxsize=2**63 - 1), (
+            ok_tag
+        )
+    for foreign_tag in (
+        "cp312-cp312-linux_aarch64",
+        "cp312-cp312-linux_i686",
+        "cp312-cp312-manylinux_2_17_aarch64",
+    ):
+        assert not diag._wheel_tag_compatible(
+            foreign_tag, **base_kw, machine="x86_64", maxsize=2**63 - 1
+        ), foreign_tag
+
+    # End-to-end -I -S -B formal CLI simulation: 32-bit userspace and non-x86_64 machine
+    # both fail with the exact fixed error before touching wheels or writing markers/artifacts.
+    with tempfile.TemporaryDirectory(prefix="v03-geom-width-cli-") as temp:
+        fx = _build_formal_geometry_env(Path(temp))
+        for patch_snippet in (
+            "sys.maxsize = 2**31 - 1\nplatform.machine = lambda: 'x86_64'\n",
+            "platform.machine = lambda: 'aarch64'\n",
+        ):
+            driver = (
+                "import platform, sys\n"
+                "entry, dep_path = sys.argv[1], sys.argv[2]\n"
+                "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+                "ns = {'__name__': '__main__', '__file__': entry}\n"
+                "exec(compile(src, entry, 'exec'), ns)\n"
+                + patch_snippet
+                + "raise SystemExit(ns['main'](['--deployment', dep_path]))\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 1, proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()

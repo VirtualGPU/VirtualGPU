@@ -544,6 +544,7 @@ def _verify_interpreter_and_environment(
     from validation.v03_artifacts import private_path as _private_path
     from validation.v03_artifacts import read_private_file as _read_private_file
 
+    _require_approved_x86_64_interpreter()
     flags = {name: getattr(sys.flags, name) == 1 for name in STARTUP_FLAG_NAMES}
     if flags != expectation["startup_flags"]:
         raise ValueError("Geometry requires -I -S -B startup flags")
@@ -711,10 +712,27 @@ def _checked_core_wheel_modules(rows):
     return tuple((row[0], row[1]) for row in rows)
 
 
+_APPROVED_ARCH = "x86_64"
+_APPROVED_MAXSIZE = 2**63 - 1
 _ABI3_PY_TAG_RE = re.compile(r"cp3([2-9]|[1-9][0-9]+)")
-_MANYLINUX_2_RE = re.compile(r"manylinux_2_([5-9]|[1-9][0-9]+)_(.+)")
+_MANYLINUX_2_RE = re.compile(r"manylinux_2_([5-9]|[1-9][0-9]+)_x86_64")
 _GLIBC_VERSION_RE = re.compile(r"glibc (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.[0-9]+)?")
 _UNSET = object()
+
+
+def _require_approved_x86_64_interpreter(*, plat_system=None, machine=None, maxsize=None):
+    """Require a 64-bit x86_64 Linux interpreter before any platform or wheel tag check."""
+    if plat_system is None:
+        plat_system = sys.platform
+    if machine is None:
+        machine = platform.machine()
+    if maxsize is None:
+        maxsize = sys.maxsize
+    if plat_system != "linux" or machine != _APPROVED_ARCH or maxsize != _APPROVED_MAXSIZE:
+        raise ValueError(
+            "Geometry requires a 64-bit x86_64 Linux interpreter "
+            "(platform.machine() == 'x86_64' and sys.maxsize == 2**63 - 1)"
+        )
 
 
 def _host_glibc_version():
@@ -730,10 +748,8 @@ def _host_glibc_version():
     return int(match.group(1)), int(match.group(2))
 
 
-def _linux_platform_tag_compatible(plat_tag, machine, glibc_version):
-    if not machine:
-        return False
-    if plat_tag == f"linux_{machine}":
+def _linux_x86_64_platform_tag_compatible(plat_tag, glibc_version):
+    if plat_tag == "linux_x86_64":
         return True
     if (
         glibc_version is None
@@ -746,14 +762,14 @@ def _linux_platform_tag_compatible(plat_tag, machine, glibc_version):
         return False
     glibc_minor = glibc_version[1]
     legacy = {
-        f"manylinux1_{machine}": 5,
-        f"manylinux2010_{machine}": 12,
-        f"manylinux2014_{machine}": 17,
+        "manylinux1_x86_64": 5,
+        "manylinux2010_x86_64": 12,
+        "manylinux2014_x86_64": 17,
     }
     if plat_tag in legacy:
         return glibc_minor >= legacy[plat_tag]
     ml_match = _MANYLINUX_2_RE.fullmatch(plat_tag)
-    if ml_match is not None and ml_match.group(2) == machine:
+    if ml_match is not None:
         req_minor = int(ml_match.group(1))
         return 5 <= req_minor <= glibc_minor
     return False
@@ -767,14 +783,18 @@ def _wheel_tag_compatible(
     is_cpython=None,
     plat_system=None,
     machine=None,
+    maxsize=None,
     glibc_version=_UNSET,
 ):
-    """Check one wheel Tag against the closed approved allowlist for the geometry interpreter.
+    """Check one wheel Tag against the closed approved allowlist for 64-bit x86_64 Linux CPython.
 
-    For CPython 3.12 on Linux x86_64 accepts only:
+    Before any tag check, requires a 64-bit x86_64 Linux interpreter
+    (platform.machine() == 'x86_64' and sys.maxsize == 2**63 - 1).
+    Then accepts only:
     - py3-none-any, py312-none-any
-    - cp312-cp312-{linux_<arch>, manylinux*_<arch>}
-    - cp3N-abi3-{linux_<arch>, manylinux*_<arch>} with 2 <= N <= py_minor
+    - cp312-cp312-{linux_x86_64, manylinux1_x86_64, manylinux2010_x86_64, manylinux2014_x86_64, manylinux_2_N_x86_64}
+    - cp3N-abi3-{linux_x86_64, manylinux1_x86_64, manylinux2010_x86_64, manylinux2014_x86_64, manylinux_2_N_x86_64}
+      with 2 <= N <= py_minor
     """
     if py_major is None:
         py_major = sys.version_info.major
@@ -786,9 +806,18 @@ def _wheel_tag_compatible(
         plat_system = sys.platform
     if machine is None:
         machine = platform.machine()
+    if maxsize is None:
+        maxsize = sys.maxsize
     if glibc_version is _UNSET:
         glibc_version = _host_glibc_version()
-    if type(tag) is not str or tag.count("-") != 2 or not is_cpython or plat_system != "linux":
+    if (
+        plat_system != "linux"
+        or machine != _APPROVED_ARCH
+        or maxsize != _APPROVED_MAXSIZE
+        or not is_cpython
+        or type(tag) is not str
+        or tag.count("-") != 2
+    ):
         return False
     py_tag, abi_tag, plat_tag = tag.split("-")
     cp_exact = f"cp{py_major}{py_minor}"
@@ -798,16 +827,14 @@ def _wheel_tag_compatible(
     if plat_tag == "any":
         return False
     if abi_tag == cp_exact:
-        return py_tag == cp_exact and _linux_platform_tag_compatible(
-            plat_tag, machine, glibc_version
-        )
+        return py_tag == cp_exact and _linux_x86_64_platform_tag_compatible(plat_tag, glibc_version)
     if abi_tag == "abi3":
         if py_major != 3:
             return False
         match = _ABI3_PY_TAG_RE.fullmatch(py_tag)
         if match is None or not (2 <= int(match.group(1)) <= py_minor):
             return False
-        return _linux_platform_tag_compatible(plat_tag, machine, glibc_version)
+        return _linux_x86_64_platform_tag_compatible(plat_tag, glibc_version)
     return False
 
 
@@ -819,9 +846,11 @@ def _verify_wheel_interpreter_tag(
     is_cpython=None,
     plat_system=None,
     machine=None,
+    maxsize=None,
     glibc_version=_UNSET,
 ):
-    """Require at least one Tag in .dist-info/WHEEL to fit the geometry interpreter."""
+    """Require 64-bit x86_64 Linux interpreter and at least one compatible Tag in .dist-info/WHEEL."""
+    _require_approved_x86_64_interpreter(plat_system=plat_system, machine=machine, maxsize=maxsize)
     zip_target = (
         io.BytesIO(archive_source)
         if isinstance(archive_source, (bytes, bytearray))
@@ -842,6 +871,7 @@ def _verify_wheel_interpreter_tag(
             is_cpython=is_cpython,
             plat_system=plat_system,
             machine=machine,
+            maxsize=maxsize,
             glibc_version=glibc_version,
         )
         for tag in tags
