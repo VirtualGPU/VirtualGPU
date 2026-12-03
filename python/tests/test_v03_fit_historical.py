@@ -4,6 +4,7 @@ import math
 import os
 import struct
 from contextlib import contextmanager
+from copy import deepcopy
 from hashlib import sha256
 
 import pytest
@@ -38,6 +39,19 @@ def by_family(gemm, attention=()):
     return {"gemm": gemm, "attention": attention}
 
 
+def inventory(rows):
+    return {
+        family: [
+            {
+                **{field: row[field] for field in ("source", "case_id", "config_id", "cache")},
+                "report_sha256": ["b" * 64, "a" * 64, "c" * 64],
+            }
+            for row in items
+        ]
+        for family, items in rows.items()
+    }
+
+
 def test_order_rows_uses_python_string_order_and_keeps_the_original_split():
     rows = [
         matrix_row("case2"),
@@ -47,7 +61,9 @@ def test_order_rows_uses_python_string_order_and_keeps_the_original_split():
         matrix_row("case1", device="rtx4070", split="development"),
         matrix_row("case2", family="attention"),
     ]
-    ordered = workflow.order_rows(by_family(rows[:5], rows[5:]), by_family(rows[4::-1], rows[5:]))
+    ordered = workflow.order_rows(
+        by_family(rows[:5], rows[5:]), inventory(by_family(rows[4::-1], rows[5:]))
+    )
     assert list(ordered) == ["gemm", "attention"]
     assert ordered["gemm"] == [rows[i] for i in (3, 1, 2, 0, 4)]
     assert ordered["attention"] == [rows[5]]
@@ -74,13 +90,13 @@ def test_matrix_inventory_rejects_identity_drift(change):
     with pytest.raises(
         ValueError, match="Duplicate|Missing or extra|provenance differs|matrix row fields"
     ):
-        workflow.order_rows(by_family(rows), by_family(expected))
+        workflow.order_rows(by_family(rows), inventory(by_family(expected)))
 
 
 def test_inventory_with_duplicate_expectations_stops():
     row = matrix_row("case1")
     with pytest.raises(ValueError, match="Duplicate"):
-        workflow.order_rows(by_family([row]), by_family([row, row]))
+        workflow.order_rows(by_family([row]), inventory(by_family([row, row])))
 
 
 def test_canonical_json_retains_signed_zero_and_round_trips_binary64():
@@ -293,7 +309,7 @@ def test_synthetic_matrix_publication_feeds_both_numerical_fits(tmp_path):
         for i, row in enumerate(family_rows):
             row["tile"]["values"] = [float((i + 1) * value) for value in row["tile"]["values"]]
             row["measured_ns"] = float(10 * (i + 1))
-    identities = {family: list(reversed(items)) for family, items in rows.items()}
+    identities = inventory({family: list(reversed(items)) for family, items in rows.items()})
     ordered = workflow.order_rows(rows, identities)
     output = tmp_path / "matrix.json"
     workflow.publish_once(output, tmp_path / "matrix.started", attempt={}, build=lambda: ordered)
@@ -385,3 +401,794 @@ def test_solve_rejects_unordered_rows_in_either_family_before_solving(
         ValueError, match=f"Historical {family} row keys must be strictly increasing"
     ):
         workflow.solve_families(rows)
+
+
+def history_fixture():
+    gemm_sources = [
+        "gb10-phase2-primary",
+        "gb10-phase2-secondary",
+        "v02-gb10-gemm",
+        "rtx4070-m2-development",
+        "rtx4070-phase1-workload-holdout",
+        "v02-rtx4070-gemm",
+    ]
+    attention_sources = [
+        "v02-gb10-attention",
+        "rtx4070-phase4-development",
+        "rtx4070-phase4-v02-holdout",
+    ]
+    gemm = {key: {"cases": {f"g{i}": [128, 256, 128] for i in range(9)}} for key in gemm_sources}
+    gemm["v02-rtx4070-gemm"]["cases"]["v02-rtx4070-prefill-1536"] = gemm["v02-rtx4070-gemm"][
+        "cases"
+    ].pop("g8")
+    return {
+        "gemm": gemm,
+        "attention": {
+            key: {"cases": {f"a{i}": 512 for i in range(8)}} for key in attention_sources
+        },
+    }
+
+
+def test_report_plan_derives_exact_names_and_preserves_numbered_retry():
+    plan, paths = workflow.report_plan(history_fixture())
+    assert len(paths) == 261
+    assert plan["rtx4070-m2-development"]["g0"]["warm"] == (
+        "reports/results/m2/g0-session-1.json",
+        "reports/results/m2/g0-session-2.json",
+        "reports/results/m2/g0-session-3.json",
+    )
+    assert plan["rtx4070-m2-development"]["g0"]["cold"] == (
+        "reports/results/m2/clean-cold/g0-session-1.json",
+        "reports/results/m2/clean-cold/g0-session-2.json",
+        "reports/results/m2/clean-cold/g0-session-3.json",
+    )
+    assert plan["rtx4070-v02-gemm"]["v02-rtx4070-prefill-1536"]["cold"] == (
+        "reports/results/v02-rtx4070/gemm/sealed/v02-rtx4070-prefill-1536-session-1.json",
+        "reports/results/v02-rtx4070/retry-prefill-1536-session-2/gemm/sealed/"
+        "v02-rtx4070-prefill-1536-session-2.json",
+        "reports/results/v02-rtx4070/gemm/sealed/v02-rtx4070-prefill-1536-session-3.json",
+    )
+    assert (
+        "reports/results/v02-rtx4070/gemm/sealed/v02-rtx4070-prefill-1536-session-2.json"
+        not in paths
+    )
+    assert "reports/results/phase2-gb10/primary/sealed/g0-session-3.json" in paths
+    assert "reports/results/phase2-gb10/secondary/sealed/g0-session-3.json" in paths
+    assert "reports/results/attention-fde371d/development/a0-session-2.json" in paths
+
+
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        ("substitute", "independent file plan"),
+        ("duplicate", "Duplicate historical manifest"),
+        ("receipt", "published receipt"),
+        ("wrong-manifest-sha", "manifest SHA-256 mismatch"),
+    ],
+)
+def test_manifest_mismatch_precedes_legacy_verifier(tmp_path, monkeypatch, fault, message):
+    _, names = workflow.report_plan(history_fixture())
+    fixed = {
+        "build_list.py",
+        "copy-log.json",
+        "copy_reports.py",
+        "report-list.json",
+        "index/attention-training-inputs.json",
+        "index/fit_historical.py",
+        "index/gemm-training-inputs.json",
+    }
+    fixture_report = "reports/results/m2/g0-session-1.json"
+    files = {name: "b" * 64 for name in names | fixed}
+    receipts = {fixture_report: "b" * 64}
+    if fault == "substitute":
+        files["reports/results/m2/unknown-session-1.json"] = files.pop(fixture_report)
+    elif fault == "receipt":
+        receipts[fixture_report] = "a" * 64
+    raw = "".join(f"{digest}  {name}\n" for name, digest in files.items()).encode()
+    if fault == "duplicate":
+        raw += raw.splitlines(keepends=True)[0]
+    (tmp_path / "SHA256SUMS").write_bytes(raw)
+    monkeypatch.setattr(
+        workflow,
+        "MANIFEST_SHA256",
+        "a" * 64 if fault == "wrong-manifest-sha" else sha256(raw).hexdigest(),
+    )
+    monkeypatch.setattr(
+        workflow, "verify_historical_inputs", lambda _: pytest.fail("report opened")
+    )
+    with pytest.raises(ValueError, match=message):
+        workflow._bound_copy(tmp_path, names, receipts)
+
+
+def test_planned_synthetic_copy_uses_legacy_verifier(tmp_path, monkeypatch):
+    from validation import v03_historical_inputs as legacy
+
+    _, names = workflow.report_plan(history_fixture())
+    fixed = {
+        "build_list.py",
+        "copy-log.json",
+        "copy_reports.py",
+        "report-list.json",
+        "index/attention-training-inputs.json",
+        "index/fit_historical.py",
+        "index/gemm-training-inputs.json",
+    }
+    lines = []
+    digest = sha256(b"{}\n").hexdigest()
+    for name in sorted(names | fixed):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{}\n")
+        lines.append(f"{digest}  {name}\n")
+    raw = "".join(lines).encode()
+    (tmp_path / "SHA256SUMS").write_bytes(raw)
+    for module in (workflow, legacy):
+        monkeypatch.setattr(module, "MANIFEST_SHA256", sha256(raw).hexdigest())
+    verified = workflow._bound_copy(tmp_path, names, {})
+    assert len(verified.files) == 268
+    assert verified.read("reports/results/m2/g0-session-1.json") == b"{}\n"
+
+
+@pytest.mark.parametrize("values", [[None, ""], [False, 0], [["a"], ["a"]], ["same"] * 54])
+def test_phase2_uuid_retains_legacy_truthiness_for_admitted_sequences(values):
+    workflow._verify_phase2_uuids([{"gpu": {"uuid": value}} for value in values])
+
+
+@pytest.mark.parametrize(
+    "reports",
+    [
+        [{"gpu": {"uuid": ""}}, {"gpu": {"uuid": "G"}}, {"gpu": {"uuid": "G"}}],
+        [{"gpu": {"uuid": "G"}}, {"gpu": {"uuid": ""}}, {"gpu": {"uuid": "G"}}],
+        [{"gpu": {"uuid": "G"}}, {"gpu": {"uuid": "H"}}],
+        [{"gpu": []}],
+        [{"gpu": {}}],
+        [{}],
+    ],
+)
+def test_phase2_uuid_rejects_mixed_missing_and_wrong_shape(reports):
+    with pytest.raises(ValueError, match="Phase 2 UUID evidence"):
+        workflow._verify_phase2_uuids(reports)
+
+
+def test_historical_sha_is_checked_before_strict_parse():
+    malformed = b'{"a":1,"a":2}'
+    with pytest.raises(ValueError, match="evidence SHA-256 mismatch"):
+        workflow._historical_json(malformed, "a" * 64)
+    with pytest.raises(ValueError, match="Duplicate JSON field"):
+        workflow._historical_json(malformed, sha256(malformed).hexdigest())
+
+
+def report_fixture(source):
+    family, device, split, _ = workflow.SOURCES[source]
+    case = {"case_id": "fixture", "shape": [64, 64, 64], "split": split, "config_ids": ["config"]}
+    if family == "attention":
+        case.update(batch=1, query_heads=4, kv_heads=2, seq_len=512, head_dim=64, causal=False)
+        case["shape"] = [1, 4, 2, 512, 64, False]
+    protocol = {
+        "cache_states": ["warm", "cold"],
+        "order_seed": 101,
+        "blocks": 10,
+        "cold_flush": "read_cg",
+        "timer": "cuda_graph_single_launch",
+        "l2_bytes": 100,
+        "eviction_bytes": 128 * 1024**2,
+        "thermal_warmup_seconds": 60,
+        "clock_policy": "record_only",
+    }
+    if source == "rtx4070-attention-development":
+        protocol["thermal_warmup_seconds"] = 2
+    receipt = {"timestamp_utc": "2026-01-01T00:00:00+00:00", "sha256": "a" * 64}
+    seal = {
+        "kernel_key": "attn",
+        "source": {"commit": "a" * 40},
+        "aot_sha256_by_case": {"fixture": "b" * 64},
+        "profile_sha256": "c" * 64,
+        "manifest_sha256": "d" * 64,
+    }
+    report = {
+        "case_id": "fixture",
+        "split": split,
+        "shape": case["shape"],
+        "protocol": protocol,
+        "session_id": "fixture-session",
+        "kernel_sha256": "f" * 64,
+        "software": {"python": "3.12"},
+        "timestamp_utc": receipt["timestamp_utc"],
+        "manifest_sha256": "d" * 64,
+        "gpu": {"arch": "sm_121" if device == "gb10" else "sm_89", "uuid": "fixture"},
+        "frozen_revision": "129a6f55d3dcbf5c261a8397296400f91f291fe1",
+        "cohort": "primary" if source == "gb10-phase2-primary" else "secondary",
+        "source": {"commit": "42689c8f9e2a6514eab1a9e23806597bafd3a6c2"}
+        if source.startswith("gb10-phase2")
+        else seal["source"],
+        "prediction_archive_sha256": "8d1744a806d7b45a1e2e4b86dd74a43dce3c9eca599ca3ee43a808ffc172b635",
+        "profile_sha256": "c" * 64,
+        "aot_sha256": "b" * 64,
+        "kernel_key": "attn",
+        "cache_control_ns": {"warm": [1.0], "cold": [2.0]},
+        "configs": {
+            "config": {
+                "status": "ok",
+                "registers_per_thread": 32,
+                "artifact_hash_version": "2",
+                "ptx_sha256": "e" * 64,
+            }
+        },
+        "samples": [
+            {"cache": cache, "config_id": "config", "block": block, "latency_ns": float(1 + block)}
+            for cache in ("warm", "cold")
+            for block in range(10)
+        ],
+    }
+    if source != "rtx4070-attention-holdout":
+        report.update(complete_blocks=10, collection_status="complete")
+    if family == "attention":
+        report["workload"] = {
+            key: case[key]
+            for key in ("batch", "query_heads", "kv_heads", "seq_len", "head_dim", "causal")
+        }
+    return case, report, receipt, seal
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "gb10-phase2-primary",
+        "gb10-phase2-secondary",
+        "gb10-v02-gemm",
+        "rtx4070-m2-development",
+        "rtx4070-phase1-workload",
+        "rtx4070-v02-gemm",
+        "gb10-v02-attention",
+        "rtx4070-attention-development",
+        "rtx4070-attention-holdout",
+    ],
+)
+def test_eligible_report_and_exact_sample_grid_for_each_source(source):
+    case, report, receipt, seal = report_fixture(source)
+    caches = ("warm",) if source == "rtx4070-m2-development" else ("warm", "cold")
+    workflow._identity_and_protocol(source, case, report, 1, caches, "d" * 64, receipt, seal)
+    grid = workflow._trial_grid(source, report, caches, {"config"}, {"config"})
+    assert len(grid) == 10 * len(caches)
+    report["samples"][1]["block"] = report["samples"][0]["block"]
+    with pytest.raises(ValueError, match="Invalid or duplicate historical timing sample"):
+        workflow._trial_grid(source, report, caches, {"config"}, {"config"})
+
+
+@pytest.mark.parametrize(
+    "source,mutation,error",
+    [
+        ("rtx4070-m2-development", {"case_id": "different"}, "report identity"),
+        (
+            "rtx4070-phase1-workload",
+            {"timestamp_utc": "2026-01-02T00:00:00+00:00"},
+            "report identity",
+        ),
+        ("gb10-phase2-primary", {"frozen_revision": "b" * 40}, "Phase 2 provenance"),
+        ("gb10-phase2-secondary", {"prediction_archive_sha256": "a" * 64}, "Phase 2 provenance"),
+        (
+            "rtx4070-attention-development",
+            {"workload": {"batch": 2}},
+            "attention development workload",
+        ),
+        ("rtx4070-v02-gemm", {"source": {}}, "source or profile"),
+        ("gb10-v02-gemm", {"complete_blocks": None}, "completion policy"),
+        ("rtx4070-attention-holdout", {"kernel_key": "wrong"}, "reused attention kernel"),
+        ("gb10-v02-attention", {"cache_control_ns": None}, "missing warm or cold"),
+    ],
+)
+def test_each_source_rejects_provenance_or_legacy_expression_failure(source, mutation, error):
+    case, report, receipt, seal = report_fixture(source)
+    report.update(mutation)
+    with pytest.raises(ValueError, match=error):
+        workflow._identity_and_protocol(
+            source, case, report, 1, ("warm", "cold"), "d" * 64, receipt, seal
+        )
+
+
+def test_legacy_absent_cache_states_differs_from_explicit_null():
+    source = "rtx4070-m2-development"
+    case, report, receipt, seal = report_fixture(source)
+    del report["protocol"]["cache_states"]
+    workflow._identity_and_protocol(source, case, report, 1, ("warm",), "d" * 64, receipt, seal)
+    report["protocol"]["cache_states"] = None
+    with pytest.raises(TypeError):
+        workflow._identity_and_protocol(source, case, report, 1, ("warm",), "d" * 64, receipt, seal)
+
+
+def test_cross_session_checks_do_not_choose_a_favored_report():
+    _, report, _, _ = report_fixture("rtx4070-phase1-workload")
+    different = deepcopy(report)
+    different["configs"]["config"]["registers_per_thread"] = 64
+    with pytest.raises(ValueError, match="JIT inputs differ"):
+        workflow._compare_sessions(
+            "rtx4070-phase1-workload", [report, different], {"config"}, ("cold",)
+        )
+
+
+def test_inventory_uses_only_four_identity_keys_and_three_ordered_digests():
+    rows = by_family([matrix_row("case")])
+    evidence = inventory(rows)
+    assert workflow.order_rows(rows, evidence) == {"gemm": rows["gemm"], "attention": []}
+    evidence["gemm"][0]["device"] = "gb10"
+    with pytest.raises(ValueError, match="inventory row fields"):
+        workflow.order_rows(rows, evidence)
+
+
+def test_new_values_and_report_hash_order_survive_canonical_publication(tmp_path):
+    from validation.neusight import TileFeatures
+
+    rows, references = by_family([], []), by_family([], [])
+    profile = TileFeatures((-0.0,) + (1.0,) * 12, wave_floor_ns=0.5, waves=1, launch_ns=1.0)
+    for source, (family, _, _, count) in workflow.SOURCES.items():
+        tile = profile if family == "gemm" else TileFeatures(profile.values + (1.0,), 0.5, 1, 1.0)
+        for i in reversed(range(count)):
+            row, entry = workflow._new_rows(
+                source,
+                f"case{i}",
+                "config",
+                "warm",
+                [float(j) for j in range(1, 31)],
+                ["b" * 64, "a" * 64, "c" * 64],
+                tile,
+            )
+            rows[family].append(row)
+            references[family].append(entry)
+    artifacts = workflow.matrix_artifact_bytes(
+        rows,
+        references,
+        identity={},
+        fit_code_sha256={},
+        environment_receipt={},
+    )
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        workflow.publish_matrix_artifacts(directory, artifacts)
+        with pytest.raises(FileExistsError):
+            workflow.publish_matrix_artifacts(directory, artifacts)
+    finally:
+        os.close(directory)
+    for name, raw in zip(
+        ("v03-fit-matrix.json", "v03-fit-row-inventory.json"), artifacts, strict=True
+    ):
+        assert (tmp_path / name).read_bytes() == raw
+    matrix = workflow.read_fixed_json(artifacts[0], sha256(artifacts[0]).hexdigest())
+    receipt = workflow.read_fixed_json(artifacts[1], sha256(artifacts[1]).hexdigest())
+    assert matrix["families"]["gemm"][0]["measured_ns"] == 15.5
+    assert matrix["families"]["gemm"][0]["tile"]["values"][0].hex() == "-0x0.0p+0"
+    assert receipt["families"]["gemm"][0]["report_sha256"] == ["b" * 64, "a" * 64, "c" * 64]
+    rows["gemm"][0]["source"] = "gb10-phase2-primary"
+    rows["gemm"][0].update(device="gb10", original_split="development", case_id="moved")
+    references["gemm"][0].update(source="gb10-phase2-primary", case_id="moved")
+    with pytest.raises(ValueError, match="fixed source census"):
+        workflow.matrix_artifact_bytes(
+            rows, references, identity={}, fit_code_sha256={}, environment_receipt={}
+        )
+
+
+def test_seal_state_and_legacy_receipt_defaults_are_distinct():
+    name = "fixture-session-1.json"
+    source = "rtx4070-attention-holdout"
+    slots = {
+        "fixture": {
+            cache: tuple(f"root/fixture-session-{n}.json" for n in (1, 2, 3))
+            for cache in ("warm", "cold")
+        }
+    }
+    seal = {
+        "manifest_sha256": "a" * 64,
+        "aot_sha256_by_case": {"fixture": "b" * 64},
+        "pending": [],
+        "protocol_failures_without_report": None,
+        "reports": {
+            f"fixture-session-{n}.json": {
+                "sha256": "c" * 64,
+                "timestamp_utc": "2026-01-01T00:00:00+00:00",
+            }
+            for n in (1, 2, 3)
+        },
+    }
+    assert len(workflow._planned_receipts(source, slots, seal, "a" * 64)) == 3
+    with pytest.raises(ValueError, match="complete 10-block receipt"):
+        workflow._planned_receipts("gb10-v02-attention", slots, seal, "a" * 64)
+    seal["reports"][name]["status"] = None
+    with pytest.raises(ValueError, match="seal is incomplete"):
+        workflow._planned_receipts(source, slots, seal, "a" * 64)
+    del seal["reports"][name]["status"]
+    seal["pending"] = ["fixture"]
+    with pytest.raises(ValueError, match="seal is incomplete"):
+        workflow._planned_receipts(source, slots, seal, "a" * 64)
+
+
+def test_retry_uses_numbered_slot_later_receipt_and_published_digest(monkeypatch):
+    case = "v02-rtx4070-prefill-1536"
+    slot = f"{case}-session-2.json"
+    original_path = f"results/v02-rtx4070/gemm/sealed/{slot}"
+    replacement = f"results/v02-rtx4070/retry-prefill-1536-session-2/gemm/sealed/{slot}"
+    failed = {
+        "status": "protocol_failed",
+        "sha256": "a" * 64,
+        "timestamp_utc": "2026-01-01T00:00:00+00:00",
+    }
+    complete = {
+        "status": "complete",
+        "complete_blocks": 10,
+        "sha256": "b" * 64,
+        "timestamp_utc": "2026-01-02T00:00:00+00:00",
+    }
+    monkeypatch.setattr(workflow, "_RETRY_DIGEST", "b" * 64)
+    retry = {
+        "case_id": case,
+        "session": 2,
+        "order_seed": 102,
+        "retry_attempt": 1,
+        "original_report": slot,
+        "retry_of_sha256": "a" * 64,
+        "original_receipt": failed,
+        "retry_report": replacement,
+        "capture_revision": "d" * 40,
+        "manifest_sha256": "e" * 64,
+        "profile_sha256": "f" * 64,
+        "wave_boundary_sha256": "1" * 64,
+        "aot_sha256": "2" * 64,
+        "original_seal": "validation/v02-rtx4070-gemm-seal.json",
+        "retry_receipt": complete,
+    }
+    digest = "c" * 64
+    seal = {
+        "reports": {
+            slot: {
+                **complete,
+                "repeat_of": "a" * 64,
+                "order_seed": 102,
+                "report_path": replacement,
+                "retry_receipt_sha256": digest,
+            }
+        },
+        "failed_reports": {slot: [{"report_path": original_path, "receipt": failed}]},
+        "source": {"commit": "d" * 40},
+        "manifest_sha256": "e" * 64,
+        "profile_sha256": "f" * 64,
+        "wave_boundary_sha256": "1" * 64,
+        "aot_sha256_by_case": {case: "2" * 64},
+    }
+    workflow._verify_retry(seal, retry, digest)
+    with pytest.raises(ValueError, match="differs from its seal"):
+        workflow._verify_retry(seal, {**retry, "session": 3}, digest)
+    seal["reports"][slot]["timestamp_utc"] = retry["retry_receipt"]["timestamp_utc"] = failed[
+        "timestamp_utc"
+    ]
+    with pytest.raises(ValueError, match="does not follow"):
+        workflow._verify_retry(seal, retry, digest)
+
+
+def test_k15_freeze_identity_is_checked_before_legacy_blob_reads():
+    class History:
+        pin = "f" * 40
+
+        def reaches(self, descendant, ancestor):
+            assert descendant == self.pin
+            assert ancestor == "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a"
+            return True
+
+        def entry(self, revision, path):
+            assert revision == self.pin
+            assert path == "validation/v02-freeze-amendment.json"
+            return b"100644", "a" * 40
+
+    tag = ("ea2ced7e13023f528b859e7ad8860f9373d773e8", "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a")
+    with pytest.raises(ValueError, match="tag identity differs"):
+        workflow._fixed_v02_metadata(History(), ("a" * 40, tag[1]))
+    with pytest.raises(ValueError, match="freeze Git identity differs"):
+        workflow._fixed_v02_metadata(History(), tag)
+
+
+def test_r05_gemm_uses_registered_artifact_projection(monkeypatch):
+    from validation import neusight
+
+    config = {
+        "config_id": "m32n32k16-w4-s2-g1",
+        "tile": [32, 32, 16],
+        "num_warps": 4,
+        "num_stages": 2,
+        "group_m": 1,
+    }
+    tools = {
+        "artifact_hash_version": "2",
+        "ptx_sha256": "a" * 64,
+        "ttgir_sha256": "b" * 64,
+        "compiler": "triton",
+        "compiler_version": "3.9.0",
+        "assembler": "ptxas",
+        "assembler_version": "13.0",
+        "target_sm_compiled": "sm_89",
+    }
+    jit = {
+        "status": "ok",
+        "toolchain": tools,
+        "tile": [32, 32, 16],
+        "num_warps": 4,
+        "grid": [1],
+        "registers_per_thread": 32,
+        "shared_bytes": 64,
+        "enable_fp_fusion": True,
+        "ptx_options": None,
+        "disable_ptxas_opt": False,
+        "ttgir_sha256": "b" * 64,
+    }
+    ir = {
+        "metadata": {"toolchain": tools, "config": {}},
+        "launch": {"grid": [1, 1, 1], "dynamic_smem_bytes": 16},
+        "resources": {"registers_per_thread": 32, "static_smem_bytes": 48},
+        "body": {"pipeline_loop": {"ops": [{"kind": "mma", "inst_mnk": [16, 8, 16]}]}},
+    }
+    report = {"configs": {config["config_id"]: jit}}
+    profile = object()
+
+    def builder(shape, fields, supplied_profile, cache):
+        assert shape == [64, 64, 64] and cache == "warm" and supplied_profile is profile
+        assert fields["shared_bytes"] == 64 and fields["mma_shapes"] == ["16x8x16"]
+        return neusight.TileFeatures((1.0,) * 13, 1.0, 1, 1.0)
+
+    monkeypatch.setattr(neusight, "tile_features", builder)
+    args = (
+        "rtx4070-v02-gemm",
+        {"workload": [64, 64, 64]},
+        config,
+        report,
+        ir,
+        "warm",
+        None,
+        None,
+        profile,
+    )
+    assert workflow._rebuilt_ir_tile(*args).waves == 1
+    jit["ttgir_sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="artifacts differ"):
+        workflow._rebuilt_ir_tile(*args)
+
+
+def test_r04_keeps_old_numeric_comparison_but_rebuilds_new_tile(monkeypatch):
+    from validation import neusight, v03_historical_features
+
+    raw_profile = b"{}"
+    new_profile = {"fixture": "different profile"}
+    monkeypatch.setitem(
+        v03_historical_features.LEGACY_PROFILES, "rtx4070", sha256(raw_profile).hexdigest()
+    )
+    old = {
+        "values": [-0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 5.0, 4.0, 2.0, 1.0, 0.0, 1.0],
+        "wave_floor_ns": 1.0,
+        "waves": 1,
+        "launch_ns": 2.0,
+    }
+    calls = []
+
+    def builder(shape, fields, selected, cache):
+        assert shape == [64, 64, 64] and cache == "warm"
+        assert fields["registers_per_thread"] == 32 and fields["shared_bytes"] == 64
+        calls.append(selected)
+        if selected is new_profile:
+            return neusight.TileFeatures((13.0,) * 13, 3.0, 2, 5.0)
+        return neusight.TileFeatures((0.0, *old["values"][1:]), 1.0, 1, 2.0)
+
+    monkeypatch.setattr(neusight, "tile_features", builder)
+    config = "m32n32k16-w4-s2-g1"
+    report = {
+        "configs": {
+            config: {
+                "status": "ok",
+                "tile": [32, 32, 16],
+                "num_warps": 4,
+                "mma_shapes": ["16x8x16"],
+                "registers_per_thread": 32,
+                "shared_bytes": 64,
+            }
+        }
+    }
+    result = workflow._rebuilt_legacy_tile(
+        "rtx4070-m2-development",
+        {"workload": [64, 64, 64]},
+        {"config_id": config},
+        report,
+        "warm",
+        old,
+        raw_profile,
+        new_profile,
+    )
+    assert calls == [{}, new_profile]
+    assert result.values == (13.0,) * 13 and result.launch_ns == 5.0
+    old["launch_ns"] = 4.0
+    with pytest.raises(ValueError, match="differs from the indexed tile"):
+        workflow._rebuilt_legacy_tile(
+            "rtx4070-m2-development",
+            {"workload": [64, 64, 64]},
+            {"config_id": config},
+            report,
+            "warm",
+            old,
+            raw_profile,
+            new_profile,
+        )
+
+
+def test_reads_exact_ir_index_before_derived_config_reads(monkeypatch):
+    expected = {("gb10-gemm", f"case{i}", "config") for i in range(1104)}
+    header = b"cohort\tcase\tconfiguration\tir_sha256\n"
+    lines = [f"gb10-gemm\tcase{i}\tconfig\t{'a' * 64}\n".encode() for i in range(1104)]
+    raw = header + b"".join(lines)
+    monkeypatch.setattr(workflow, "_IR_INDEX_SHA", sha256(raw).hexdigest())
+    result = workflow._read_ir_index(raw, expected)
+    assert len(result) == 1104 and result["gb10-gemm", "case1", "config"] == "a" * 64
+    changed = header + lines[0] + b"".join(lines[:-1])
+    with pytest.raises(ValueError, match="index SHA-256 mismatch"):
+        workflow._read_ir_index(changed, expected)
+    monkeypatch.setattr(workflow, "_IR_INDEX_SHA", sha256(changed).hexdigest())
+    with pytest.raises(ValueError, match="Duplicate historical IR"):
+        workflow._read_ir_index(changed, expected)
+
+
+def test_k05_k06_k07_checks_specific_protocol_and_eviction():
+    source = "gb10-phase2-secondary"
+    case, report, receipt, seal = report_fixture(source)
+    protocol = report["protocol"]
+    protocol["thermal_warmup_seconds"] = 59
+    with pytest.raises(ValueError, match="Phase 2 cache policy"):
+        workflow._identity_and_protocol(
+            source,
+            case,
+            report,
+            1,
+            ("warm", "cold"),
+            "d" * 64,
+            receipt,
+            seal,
+        )
+    protocol["thermal_warmup_seconds"] = 60
+    report["source"] = {"commit": "b" * 40}
+    with pytest.raises(ValueError, match="Phase 2 provenance"):
+        workflow._identity_and_protocol(
+            source,
+            case,
+            report,
+            1,
+            ("warm", "cold"),
+            "d" * 64,
+            receipt,
+            seal,
+        )
+    protocol["eviction_bytes"] = 128 * 1024**2 - 1
+    with pytest.raises(ValueError, match="eviction is undersized"):
+        workflow._trial_grid(source, report, ("warm", "cold"), {"config"}, {"config"})
+
+
+@pytest.mark.parametrize(
+    "patch,error",
+    [
+        ({"status": "complete", "complete_blocks": 10.0}, "complete 10-block receipt"),
+        ({"status": "complete", "complete_blocks": None}, "complete 10-block receipt"),
+        ({"status": "failed", "complete_blocks": 10}, "seal is incomplete"),
+    ],
+)
+def test_legacy_receipt_defaults_only_when_keys_absent(patch, error):
+    seal = {
+        "manifest_sha256": "a" * 64,
+        "aot_sha256_by_case": {"fixture": "b" * 64},
+        "reports": {
+            f"fixture-session-{n}.json": {
+                "sha256": "c" * 64,
+                "timestamp_utc": "2026-01-01T00:00:00+00:00",
+            }
+            for n in (1, 2, 3)
+        },
+    }
+    seal["reports"]["fixture-session-2.json"].update(patch)
+    slots = {"fixture": {"warm": tuple(f"fixture-session-{n}.json" for n in (1, 2, 3))}}
+    with pytest.raises(ValueError, match=error):
+        workflow._planned_receipts("rtx4070-attention-holdout", slots, seal, "a" * 64)
+
+
+def test_phase1_refuses_bad_jit_before_counting_sample():
+    _, report, _, _ = report_fixture("rtx4070-phase1-workload")
+    report["configs"]["config"]["artifact_hash_version"] = 2
+    with pytest.raises(ValueError, match="invalid JIT evidence"):
+        workflow._trial_grid(
+            "rtx4070-phase1-workload", report, ("warm", "cold"), {"config"}, {"config"}
+        )
+
+
+def test_r04_index_bytes_checked_before_projection(monkeypatch):
+    raw = b'{"fixture":[]}'
+    digest = sha256(raw).hexdigest()
+    monkeypatch.setitem(workflow._INDEX_SHA, "gemm", digest)
+
+    class Inputs:
+        files = {"index/gemm-training-inputs.json": digest}
+
+        def read(self, name):
+            assert name == "index/gemm-training-inputs.json"
+            return raw
+
+    assert workflow._read_legacy_index(Inputs(), "gemm") == {"fixture": []}
+    raw = b'{"fixture":[1]}'
+    with pytest.raises(ValueError, match="evidence SHA-256 mismatch"):
+        workflow._read_legacy_index(Inputs(), "gemm")
+
+
+@pytest.mark.parametrize("family", ["gemm", "attention"])
+def test_frozen_builders_recompute_both_families_with_new_profile(family, monkeypatch):
+    from dataclasses import asdict
+
+    from validation import attention_baseline, neusight, v03_historical_features
+
+    old_profile = {
+        "specs": {
+            "sm_count": 1,
+            "warp_size": 32,
+            "max_blocks_per_sm": 8,
+            "max_threads_per_sm": 1024,
+            "max_warps_per_sm": 32,
+            "register_alloc_unit_regs": 256,
+            "register_alloc_granularity": "warp",
+            "registers_per_sm": 32768,
+            "reserved_shared_mem_per_cta_bytes": 0,
+            "shared_mem_alloc_granularity_bytes": 256,
+            "shared_mem_per_sm_bytes": 32768,
+            "l2_size_bytes": 4096,
+        },
+        "measured": {
+            "compute": {
+                "mma_tflops_per_sm_by_warps": {
+                    "mma.sync:f16:f16:f32:16x8x16": [{"tflops_per_sm": {"value": 1.0}}]
+                }
+            },
+            "memory": {"dram_bw_read_gbps": {"value": 0.05}, "l2_bw_read_gbps": {"value": 10.0}},
+            "overhead": {"launch_overhead_us": {"value": 2.0}},
+        },
+    }
+    new_profile = deepcopy(old_profile)
+    new_profile["measured"]["memory"]["dram_bw_read_gbps"]["value"] = 0.1
+    new_profile["measured"]["overhead"]["launch_overhead_us"]["value"] = 4.0
+    raw = workflow.canonical_json(old_profile)
+    monkeypatch.setitem(v03_historical_features.LEGACY_PROFILES, "rtx4070", sha256(raw).hexdigest())
+    fields = {
+        "num_warps": 4,
+        "num_stages": 2,
+        "status": "ok",
+        "mma_shapes": ["16x8x16"],
+        "registers_per_thread": 32,
+        "shared_bytes": 64,
+    }
+    if family == "gemm":
+        source = "rtx4070-m2-development"
+        config_id = "m32n32k16-w4-s2-g1"
+        config = {**fields, "tile": [32, 32, 16], "group_m": 1}
+        workload, builder = [64, 64, 64], neusight
+    else:
+        source = "rtx4070-attention-development"
+        config_id = "m32n64-w4-s2"
+        config = {**fields, "block_m": 32, "block_n": 64}
+        workload = {
+            "batch": 1,
+            "query_heads": 8,
+            "kv_heads": 2,
+            "seq_len": 512,
+            "head_dim": 64,
+            "causal": False,
+        }
+        builder = attention_baseline
+    old = asdict(builder.tile_features(workload, config, old_profile, "cold"))
+    old["values"] = list(old["values"])
+    result = workflow._rebuilt_legacy_tile(
+        source,
+        {"workload": workload},
+        {**config, "config_id": config_id},
+        {"configs": {config_id: config}},
+        "cold",
+        old,
+        raw,
+        new_profile,
+    )
+    assert len(result.values) == (13 if family == "gemm" else 14)
+    assert result.launch_ns == 4000.0 and old["launch_ns"] == 2000.0
+    assert result.wave_floor_ns < old["wave_floor_ns"]
