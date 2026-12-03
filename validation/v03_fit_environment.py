@@ -534,6 +534,22 @@ def _require_interpreter(interpreter, expected):
         raise ValueError("The actual interpreter differs from the approved interpreter")
 
 
+def _declared_build(revision, wheel_sha256):
+    return {
+        "commit": revision,
+        "dirty": False,
+        "result_class": "formal",
+        "wheel_sha256": wheel_sha256,
+    }
+
+
+def _require_native_build(build, declared):
+    """Match the loaded fields. The archive SHA is checked against wheel bytes."""
+    expected = {key: declared[key] for key in ("commit", "dirty", "result_class")}
+    if type(build) is not dict or build != expected or build["dirty"] is not False:
+        raise ValueError("Loaded formal build differs from the approved build")
+
+
 def _verified_core(wheel, digest, tagged):
     members = _wheel_archive(wheel["archive"], digest, wheel["distribution"], wheel["version"])
     _require_extraction(wheel["root"], members)
@@ -665,12 +681,7 @@ class _RuntimeChecks:
         require_standard_zip(sys.path, self.stdlib[0])
         self._wheels()
         loaded_native = self._loaded_modules()
-        expected_build = {
-            key: self.identity["build"][key] for key in ("commit", "dirty", "result_class")
-        }
-        build = _core.build_info()
-        if build != expected_build or build["dirty"] is not False:
-            raise ValueError("Loaded formal build differs from the approved build")
+        _require_native_build(_core.build_info(), self.identity["build"])
         mappings = _mapped_files()
         member = self.modules["virtualgpu._core"]
         native_path = self.core["root"] + "/" + member
@@ -1248,12 +1259,7 @@ def _build_receipt(tag, checkout, output, wheel_path, private_pathname):
                 **identity,
                 # This is the agreed build of the verified tag. The loaded
                 # extension proves its embedded identity during observation.
-                "build": {
-                    "commit": identity["revision"],
-                    "dirty": False,
-                    "result_class": "formal",
-                    "wheel_sha256": wheel_sha,
-                },
+                "build": _declared_build(identity["revision"], wheel_sha),
             },
             "environment_expectation": reference,
             "python": expectation["python"],
@@ -1317,12 +1323,7 @@ def _observe_provisioning(tag, checkout, default_paths, args):
     tag_identity = tag.tag_identity
     identity = {
         **tag_identity,
-        "build": {
-            "commit": tag_identity["revision"],
-            "dirty": False,
-            "result_class": "formal",
-            "wheel_sha256": wheel_sha,
-        },
+        "build": _declared_build(tag_identity["revision"], wheel_sha),
     }
     checked = _RuntimeChecks(
         identity,
@@ -1377,7 +1378,14 @@ class _ProvisionArguments(argparse.ArgumentParser):
 def _provisioning_arguments():
     parser = _ProvisionArguments(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    build = commands.add_parser("build-receipt")
+    build = commands.add_parser(
+        "build-receipt",
+        description=(
+            "Publish a static receipt for the verified tag and wheel bytes. "
+            "The declared build commit, dirty status and result class are confirmed "
+            "by the native build_info checks in observe-runtime and matrix/fit."
+        ),
+    )
     for option in ("public-output", "formal-wheel", "private-build"):
         build.add_argument("--" + option, required=True)
     observe = commands.add_parser("observe-runtime")

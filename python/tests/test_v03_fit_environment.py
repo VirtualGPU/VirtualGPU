@@ -844,7 +844,12 @@ def test_observe_runtime_is_tag_only_and_write_once(tmp_path, monkeypatch):
         def __init__(self, identity, root, runtime, expected, sources, default, entry):
             assert root == checkout and runtime["formal_wheel"] == wheel and sources == tagged
             assert expected == _provisioning_expectation()
-            assert identity["build"]["wheel_sha256"] == wheel_sha
+            assert identity["build"] == {
+                "commit": tag.tag_identity["revision"],
+                "dirty": False,
+                "result_class": "formal",
+                "wheel_sha256": wheel_sha,
+            }
             assert entry == "validation/v03_fit_environment.py"
             self.paths = runtime["import_paths"]
 
@@ -1073,3 +1078,90 @@ print('static build receipt; no wheel imports')
         "static build receipt; no wheel imports\n",
         "",
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"commit": "9" * 40},
+        {"dirty": True},
+        {"dirty": 0},
+        {"result_class": "diagnostic"},
+        {"wheel_sha256": "2" * 64},
+        "missing",
+    ],
+)
+def test_runtime_snapshot_compares_loaded_build_with_bound_receipt(monkeypatch, change):
+    from types import SimpleNamespace
+
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    expected = {"commit": "a" * 40, "dirty": False, "result_class": "formal"}
+    runtime.identity = {"revision": "a" * 40, "build": {**expected, "wheel_sha256": "1" * 64}}
+    runtime.expectation_ref = {"path": environment.EXPECTATION_PATH, "sha256": "2" * 64}
+    runtime.expected = {"python": {"implementation": "cpython"}}
+    receipt = {
+        "identity": runtime.identity,
+        "environment_expectation": runtime.expectation_ref,
+        "python": runtime.expected["python"],
+        "private_build_sha256": "3" * 64,
+    }
+    runtime.require_build(receipt)
+    native = dict(expected)
+    if change == "missing":
+        native.pop("result_class")
+    elif change is not None:
+        native.update(change)
+    module = SimpleNamespace(_core=SimpleNamespace(build_info=lambda: native))
+    monkeypatch.setitem(environment.sys.modules, "virtualgpu", module)
+    runtime._interpreter = lambda: None
+    runtime._wheels = lambda: None
+    runtime._loaded_modules = set
+    runtime.paths = tuple(environment.sys.path)
+    runtime.stdlib = ["/stdlib"]
+    runtime.runtime = {"standard_library": {}}
+    monkeypatch.setattr(environment, "_stdlib", lambda _: runtime.stdlib)
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+
+    class ReachedNativeMapping(Exception):
+        pass
+
+    def mappings():
+        if change is not None:
+            pytest.fail("An invalid build reached mapping verification")
+        raise ReachedNativeMapping
+
+    monkeypatch.setattr(environment, "_mapped_files", mappings)
+    if change is None:
+        with pytest.raises(ReachedNativeMapping):
+            runtime.snapshot()
+    else:
+        with pytest.raises(
+            ValueError, match="^Loaded formal build differs from the approved build$"
+        ):
+            runtime.snapshot()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"commit": "9" * 40},
+        {"dirty": 0},
+        {"result_class": "diagnostic"},
+        {"wheel_sha256": "9" * 64},
+    ],
+)
+def test_authorized_runtime_rejects_build_receipt_identity_drift(change):
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    build = {"commit": "a" * 40, "dirty": False, "result_class": "formal", "wheel_sha256": "1" * 64}
+    runtime.identity = {"revision": "a" * 40, "build": build}
+    runtime.expectation_ref = {"path": environment.EXPECTATION_PATH, "sha256": "2" * 64}
+    runtime.expected = {"python": {"implementation": "cpython"}}
+    receipt = {
+        "identity": {**runtime.identity, "build": {**build, **change}},
+        "environment_expectation": runtime.expectation_ref,
+        "python": runtime.expected["python"],
+        "private_build_sha256": "3" * 64,
+    }
+    with pytest.raises(ValueError, match="approved build receipt bindings differ"):
+        runtime.require_build(receipt)
