@@ -889,6 +889,14 @@ def verify_git_pin(git_pin: Any) -> str:
     return actual_sha
 
 
+_PEP503_RUN_RE = re.compile(r"[-_.]+")
+_RESERVED_DEP_DIST_NORMS = frozenset({"numpy", "virtualgpu"})
+
+
+def _normalize_pep503_name(name: str) -> str:
+    return _PEP503_RUN_RE.sub("-", name).lower()
+
+
 def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
     """Validate complete SCHEMAS-v10 §8 & DECISIONS-29A schema of validation/v03-fit-environment.json."""
     rec = _require_exact_keys(
@@ -930,6 +938,7 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
     if type(dep_wheels) is not list:
         raise CheckError("environment_expectation.dependency_wheels: expected list")
     prev_dist: str | None = None
+    seen_norm_dists: set[str] = set()
     for idx, dw_raw in enumerate(dep_wheels):
         dw = _require_exact_keys(
             dw_raw,
@@ -939,6 +948,11 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
         if type(dw["distribution"]) is not str or not dw["distribution"]:
             raise CheckError(
                 f"environment_expectation.dependency_wheels[{idx}].distribution: expected non-empty str"
+            )
+        norm_dist = _normalize_pep503_name(dw["distribution"])
+        if norm_dist in _RESERVED_DEP_DIST_NORMS:
+            raise CheckError(
+                f"environment_expectation.dependency_wheels[{idx}].distribution: reserved distribution name rejected"
             )
         if type(dw["version"]) is not str or not dw["version"]:
             raise CheckError(
@@ -951,20 +965,26 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
         roles = dw["roles"]
         if type(roles) is not list:
             raise CheckError(f"environment_expectation.dependency_wheels[{idx}].roles: expected list")
+        seen_role_members: set[str] = set()
         for r_idx, role_raw in enumerate(roles):
             wr = _require_exact_keys(
                 role_raw,
                 frozenset({"distribution", "member", "sha256"}),
                 label=f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}]",
             )
-            if type(wr["distribution"]) is not str or not wr["distribution"]:
+            if wr["distribution"] != dw["distribution"]:
                 raise CheckError(
-                    f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}].distribution: invalid"
+                    f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}].distribution: must equal parent distribution"
                 )
             validate_wheel_member_path(
                 wr["member"],
                 label=f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}].member",
             )
+            if wr["member"] in seen_role_members:
+                raise CheckError(
+                    f"environment_expectation.dependency_wheels[{idx}].roles: duplicate member rejected"
+                )
+            seen_role_members.add(wr["member"])
             if not is_sha256_hex(wr["sha256"]):
                 raise CheckError(
                     f"environment_expectation.dependency_wheels[{idx}].roles[{r_idx}].sha256: invalid"
@@ -973,7 +993,12 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
             raise CheckError(
                 "environment_expectation.dependency_wheels: must be strictly sorted by unique distribution"
             )
+        if norm_dist in seen_norm_dists:
+            raise CheckError(
+                "environment_expectation.dependency_wheels: duplicate distribution after PEP 503 normalization rejected"
+            )
         prev_dist = dw["distribution"]
+        seen_norm_dists.add(norm_dist)
 
     libs = rec["libraries"]
     if type(libs) is not dict or "libm" not in libs:
@@ -3438,7 +3463,7 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
     if type(dep_wheels) is not list:
         raise CheckError(f"{label}.dependency_wheels: expected list")
     prev_dep_root: str | None = None
-    seen_dep_dists: set[str] = set()
+    seen_dep_norm_dists: set[str] = set()
     dep_roots: list[str] = []
     for idx, dw_raw in enumerate(dep_wheels):
         dw = _require_exact_keys(
@@ -3448,14 +3473,21 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
         )
         if type(dw["distribution"]) is not str or not dw["distribution"]:
             raise CheckError(f"{label}.dependency_wheels[{idx}].distribution: expected non-empty str")
+        norm_dist = _normalize_pep503_name(dw["distribution"])
+        if norm_dist in _RESERVED_DEP_DIST_NORMS:
+            raise CheckError(
+                f"{label}.dependency_wheels[{idx}].distribution: reserved distribution name rejected"
+            )
         validate_private_abs_path(dw["wheel"], label=f"{label}.dependency_wheels[{idx}].wheel")
         validate_private_abs_path(dw["root"], label=f"{label}.dependency_wheels[{idx}].root")
         if prev_dep_root is not None and not (prev_dep_root < dw["root"]):
             raise CheckError(f"{label}.dependency_wheels: must be strictly sorted by unique root")
-        if dw["distribution"] in seen_dep_dists:
-            raise CheckError(f"{label}.dependency_wheels: duplicate distribution rejected")
+        if norm_dist in seen_dep_norm_dists:
+            raise CheckError(
+                f"{label}.dependency_wheels: duplicate distribution after PEP 503 normalization rejected"
+            )
         prev_dep_root = dw["root"]
-        seen_dep_dists.add(dw["distribution"])
+        seen_dep_norm_dists.add(norm_dist)
         dep_roots.append(dw["root"])
 
     libs = rec["libraries"]

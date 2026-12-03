@@ -5686,7 +5686,7 @@ def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
         (lambda e: e["dependency_wheels"][0].__setitem__("wheel_sha256", "bad"), "invalid sha256"),
         (lambda e: e["dependency_wheels"][0].__setitem__("roles", "bad"), "expected list"),
         (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("extra", 1), "exact schema"),
-        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", ""), r"roles\[0\]\.distribution: invalid"),
+        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", ""), r"roles\[0\]\.distribution: must equal parent distribution"),
         (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("member", "../bad.so"), r"roles\[0\]\.member"),
         (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("sha256", "bad"), r"roles\[0\]\.sha256: invalid"),
         (lambda e: e.__setitem__("dependency_wheels", list(reversed(e["dependency_wheels"]))), "strictly sorted by unique distribution"),
@@ -5858,3 +5858,118 @@ def test_r4_b1_a548_f264_and_decisions29c_wheel_disjointness(
         mut(bad)
         with pytest.raises(entry.CheckError, match="wheel archive path must not equal or lie inside any wheel root"):
             entry._validate_fit_runtime_paths(bad, label="rt")
+
+
+def test_decisions29d_dependency_names_pep503_and_roles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DECISIONS-29D: role ownership/uniqueness, PEP 503 duplicate/reserved refusal, exact pin-vs-private matching."""
+    env_ok = {
+        "git": {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
+        "python": {
+            "implementation": "cpython",
+            "version": platform.python_version(),
+            "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
+        },
+        "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+        "dependency_wheels": [
+            {
+                "distribution": "jsonschema_specifications",
+                "version": "2024.10.1",
+                "wheel_sha256": "a" * 64,
+                "roles": [],
+            },
+            {
+                "distribution": "rpds_py",
+                "version": "0.21.0",
+                "wheel_sha256": "b" * 64,
+                "roles": [
+                    {"distribution": "rpds_py", "member": "rpds/rpds.abi3.so", "sha256": "c" * 64},
+                    {"distribution": "rpds_py", "member": "rpds/helper.so", "sha256": "d" * 64},
+                ],
+            },
+        ],
+        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "openblas_version": "0.3.34.237.2",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+    }
+    entry.validate_fit_environment_expectation(env_ok)
+
+    # 1. Tagged expectation role & PEP 503 rejections
+    for mut, msg in (
+        # Role distribution != parent distribution (other name & PEP 503 variant)
+        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", "jsonschema_specifications"), "must equal parent distribution"),
+        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", "rpds-py"), "must equal parent distribution"),
+        # Identical duplicate role
+        (lambda e: e["dependency_wheels"][1]["roles"].append(copy.deepcopy(e["dependency_wheels"][1]["roles"][0])), "duplicate member rejected"),
+        # Same member with different sha256
+        (lambda e: e["dependency_wheels"][1]["roles"].append({"distribution": "rpds_py", "member": "rpds/rpds.abi3.so", "sha256": "e" * 64}), "duplicate member rejected"),
+        # PEP 503 duplicates in tagged expectation (sorted as written, equal after normalization)
+        (lambda e: e.__setitem__("dependency_wheels", [
+            {"distribution": "Foo-Bar", "version": "1.0", "wheel_sha256": "a" * 64, "roles": []},
+            {"distribution": "foo__bar", "version": "1.0", "wheel_sha256": "b" * 64, "roles": []},
+        ]), "duplicate distribution after PEP 503 normalization"),
+        (lambda e: e.__setitem__("dependency_wheels", [
+            {"distribution": "a--b", "version": "1.0", "wheel_sha256": "a" * 64, "roles": []},
+            {"distribution": "a..b", "version": "1.0", "wheel_sha256": "b" * 64, "roles": []},
+        ]), "duplicate distribution after PEP 503 normalization"),
+        # Reserved names in tagged expectation
+        (lambda e: e["dependency_wheels"][0].__setitem__("distribution", "NumPy"), "reserved distribution name"),
+        (lambda e: e["dependency_wheels"][0].__setitem__("distribution", "VIRTUALGPU"), "reserved distribution name"),
+    ):
+        be = copy.deepcopy(env_ok)
+        mut(be)
+        with pytest.raises(entry.CheckError, match=msg):
+            entry.validate_fit_environment_expectation(be)
+
+    # 2. Private FitRuntimePaths.dependency_wheels PEP 503 duplicate & reserved rejections
+    rt_ok = {
+        "interpreter": NO_SYMLINK_PYTHON,
+        "numpy_wheel": "/tmp/d29d/np.whl",
+        "numpy_root": "/tmp/d29d/np_root",
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "0.3.0",
+            "archive": "/tmp/d29d/vgpu.whl",
+            "root": "/tmp/d29d/fw_root",
+            "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
+        },
+        "dependency_wheels": [
+            {"distribution": "rpds_py", "wheel": "/tmp/d29d/r.whl", "root": "/tmp/d29d/a_root"},
+            {"distribution": "jsonschema_specifications", "wheel": "/tmp/d29d/j.whl", "root": "/tmp/d29d/b_root"},
+        ],
+        "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
+        "import_paths": [
+            *NO_SYMLINK_PROBE["sys_path"],
+            "/tmp/d29d/np_root",
+            "/tmp/d29d/fw_root",
+            "/tmp/d29d/a_root",
+            "/tmp/d29d/b_root",
+            "/tmp/d29d/co",
+        ],
+        "expectation": f"/tmp/d29d/{SPEC_PRIVATE_RUNTIME_FILENAME}",
+        "runtime_expectation_sha256": "4" * 64,
+    }
+    entry._validate_fit_runtime_paths(rt_ok, label="rt")
+
+    for mut, msg in (
+        (lambda r: r["dependency_wheels"][1].__setitem__("distribution", "RPDS--py"), "duplicate distribution after PEP 503 normalization"),
+        (lambda r: r["dependency_wheels"][0].__setitem__("distribution", "numpy"), "reserved distribution name"),
+        (lambda r: r["dependency_wheels"][0].__setitem__("distribution", "VirtualGPU"), "reserved distribution name"),
+    ):
+        br = copy.deepcopy(rt_ok)
+        mut(br)
+        with pytest.raises(entry.CheckError, match=msg):
+            entry._validate_fit_runtime_paths(br, label="rt")
+
+    # 3. Exact as-written comparison between pin and private record (PEP 503 equivalent spelling MUST NOT match)
+    dep_exact = {"runtime": {"interpreter": NO_SYMLINK_PYTHON, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": copy.deepcopy(rt_ok["dependency_wheels"])}}
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "executable", NO_SYMLINK_PYTHON)
+        res = entry.observe_and_verify_checker_environment(env_ok, dep_exact)
+        assert res["architecture"] == "x86_64"
+        dep_norm_only = copy.deepcopy(dep_exact)
+        dep_norm_only["runtime"]["dependency_wheels"][0]["distribution"] = "rpds-py"
+        with pytest.raises(entry.CheckError, match="distribution set disagrees"):
+            entry.observe_and_verify_checker_environment(env_ok, dep_norm_only)
