@@ -1468,13 +1468,14 @@ def _fit_prerequisites(root, authority, environment):
     require_bound_run(run, matrix_ref, matrix_approval["deployment_sha256"], authority.identity)
     if run.reference != approval["matrix_run"]:
         raise ValueError("The approved matrix run reference differs")
+    outputs = run.outputs
     for name, key in ((_MATRIX, "matrix"), (_INVENTORY, "row_inventory")):
-        if _artifact_ref(name, run.outputs[name]) != approval[key]:
+        if _artifact_ref(name, outputs[name]) != approval[key]:
             raise ValueError("An approved matrix input reference differs")
-    matrix = read_canonical(run.outputs[_MATRIX])
-    inventory = read_canonical(run.outputs[_INVENTORY])
+    matrix = read_canonical(outputs[_MATRIX])
+    inventory = read_canonical(outputs[_INVENTORY])
     env_name = "v03-matrix-environment-receipt.json"
-    env_raw = run.outputs[env_name]
+    env_raw = outputs[env_name]
     env_ref = _artifact_ref(env_name, env_raw)
     environment.require_receipt(read_canonical(env_raw), "matrix")
     shared = {"identity": authority.identity, "historical_inputs_sha256": MANIFEST_SHA256}

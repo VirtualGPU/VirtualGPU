@@ -1,5 +1,6 @@
 """Verify the approved numerical runtime at the historical producer boundaries."""
 
+import argparse
 import base64
 import csv
 import ctypes
@@ -17,25 +18,30 @@ from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
-from validation.v03_approvals import (
-    CODE_ROOTS,
-    load_deployment,
-    open_root,
-    read_authority,
-    read_checkout_file,
-    require_standard_zip,
-    write_private_evidence,
-)
-from validation.v03_artifacts import (
-    ReleaseFailed,
-    Releases,
-    canonical_json,
-    open_directory,
-    private_path,
-    read_canonical,
-    read_private_file,
-    read_regular,
-)
+if __name__ != "__main__":
+    from validation.v03_approvals import (
+        CODE_ROOTS,
+        Authority,
+        TagAuthority,
+        load_deployment,
+        open_root,
+        read_authority,
+        read_checkout_file,
+        read_tag,
+        require_standard_zip,
+        write_private_evidence,
+    )
+    from validation.v03_artifacts import (
+        ReleaseFailed,
+        Releases,
+        canonical_json,
+        open_directory,
+        private_path,
+        publish_exclusive,
+        read_canonical,
+        read_private_file,
+        read_regular,
+    )
 
 EXPECTATION_PATH = "validation/v03-fit-environment.json"
 PUBLIC_FAILURE = "Historical producer stopped; preserve any existing attempt evidence"
@@ -446,11 +452,14 @@ def _core_modules(rows, members):
         ):
             raise ValueError("Invalid formal wheel module binding")
         declared[module] = member
-    expected = {
-        _wheel_module(name): name
-        for name in members
-        if name.startswith("virtualgpu/") and _wheel_module(name) is not None
-    }
+    expected = {}
+    for name in members:
+        module = _wheel_module(name)
+        if not name.startswith("virtualgpu/") or module is None:
+            continue
+        if module in expected:
+            raise ValueError("The formal wheel contains shadowing module members")
+        expected[module] = name
     if (
         list(declared) != sorted(declared)
         or declared != expected
@@ -509,42 +518,43 @@ def _inside(path, root):
     return path == root or path.startswith(root + "/")
 
 
-class ProducerRuntime:
+def _private_core(value):
+    return _shape(value, ("distribution", "version", "archive", "root", "modules"), "formal wheel")
+
+
+def _require_interpreter(interpreter, expected):
+    if (
+        not private_path(interpreter)
+        or sys.executable != interpreter
+        or sys.implementation.name != expected["implementation"]
+        or platform.python_version() != expected["version"]
+        or platform.machine() != "x86_64"
+        or sha256(read_private_file(interpreter)).hexdigest() != expected["executable_sha256"]
+    ):
+        raise ValueError("The actual interpreter differs from the approved interpreter")
+
+
+def _verified_core(wheel, digest, tagged):
+    members = _wheel_archive(wheel["archive"], digest, wheel["distribution"], wheel["version"])
+    _require_extraction(wheel["root"], members)
+    modules = _core_modules(wheel["modules"], members)
+    for member in modules.values():
+        if member.endswith(".py") and tagged.get("python/" + member) != members[member][0].hex():
+            raise ValueError("Formal wheel source bytes differ from the tagged source")
+    return modules, members
+
+
+class _RuntimeChecks:
     """Approved wheel and observation bindings used before and after one stage."""
 
-    def __init__(self, authority, deployment, default_paths):
-        self.identity = authority.identity
-        matrix_approval, _ = authority.authorizations["matrix"]
-        self.expectation_ref = matrix_approval["environment_expectation"]
-        self.expected = _expectation(authority.expectation)
-        self.checkout = deployment["checkout"]
-        runtime = self.runtime = _shape(
-            deployment["runtime"],
-            (
-                "interpreter",
-                "numpy_wheel",
-                "numpy_root",
-                "formal_wheel",
-                "dependency_wheels",
-                "libraries",
-                "standard_library",
-                "import_paths",
-                "expectation",
-                "runtime_expectation_sha256",
-            ),
-            "producer runtime",
-        )
-        self.core = _shape(
-            runtime["formal_wheel"],
-            (
-                "distribution",
-                "version",
-                "archive",
-                "root",
-                "modules",
-            ),
-            "formal wheel",
-        )
+    def __init__(self, identity, checkout, runtime, expected, tagged, default_paths, entry):
+        self.identity = identity
+        self.checkout = checkout
+        self.runtime = runtime
+        self.expected = expected
+        self.tagged = tagged
+        self.entry = entry
+        self.core = _private_core(runtime["formal_wheel"])
         self.dependencies = _dependency_paths(
             runtime["dependency_wheels"], _dependency_pins(self.expected["dependency_wheels"])
         )
@@ -567,15 +577,11 @@ class ProducerRuntime:
             for path in (
                 runtime["interpreter"],
                 runtime["numpy_wheel"],
-                runtime["expectation"],
                 self.core["archive"],
                 *libraries.values(),
             )
         ):
             raise ValueError("Noncanonical numerical runtime path")
-        roots = [deployment[key]["path"] for key in ("output_root", "private_evidence_root")]
-        if any(_inside(runtime["expectation"], root) for root in roots + [self.checkout]):
-            raise ValueError("Private runtime consensus path is in an excluded root")
         if any(
             _inside(path, self.checkout)
             for path in (
@@ -588,60 +594,21 @@ class ProducerRuntime:
             )
         ):
             raise ValueError("The numerical runtime must be outside the checkout")
-        build = deployment["input_roots"]["build"]["path"]
-        if self.core["archive"] == build or not _inside(self.core["archive"], build):
-            raise ValueError("The formal wheel is outside the approved build input root")
         self.numpy_args = (
             runtime["numpy_wheel"],
             self.expected["numpy"]["wheel_sha256"],
             "numpy",
             "2.5.5",
         )
-        self.core_args = (
-            self.core["archive"],
-            self.identity["build"]["wheel_sha256"],
-            self.core["distribution"],
-            self.core["version"],
-        )
-        self.tagged = authority.extra["tagged_sources"]
-        self.baseline = self._baseline()
         self._wheels()
         self._interpreter()
 
-    def _baseline(self):
-        path, digest = self.runtime["expectation"], self.runtime["runtime_expectation_sha256"]
-        if path.rpartition("/")[2] != "v03-fit-private-runtime.json" or not _digest(digest):
-            raise ValueError("Wrong private runtime expectation reference")
-        raw = read_private_file(path)
-        if sha256(raw).hexdigest() != digest:
-            raise ValueError("Private runtime expectation SHA-256 differs")
-        value = _shape(
-            read_canonical(raw),
-            (
-                "nonce",
-                "revision",
-                "environment_expectation",
-                "formal_wheel_sha256",
-                "observation",
-            ),
-            "private runtime expectation",
-        )
-        if (
-            type(value["nonce"]) is not str
-            or re.fullmatch("[0-9a-f]{32}", value["nonce"]) is None
-            or value["revision"] != self.identity["revision"]
-            or value["environment_expectation"] != self.expectation_ref
-            or value["formal_wheel_sha256"] != self.identity["build"]["wheel_sha256"]
-        ):
-            raise ValueError("Private runtime expectation build identity differs")
-        return value["observation"]
-
     def _wheels(self):
         numpy = _wheel_archive(*self.numpy_args)
-        core = _wheel_archive(*self.core_args)
+        self.modules, core = _verified_core(
+            self.core, self.identity["build"]["wheel_sha256"], self.tagged
+        )
         _require_extraction(self.runtime["numpy_root"], numpy)
-        _require_extraction(self.core["root"], core)
-        self.modules = _core_modules(self.core["modules"], core)
         for name, pin in self.expected["libraries"].items():
             if name == "libm":
                 continue
@@ -654,12 +621,6 @@ class ProducerRuntime:
                 raise ValueError(
                     "Approved numerical library does not match its verified wheel member"
                 )
-        for member in self.modules.values():
-            if (
-                member.endswith(".py")
-                and self.tagged.get("python/" + member) != core[member][0].hex()
-            ):
-                raise ValueError("Formal wheel source bytes differ from the tagged source")
         self.numpy_members = numpy
         self.core_members = core
         self.dependency_members = {}
@@ -688,19 +649,10 @@ class ProducerRuntime:
         )
 
     def _interpreter(self):
-        expected = self.expected["python"]
-        if (
-            sys.executable != self.runtime["interpreter"]
-            or sys.implementation.name != expected["implementation"]
-            or platform.python_version() != expected["version"]
-            or platform.machine() != "x86_64"
-            or sha256(read_private_file(sys.executable)).hexdigest()
-            != expected["executable_sha256"]
-        ):
-            raise ValueError("The actual interpreter differs from the approved interpreter")
+        _require_interpreter(self.runtime["interpreter"], self.expected["python"])
 
-    def observe(self):
-        """Recheck every bound component and compare the actual runtime to the baseline."""
+    def snapshot(self):
+        """Observe the fully checked runtime at one computation boundary."""
         import numpy as np
         from virtualgpu import _core
 
@@ -755,8 +707,6 @@ class ProducerRuntime:
             "numpy_dispatch": dispatch,
             "openblas": blas,
         }
-        if canonical_json(observed) != canonical_json(self.baseline):
-            raise ValueError("Numerical runtime observations differ from the approved baseline")
         return observed
 
     def _libraries(self, mappings):
@@ -824,7 +774,7 @@ class ProducerRuntime:
                     or name != "__main__"
                     and _wheel_module(relative) != name
                     or name == "__main__"
-                    and relative != "validation/v03_fit_historical.py"
+                    and relative != self.entry
                     or sha256(read_private_file(self.checkout + "/" + relative)).hexdigest()
                     != expected
                 ):
@@ -866,6 +816,84 @@ class ProducerRuntime:
                 "The approved dependency wheels differ from the actually loaded wheels"
             )
         return loaded_native
+
+
+class ProducerRuntime(_RuntimeChecks):
+    """Verify producer observations against the fixed prior baseline."""
+
+    def __init__(self, authority, deployment, default_paths):
+        checkout = deployment["checkout"]
+        runtime = _shape(
+            deployment["runtime"],
+            (
+                "interpreter",
+                "numpy_wheel",
+                "numpy_root",
+                "formal_wheel",
+                "dependency_wheels",
+                "libraries",
+                "standard_library",
+                "import_paths",
+                "expectation",
+                "runtime_expectation_sha256",
+            ),
+            "producer runtime",
+        )
+        matrix_approval, _ = authority.authorizations["matrix"]
+        self.expectation_ref = matrix_approval["environment_expectation"]
+        target = runtime["expectation"]
+        roots = [deployment[key]["path"] for key in ("output_root", "private_evidence_root")]
+        if not private_path(target) or any(_inside(target, root) for root in roots + [checkout]):
+            raise ValueError("Private runtime consensus path is in an excluded root")
+        build = deployment["input_roots"]["build"]["path"]
+        core = _private_core(runtime["formal_wheel"])
+        archive = core["archive"]
+        if not private_path(archive) or archive == build or not _inside(archive, build):
+            raise ValueError("The formal wheel is outside the approved build input root")
+        super().__init__(
+            authority.identity,
+            checkout,
+            runtime,
+            _expectation(authority.expectation),
+            authority.extra["tagged_sources"],
+            default_paths,
+            "validation/v03_fit_historical.py",
+        )
+        self.baseline = self._baseline()
+
+    def observe(self):
+        observed = self.snapshot()
+        if canonical_json(observed) != canonical_json(self.baseline):
+            raise ValueError("Numerical runtime observations differ from the approved baseline")
+        return observed
+
+    def _baseline(self):
+        path, digest = self.runtime["expectation"], self.runtime["runtime_expectation_sha256"]
+        if path.rpartition("/")[2] != "v03-fit-private-runtime.json" or not _digest(digest):
+            raise ValueError("Wrong private runtime expectation reference")
+        raw = read_private_file(path)
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError("Private runtime expectation SHA-256 differs")
+        value = _shape(
+            read_canonical(raw),
+            (
+                "nonce",
+                "revision",
+                "environment_expectation",
+                "formal_wheel_sha256",
+                "observation",
+            ),
+            "private runtime expectation",
+        )
+        if (
+            type(value["nonce"]) is not str
+            or re.fullmatch("[0-9a-f]{32}", value["nonce"]) is None
+            or value["revision"] != self.identity["revision"]
+            or value["environment_expectation"] != self.expectation_ref
+            or value["formal_wheel_sha256"] != self.identity["build"]["wheel_sha256"]
+        ):
+            raise ValueError("Private runtime expectation build identity differs")
+        return value["observation"]
 
     def require_build(self, receipt):
         _shape(
@@ -1029,13 +1057,10 @@ class _HistoricalGitEvidence:
         return self.ancestry[descendant, ancestor]
 
 
-def _tagged_source_bindings(checkout, history, revision):
-    """Independently derive the producer closure and compare both authorized maps."""
+def _tagged_fit_sources(checkout, history, revision):
+    """Derive the producer closure without reading any stage authorization."""
     from validation.v03_dependencies import APPROVED_SITES, import_closure
 
-    record = read_canonical(history.blob(history.pin, _MATRIX_AUTHORIZATION))
-    fit = record["fit_code_sha256"]
-    comparison = record["comparison_code_sha256"]
     root = Path(checkout)
     candidates = set()
     for path in ("validation", "python/virtualgpu", "microbench"):
@@ -1045,14 +1070,8 @@ def _tagged_source_bindings(checkout, history, revision):
             if entry is not None:
                 candidates.add(relative)
     roots = [path.removesuffix(".py").replace("/", ".") for path in CODE_ROOTS["fit_code_sha256"]]
-    if import_closure(root, roots, candidates, APPROVED_SITES) != fit.keys():
-        raise ValueError("The approved fitting code map differs from the recursive closure")
-    for path in fit.keys() & comparison.keys():
-        if fit[path] != comparison[path]:
-            raise ValueError("Producer and independent code binding disagrees on a shared path")
-    for path, digest in (fit | comparison).items():
-        if sha256(history.blob(revision, path)).hexdigest() != digest:
-            raise ValueError("An approved source binding differs from the tag")
+    closure = import_closure(root, roots, candidates, APPROVED_SITES)
+    fit = {path: sha256(history.blob(revision, path)).hexdigest() for path in sorted(closure)}
     if any(
         sha256(read_checkout_file(checkout, path)).hexdigest() != digest
         for path, digest in fit.items()
@@ -1063,19 +1082,42 @@ def _tagged_source_bindings(checkout, history, revision):
         for path in candidates
         if path.startswith("python/virtualgpu/")
     }
-    return {"fit": fit, "comparison": comparison, "tagged_sources": fit | wheel_sources}
+    return {"fit": fit, "tagged_sources": fit | wheel_sources}
 
 
-def run_producer(checkout, stage, deployment_path, default_paths):
-    """Run the entry against the fixed main-authorized paths and no substitutes."""
-    if stage not in ("matrix", "fit") or sys.path != [*default_paths, checkout]:
-        raise ValueError("Invalid producer bootstrap stage or import order")
+def _tagged_source_bindings(checkout, history, revision):
+    """Compare both authorized maps with the tag and the producer closure."""
+    bindings = _tagged_fit_sources(checkout, history, revision)
+    record = read_canonical(history.blob(history.pin, _MATRIX_AUTHORIZATION))
+    fit = record["fit_code_sha256"]
+    comparison = record["comparison_code_sha256"]
+    if bindings["fit"] != fit:
+        raise ValueError("The approved fitting code map differs from the recursive closure")
+    for path in fit.keys() & comparison.keys():
+        if fit[path] != comparison[path]:
+            raise ValueError("Producer and independent code binding disagrees on a shared path")
+    for path, digest in comparison.items():
+        if sha256(history.blob(revision, path)).hexdigest() != digest:
+            raise ValueError("An approved source binding differs from the tag")
+    return {**bindings, "comparison": comparison}
+
+
+def _check_bootstrap(checkout, default_paths):
+    if not private_path(checkout) or sys.path != [*default_paths, checkout]:
+        raise ValueError("Invalid producer bootstrap import order")
     roots = _stdlib_roots()
     require_standard_zip(default_paths, roots[0])
     for name, module in tuple(sys.modules.items()):
         origin = getattr(module, "__file__", None)
         if origin is not None and name != "__main__" and not name.startswith("validation."):
             _stdlib_module(origin, roots)
+
+
+def run_producer(checkout, stage, deployment_path, default_paths):
+    """Run the entry against the fixed main-authorized paths and no substitutes."""
+    if stage not in ("matrix", "fit"):
+        raise ValueError("Invalid producer bootstrap stage")
+    _check_bootstrap(checkout, default_paths)
 
     def reader(history, tag_object, revision):
         verified = _tagged_source_bindings(checkout, history, revision)
@@ -1084,6 +1126,8 @@ def run_producer(checkout, stage, deployment_path, default_paths):
         return verified
 
     authority = read_authority(checkout, stage, reader=reader)
+    if type(authority) is not Authority:
+        raise ValueError("The producer requires a stage authority")
     approval, _ = authority.authorizations["matrix"]
     if any(authority.extra[key] != approval[key + "_code_sha256"] for key in ("fit", "comparison")):
         raise ValueError("The source bindings differ from the verified authority")
@@ -1124,3 +1168,295 @@ def _save_failure(evidence, stage, error):
         # This operation is already failing. Losing diagnostic evidence cannot
         # replace the first error, even if private publication is interrupted.
         pass
+
+
+_PROVISION_ENTRY = "validation/v03_fit_environment.py"
+_BUILD_PRIVATE = "v03-fit-build-private.json"
+_BUILD_RECEIPT = "v03-fit-build-receipt.json"
+_RUNTIME_PRIVATE = "v03-fit-private-runtime.json"
+
+
+def _tagged_provision_context(checkout, default_paths):
+    _check_bootstrap(checkout, default_paths)
+
+    def reader(history, tag_object, revision):
+        return _tagged_fit_sources(checkout, history, revision)["tagged_sources"]
+
+    tag = read_tag(checkout, reader=reader)
+    if type(tag) is not TagAuthority:
+        raise ValueError("Provisioning requires a tag-only authority")
+    _require_provision_entry(checkout, tag.extra)
+    return tag
+
+
+def _require_provision_entry(checkout, tagged):
+    path = checkout + "/" + _PROVISION_ENTRY
+    main = sys.modules.get("__main__")
+    if getattr(main, "__file__", None) != path or (
+        sha256(read_private_file(path)).hexdigest() != tagged.get(_PROVISION_ENTRY)
+    ):
+        raise ValueError("The provisioning entry differs from the verified tag")
+
+
+def _environment_reference(tag):
+    return {"path": EXPECTATION_PATH, "sha256": sha256(tag.expectation).hexdigest()}
+
+
+def _formal_build(revision, build, wheel_sha):
+    if (
+        type(build) is not dict
+        or build != {"commit": revision, "dirty": False, "result_class": "formal"}
+        or build["dirty"] is not False
+    ):
+        raise ValueError("The wheel lacks the clean formal build of the tagged revision")
+    return {**build, "wheel_sha256": wheel_sha}
+
+
+def _load_core_build(path, digest, default_paths, checkout):
+    """Inspect the exact native wheel member without installing or importing its wrapper."""
+    from importlib.machinery import ExtensionFileLoader
+    from importlib.util import find_spec
+
+    if "_core" in sys.modules:
+        raise ValueError("The formal native inspection requires a fresh interpreter")
+    parent = path.rpartition("/")[0]
+    previous = sys.path[:]
+    try:
+        sys.path[:] = [*default_paths, parent, checkout]
+        candidate = find_spec("_core")
+        if (
+            candidate is None
+            or type(candidate.loader) is not ExtensionFileLoader
+            or candidate.origin != path
+        ):
+            raise ValueError("The formal native member cannot be loaded at its verified path")
+        import _core
+
+        mapped = _only_match(_mapped_files(), "formal core", lambda origin: str(origin) == path)
+        if _core.__file__ != path or _mapped_private_digest(mapped) != digest:
+            raise ValueError("Mapped formal core differs from the verified wheel")
+        return _core.build_info()
+    finally:
+        sys.path[:] = previous
+
+
+def _build_receipt(tag, checkout, default_paths, output, wheel_path, private_pathname):
+    identity = tag.tag_identity
+    expectation = _expectation(tag.expectation)
+    reference = _environment_reference(tag)
+    if (
+        any(
+            not private_path(path) or _inside(path, checkout)
+            for path in (output, wheel_path, private_pathname)
+        )
+        or _inside(private_pathname, output)
+        or private_pathname.rpartition("/")[2] != _BUILD_PRIVATE
+    ):
+        raise ValueError("The build receipt paths are not canonical or private")
+    raw = read_private_file(private_pathname)
+    record = _shape(
+        read_canonical(raw),
+        ("nonce", "output_root", "wheel", "expectation_sha256", "interpreter"),
+        "private build record",
+    )
+    root_identity = _shape(record["output_root"], ("path", "root_id_sha256"), "build output root")
+    wheel = _private_core(record["wheel"])
+    if (
+        type(record["nonce"]) is not str
+        or re.fullmatch("[0-9a-f]{32}", record["nonce"]) is None
+        or record["expectation_sha256"] != reference["sha256"]
+        or root_identity["path"] != output
+        or wheel["archive"] != wheel_path
+        or wheel["distribution"] != "virtualgpu"
+        or not private_path(wheel["root"])
+        or _inside(wheel["root"], checkout)
+    ):
+        raise ValueError("The private build record differs from the provisioning inputs")
+    _require_interpreter(record["interpreter"], expectation["python"])
+    wheel_sha = sha256(read_private_file(wheel_path)).hexdigest()
+    modules, members = _verified_core(wheel, wheel_sha, tag.extra)
+    core = modules["virtualgpu._core"]
+    if not core.endswith(tuple(EXTENSION_SUFFIXES)):
+        raise ValueError("The formal wheel core is not a native member")
+    with Releases(lambda: ReleaseFailed("Build receipt directory could not be closed")) as held:
+        root = open_root(root_identity, "public_output")
+        held.hold("build receipt output", root.close)
+        build = _load_core_build(
+            wheel["root"] + "/" + core, members[core][0].hex(), default_paths, checkout
+        )
+        receipt = {
+            "identity": {
+                **identity,
+                "build": _formal_build(identity["revision"], build, wheel_sha),
+            },
+            "environment_expectation": reference,
+            "python": expectation["python"],
+            "private_build_sha256": sha256(raw).hexdigest(),
+        }
+        root.recheck()
+        publish_exclusive(root.descriptor, _BUILD_RECEIPT, canonical_json(receipt))
+
+
+def _archive_version(raw, distribution):
+    with ZipFile(io.BytesIO(raw)) as wheel:
+        names = [name for name in wheel.namelist() if name.endswith(".dist-info/METADATA")]
+        if len(names) != 1:
+            raise ValueError("The formal wheel does not contain one METADATA member")
+        metadata = BytesHeaderParser().parsebytes(wheel.read(names[0]))
+    versions = metadata.get_all("Version")
+    if (
+        metadata.get_all("Name") != [distribution]
+        or versions is None
+        or len(versions) != 1
+        or not versions[0]
+    ):
+        raise ValueError("The formal wheel distribution or version is unavailable")
+    return versions[0]
+
+
+def _observe_provisioning(tag, checkout, default_paths, args):
+    if not private_path(args.private_output) or _inside(args.private_output, checkout):
+        raise ValueError("The runtime observation output must be outside the checkout")
+    if len(dict(args.library)) != len(args.library):
+        raise ValueError("The runtime observation has duplicate library roles")
+    wheel_raw = read_private_file(args.formal_wheel)
+    wheel_sha = sha256(wheel_raw).hexdigest()
+    formal = {
+        "distribution": "virtualgpu",
+        "version": _archive_version(wheel_raw, "virtualgpu"),
+        "archive": args.formal_wheel,
+        "root": args.formal_root,
+        "modules": args.module,
+    }
+    dependencies = [
+        {"distribution": name, "wheel": wheel, "root": root}
+        for name, wheel, root in args.dependency_wheel
+    ]
+    runtime = {
+        "interpreter": args.interpreter,
+        "numpy_wheel": args.numpy_wheel,
+        "numpy_root": args.numpy_root,
+        "formal_wheel": formal,
+        "dependency_wheels": dependencies,
+        "libraries": dict(args.library),
+        "standard_library": {"roots": _stdlib_roots()},
+        "import_paths": [
+            *default_paths,
+            args.numpy_root,
+            args.formal_root,
+            *(row["root"] for row in dependencies),
+            checkout,
+        ],
+    }
+    tag_identity = tag.tag_identity
+    identity = {
+        **tag_identity,
+        "build": {
+            "commit": tag_identity["revision"],
+            "dirty": False,
+            "result_class": "formal",
+            "wheel_sha256": wheel_sha,
+        },
+    }
+    checked = _RuntimeChecks(
+        identity,
+        checkout,
+        runtime,
+        _expectation(tag.expectation),
+        tag.extra,
+        default_paths,
+        _PROVISION_ENTRY,
+    )
+    previous = sys.path[:]
+    try:
+        sys.path[:] = checked.paths
+        # Load the producer's closure before sampling the observation, just as
+        # the matrix and fit entry do. Importing it does not compute any rows.
+        from validation import v03_fit_historical
+
+        if v03_fit_historical.__file__ != checkout + "/validation/v03_fit_historical.py":
+            raise ValueError("The producer module was loaded from a different checkout")
+        observed = checked.snapshot()
+    finally:
+        sys.path[:] = previous
+    record = {
+        "nonce": os.urandom(16).hex(),
+        "revision": tag_identity["revision"],
+        "environment_expectation": _environment_reference(tag),
+        "formal_wheel_sha256": wheel_sha,
+        "observation": observed,
+    }
+    with Releases(
+        lambda: ReleaseFailed("Runtime observation directory could not be closed")
+    ) as held:
+        directory = held.acquire(open_directory, args.private_output)
+        publish_exclusive(directory, _RUNTIME_PRIVATE, canonical_json(record))
+
+
+def run_provisioning(checkout, default_paths, args):
+    if args.command not in ("build-receipt", "observe-runtime"):
+        raise ValueError("Unknown provisioning command")
+    tag = _tagged_provision_context(checkout, default_paths)
+    if args.command == "build-receipt":
+        _build_receipt(
+            tag, checkout, default_paths, args.public_output, args.formal_wheel, args.private_build
+        )
+    else:
+        _observe_provisioning(tag, checkout, default_paths, args)
+
+
+class _ProvisionArguments(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Use the fixed fitting environment command and its required operands\n")
+
+
+def _provisioning_arguments():
+    parser = _ProvisionArguments(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    build = commands.add_parser("build-receipt")
+    for option in ("public-output", "formal-wheel", "private-build"):
+        build.add_argument("--" + option, required=True)
+    observe = commands.add_parser("observe-runtime")
+    for option in (
+        "interpreter",
+        "numpy-wheel",
+        "numpy-root",
+        "formal-wheel",
+        "formal-root",
+        "private-output",
+    ):
+        observe.add_argument("--" + option, required=True)
+    observe.add_argument("--module", nargs=2, action="append", required=True)
+    observe.add_argument("--library", nargs=2, action="append", required=True)
+    observe.add_argument("--dependency-wheel", nargs=3, action="append", default=[])
+    return parser
+
+
+def _main():
+    parser = _provisioning_arguments()
+    args = parser.parse_args()
+    if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+        parser.exit(1, "Fitting environment provisioning requires -I -S -B\n")
+    checkout = str(Path(__file__).absolute().parents[1])
+    default_paths = list(sys.path)
+    if checkout in default_paths:
+        parser.exit(1, "Unexpected fitting environment import paths\n")
+    sys.path.append(checkout)
+    failure = "Fitting environment provisioning stopped"
+    try:
+        from validation.v03_fit_environment import run_provisioning
+
+        run_provisioning(checkout, default_paths, args)
+    except KeyboardInterrupt:
+        sys.excepthook = lambda *_: print(failure, file=sys.stderr)
+        raise
+    except SystemExit as error:
+        parser.exit(
+            error.code if type(error.code) is int and error.code != 0 else 1, failure + "\n"
+        )
+    except Exception:
+        parser.exit(1, failure + "\n")
+
+
+if __name__ == "__main__":
+    _main()
