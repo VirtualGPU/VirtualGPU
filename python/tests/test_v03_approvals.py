@@ -43,7 +43,7 @@ class Repository:
         self.upstream = base / "upstream"
         self.clone = base / "clone"
         self.upstream.mkdir()
-        self.git("init", "--quiet", "-b", "main")
+        self.git("init", "--quiet", "--template=", "-b", "main")
         self.git("config", "receive.denyCurrentBranch", "ignore")
 
     def git(self, *arguments, cwd=None):
@@ -64,11 +64,22 @@ class Repository:
 
     def make_clone(self):
         url = f"file://{self.upstream}"
-        self.git("clone", "--quiet", url, str(self.clone), cwd=self.upstream.parent)
+        self.git("clone", "--quiet", "--template=", url, str(self.clone), cwd=self.upstream.parent)
         return approvals.GIT_CONFIG.replace(approvals.ORIGIN_URL.encode(), url.encode())
 
     def refresh(self):
         self.git("fetch", "--quiet", "origin", cwd=self.clone)
+
+
+@pytest.fixture(autouse=True)
+def nothing_left_behind(tmp_path):
+    """Remove what a test wrote as soon as it is over. Set up first, so torn down last."""
+    yield
+    for path in tmp_path.rglob("*"):
+        if path.is_dir() and not path.is_symlink():
+            path.chmod(0o700)
+    shutil.rmtree(tmp_path, ignore_errors=True)
+    tmp_path.mkdir(exist_ok=True)
 
 
 @pytest.fixture
@@ -2903,7 +2914,8 @@ def fast_history(repository, commits, blob_size):
 
 
 def test_real_git_with_large_output_is_read_completely_every_time(repository, monkeypatch):
-    commits, size = 4000, 6 * 1024 * 1024
+    # Just over what must be shown: output of more than two pipes, a file of several reads.
+    commits, size = 3300, 256 * 1024
     fast_history(repository, commits, size)
     monkeypatch.setattr(approvals, "GIT_CONFIG", repository.make_clone())
     expected = repository.git("rev-list", "--first-parent", "main").encode()
@@ -2954,7 +2966,7 @@ def test_real_git_is_read_by_a_standard_library_program_in_each_interpreter(
     """The project's interpreter and the system's, which differ in what os offers."""
     if not Path(interpreter).exists():
         pytest.skip("This interpreter is not installed")
-    commits, size = 3000, 5 * 1024 * 1024
+    commits, size = 3300, 256 * 1024
     fast_history(repository, commits, size)
     repository.make_clone()
     chain = repository.git("rev-list", "--first-parent", "main").replace("\n", "").encode()
@@ -3956,7 +3968,8 @@ def failing_step(patch, label, error):
     real, seen = approvals.Releases.step, []
 
     def step(keeper, name, action):
-        if name == label:
+        if name == label and not seen:
+            # The first time this part is released. A later step for it has nothing to do.
             seen.append(name)
             return real(keeper, name, lambda: (action(), throw(error)))
         return real(keeper, name, action)
@@ -4006,6 +4019,180 @@ def test_failed_batch_reader_is_the_first_error_before_anything_is_released(
     assert str(first) == "A Git command failed" and git._failure is first
     assert seen == [f"batch {part}"] and git._cleanup_notes == [error]
     assert unusable(git, record)
+
+
+class Recording(list):
+    """The keeper's own list, made to fail at one of its appends."""
+
+    failing = None
+
+    def append(self, entry):
+        if Recording.failing is not None:
+            Recording.failing[0] -= 1
+            if Recording.failing[0] == 0:
+                raise Recording.failing[1]
+        return super().append(entry)
+
+
+def failing_recording(patch, position, error):
+    """Make the given recording of any keeper fail, counted from now on."""
+    real = approvals.Releases.__init__
+
+    def setup(keeper, *arguments, **options):
+        real(keeper, *arguments, **options)
+        keeper._held = Recording(keeper._held)
+
+    patch.setattr(approvals.Releases, "__init__", setup)
+    patch.setattr(Recording, "failing", [position, error])
+
+
+def recordings_of(monkeypatch, call, refusal=None):
+    with monkeypatch.context() as patch:
+        failing_recording(patch, 0, None)
+        if refusal is None:
+            call()
+        else:
+            with pytest.raises(approvals.AuthorityError, match=refusal):
+                call()
+        return -Recording.failing[0]
+
+
+@pytest.mark.parametrize("kind", (MemoryError, KeyboardInterrupt))
+@pytest.mark.parametrize(
+    "site",
+    ("admission", "reader", "checkout-file", "root", "root-recheck", "new-root", "archive-entry"),
+)
+def test_descriptor_is_never_left_without_an_owner_when_its_recording_fails(
+    cloned, deployed, monkeypatch, tmp_path, site, kind
+):
+    """Every place of this module that opens a descriptor, at every recording it makes."""
+    _, _, identities, _ = deployed
+    checkout = str(cloned.clone)
+    (cloned.clone / "validation").mkdir()
+    (cloned.clone / "validation/file.json").write_bytes(b"{}\n")
+    stdlib = tmp_path / "lib" / "python3.12"
+    stdlib.mkdir(parents=True)
+    archive = str(tmp_path / "lib" / "python312.zip")
+    root = approvals.open_root(identities["public"], "public_output")
+    made = []
+
+    def new_root():
+        made.append(tmp_path / f"new-root-{len(made)}")
+        made[-1].mkdir()
+        approvals.provision_root(str(made[-1]), "public_output")
+
+    calls = {
+        "admission": lambda: approvals.admit_repository(checkout),
+        "reader": lambda: strict(cloned).abandon(),
+        "checkout-file": lambda: approvals.read_checkout_file(checkout, "validation/file.json"),
+        "root": lambda: approvals.open_root(identities["public"], "public_output").close(),
+        "root-recheck": root.recheck,
+        "new-root": new_root,
+        "archive-entry": lambda: approvals.require_standard_zip(
+            [archive, str(stdlib)], str(stdlib)
+        ),
+    }
+    call, before = calls[site], descriptors()
+    total = recordings_of(monkeypatch, call)
+    assert total >= 1 and descriptors() == before
+    for position in range(1, total + 1):
+        error = kind("fixture")
+        with monkeypatch.context() as patch:
+            failing_recording(patch, position, error)
+            with pytest.raises(kind) as caught:
+                call()
+        assert caught.value is error and descriptors() == before
+    root.close()
+
+
+@pytest.mark.parametrize("kind", (MemoryError, KeyboardInterrupt))
+def test_root_is_closed_and_forgotten_when_handing_it_over_fails(deployed, monkeypatch, kind):
+    _, _, identities, _ = deployed
+    before = descriptors()
+    root = approvals.open_root(identities["public"], "public_output")
+    number, error = root.descriptor, kind("fixture")
+    assert descriptors() == before + 1
+    with monkeypatch.context() as patch:
+        failing_recording(patch, 1, error)
+        with pytest.raises(kind) as caught:
+            root.close()
+    # Closed where the handing over failed, and the root no longer names the number.
+    assert caught.value is error and root.descriptor is None and descriptors() == before
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        os.fstat(number)
+    root.close()
+    assert descriptors() == before
+
+
+class Failing(set):
+    """The set of released parts of one process, made to fail when one part is added."""
+
+    def __init__(self, part, error):
+        super().__init__()
+        self.part, self.error = part, error
+
+    def add(self, item):
+        if item == self.part:
+            raise self.error
+        return super().add(item)
+
+
+# A command has no input pipe.
+PROCESS_ITEMS = [
+    (start, item)
+    for start in ("command", "batch")
+    for item in ("selector", "stdin", "stdout", "stderr", "process")
+    if (start, item) != ("command", "stdin")
+]
+
+
+@pytest.mark.parametrize(("start", "item"), PROCESS_ITEMS)
+@pytest.mark.parametrize("kind", (MemoryError, KeyboardInterrupt))
+def test_every_item_of_a_started_process_is_released_on_its_own(
+    cloned, monkeypatch, start, item, kind
+):
+    """A failure in the bookkeeping of one item, before its close, skips none of the others."""
+    git = strict(cloned)
+    main = git.pin_published_main()
+    first, later, started, jobs = RuntimeError("setup"), kind("bookkeeping"), [], []
+    real_init = approvals._Process.__init__
+
+    def init(job, *arguments):
+        real_init(job, *arguments)
+        jobs.append(job)
+        if item == "process":
+            job._reaping = (job._reaping[0], lambda: throw(later))
+        else:
+            job._released = Failing(item, later)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals._Process, "__init__", init)
+        # The first wait for events fails, so every item exists when the cleanup begins.
+        fail_after_start(patch, AFTER_START["first-wait-for-events"], first, started)
+        with pytest.raises((RuntimeError, KeyboardInterrupt)) as caught:
+            git.head() if start == "command" else git.object(main)
+    job, process = jobs[-1], started[-1]
+    if kind is KeyboardInterrupt:
+        assert caught.value is later and later.__cause__ is first
+    else:
+        assert caught.value is first
+    assert git._failure is first and git._cleanup_notes == [later]
+    assert git._unconfirmed == [f"{start} {item}"]
+    streams = {"stdin": process.stdin, "stdout": process.stdout, "stderr": process.stderr}
+    for name, stream in streams.items():
+        if stream is not None:
+            # Every pipe but the one whose own step failed was closed.
+            assert stream.closed is (name != item)
+            stream.close()
+    if item == "process":
+        # Reaping was not seen: the process is kept and named, not counted as done.
+        assert git._unreaped == [job] and not job.confirmed
+        assert process.wait() is not None
+    else:
+        assert git._unreaped == [] and job.confirmed and process.returncode is not None
+    if item == "selector":
+        job._selector.close()
+    assert unusable(git)
 
 
 def failing_cleanup_close(patch, position, error):

@@ -834,3 +834,155 @@ def test_nothing_deeper_is_opened_once_a_parent_failed_to_close(tmp_path, monkey
     # Opened up to "two" and no further: not "three", whether or not it is there.
     assert opened[-2:] == ["one", "two"] and len(opened) == walk + 1
     assert len(closed) == walk + 1 and open_descriptors() == before
+
+
+# Recording a resource can fail too. It must not be left without an owner.
+
+
+class Recording(list):
+    """The keeper's own list, made to fail at one of its appends."""
+
+    failing = None
+
+    def append(self, entry):
+        if Recording.failing is not None:
+            Recording.failing[0] -= 1
+            if Recording.failing[0] == 0:
+                raise Recording.failing[1]
+        return super().append(entry)
+
+
+def failing_recording(monkeypatch, position, error):
+    """Make the given recording of any keeper fail, counted from now on."""
+    real = artifacts.Releases.__init__
+
+    def setup(keeper, *arguments, **options):
+        real(keeper, *arguments, **options)
+        keeper._held = Recording(keeper._held)
+
+    monkeypatch.setattr(artifacts.Releases, "__init__", setup)
+    monkeypatch.setattr(Recording, "failing", [position, error])
+
+
+@pytest.mark.parametrize("kind", (MemoryError, KeyboardInterrupt))
+def test_keeper_reserves_the_place_before_it_opens_a_descriptor(tmp_path, monkeypatch, kind):
+    error, opened, before = kind("fixture"), [], open_descriptors()
+    keeper = artifacts.Releases(lambda: ValueError("fixed"))
+    keeper._held = Recording()
+    monkeypatch.setattr(Recording, "failing", [1, error])
+
+    def opener(path, flags):
+        opened.append(os.open(path, flags))
+        return opened[-1]
+
+    with pytest.raises(kind) as caught:
+        keeper.acquire(opener, str(tmp_path), os.O_RDONLY)
+    # The place could not be recorded, so nothing was opened at all.
+    assert caught.value is error and opened == [] and open_descriptors() == before
+    monkeypatch.setattr(Recording, "failing", None)
+    descriptor = keeper.acquire(opener, str(tmp_path), os.O_RDONLY)
+    assert keeper.holds(descriptor) and opened == [descriptor]
+    # An opener that fails leaves no empty place behind.
+    with pytest.raises(FileNotFoundError):
+        keeper.acquire(opener, str(tmp_path / "absent"), os.O_RDONLY)
+    assert len(keeper._held) == 1
+    keeper.release_all()
+    assert open_descriptors() == before and keeper.notes == []
+
+
+@pytest.mark.parametrize("kind", (MemoryError, KeyboardInterrupt))
+def test_resource_that_cannot_be_recorded_is_released_where_it_was_handed_over(
+    tmp_path, monkeypatch, kind
+):
+    error, before = kind("fixture"), open_descriptors()
+    keeper = artifacts.Releases(lambda: ValueError("fixed"))
+    keeper._held = Recording()
+    monkeypatch.setattr(Recording, "failing", [1, error])
+    descriptor = os.open(str(tmp_path), os.O_RDONLY)
+    with pytest.raises(kind) as caught:
+        keeper.descriptor(descriptor)
+    assert caught.value is error and open_descriptors() == before
+    released = []
+    monkeypatch.setattr(Recording, "failing", [1, error])
+    with pytest.raises(kind) as caught:
+        keeper.hold("resource", lambda: released.append("resource"))
+    assert caught.value is error and released == ["resource"] and keeper._held == []
+    # A second failure there is not followed any further: the first one is the error.
+    monkeypatch.setattr(Recording, "failing", [1, error])
+    with pytest.raises(kind) as caught:
+        keeper.hold("resource", raising(OSError(errno.EIO, "second")))
+    assert caught.value is error
+
+
+def test_step_that_answers_false_is_unconfirmed_without_an_error():
+    keeper = artifacts.Releases(lambda: ValueError("fixed"))
+    assert keeper.step("zero", lambda: 0) and keeper.step("none", lambda: None)
+    assert not keeper.step("reap", lambda: False)
+    assert keeper.unconfirmed == ["reap"] and keeper.notes == [] and keeper.error is None
+    keeper.settle()
+
+
+@pytest.mark.parametrize("name", ("open_directory", "read_private_file"))
+@pytest.mark.parametrize("kind", (MemoryError, KeyboardInterrupt))
+def test_no_descriptor_is_left_open_whichever_recording_fails(tmp_path, monkeypatch, name, kind):
+    call, _ = release_calls(tmp_path)[name]
+    before = open_descriptors()
+    with monkeypatch.context() as patch:
+        failing_recording(patch, 0, None)
+        call()
+        total = -Recording.failing[0]
+    assert total >= 3 and open_descriptors() == before
+    for position in range(1, total + 1):
+        error = kind("fixture")
+        with monkeypatch.context() as patch:
+            failing_recording(patch, position, error)
+            with pytest.raises(kind) as caught:
+                call()
+        # Nothing is opened into a place that could not be recorded, and the rest is closed.
+        assert caught.value is error and open_descriptors() == before
+
+
+# A target that appears during publication is the first error.
+
+
+def racing_publication(tmp_path, monkeypatch, cleanup):
+    """Publish while another writer creates the target, and make removing the temporary fail."""
+    descriptor = artifacts.open_directory(str(tmp_path))
+    real_link, real_unlink, removed = os.link, os.unlink, []
+
+    def racing_link(source, target, **options):
+        (tmp_path / "result.json").write_bytes(b"other writer\n")
+        return real_link(source, target, **options)
+
+    def unlink(name, **options):
+        removed.append(name)
+        if cleanup is not None:
+            raise cleanup
+        return real_unlink(name, **options)
+
+    monkeypatch.setattr(artifacts.os, "link", racing_link)
+    monkeypatch.setattr(artifacts.os, "unlink", unlink)
+    return descriptor, removed
+
+
+@pytest.mark.parametrize(
+    "cleanup", (None, OSError(errno.EIO, "x"), KeyboardInterrupt("x"), SystemExit("x"))
+)
+def test_target_that_appears_is_the_first_error_whatever_the_cleanup_meets(
+    tmp_path, monkeypatch, cleanup
+):
+    with monkeypatch.context() as patch:
+        descriptor, removed = racing_publication(tmp_path, patch, cleanup)
+        kinds = (FileExistsError, KeyboardInterrupt, SystemExit)
+        with pytest.raises(kinds) as caught:
+            artifacts.publish_exclusive(descriptor, "result.json", b"complete\n")
+    interrupted = isinstance(cleanup, (KeyboardInterrupt, SystemExit))
+    first = caught.value.__cause__ if interrupted else caught.value
+    assert caught.value is (cleanup if interrupted else first)
+    assert type(first) is FileExistsError and str(first) == "The file already exists"
+    # Removing the temporary name was tried once. The other writer's file was not touched.
+    assert len(removed) == 1 and removed[0].endswith(".partial")
+    assert (tmp_path / "result.json").read_bytes() == b"other writer\n"
+    left = sorted(os.listdir(tmp_path))
+    assert left == (["result.json"] if cleanup is None else sorted([removed[0], "result.json"]))
+    os.close(descriptor)

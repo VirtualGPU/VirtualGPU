@@ -290,7 +290,7 @@ def require_standard_zip(paths, stdlib):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with _closing(unchecked) as held:
         try:
-            beside = held.descriptor(os.open(os.path.dirname(expected), flags))
+            beside = held.acquire(os.open, os.path.dirname(expected), flags)
         except OSError:
             raise AuthorityError(unchecked) from None
         try:
@@ -320,7 +320,7 @@ def _subdirectory(held, directory, name):
     """Open a real subdirectory into ``held``, or return None when the name does not exist."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        return held.descriptor(os.open(name, flags, dir_fd=directory))
+        return held.acquire(os.open, name, flags, dir_fd=directory)
     except FileNotFoundError:
         return None
     except OSError:
@@ -396,7 +396,7 @@ def _admit_into(held, checkout):
     opened, the identities of the two directories and the configuration bytes.
     """
     try:
-        root = held.descriptor(open_directory(checkout))
+        root = held.acquire(open_directory, checkout)
     except ValueError as error:
         raise _refused(error, "The checkout is not a canonical real directory") from None
     opened = [root]
@@ -427,7 +427,7 @@ def read_checkout_file(checkout, relative):
     parts = relative.split("/")
     with _closing("The checkout could not be closed") as held:
         try:
-            directory = held.descriptor(open_directory(checkout))
+            directory = held.acquire(open_directory, checkout)
         except ValueError as error:
             raise _refused(error, "The checkout is not a canonical real directory") from None
         for part in parts[:-1]:
@@ -510,18 +510,30 @@ class _Process:
 
         The keeper owns this object from now on. The started process is then stored
         in ``process`` by a plain assignment, so that between the return of the start
-        and its ownership no step of this module can raise.
+        and its ownership no step of this module can raise. The steps that release it
+        later, and their names, are made here too.
         """
         self.process, self.name = None, name
         self.output = bytearray()
-        self.confirmed = True
         self._received = self._requested = self._diagnostics = 0
         self._pending = b""
         self._selector = None
         self._pipes = {}
         self._released = set()
+        self._seen = {"owned": False, "ending": False}
         self._releases = releases
+        self._reaping = (f"{name} process", self._reap)
+        self._signals = (self._signal_group, self._signal_child)
+        self._parts = tuple(
+            (part, f"{name} {part}", lambda part=part: self._close(part))
+            for part in ("selector", "stdin", "stdout", "stderr")
+        )
         releases.hold(name, self.destroy)
+
+    @property
+    def confirmed(self):
+        """Whether nothing is left to reap: never started, or seen to be reaped."""
+        return self.process is None or self.process.returncode is not None
 
     def _prepare(self):
         if self._selector is not None:
@@ -619,7 +631,7 @@ class _Process:
         if silent and self.output:
             raise AuthorityError("A Git batch reader wrote output that was not asked for")
         failed = None
-        waited = self._releases.step(f"{self.name} process", self.process.wait)
+        waited = self._releases.step(self._reaping[0], self.process.wait)
         if waited and self.process.returncode:
             failed = AuthorityError("A Git command failed")
             self._releases.operation(failed)
@@ -638,28 +650,30 @@ class _Process:
                 self._selector.unregister(stream.fileno())
         except OSError:
             raise AuthorityError("A Git process could not be closed") from None
-        self._part("stdin")
+        self.release(("stdin",))
         self._releases.settle(failure=lambda: AuthorityError("A Git process could not be closed"))
 
-    def _part(self, part):
-        """Have the keeper release one part of this side, once. Return whether it is confirmed.
+    def _close(self, part):
+        """Close one part of this side. All of it runs inside that part's own step.
 
         The pipe is looked up now, so that the object in place at this moment is closed.
         """
+        if part in self._released:
+            return
+        self._released.add(part)
         if part == "selector":
             target, self._selector = self._selector, None
             self._pipes.clear()
         else:
             target = None if self.process is None else getattr(self.process, part)
-        if target is None or part in self._released:
-            return True
-        self._released.add(part)
-        return self._releases.step(f"{self.name} {part}", target.close)
+        if target is not None:
+            target.close()
 
-    def release(self):
-        """Have the keeper close the selector and each pipe of this side, each once."""
-        for part in ("selector", "stdin", "stdout", "stderr"):
-            self._part(part)
+    def release(self, only=None):
+        """Have the keeper close the selector and each pipe of this side, each on its own."""
+        for part, label, close in self._parts:
+            if only is None or part in only:
+                self._releases.step(label, close)
 
     def _owned(self):
         """Ask once, without reaping, whether the direct child is still ours.
@@ -678,6 +692,37 @@ class _Process:
             raise ChildProcessError("not an exit")
         return "ended"
 
+    def _signal_group(self):
+        """Signal the group, right after one check that the direct child is still ours."""
+        if self.process.returncode is not None:
+            return
+        self._seen["owned"] = False
+        self._seen["ending"] = self._owned() == "ended"
+        self._seen["owned"] = True
+        os.killpg(self.process.pid, signal.SIGKILL)
+        self._seen["ending"] = True
+
+    def _signal_child(self):
+        """When the group could not be signalled: the direct child, after the same check."""
+        if self.process.returncode is not None or self._seen["ending"]:
+            return
+        if not self._seen["owned"]:
+            return
+        self._seen["owned"] = False
+        self._seen["ending"] = self._owned() == "ended"
+        self._seen["owned"] = True
+        os.kill(self.process.pid, signal.SIGKILL)
+        self._seen["ending"] = True
+
+    def _reap(self):
+        """Reap the direct child. Return whether that was seen to happen."""
+        if self.process.returncode is None and self._seen["owned"]:
+            if self._seen["ending"]:
+                self.process.wait()
+            else:
+                self.process.poll()
+        return self.process.returncode is not None
+
     def destroy(self):
         """Stop the process group, close this side and reap, each step on its own.
 
@@ -686,37 +731,16 @@ class _Process:
         fails, nothing is signalled or waited for and the process stays, unconfirmed.
         The pipes are closed without waiting for anyone who holds them. The child is
         waited for only after a signal reached it or it had ended. Otherwise it is
-        asked once without blocking.
+        asked once without blocking. Every one of these steps was prepared before the
+        process started and runs inside a boundary of its own: none is skipped because
+        another failed, and the reaping is attempted whatever became of the pipes.
         """
         if self.process is None:
             return
-        seen = {"owned": self.process.returncode is None, "ending": False}
-
-        def signal_group():
-            seen["owned"] = False
-            seen["ending"] = self._owned() == "ended"
-            seen["owned"] = True
-            os.killpg(self.process.pid, signal.SIGKILL)
-            seen["ending"] = True
-
-        def signal_child():
-            seen["owned"] = False
-            seen["ending"] = self._owned() == "ended"
-            seen["owned"] = True
-            os.kill(self.process.pid, signal.SIGKILL)
-            seen["ending"] = True
-
-        if seen["owned"]:
-            self._releases.attempt(signal_group)
-        if seen["owned"] and not seen["ending"]:
-            self._releases.attempt(signal_child)
+        for send in self._signals:
+            self._releases.attempt(send)
         self.release()
-        if seen["owned"]:
-            wait = self.process.wait if seen["ending"] else self.process.poll
-            self._releases.attempt(wait)
-        self.confirmed = self.process.returncode is not None
-        if not self.confirmed:
-            self._releases.unconfirmed.append(f"{self.name} process")
+        self._releases.step(*self._reaping)
 
 
 class _StrictGit:
@@ -1584,7 +1608,7 @@ def provision_root(path, purpose):
     nonce = os.urandom(16).hex()
     with _closing("Root identity: the directory could not be closed") as held:
         try:
-            directory = held.descriptor(open_directory(path))
+            directory = held.acquire(open_directory, path)
         except ValueError as error:
             raise _refused(error, "Root identity: not a canonical real directory") from None
         raw = canonical_json({"schema": ROOT_SCHEMA, "purpose": purpose, "nonce": nonce})
@@ -1604,7 +1628,7 @@ class Root:
         self.descriptor = None
         with _closing("Root identity: the directory could not be closed") as held:
             try:
-                descriptor = held.descriptor(open_directory(identity["path"]))
+                descriptor = held.acquire(open_directory, identity["path"])
             except ValueError as error:
                 raise _refused(error, "Root identity: not a canonical real directory") from None
             self._seen = self._observe(descriptor)
@@ -1632,7 +1656,7 @@ class Root:
         """Reopen the approved path and require the same directory and identity file."""
         with _closing("Root identity: the directory could not be closed") as held:
             try:
-                again = held.descriptor(open_directory(self._identity["path"]))
+                again = held.acquire(open_directory, self._identity["path"])
             except ValueError as error:
                 raise _refused(error, "Root identity: the directory was replaced") from None
             if self._observe(again) != self._seen or self._observe(self.descriptor) != self._seen:
@@ -1640,10 +1664,14 @@ class Root:
 
     def close(self):
         """Close the root once. A failed close is not tried again."""
-        descriptor, self.descriptor = self.descriptor, None
-        if descriptor is not None:
+        if self.descriptor is not None:
             with _closing("Root identity: the directory could not be closed") as held:
-                held.descriptor(descriptor)
+                # The keeper owns it before this root lets go of it. Should the handing
+                # over fail, the keeper has closed it there, and the root forgets it too.
+                try:
+                    held.descriptor(self.descriptor)
+                finally:
+                    self.descriptor = None
 
 
 def open_root(identity, purpose):

@@ -219,37 +219,86 @@ class Releases:
         return True
 
     def step(self, label, action):
-        """Release one resource. When that fails, it is named as unconfirmed."""
-        if self.attempt(action):
-            return True
+        """Release one resource inside its own boundary. Return whether that is confirmed.
+
+        Whatever the action raises is kept, and the resource is named as unconfirmed.
+        An action that returns False could not confirm its release without an error.
+        """
+        try:
+            if action() is not False:
+                return True
+        except BaseException as error:
+            self.note(error)
         self.unconfirmed.append(label)
         return False
 
     def hold(self, label, release):
-        """Take over one resource, to be released by ``release()``. Return the label."""
-        self._held.append((label, release))
+        """Take over one resource, to be released by ``release()``. Return the label.
+
+        If it cannot even be recorded, nobody else knows of it: it is released here,
+        and the error of the recording is raised.
+        """
+        try:
+            self._held.append([label, release])
+        except BaseException:
+            try:
+                release()
+            except BaseException:
+                pass
+            raise
         return label
 
     def descriptor(self, descriptor):
-        """Take over a descriptor that was just opened."""
-        return self.hold(descriptor, lambda: os.close(descriptor))
+        """Take over a descriptor that is already open, on the same terms as ``hold``."""
+        try:
+            self._held.append([descriptor, None])
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except BaseException:
+                pass
+            raise
+        return descriptor
+
+    def acquire(self, opener, *arguments, **options):
+        """Open a descriptor into a place that was kept for it before it existed.
+
+        The place is recorded first. The opened descriptor is then stored in it by a
+        plain assignment, so that nothing can fail between its opening and its
+        ownership. Use this wherever a descriptor is opened.
+        """
+        place = [None, None]
+        self._held.append(place)
+        try:
+            place[0] = opener(*arguments, **options)
+        except BaseException:
+            self._held[:] = [entry for entry in self._held if entry is not place]
+            raise
+        return place[0]
 
     def holds(self, label):
-        return any(held == label for held, _ in self._held)
+        return label is not None and any(entry[0] == label for entry in self._held)
+
+    def _let_go(self, entry):
+        label, release = entry
+        if release is None:
+            return self.step(label, lambda: os.close(label))
+        return self.step(label, release)
 
     def release(self, label):
         """Release one held resource now, once. Return whether that was confirmed."""
-        for position, (held, release) in enumerate(self._held):
-            if held == label:
+        for position, entry in enumerate(self._held):
+            if label is not None and entry[0] == label:
                 del self._held[position]
-                return self.step(label, release)
+                return self._let_go(entry)
         return True
 
     def release_all(self):
         """Release everything still held, the latest first."""
         while self._held:
-            label, release = self._held.pop()
-            self.step(label, release)
+            entry = self._held.pop()
+            if entry[0] is not None:
+                self._let_go(entry)
 
     def give(self, label):
         """Hand a resource back to the caller, unless something has gone wrong meanwhile.
@@ -257,7 +306,7 @@ class Releases:
         After a failure the keeper holds on to it and releases it with the rest.
         """
         if self.error is None and self.interruption is None:
-            self._held = [entry for entry in self._held if entry[0] != label]
+            self._held[:] = [entry for entry in self._held if entry[0] != label]
         return label
 
     def settle(self, first=None, failure=None):
@@ -350,9 +399,9 @@ def open_directory(path):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with _closing("A private directory could not be closed") as held:
         try:
-            descriptor = held.descriptor(os.open("/", flags))
+            descriptor = held.acquire(os.open, "/", flags)
             for part in path.split("/")[1:]:
-                child = held.descriptor(os.open(part, flags, dir_fd=descriptor))
+                child = held.acquire(os.open, part, flags, dir_fd=descriptor)
                 if not held.release(descriptor):
                     # Known now, so it is the error. Nothing deeper is opened after it.
                     raise ReleaseFailed("A private directory could not be closed")
@@ -379,7 +428,7 @@ def read_regular(directory, name):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with _closing("A required file could not be closed") as held:
         try:
-            descriptor = held.descriptor(os.open(name, flags, dir_fd=directory))
+            descriptor = held.acquire(os.open, name, flags, dir_fd=directory)
         except OSError:
             raise ValueError("A required file is missing or is a link") from None
         try:
@@ -402,14 +451,14 @@ def read_private_file(path):
     if not parent:
         raise ValueError("A private file must be inside a directory")
     with _closing("A private directory could not be closed") as held:
-        directory = held.descriptor(open_directory(parent))
+        directory = held.acquire(open_directory, parent)
         return read_regular(directory, name)[0]
 
 
 def _write_new(directory, name, raw):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     with Releases(PublicationInterrupted) as held:
-        descriptor = held.descriptor(os.open(name, flags, 0o444, dir_fd=directory))
+        descriptor = held.acquire(os.open, name, flags, 0o444, dir_fd=directory)
         view = memoryview(raw)
         while view:
             view = view[os.write(descriptor, view) :]
@@ -461,12 +510,12 @@ def publish_exclusive(directory, name, raw):
     try:
         os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
     except FileExistsError:
-        # The target appeared after the first check. This call wrote only its own temporary file.
-        try:
-            os.unlink(temporary, dir_fd=directory)
-        except OSError:
-            raise PublicationInterrupted() from None
-        raise FileExistsError("The file already exists") from None
+        # The target appeared after the first check. That is the error, known now. This
+        # call wrote only its own temporary file, which the keeper removes afterwards:
+        # what that meets does not replace the error, and an interruption carries it.
+        with Releases(PublicationInterrupted) as held:
+            held.hold(temporary, lambda: os.unlink(temporary, dir_fd=directory))
+            raise FileExistsError("The file already exists") from None
     except OSError:
         raise PublicationInterrupted() from None
     try:
