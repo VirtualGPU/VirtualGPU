@@ -3587,6 +3587,8 @@ def test_formal_geometry_refuses_missing_jsonschema_dependency_root_with_fixed_e
         {"dep_wheel_tag": "cp312-cp312-win_amd64"},
         {"dep_wheel_tag": "cp312-cp312-any"},
         {"dep_wheel_tag": "cp3-abi3-linux_x86_64"},
+        {"dep_wheel_tag": "cp312-cp312-manylinux_02_017_x86_64"},
+        {"dep_wheel_tag": "cp312-cp312-manylinux_2_4_x86_64"},
         {"core_wheel_tag": "cp311-cp311-linux_x86_64"},
         {"dep_wheel_extra_files": {"validation/__init__.py": b"# shadow\n"}},
         {"dep_omit_native_role": True},
@@ -3598,6 +3600,8 @@ def test_formal_geometry_refuses_missing_jsonschema_dependency_root_with_fixed_e
         "dep-wrong-platform",
         "dep-cp312-any-disallowed",
         "dep-bare-cp3-abi3-disallowed",
+        "dep-manylinux-leading-zero",
+        "dep-manylinux-below-2-5",
         "core-wrong-abi",
         "dep-validation-shadow",
         "dep-unpinned-native-so",
@@ -3632,8 +3636,12 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
         "py3-none-any",
         "py312-none-any",
         "cp312-cp312-linux_x86_64",
-        "cp312-cp312-manylinux_2_17_x86_64",
+        "cp312-cp312-manylinux1_x86_64",
+        "cp312-cp312-manylinux2010_x86_64",
         "cp312-cp312-manylinux2014_x86_64",
+        "cp312-cp312-manylinux_2_5_x86_64",
+        "cp312-cp312-manylinux_2_17_x86_64",
+        "cp312-cp312-manylinux_2_39_x86_64",
         "cp32-abi3-manylinux_2_17_x86_64",
         "cp38-abi3-manylinux_2_17_x86_64",
         "cp312-abi3-linux_x86_64",
@@ -3658,11 +3666,30 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
         "cp313-abi3-linux_x86_64",
         "cp312-cp312-win_amd64",
         "cp312-cp312-linux_aarch64",
+        "cp312-cp312-manylinux_02_017_x86_64",
+        "cp312-cp312-manylinux_2_017_x86_64",
+        "cp312-cp312-manylinux_2_05_x86_64",
+        "cp312-cp312-manylinux_2_4_x86_64",
+        "cp312-cp312-manylinux_2_0_x86_64",
+        "cp312-cp312-manylinux_1_5_x86_64",
+        "cp312-cp312-manylinux_3_0_x86_64",
         "cp312-cp312-manylinux_2_40_x86_64",
         "pp312-pypy312_pp73-linux_x86_64",
         "malformed-tag",
     ):
         assert not diag._wheel_tag_compatible(bad_tag, **kwargs), bad_tag
+
+    # When host glibc version cannot be obtained, all manylinux tags must be rejected.
+    no_glibc_kwargs = {**kwargs, "glibc_version": None}
+    assert diag._wheel_tag_compatible("py3-none-any", **no_glibc_kwargs)
+    assert diag._wheel_tag_compatible("cp312-cp312-linux_x86_64", **no_glibc_kwargs)
+    for ml_tag in (
+        "cp312-cp312-manylinux1_x86_64",
+        "cp312-cp312-manylinux2010_x86_64",
+        "cp312-cp312-manylinux2014_x86_64",
+        "cp312-cp312-manylinux_2_17_x86_64",
+    ):
+        assert not diag._wheel_tag_compatible(ml_tag, **no_glibc_kwargs), ml_tag
 
     # Post-load verification rejects NumPy, torch, and Triton modules.
     for forbidden in ("numpy", "numpy.linalg", "torch", "triton", "triton.language"):
@@ -3677,12 +3704,15 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
                 ["/usr/lib/python3.12"],
             )
 
-    # Item 2: both isolated alias spoof AND coupled parent+alias spoof are rejected.
+    # Module exceptions: pin typing, typing.io, and typing.re before loading wheels;
+    # reject isolated alias spoof, coupled parent+alias spoof, AND mutating attributes on typing.
     import typing as _typing
     from unittest.mock import patch
 
     typing_real = Path(_typing.__file__).resolve()
+    orig_refs = (_typing, _typing.io, _typing.re)
     fake_io = SimpleNamespace(__file__=None, __spec__=None)
+    fake_re = SimpleNamespace(__file__=None, __spec__=None)
     with patch.object(_typing, "__file__", str(typing_real)):
         diag._verify_geometry_loaded_modules(
             {"typing": _typing, "typing.io": _typing.io, "typing.re": _typing.re},
@@ -3692,9 +3722,9 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
             {},
             {},
             [str(typing_real.parent)],
-            expected_typing=_typing,
+            expected_typing_refs=orig_refs,
         )
-        with pytest.raises(ValueError, match="Loaded module has no reviewed origin"):
+        with pytest.raises(ValueError, match="bootstrap stdlib typing alias"):
             diag._verify_geometry_loaded_modules(
                 {"typing": _typing, "typing.io": fake_io},
                 "/tmp/core",
@@ -3703,9 +3733,45 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
                 {},
                 {},
                 [str(typing_real.parent)],
-                expected_typing=_typing,
+                expected_typing_refs=orig_refs,
             )
-    coupled_fake_parent = SimpleNamespace(__file__=str(typing_real), io=fake_io)
+        # Mutating typing.io / typing.re on the original typing module itself must be rejected.
+        with patch.object(_typing, "io", fake_io):
+            with pytest.raises(ValueError, match="bootstrap stdlib typing"):
+                diag._verify_geometry_loaded_modules(
+                    {"typing": _typing, "typing.io": fake_io},
+                    "/tmp/core",
+                    {},
+                    "/tmp/checkout",
+                    {},
+                    {},
+                    [str(typing_real.parent)],
+                    expected_typing_refs=orig_refs,
+                )
+            with pytest.raises(ValueError, match="bootstrap stdlib typing"):
+                diag._verify_geometry_loaded_modules(
+                    {"typing": _typing},
+                    "/tmp/core",
+                    {},
+                    "/tmp/checkout",
+                    {},
+                    {},
+                    [str(typing_real.parent)],
+                    expected_typing_refs=orig_refs,
+                )
+        with patch.object(_typing, "re", fake_re):
+            with pytest.raises(ValueError, match="bootstrap stdlib typing"):
+                diag._verify_geometry_loaded_modules(
+                    {"typing": _typing, "typing.re": fake_re},
+                    "/tmp/core",
+                    {},
+                    "/tmp/checkout",
+                    {},
+                    {},
+                    [str(typing_real.parent)],
+                    expected_typing_refs=orig_refs,
+                )
+    coupled_fake_parent = SimpleNamespace(__file__=str(typing_real), io=fake_io, re=_typing.re)
     with pytest.raises(ValueError, match="bootstrap stdlib typing"):
         diag._verify_geometry_loaded_modules(
             {"typing": coupled_fake_parent, "typing.io": fake_io},
@@ -3715,9 +3781,9 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
             {},
             {},
             [str(typing_real.parent)],
-            expected_typing=_typing,
+            expected_typing_refs=orig_refs,
         )
-    with pytest.raises(ValueError, match="Loaded module has no reviewed origin"):
+    with pytest.raises(ValueError, match="bootstrap stdlib typing alias"):
         diag._verify_geometry_loaded_modules(
             {"typing.io": fake_io},
             "/tmp/core",
@@ -3726,14 +3792,16 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
             {},
             {},
             [str(typing_real.parent)],
-            expected_typing=_typing,
+            expected_typing_refs=orig_refs,
         )
 
-    # Item 2: __mp_main__ must be identical to __main__ and cannot pass via reviewed_sources mapping.
+    # __mp_main__ must be identical to __main__ BEFORE any stdlib/built-in/checkout origin branch.
     entry_path = str((v03_plan.REPO_ROOT / "validation/v03_near_l2_diagnostic.py").resolve())
     entry_sha = sha256(Path(entry_path).read_bytes())
     main_mod = SimpleNamespace(__file__=entry_path)
     other_mod = SimpleNamespace(__file__=entry_path)
+    stdlib_spoof_mp = SimpleNamespace(__file__=str(typing_real))
+    builtin_spoof_mp = SimpleNamespace(__file__=None, __spec__=SimpleNamespace(origin="built-in"))
     checkout_str = str(v03_plan.REPO_ROOT.resolve())
     diag._verify_geometry_loaded_modules(
         {"__main__": main_mod, "__mp_main__": main_mod},
@@ -3744,13 +3812,35 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
         {"validation/v03_near_l2_diagnostic.py": entry_sha},
         [str(typing_real.parent)],
     )
-    with pytest.raises(ValueError, match="Loaded __mp_main__ must be the exact __main__"):
+    for bad_mp in (other_mod, stdlib_spoof_mp, builtin_spoof_mp):
+        with pytest.raises(ValueError, match="Loaded __mp_main__ must be the exact __main__"):
+            diag._verify_geometry_loaded_modules(
+                {"__main__": main_mod, "__mp_main__": bad_mp},
+                "/tmp/core",
+                {},
+                checkout_str,
+                {"__mp_main__": ("validation/v03_near_l2_diagnostic.py", entry_sha)},
+                {"validation/v03_near_l2_diagnostic.py": entry_sha},
+                [str(typing_real.parent)],
+            )
+    # Even if __main__ itself claims stdlib or built-in origin, reject both __main__ and __mp_main__.
+    with pytest.raises(ValueError, match="Entry __main__ file"):
         diag._verify_geometry_loaded_modules(
-            {"__main__": main_mod, "__mp_main__": other_mod},
+            {"__main__": stdlib_spoof_mp, "__mp_main__": stdlib_spoof_mp},
             "/tmp/core",
             {},
             checkout_str,
-            {"__mp_main__": ("validation/v03_near_l2_diagnostic.py", entry_sha)},
+            {},
+            {"validation/v03_near_l2_diagnostic.py": entry_sha},
+            [str(typing_real.parent)],
+        )
+    with pytest.raises(ValueError, match="Entry __main__ file"):
+        diag._verify_geometry_loaded_modules(
+            {"__main__": builtin_spoof_mp, "__mp_main__": builtin_spoof_mp},
+            "/tmp/core",
+            {},
+            checkout_str,
+            {},
             {"validation/v03_near_l2_diagnostic.py": entry_sha},
             [str(typing_real.parent)],
         )

@@ -15,6 +15,12 @@ from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
+_STDLIB_TYPING_REFS = (
+    _STDLIB_TYPING,
+    getattr(_STDLIB_TYPING, "io", None),
+    getattr(_STDLIB_TYPING, "re", None),
+)
+
 if __name__ != "__main__":
     from validation.holdout import sha256
     from validation.provenance import REPO_ROOT, require_formal_build
@@ -382,31 +388,18 @@ def _verify_reviewed_sources(reviewed_sources, checkout, tag_blobs, allowed_path
     return by_module, by_path
 
 
-def _is_verified_stdlib_typing_alias(
-    name, module, modules, stdlib_paths, expected_typing=_STDLIB_TYPING
-):
-    """Allow only Python's own deprecated typing.io / typing.re bound to bootstrap stdlib typing."""
-    if name not in ("typing.io", "typing.re"):
-        return False
-    if getattr(module, "__spec__", None) is not None:
-        return False
-    parent = modules.get("typing")
-    if parent is None or parent is not expected_typing:
-        return False
-    parent_file = getattr(parent, "__file__", None)
+def _verify_stdlib_typing_file(typing_module, stdlib_paths):
+    parent_file = getattr(typing_module, "__file__", None)
     if type(parent_file) is not str:
         return False
     parent_path = Path(parent_file)
-    if (
-        not parent_path.is_absolute()
-        or parent_path.resolve() != parent_path
-        or not parent_path.is_file()
-        or PACKAGE_DIRECTORIES & set(parent_path.parts)
-        or not any(parent_path.is_relative_to(root) for root in stdlib_paths)
-    ):
-        return False
-    sub = name.partition(".")[2]
-    return module is getattr(expected_typing, sub, None)
+    return (
+        parent_path.is_absolute()
+        and parent_path.resolve() == parent_path
+        and parent_path.is_file()
+        and not (PACKAGE_DIRECTORIES & set(parent_path.parts))
+        and any(parent_path.is_relative_to(root) for root in stdlib_paths)
+    )
 
 
 def _verify_geometry_loaded_modules(
@@ -419,10 +412,11 @@ def _verify_geometry_loaded_modules(
     actual_stdlib,
     *,
     dependency_roots=None,
-    expected_typing=_STDLIB_TYPING,
+    expected_typing_refs=_STDLIB_TYPING_REFS,
 ):
     from validation.v03_approvals import read_checkout_file
 
+    expected_typing, expected_typing_io, expected_typing_re = expected_typing_refs
     core_root_path = Path(core_root)
     dep_root_pairs = (
         tuple((Path(root), members) for root, members in dependency_roots.items())
@@ -435,18 +429,63 @@ def _verify_geometry_loaded_modules(
         top = name.partition(".")[0]
         if top in FORBIDDEN_POST_LOAD_MODULES:
             raise ValueError(f"Forbidden package loaded in geometry process: {name}")
-        if name == "typing" and module is not expected_typing:
-            raise ValueError("Loaded typing module differs from bootstrap stdlib typing")
+        # Unconditionally verify reserved __main__ / __mp_main__ BEFORE any origin classification.
+        if name in ("__main__", "__mp_main__"):
+            main_mod = modules.get("__main__")
+            if name == "__mp_main__" and (main_mod is None or module is not main_mod):
+                raise ValueError(
+                    "Loaded __mp_main__ must be the exact __main__ geometry entry module"
+                )
+            entry_origin = getattr(module, "__file__", None)
+            if type(entry_origin) is not str:
+                raise ValueError(f"Entry {name} file is not an ordinary reviewed entry script")
+            entry_path = Path(entry_origin)
+            if (
+                not entry_path.is_absolute()
+                or entry_path.resolve() != entry_path
+                or not entry_path.is_file()
+                or not entry_path.is_relative_to(checkout_path)
+            ):
+                raise ValueError(f"Entry {name} file is outside the reviewed checkout")
+            rel = entry_path.relative_to(checkout_path).as_posix()
+            if rel != _ENTRY_RELATIVE_PATH or rel not in reviewed_by_path:
+                raise ValueError(f"Entry {name} file differs from the geometry script")
+            working = read_checkout_file(checkout, rel)
+            if hashlib.sha256(working).hexdigest() != reviewed_by_path[rel]:
+                raise ValueError(f"Entry {name} file changed from reviewed digest")
+            continue
+        # Verify stdlib typing and its io/re aliases against pre-wheel-load pinned references.
+        if name == "typing":
+            if (
+                module is not expected_typing
+                or expected_typing_io is None
+                or expected_typing_re is None
+                or getattr(module, "io", None) is not expected_typing_io
+                or getattr(module, "re", None) is not expected_typing_re
+            ):
+                raise ValueError(
+                    "Loaded typing module or its io/re attributes differ from bootstrap stdlib typing"
+                )
+        if name in ("typing.io", "typing.re"):
+            sub = name.partition(".")[2]
+            expected_alias = expected_typing_io if sub == "io" else expected_typing_re
+            if (
+                expected_alias is None
+                or module is not expected_alias
+                or getattr(module, "__file__", None) is not None
+                or getattr(module, "__spec__", None) is not None
+                or modules.get("typing") is not expected_typing
+                or getattr(expected_typing, sub, None) is not expected_alias
+                or not _verify_stdlib_typing_file(expected_typing, stdlib_paths)
+            ):
+                raise ValueError(f"Loaded {name} differs from bootstrap stdlib typing alias")
+            continue
         origin = getattr(module, "__file__", None)
         if origin is None:
             spec_origin = getattr(getattr(module, "__spec__", None), "origin", None)
             if name == "validation" and spec_origin is None:
                 if list(getattr(module, "__path__", ())) != [f"{checkout}/validation"]:
                     raise ValueError("Namespace package validation path differs from checkout")
-                continue
-            if spec_origin is None and _is_verified_stdlib_typing_alias(
-                name, module, modules, stdlib_paths, expected_typing=expected_typing
-            ):
                 continue
             if spec_origin not in BUILTIN_ORIGINS:
                 raise ValueError(f"Loaded module has no reviewed origin: {name}")
@@ -486,18 +525,9 @@ def _verify_geometry_loaded_modules(
             rel = path.relative_to(checkout_path).as_posix()
             if rel not in reviewed_by_path:
                 raise ValueError(f"Loaded repository module is not in reviewed_sources: {name}")
-            if name == "__main__":
-                if rel != _ENTRY_RELATIVE_PATH:
-                    raise ValueError("Entry __main__ file differs from the geometry script")
-            elif name == "__mp_main__":
-                if module is not modules.get("__main__") or rel != _ENTRY_RELATIVE_PATH:
-                    raise ValueError(
-                        "Loaded __mp_main__ must be the exact __main__ geometry entry module"
-                    )
-            else:
-                expected = reviewed_by_module.get(name)
-                if expected != (rel, reviewed_by_path[rel]):
-                    raise ValueError(f"Loaded repository module mapping mismatch: {name}")
+            expected = reviewed_by_module.get(name)
+            if expected != (rel, reviewed_by_path[rel]):
+                raise ValueError(f"Loaded repository module mapping mismatch: {name}")
             working = read_checkout_file(checkout, rel)
             if hashlib.sha256(working).hexdigest() != reviewed_by_path[rel]:
                 raise ValueError(f"Loaded repository file changed from reviewed digest: {name}")
@@ -682,7 +712,9 @@ def _checked_core_wheel_modules(rows):
 
 
 _ABI3_PY_TAG_RE = re.compile(r"cp3([2-9]|[1-9][0-9]+)")
-_MANYLINUX_RE = re.compile(r"manylinux_([0-9]+)_([0-9]+)_(.+)")
+_MANYLINUX_2_RE = re.compile(r"manylinux_2_([5-9]|[1-9][0-9]+)_(.+)")
+_GLIBC_VERSION_RE = re.compile(r"glibc (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.[0-9]+)?")
+_UNSET = object()
 
 
 def _host_glibc_version():
@@ -690,15 +722,12 @@ def _host_glibc_version():
         raw = os.confstr("CS_GNU_LIBC_VERSION")
     except (AttributeError, ValueError, OSError):
         return None
-    if not isinstance(raw, str):
+    if type(raw) is not str:
         return None
-    parts = raw.split()
-    if len(parts) != 2 or parts[0] != "glibc":
+    match = _GLIBC_VERSION_RE.fullmatch(raw)
+    if match is None:
         return None
-    nums = parts[1].split(".")
-    if len(nums) < 2 or not all(item.isdigit() for item in nums[:2]):
-        return None
-    return int(nums[0]), int(nums[1])
+    return int(match.group(1)), int(match.group(2))
 
 
 def _linux_platform_tag_compatible(plat_tag, machine, glibc_version):
@@ -706,17 +735,27 @@ def _linux_platform_tag_compatible(plat_tag, machine, glibc_version):
         return False
     if plat_tag == f"linux_{machine}":
         return True
+    if (
+        glibc_version is None
+        or type(glibc_version) is not tuple
+        or len(glibc_version) != 2
+        or type(glibc_version[0]) is not int
+        or type(glibc_version[1]) is not int
+        or glibc_version[0] != 2
+    ):
+        return False
+    glibc_minor = glibc_version[1]
     legacy = {
-        f"manylinux1_{machine}": (2, 5),
-        f"manylinux2010_{machine}": (2, 12),
-        f"manylinux2014_{machine}": (2, 17),
+        f"manylinux1_{machine}": 5,
+        f"manylinux2010_{machine}": 12,
+        f"manylinux2014_{machine}": 17,
     }
     if plat_tag in legacy:
-        return glibc_version is not None and glibc_version >= legacy[plat_tag]
-    ml_match = _MANYLINUX_RE.fullmatch(plat_tag)
-    if ml_match is not None and ml_match.group(3) == machine:
-        req = (int(ml_match.group(1)), int(ml_match.group(2)))
-        return glibc_version is not None and glibc_version >= req
+        return glibc_minor >= legacy[plat_tag]
+    ml_match = _MANYLINUX_2_RE.fullmatch(plat_tag)
+    if ml_match is not None and ml_match.group(2) == machine:
+        req_minor = int(ml_match.group(1))
+        return 5 <= req_minor <= glibc_minor
     return False
 
 
@@ -728,7 +767,7 @@ def _wheel_tag_compatible(
     is_cpython=None,
     plat_system=None,
     machine=None,
-    glibc_version=None,
+    glibc_version=_UNSET,
 ):
     """Check one wheel Tag against the closed approved allowlist for the geometry interpreter.
 
@@ -747,7 +786,7 @@ def _wheel_tag_compatible(
         plat_system = sys.platform
     if machine is None:
         machine = platform.machine()
-    if glibc_version is None:
+    if glibc_version is _UNSET:
         glibc_version = _host_glibc_version()
     if type(tag) is not str or tag.count("-") != 2 or not is_cpython or plat_system != "linux":
         return False
@@ -780,7 +819,7 @@ def _verify_wheel_interpreter_tag(
     is_cpython=None,
     plat_system=None,
     machine=None,
-    glibc_version=None,
+    glibc_version=_UNSET,
 ):
     """Require at least one Tag in .dist-info/WHEEL to fit the geometry interpreter."""
     zip_target = (
@@ -1690,10 +1729,21 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
             actual_stdlib,
         )
 
-        # Capture verified bootstrap stdlib typing before modifying sys.path or loading wheels.
-        expected_typing = _STDLIB_TYPING
-        if sys.modules.get("typing") is not expected_typing:
-            raise ValueError("Stdlib typing module was altered before loading wheels")
+        # Pin bootstrap stdlib typing AND its io/re alias objects before loading any wheel.
+        expected_typing_refs = _STDLIB_TYPING_REFS
+        expected_typing, expected_typing_io, expected_typing_re = expected_typing_refs
+        if (
+            sys.modules.get("typing") is not expected_typing
+            or expected_typing_io is None
+            or expected_typing_re is None
+            or getattr(expected_typing, "io", None) is not expected_typing_io
+            or getattr(expected_typing, "re", None) is not expected_typing_re
+            or ("typing.io" in sys.modules and sys.modules["typing.io"] is not expected_typing_io)
+            or ("typing.re" in sys.modules and sys.modules["typing.re"] is not expected_typing_re)
+        ):
+            raise ValueError(
+                "Stdlib typing or its io/re aliases were altered before loading wheels"
+            )
 
         # Set exact approved sys.path and load virtualgpu._core from the verified formal wheel.
         sys.path[:] = list(env["import_paths"])
@@ -1735,7 +1785,7 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 reviewed_by_path,
                 actual_stdlib,
                 dependency_roots=verified_dep_roots,
-                expected_typing=expected_typing,
+                expected_typing_refs=expected_typing_refs,
             )
             stamps = (
                 interp_stamp,
