@@ -716,6 +716,7 @@ def _build_synthetic_core_wheel(
     core_member: str = "virtualgpu/_core.cpython-312-x86_64-linux-gnu.so",
     modules: list[list[str]] | None = None,
     tamper_record: dict[str, tuple[str, str]] | None = None,
+    wheel_tag: str | None = None,
 ):
     """Create a real synthetic wheel zip with valid METADATA/RECORD and identical unpacked root."""
     if files is None:
@@ -724,6 +725,8 @@ def _build_synthetic_core_wheel(
             "virtualgpu/api.py": b"API = 1\n",
             core_member: b"\x7fELFsynthetic-core-binary",
         }
+    if wheel_tag is None:
+        wheel_tag = f"cp{sys.version_info.major}{sys.version_info.minor}-cp{sys.version_info.major}{sys.version_info.minor}-linux_{os.uname().machine}"
     dist_info = f"{distribution}-{version}.dist-info"
     metadata_name = f"{dist_info}/METADATA"
     wheel_meta_name = f"{dist_info}/WHEEL"
@@ -734,7 +737,7 @@ def _build_synthetic_core_wheel(
         f"Metadata-Version: 2.1\nName: {distribution}\nVersion: {version}\n".encode()
     )
     all_files[wheel_meta_name] = (
-        b"Wheel-Version: 1.0\nGenerator: synthetic\nRoot-Is-Purelib: false\nTag: cp312-cp312-linux_x86_64\n"
+        f"Wheel-Version: 1.0\nGenerator: synthetic\nRoot-Is-Purelib: false\nTag: {wheel_tag}\n".encode()
     )
 
     record_lines = []
@@ -2079,6 +2082,8 @@ _FORMAL_INTERPRETER = "/usr/bin/python3.12"
 _SYNTHETIC_CORE_PY = """import json
 from pathlib import Path
 
+__version__ = "0.24.0"
+
 def build_info():
     return json.loads(Path(__file__).with_name("_core_build.json").read_text(encoding="utf-8"))
 
@@ -2200,6 +2205,77 @@ def _write_synthetic_stage_run(
     return {"path": index_name, "sha256": sha256(index_raw)}
 
 
+def _build_synthetic_dependency_wheel(
+    base_dir: Path,
+    *,
+    distribution: str,
+    version: str,
+    files: dict[str, bytes],
+    wheel_tag: str = "py3-none-any",
+):
+    """Build a synthetic dependency wheel zip + unpacked root and its fit-environment pin."""
+    dist_info = f"{distribution.replace('-', '_')}-{version}.dist-info"
+    metadata_name = f"{dist_info}/METADATA"
+    wheel_meta_name = f"{dist_info}/WHEEL"
+    record_name = f"{dist_info}/RECORD"
+
+    all_files = dict(files)
+    all_files[metadata_name] = (
+        f"Metadata-Version: 2.1\nName: {distribution}\nVersion: {version}\n".encode()
+    )
+    all_files[wheel_meta_name] = (
+        f"Wheel-Version: 1.0\nGenerator: synthetic\nRoot-Is-Purelib: true\nTag: {wheel_tag}\n".encode()
+    )
+
+    record_lines = []
+    for name in sorted(all_files):
+        raw = all_files[name]
+        b64 = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+        record_lines.append(f"{name},sha256={b64},{len(raw)}")
+    record_lines.append(f"{record_name},,")
+    all_files[record_name] = ("\n".join(record_lines) + "\n").encode()
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    archive = base_dir / f"{distribution.replace('-', '_')}-{version}-{wheel_tag}.whl"
+    root = base_dir / "unpacked"
+    root.mkdir(parents=True, exist_ok=True)
+    with ZipFile(archive, "w") as zf:
+        for name in sorted(all_files):
+            raw = all_files[name]
+            info = ZipInfo(name)
+            mode = 0o755 if name.endswith(".so") else 0o644
+            info.external_attr = (stat.S_IFREG | mode) << 16
+            zf.writestr(info, raw)
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+            os.chmod(dest, mode)
+
+    roles = [
+        {"distribution": distribution, "member": name, "sha256": sha256(raw)}
+        for name, raw in sorted(files.items())
+        if name.endswith(".so") or ".so." in Path(name).name
+    ]
+    pin = {
+        "distribution": distribution,
+        "version": version,
+        "wheel_sha256": sha256(archive.read_bytes()),
+        "roles": roles,
+    }
+    private = {"distribution": distribution, "wheel": str(archive), "root": str(root)}
+    return pin, private
+
+
+def _real_virtualgpu_sources() -> dict[str, bytes]:
+    """Read all real python/virtualgpu/**/*.py sources from the checkout under test."""
+    base = v03_plan.REPO_ROOT / "python"
+    return {
+        path.relative_to(base).as_posix(): path.read_bytes()
+        for path in sorted((base / "virtualgpu").rglob("*.py"))
+        if path.is_file()
+    }
+
+
 def _build_formal_geometry_env(
     base: Path,
     *,
@@ -2211,8 +2287,14 @@ def _build_formal_geometry_env(
     mutate_wheel_midrun: bool = False,
     wrong_forecast_auth: bool = False,
     deployment_filename: str = "v03-geometry-deployment.json",
+    include_jsonschema_dep: bool = True,
+    omit_dep_from_private: bool = False,
+    dep_wheel_tag: str = "py3-none-any",
+    dep_wheel_extra_files: dict[str, bytes] | None = None,
+    dep_omit_native_role: bool = False,
+    core_wheel_tag: str | None = None,
 ):
-    """Create a complete synthetic bare+clone Git repo, provisioned O, wheel, and deployment."""
+    """Create a complete synthetic bare+clone Git repo, provisioned O, wheels, and deployment."""
     interpreter = (
         _FORMAL_INTERPRETER
         if Path(_FORMAL_INTERPRETER).exists()
@@ -2228,7 +2310,8 @@ def _build_formal_geometry_env(
     out_dir = base / "public_output"
     private_dir = base / "private"
     wheel_dir = base / "wheel"
-    for d in (upstream, work, out_dir, private_dir):
+    deps_dir = base / "deps"
+    for d in (upstream, work, out_dir, private_dir, deps_dir):
         d.mkdir(parents=True)
 
     _git_run(upstream, "init", "--bare", "--initial-branch=main")
@@ -2250,7 +2333,44 @@ def _build_formal_geometry_env(
     _git_run(work, "commit", "-m", "Add pre-tag registrations")
     reg_commit = _git_run(work, "rev-parse", "HEAD").decode().strip()
 
-    # 2. Prepare synthetic profiles, manifests, AOT audit, release, score approval, toolchain pin.
+    # 1b. Build synthetic dependency wheels (jsonschema pure-Python + rpds-py with native .so).
+    dep_pins = []
+    dep_private = []
+    if include_jsonschema_dep:
+        js_files = {"jsonschema/__init__.py": b"class Draft202012Validator:\n    pass\n"}
+        if dep_wheel_extra_files:
+            js_files.update(dep_wheel_extra_files)
+        js_pin, js_priv = _build_synthetic_dependency_wheel(
+            deps_dir / "jsonschema",
+            distribution="jsonschema",
+            version="4.26.0",
+            files=js_files,
+            wheel_tag=dep_wheel_tag,
+        )
+        dep_pins.append(js_pin)
+        dep_private.append(js_priv)
+
+        py_ver_parts = rt["version"].split(".")
+        native_tag = f"cp{py_ver_parts[0]}{py_ver_parts[1]}-cp{py_ver_parts[0]}{py_ver_parts[1]}-linux_{os.uname().machine}"
+        rpds_pin, rpds_priv = _build_synthetic_dependency_wheel(
+            deps_dir / "rpds_py",
+            distribution="rpds-py",
+            version="2026.9.1",
+            files={
+                "rpds/__init__.py": b"VERSION = '2026.9.1'\n",
+                "rpds/rpds.cpython-312-x86_64-linux-gnu.so": b"\x7fELFsynthetic-rpds-so",
+            },
+            wheel_tag=native_tag,
+        )
+        if dep_omit_native_role:
+            rpds_pin["roles"] = []
+        dep_pins.append(rpds_pin)
+        dep_private.append(rpds_priv)
+
+    dep_pins.sort(key=lambda row: row["distribution"])
+    dep_private.sort(key=lambda row: row["root"])
+
+    # 2. Prepare synthetic profiles, manifests, AOT audit, release, score approval, expectations.
     gb10_profile_raw = canonical_ir({"identity": {"name": "gb10-formal-synth"}})
     rtx_profile_raw = canonical_ir({"identity": {"name": "rtx4070-formal-synth"}})
     gb10_profile_sha = sha256(gb10_profile_raw)
@@ -2328,6 +2448,20 @@ def _build_formal_geometry_env(
         "environment": dict(diag.PUBLIC_NONPATH_ENV),
     }
     toolchain_expectation_raw = canonical_json(toolchain_expectation_doc)
+    fit_environment_doc = {
+        "python": {
+            "implementation": rt["implementation"],
+            "version": rt["version"],
+            "executable_sha256": interp_sha,
+        },
+        "git": {"executable": "/usr/bin/git", "sha256": git_sha},
+        "numpy": {"version": "2.5.5", "wheel_sha256": "1" * 64},
+        "libraries": {"libm": "2" * 64},
+        "openblas_version": "0.3.29",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "dependency_wheels": dep_pins,
+    }
+    fit_environment_raw = canonical_json(fit_environment_doc)
 
     # Copy real validation modules into synthetic repo, pinning v03_approvals constants to local repo.
     repo_root = v03_plan.REPO_ROOT
@@ -2372,16 +2506,18 @@ def _build_formal_geometry_env(
             raw = text.encode("utf-8")
         write_rel(rel, raw)
 
-    # Synthetic diagnostic Rust sources and virtualgpu Python files at tag.
+    # DECISIONS-29B item 2: synthetic wheel and tag tree carry the REAL python/virtualgpu sources;
+    # only _core is a stand-in.
     for rs_path in (
         "crates/vgpu-core/src/from_ir.rs",
         "crates/vgpu-core/src/l2/mod.rs",
         "crates/vgpu-core/src/python.rs",
     ):
         write_rel(rs_path, f"// synthetic {rs_path}\n".encode())
-    vgpu_init_bytes = b"__version__ = '0.24.0'\n"
+    real_vgpu_sources = _real_virtualgpu_sources()
+    for rel, raw in real_vgpu_sources.items():
+        write_rel(f"python/{rel}", raw)
     vgpu_core_bytes = _SYNTHETIC_CORE_PY.encode("utf-8")
-    write_rel("python/virtualgpu/__init__.py", vgpu_init_bytes)
     write_rel("python/virtualgpu/_core.py", vgpu_core_bytes)
 
     write_rel("profiles/gb10-0.23.0.json", gb10_profile_raw)
@@ -2393,6 +2529,7 @@ def _build_formal_geometry_env(
     write_rel("validation/v03-manifest-release.json", release_raw)
     write_rel("validation/v03-score-approval.json", score_approval_raw)
     write_rel("validation/v03-prediction-toolchain.json", toolchain_expectation_raw)
+    write_rel("validation/v03-fit-environment.json", fit_environment_raw)
 
     _git_run(work, "add", ".")
     _git_run(work, "commit", "-m", "Tag v0.3-final synthetic tree")
@@ -2400,20 +2537,21 @@ def _build_formal_geometry_env(
     _git_run(work, "tag", "-a", "v0.3-final", "-m", "Synthetic v0.3-final tag")
     tag_object = _git_run(work, "rev-parse", "refs/tags/v0.3-final").decode().strip()
 
-    # 3. Build synthetic core wheel with _core_build.json pinned to tag_commit.
-    wheel_files = {
-        "virtualgpu/__init__.py": vgpu_init_bytes,
-        "virtualgpu/_core.py": vgpu_core_bytes,
-        "virtualgpu/_core_build.json": canonical_json(
-            {"commit": tag_commit, "dirty": False, "result_class": "formal"}
-        ),
-    }
+    # 3. Build synthetic core wheel with real python/virtualgpu sources + stand-in _core.
+    wheel_files = dict(real_vgpu_sources)
+    wheel_files["virtualgpu/_core.py"] = vgpu_core_bytes
+    wheel_files["virtualgpu/_core_build.json"] = canonical_json(
+        {"commit": tag_commit, "dirty": False, "result_class": "formal"}
+    )
     if wheel_extra_files:
         wheel_files.update(wheel_extra_files)
+    py_ver_parts = rt["version"].split(".")
+    default_core_tag = f"cp{py_ver_parts[0]}{py_ver_parts[1]}-cp{py_ver_parts[0]}{py_ver_parts[1]}-linux_{os.uname().machine}"
     core_wheel, wheel_sha, _, _ = _build_synthetic_core_wheel(
         wheel_dir,
         files=wheel_files,
         core_member="virtualgpu/_core.py",
+        wheel_tag=default_core_tag if core_wheel_tag is None else core_wheel_tag,
     )
 
     # 4. Shared Identity and provisioned public output root O.
@@ -2472,7 +2610,7 @@ def _build_formal_geometry_env(
         "comparison_code_sha256": comp_code_map,
         "environment_expectation": {
             "path": "validation/v03-fit-environment.json",
-            "sha256": "7" * 64,
+            "sha256": sha256(fit_environment_raw),
         },
         "build_receipt": {"path": "v03-fit-build-receipt.json", "sha256": "8" * 64},
         "deployment_sha256": matrix_dep_sha,
@@ -2579,16 +2717,28 @@ def _build_formal_geometry_env(
         key=lambda row: row["module"],
     )
     default_paths = list(rt["default_sys_path"])
+    dep_roots_list = [entry["root"] for entry in dep_private]
+    private_deps_for_deployment = [] if omit_dep_from_private else dep_private
     if import_paths_mode == "valid":
-        import_paths = [*default_paths, core_wheel["root"], str(checkout)]
+        import_paths = [*default_paths, core_wheel["root"], *dep_roots_list, str(checkout)]
     elif import_paths_mode == "checkout_first":
-        import_paths = [str(checkout), *default_paths, core_wheel["root"]]
+        import_paths = [str(checkout), *default_paths, core_wheel["root"], *dep_roots_list]
     elif import_paths_mode == "wheel_last":
-        import_paths = [*default_paths, str(checkout), core_wheel["root"]]
+        import_paths = [*default_paths, str(checkout), core_wheel["root"], *dep_roots_list]
+    elif import_paths_mode == "missing_dep_root":
+        import_paths = [*default_paths, core_wheel["root"], str(checkout)]
+    elif import_paths_mode == "dep_before_stdlib":
+        import_paths = [*dep_roots_list, *default_paths, core_wheel["root"], str(checkout)]
     elif import_paths_mode == "extra_path":
         extra_dir = base / "extra_import"
         extra_dir.mkdir(exist_ok=True)
-        import_paths = [*default_paths, core_wheel["root"], str(extra_dir), str(checkout)]
+        import_paths = [
+            *default_paths,
+            core_wheel["root"],
+            *dep_roots_list,
+            str(extra_dir),
+            str(checkout),
+        ]
     else:
         raise ValueError(import_paths_mode)
 
@@ -2600,6 +2750,7 @@ def _build_formal_geometry_env(
         "input_roots": {},
         "environment": {
             "core": core_wheel,
+            "dependency_wheels": private_deps_for_deployment,
             "interpreter": {"path": interpreter},
             "repository": {"root": str(checkout), "revision": tag_commit},
             "standard_library": {"roots": rt["stdlib"]},
@@ -3159,3 +3310,136 @@ def test_verify_fit_prerequisites_rejects_invalid_metadata_or_binding_graph(monk
                 verify_fit_prerequisites(root, authority_view)
         finally:
             root.close()
+
+
+# --- DECISIONS-29B tests: dependency wheels, real python/virtualgpu sources, ABI/tag & no-NumPy ---
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"include_jsonschema_dep": False},
+        {"omit_dep_from_private": True},
+        {"import_paths_mode": "missing_dep_root"},
+    ],
+    ids=["missing-at-import", "missing-from-private", "missing-from-import-paths"],
+)
+def test_formal_geometry_refuses_missing_jsonschema_dependency_root_with_fixed_error(kwargs):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-nojs-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base, **kwargs)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: environment_before\n"
+        assert "Traceback" not in proc.stderr
+        assert "jsonschema" not in proc.stderr
+        assert temp not in proc.stderr
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+        assert not (fx["out_dir"] / "v03-geometry-run.json").exists()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"dep_wheel_tag": "cp311-cp311-linux_x86_64"},
+        {"dep_wheel_tag": "py313-none-any"},
+        {"dep_wheel_tag": "cp312-cp312-win_amd64"},
+        {"core_wheel_tag": "cp311-cp311-linux_x86_64"},
+        {"dep_wheel_extra_files": {"validation/__init__.py": b"# shadow\n"}},
+        {"dep_omit_native_role": True},
+        {"import_paths_mode": "dep_before_stdlib"},
+    ],
+    ids=[
+        "dep-wrong-abi",
+        "dep-future-py",
+        "dep-wrong-platform",
+        "core-wrong-abi",
+        "dep-validation-shadow",
+        "dep-unpinned-native-so",
+        "dep-before-stdlib",
+    ],
+)
+def test_formal_geometry_dependency_wheel_rules_tags_roles_validation_and_order(kwargs):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-dep-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base, **kwargs)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: environment_before\n"
+        assert "Traceback" not in proc.stderr
+        assert temp not in proc.stderr
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+
+
+def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
+    kwargs = {
+        "py_major": 3,
+        "py_minor": 12,
+        "is_cpython": True,
+        "plat_system": "linux",
+        "machine": "x86_64",
+        "glibc_version": (2, 39),
+    }
+    for ok_tag in (
+        "py3-none-any",
+        "py310-none-any",
+        "py312-none-any",
+        "cp312-none-any",
+        "cp312-cp312-linux_x86_64",
+        "cp312-cp312-manylinux_2_17_x86_64",
+        "cp312-cp312-manylinux2014_x86_64",
+        "cp38-abi3-manylinux_2_17_x86_64",
+        "cp3-abi3-linux_x86_64",
+    ):
+        assert diag._wheel_tag_compatible(ok_tag, **kwargs), ok_tag
+
+    for bad_tag in (
+        "py2-none-any",
+        "py313-none-any",
+        "cp311-cp311-linux_x86_64",
+        "cp313-cp313-linux_x86_64",
+        "cp312-cp312t-linux_x86_64",
+        "cp313-abi3-linux_x86_64",
+        "cp312-cp312-win_amd64",
+        "cp312-cp312-linux_aarch64",
+        "cp312-cp312-manylinux_2_40_x86_64",
+        "pp312-pypy312_pp73-linux_x86_64",
+        "malformed-tag",
+    ):
+        assert not diag._wheel_tag_compatible(bad_tag, **kwargs), bad_tag
+
+    # Post-load verification rejects NumPy, torch, and Triton modules.
+    for forbidden in ("numpy", "numpy.linalg", "torch", "triton", "triton.language"):
+        with pytest.raises(ValueError, match="Forbidden package loaded in geometry process"):
+            diag._verify_geometry_loaded_modules(
+                {forbidden: SimpleNamespace(__file__="/usr/lib/python3.12/fake.py")},
+                "/tmp/core",
+                {},
+                "/tmp/checkout",
+                {},
+                {},
+                ["/usr/lib/python3.12"],
+            )
+
+    # Spoofed typing.io / typing.re not identical to stdlib typing attributes are rejected.
+    import typing as _typing
+
+    typing_real = Path(_typing.__file__).resolve()
+    fake_typing = SimpleNamespace(__file__=str(typing_real), io=_typing.io, re=_typing.re)
+    with pytest.raises(ValueError, match="Loaded module has no reviewed origin"):
+        diag._verify_geometry_loaded_modules(
+            {"typing": fake_typing, "typing.io": SimpleNamespace(__file__=None, __spec__=None)},
+            "/tmp/core",
+            {},
+            "/tmp/checkout",
+            {},
+            {},
+            [str(typing_real.parent)],
+        )

@@ -70,7 +70,26 @@ if __name__ != "__main__":
 U64_MAX = (1 << 64) - 1
 CORE_WHEEL_KEYS = frozenset({"distribution", "version", "archive", "root", "modules"})
 GEOMETRY_ENVIRONMENT_KEYS = frozenset(
-    {"core", "interpreter", "repository", "standard_library", "reviewed_sources", "import_paths"}
+    {
+        "core",
+        "dependency_wheels",
+        "interpreter",
+        "repository",
+        "standard_library",
+        "reviewed_sources",
+        "import_paths",
+    }
+)
+FIT_ENVIRONMENT_KEYS = frozenset(
+    {
+        "python",
+        "git",
+        "numpy",
+        "libraries",
+        "openblas_version",
+        "threads",
+        "dependency_wheels",
+    }
 )
 TOOLCHAIN_EXPECTATION_KEYS = frozenset(
     {
@@ -95,7 +114,8 @@ PUBLIC_NONPATH_ENV = {
 STARTUP_FLAG_NAMES = ("isolated", "no_site", "dont_write_bytecode")
 PACKAGE_DIRECTORIES = frozenset({"site-packages", "dist-packages"})
 BUILTIN_ORIGINS = frozenset({"built-in", "frozen"})
-FORBIDDEN_PRE_AUTH_MODULES = frozenset({"numpy", "torch", "triton", "virtualgpu"})
+FORBIDDEN_POST_LOAD_MODULES = frozenset({"numpy", "torch", "triton"})
+FORBIDDEN_PRE_AUTH_MODULES = FORBIDDEN_POST_LOAD_MODULES | frozenset({"virtualgpu"})
 _PRE_AUTH_ALLOWED_REPO_MODULES = frozenset(
     {
         "validation",
@@ -300,7 +320,7 @@ def _verify_standard_library_roots(standard_library, actual_stdlib):
 
 
 def _verify_geometry_import_paths(
-    import_paths, default_sys_path, core_wheel_root, checkout, actual_stdlib
+    import_paths, default_sys_path, wheel_roots, checkout, actual_stdlib
 ):
     from validation.v03_approvals import require_standard_zip
 
@@ -316,10 +336,29 @@ def _verify_geometry_import_paths(
             raise ValueError("Geometry import_paths may not include a package directory")
     require_standard_zip(default_sys_path, actual_stdlib[0])
     zip_entry = require_standard_zip(import_paths, actual_stdlib[0])
-    expected = [*default_sys_path, core_wheel_root, checkout]
-    if import_paths != expected:
+    if type(wheel_roots) is str:
+        roots = [wheel_roots]
+    else:
+        roots = list(wheel_roots)
+    if (
+        len(set(roots)) != len(roots)
+        or checkout in roots
+        or any(root in default_sys_path for root in roots)
+    ):
+        raise ValueError("Geometry wheel roots must be distinct from defaults and checkout")
+    expected_len = len(default_sys_path) + len(roots) + 1
+    if (
+        len(import_paths) != expected_len
+        or import_paths[: len(default_sys_path)] != list(default_sys_path)
+        or import_paths[-1] != checkout
+    ):
         raise ValueError(
-            "Geometry import_paths must keep default paths in order, then core wheel root, then checkout last"
+            "Geometry import_paths must keep default paths first, wheel roots in the middle, and checkout last"
+        )
+    middle = import_paths[len(default_sys_path) : -1]
+    if len(middle) != len(set(middle)) or set(middle) != set(roots):
+        raise ValueError(
+            "Geometry import_paths must include the core wheel root and every dependency root once each"
         )
     for item in import_paths:
         if item != zip_entry:
@@ -365,6 +404,31 @@ def _verify_reviewed_sources(reviewed_sources, checkout, tag_blobs, allowed_path
     return by_module, by_path
 
 
+def _is_verified_stdlib_typing_alias(name, module, modules, stdlib_paths):
+    """Allow only Python's own deprecated typing.io / typing.re aliases bound to stdlib typing."""
+    if name not in ("typing.io", "typing.re"):
+        return False
+    if getattr(module, "__spec__", None) is not None:
+        return False
+    parent = modules.get("typing")
+    if parent is None:
+        return False
+    parent_file = getattr(parent, "__file__", None)
+    if type(parent_file) is not str:
+        return False
+    parent_path = Path(parent_file)
+    if (
+        not parent_path.is_absolute()
+        or parent_path.resolve() != parent_path
+        or not parent_path.is_file()
+        or PACKAGE_DIRECTORIES & set(parent_path.parts)
+        or not any(parent_path.is_relative_to(root) for root in stdlib_paths)
+    ):
+        return False
+    sub = name.partition(".")[2]
+    return module is getattr(parent, sub, None)
+
+
 def _verify_geometry_loaded_modules(
     modules,
     core_root,
@@ -373,19 +437,33 @@ def _verify_geometry_loaded_modules(
     reviewed_by_module,
     reviewed_by_path,
     actual_stdlib,
+    *,
+    dependency_roots=None,
 ):
     from validation.v03_approvals import read_checkout_file
 
     core_root_path = Path(core_root)
+    dep_root_pairs = (
+        tuple((Path(root), members) for root, members in dependency_roots.items())
+        if dependency_roots
+        else ()
+    )
     checkout_path = Path(checkout)
     stdlib_paths = tuple(Path(item) for item in actual_stdlib)
     for name, module in list(modules.items()):
+        top = name.partition(".")[0]
+        if top in FORBIDDEN_POST_LOAD_MODULES:
+            raise ValueError(f"Forbidden package loaded in geometry process: {name}")
         origin = getattr(module, "__file__", None)
         if origin is None:
             spec_origin = getattr(getattr(module, "__spec__", None), "origin", None)
             if name == "validation" and spec_origin is None:
                 if list(getattr(module, "__path__", ())) != [f"{checkout}/validation"]:
                     raise ValueError("Namespace package validation path differs from checkout")
+                continue
+            if spec_origin is None and _is_verified_stdlib_typing_alias(
+                name, module, modules, stdlib_paths
+            ):
                 continue
             if spec_origin not in BUILTIN_ORIGINS:
                 raise ValueError(f"Loaded module has no reviewed origin: {name}")
@@ -395,7 +473,6 @@ def _verify_geometry_loaded_modules(
         path = Path(origin)
         if not path.is_absolute() or path.resolve() != path or not path.is_file():
             raise ValueError(f"Loaded module is not an ordinary absolute file: {name}")
-        top = name.partition(".")[0]
         if top == "virtualgpu":
             if not path.is_relative_to(core_root_path):
                 raise ValueError(
@@ -410,13 +487,25 @@ def _verify_geometry_loaded_modules(
             if rel not in core_members:
                 raise ValueError(f"Wheel module is absent from verified members: {name}")
             continue
+        matched_dep = False
+        for dep_root_path, dep_members in dep_root_pairs:
+            if path.is_relative_to(dep_root_path):
+                rel = path.relative_to(dep_root_path).as_posix()
+                if rel not in dep_members:
+                    raise ValueError(
+                        f"Dependency wheel module is absent from verified members: {name}"
+                    )
+                matched_dep = True
+                break
+        if matched_dep:
+            continue
         if path.is_relative_to(checkout_path):
             rel = path.relative_to(checkout_path).as_posix()
             if rel not in reviewed_by_path:
                 raise ValueError(f"Loaded repository module is not in reviewed_sources: {name}")
-            if name == "__main__":
+            if name == "__main__" or (name == "__mp_main__" and module is modules.get("__main__")):
                 if rel != _ENTRY_RELATIVE_PATH:
-                    raise ValueError("Entry __main__ file differs from the geometry script")
+                    raise ValueError(f"Entry {name} file differs from the geometry script")
             else:
                 expected = reviewed_by_module.get(name)
                 if expected != (rel, reviewed_by_path[rel]):
@@ -741,6 +830,306 @@ def _checked_core_wheel_modules(rows):
     return tuple((row[0], row[1]) for row in rows)
 
 
+_PY_MINOR_TAG_RE = re.compile(r"py([0-9])([0-9]+)")
+_CP_MINOR_TAG_RE = re.compile(r"cp([0-9])([0-9]+)")
+_MANYLINUX_RE = re.compile(r"manylinux_([0-9]+)_([0-9]+)_(.+)")
+
+
+def _host_glibc_version():
+    try:
+        raw = os.confstr("CS_GNU_LIBC_VERSION")
+    except (AttributeError, ValueError, OSError):
+        return None
+    if not isinstance(raw, str):
+        return None
+    parts = raw.split()
+    if len(parts) != 2 or parts[0] != "glibc":
+        return None
+    nums = parts[1].split(".")
+    if len(nums) < 2 or not all(item.isdigit() for item in nums[:2]):
+        return None
+    return int(nums[0]), int(nums[1])
+
+
+def _wheel_tag_compatible(
+    tag,
+    *,
+    py_major=None,
+    py_minor=None,
+    is_cpython=None,
+    plat_system=None,
+    machine=None,
+    glibc_version=None,
+):
+    """Check whether one PEP 425 wheel Tag fits the geometry interpreter."""
+    if py_major is None:
+        py_major = sys.version_info.major
+    if py_minor is None:
+        py_minor = sys.version_info.minor
+    if is_cpython is None:
+        is_cpython = platform.python_implementation().lower() == "cpython"
+    if plat_system is None:
+        plat_system = sys.platform
+    if machine is None:
+        machine = platform.machine()
+    if glibc_version is None:
+        glibc_version = _host_glibc_version()
+    if type(tag) is not str or tag.count("-") != 2 or not is_cpython:
+        return False
+    py_tag, abi_tag, plat_tag = tag.split("-")
+    cp_exact = f"cp{py_major}{py_minor}"
+
+    if abi_tag == "none":
+        py_match = _PY_MINOR_TAG_RE.fullmatch(py_tag)
+        py_ok = (
+            py_tag == f"py{py_major}"
+            or py_tag == cp_exact
+            or (
+                py_match is not None
+                and int(py_match.group(1)) == py_major
+                and int(py_match.group(2)) <= py_minor
+            )
+        )
+    elif abi_tag == cp_exact:
+        py_ok = py_tag == cp_exact
+    elif abi_tag == "abi3":
+        cp_match = _CP_MINOR_TAG_RE.fullmatch(py_tag)
+        py_ok = py_tag == f"cp{py_major}" or (
+            cp_match is not None
+            and int(cp_match.group(1)) == py_major
+            and int(cp_match.group(2)) <= py_minor
+        )
+    else:
+        py_ok = False
+    if not py_ok:
+        return False
+
+    if plat_tag == "any":
+        return True
+    if plat_system != "linux" or not machine:
+        return False
+    if plat_tag == f"linux_{machine}":
+        return True
+    legacy = {
+        f"manylinux1_{machine}": (2, 5),
+        f"manylinux2010_{machine}": (2, 12),
+        f"manylinux2014_{machine}": (2, 17),
+    }
+    if plat_tag in legacy:
+        return glibc_version is not None and glibc_version >= legacy[plat_tag]
+    ml_match = _MANYLINUX_RE.fullmatch(plat_tag)
+    if ml_match is not None and ml_match.group(3) == machine:
+        req = (int(ml_match.group(1)), int(ml_match.group(2)))
+        return glibc_version is not None and glibc_version >= req
+    return False
+
+
+def _verify_wheel_interpreter_tag(
+    archive_source,
+    *,
+    py_major=None,
+    py_minor=None,
+    is_cpython=None,
+    plat_system=None,
+    machine=None,
+    glibc_version=None,
+):
+    """Require at least one Tag in .dist-info/WHEEL to fit the geometry interpreter."""
+    zip_target = (
+        io.BytesIO(archive_source)
+        if isinstance(archive_source, (bytes, bytearray))
+        else Path(archive_source)
+    )
+    with ZipFile(zip_target) as archive:
+        names = [item.filename for item in archive.infolist() if not item.is_dir()]
+        wheels = [name for name in names if name.endswith(".dist-info/WHEEL")]
+        if len(wheels) != 1 or len(PurePosixPath(wheels[0]).parts) != 2:
+            raise ValueError("Wheel requires a unique .dist-info/WHEEL file")
+        meta = BytesHeaderParser().parsebytes(archive.read(wheels[0]))
+    tags = meta.get_all("Tag")
+    if not tags or not any(
+        _wheel_tag_compatible(
+            tag.strip(),
+            py_major=py_major,
+            py_minor=py_minor,
+            is_cpython=is_cpython,
+            plat_system=plat_system,
+            machine=machine,
+            glibc_version=glibc_version,
+        )
+        for tag in tags
+    ):
+        raise ValueError(
+            "Wheel Python/ABI/platform tag is incompatible with the geometry interpreter"
+        )
+
+
+def _load_fit_dependency_wheel_pins(raw, expected_sha256):
+    """Read dependency_wheels pins from tagged validation/v03-fit-environment.json (DECISIONS-29A/29B)."""
+    from validation.v03_artifacts import read_canonical as _read_canonical
+
+    require_digest(expected_sha256, "Fit environment expectation")
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError(
+            "Tagged fit environment expectation digest differs from matrix authorization"
+        )
+    record = _read_canonical(raw)
+    if type(record) is not dict or set(record) != FIT_ENVIRONMENT_KEYS:
+        raise ValueError("Fit environment expectation has unexpected keys")
+    dep_pins = record["dependency_wheels"]
+    if type(dep_pins) is not list:
+        raise ValueError("Fit environment expectation dependency_wheels must be a list")
+    by_dist = {}
+    seen_dists = []
+    for row in dep_pins:
+        if type(row) is not dict or set(row) != {
+            "distribution",
+            "version",
+            "wheel_sha256",
+            "roles",
+        }:
+            raise ValueError("Dependency wheel pin must contain exact four registered keys")
+        dist = row["distribution"]
+        ver = row["version"]
+        digest = row["wheel_sha256"]
+        roles = row["roles"]
+        if (
+            type(dist) is not str
+            or not dist.strip()
+            or type(ver) is not str
+            or not ver.strip()
+            or type(digest) is not str
+            or _DIGEST_RE.fullmatch(digest) is None
+            or type(roles) is not list
+        ):
+            raise ValueError(
+                "Dependency wheel pin has invalid distribution, version, digest, or roles"
+            )
+        seen_members = set()
+        for role in roles:
+            if type(role) is not dict or set(role) != {"distribution", "member", "sha256"}:
+                raise ValueError(
+                    "Dependency wheel role must contain distribution, member, and sha256"
+                )
+            if (
+                role["distribution"] != dist
+                or type(role["member"]) is not str
+                or not role["member"]
+                or type(role["sha256"]) is not str
+                or _DIGEST_RE.fullmatch(role["sha256"]) is None
+            ):
+                raise ValueError("Dependency wheel role has invalid fields")
+            _wheel_member_name(role["member"])
+            if role["member"] in seen_members:
+                raise ValueError("Dependency wheel roles must have unique members")
+            seen_members.add(role["member"])
+        seen_dists.append(dist)
+        by_dist[dist] = row
+    if seen_dists != sorted(set(seen_dists)):
+        raise ValueError(
+            "Fit environment expectation dependency_wheels must be unique and sorted by distribution"
+        )
+    return by_dist
+
+
+def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout):
+    """Verify every private dependency wheel against the single tagged fit-environment pin set."""
+    if type(private_deps) is not list:
+        raise ValueError("GeometryEnvironment dependency_wheels must be a list")
+    seen_roots = []
+    seen_dists = set()
+    for entry in private_deps:
+        if type(entry) is not dict or set(entry) != {"distribution", "wheel", "root"}:
+            raise ValueError(
+                "Dependency wheel entry must contain exact keys distribution, wheel, root"
+            )
+        dist = entry["distribution"]
+        wheel = entry["wheel"]
+        root = entry["root"]
+        if (
+            type(dist) is not str
+            or not dist.strip()
+            or not private_path(wheel)
+            or not private_path(root)
+        ):
+            raise ValueError(
+                "Dependency wheel entry has invalid distribution or non-canonical paths"
+            )
+        if root == core_root or root == checkout:
+            raise ValueError("Dependency wheel root must be distinct from core wheel and checkout")
+        if dist in seen_dists:
+            raise ValueError("Dependency wheel distributions must be unique")
+        seen_dists.add(dist)
+        seen_roots.append(root)
+    if seen_roots != sorted(set(seen_roots)):
+        raise ValueError("GeometryEnvironment dependency_wheels must be unique and sorted by root")
+    if seen_dists != set(pinned_by_dist):
+        raise ValueError(
+            "GeometryEnvironment dependency_wheels distribution set differs from the tagged pin set"
+        )
+
+    verified_roots = {}
+    stamps = []
+    for entry in private_deps:
+        dist = entry["distribution"]
+        wheel = entry["wheel"]
+        root = entry["root"]
+        pin = pinned_by_dist[dist]
+
+        archive_raw = read_private_file(wheel)
+        if sha256(archive_raw) != pin["wheel_sha256"]:
+            raise ValueError(f"Dependency wheel archive SHA-256 mismatch: {dist}")
+        with Releases(lambda: ValueError("Wheel directory descriptor could not be closed")) as held:
+            held.acquire(open_directory, root)
+
+        members = _verify_wheel_pin_stdlib(
+            wheel,
+            pin["wheel_sha256"],
+            root,
+            pin["distribution"],
+            pin["version"],
+            (),
+        )
+        _verify_wheel_interpreter_tag(archive_raw)
+
+        for member in members:
+            top = PurePosixPath(member).parts[0]
+            if top == "validation" or top.startswith("validation."):
+                raise ValueError(
+                    "Approved dependency wheel must not contain a validation package or module"
+                )
+            if top == "virtualgpu" or top.startswith("virtualgpu."):
+                raise ValueError(
+                    "Approved dependency wheel must not contain a virtualgpu package or module"
+                )
+            if top in ("sitecustomize", "usercustomize") or top.startswith(
+                ("sitecustomize.", "usercustomize.")
+            ):
+                raise ValueError(
+                    "Approved dependency wheel must not contain sitecustomize or usercustomize"
+                )
+
+        native_members = {
+            member
+            for member in members
+            if member.endswith(".so") or ".so." in PurePosixPath(member).name
+        }
+        pinned_roles = {role["member"]: role["sha256"] for role in pin["roles"]}
+        if set(pinned_roles) != native_members:
+            raise ValueError(f"Dependency wheel native members differ from pinned roles: {dist}")
+        for member, expected_sha in sorted(pinned_roles.items()):
+            if member not in members:
+                raise ValueError(f"Pinned dependency wheel role absent from wheel: {member}")
+            with open_archive(root, member) as (stream, _):
+                raw = stream.read()
+            if sha256(raw) != expected_sha or _urlsafe_sha256(raw) != members[member][0]:
+                raise ValueError(f"Dependency wheel native member digest mismatch: {member}")
+
+        verified_roots[root] = members
+        stamps.append(_wheel_tree_stamps(wheel, root))
+    return verified_roots, tuple(stamps)
+
+
 def _verify_core_wheel_archive_and_tree(
     core_wheel,
     expected_wheel_sha256,
@@ -783,6 +1172,7 @@ def _verify_core_wheel_archive_and_tree(
         version,
         module_files,
     )
+    _verify_wheel_interpreter_tag(archive_raw)
 
     for member in members:
         top = PurePosixPath(member).parts[0]
@@ -1182,6 +1572,7 @@ def _collect_tag_inputs(history, tag_object, revision, checkout):
     """Read all required tagged repository blobs through the verified strict Git reader."""
     release_raw = history.blob(history.pin, "validation/v03-manifest-release.json")
     score_approval_raw = history.blob(revision, "validation/v03-score-approval.json")
+    fit_environment_raw = history.blob(revision, "validation/v03-fit-environment.json")
     input_blobs = {
         "gemm": history.blob(revision, "validation/v03-gemm-holdout.json"),
         "attention": history.blob(revision, "validation/v03-attention-holdout.json"),
@@ -1202,6 +1593,7 @@ def _collect_tag_inputs(history, tag_object, revision, checkout):
     return {
         "release_raw": release_raw,
         "score_approval_raw": score_approval_raw,
+        "fit_environment_raw": fit_environment_raw,
         "input_blobs": input_blobs,
         "gb10_profile_raw": gb10_profile_raw,
         "tag_blobs": tag_blobs,
@@ -1311,7 +1703,7 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
         expectation, interpreter_sha = _load_geometry_toolchain_expectation(authority.expectation)
         env = deployment["environment"]
         if type(env) is not dict or set(env) != GEOMETRY_ENVIRONMENT_KEYS:
-            raise ValueError("GeometryEnvironment must contain exact six registered keys")
+            raise ValueError("GeometryEnvironment must contain exact seven registered keys")
         repo = env["repository"]
         if (
             type(repo) is not dict
@@ -1338,20 +1730,33 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
             env["reviewed_sources"], checkout, tag_blobs, allowed_paths
         )
 
+        matrix_record, _ = authority.authorizations["matrix"]
+        dep_pins = _load_fit_dependency_wheel_pins(
+            authority.extra["fit_environment_raw"],
+            matrix_record["environment_expectation"]["sha256"],
+        )
+
         core_wheel = env["core"]
         wheel_sha = authority.identity["build"]["wheel_sha256"]
-        _verify_geometry_import_paths(
-            env["import_paths"], default_sys_path, core_wheel["root"], checkout, actual_stdlib
-        )
+        dep_wheels = env["dependency_wheels"]
 
         def read_tag_blob(commit, path):
             if commit != authority.revision or path not in tag_blobs:
                 raise ValueError(f"Missing tagged blob: {path}")
             return tag_blobs[path]
 
-        # Verify wheel archive, RECORD, unpacked tree, and DECISIONS-17B #2 BEFORE setting sys.path.
+        # Verify core wheel and all dependency wheels (RECORD, tags, native roles, DECISIONS-17B #2)
+        # BEFORE modifying sys.path or importing virtualgpu.
         _verify_core_wheel_archive_and_tree(
             core_wheel, wheel_sha, authority.revision, read_tag_blob
+        )
+        dep_roots, _ = _verify_dependency_wheels(dep_wheels, dep_pins, core_wheel["root"], checkout)
+        _verify_geometry_import_paths(
+            env["import_paths"],
+            default_sys_path,
+            [core_wheel["root"], *dep_roots.keys()],
+            checkout,
+            actual_stdlib,
         )
 
         # Set exact approved sys.path and load virtualgpu._core from the verified formal wheel.
@@ -1382,6 +1787,9 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 import_paths=sys.path,
                 expected_import_paths=env["import_paths"],
             )
+            verified_dep_roots, dep_stamps = _verify_dependency_wheels(
+                dep_wheels, dep_pins, core_wheel["root"], checkout
+            )
             _verify_geometry_loaded_modules(
                 sys.modules,
                 core_wheel["root"],
@@ -1390,8 +1798,13 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 reviewed_by_module,
                 reviewed_by_path,
                 actual_stdlib,
+                dependency_roots=verified_dep_roots,
             )
-            stamps = (interp_stamp, _wheel_tree_stamps(core_wheel["archive"], core_wheel["root"]))
+            stamps = (
+                interp_stamp,
+                _wheel_tree_stamps(core_wheel["archive"], core_wheel["root"]),
+                dep_stamps,
+            )
             return wheel_check, stamps
 
         wheel_check, before_stamps = observe_boundary()
