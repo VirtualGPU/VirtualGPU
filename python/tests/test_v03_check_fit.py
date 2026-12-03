@@ -1454,6 +1454,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
                     "root": str(ext_in / "fw_root"),
                     "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
                 },
+                "dependency_wheels": [],
                 "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
                 "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
                 "import_paths": producer_import_paths,
@@ -2030,6 +2031,7 @@ def test_rb1_wheel_root_site_packages_and_wheel_member_name_rules(tmp_path: Path
             "root": str(d_fw_sp),
             "modules": [["virtualgpu", "virtualgpu/-helper@1.py"]],
         },
+        "dependency_wheels": [],
         "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
         "import_paths": [*NO_SYMLINK_PROBE["sys_path"], str(d_np_sp), str(d_fw_sp), str(d_repo)],
@@ -3964,7 +3966,7 @@ def test_ex_identity_auth_and_deployment_guards(tmp_path: Path):
         (lambda rt: rt.__setitem__("import_paths", [rt["numpy_root"], rt["numpy_root"], rt["formal_wheel"]["root"]]), "duplicate entry rejected"),
         (lambda rt: rt["import_paths"].append("/tmp/site-packages/bad"), "site-packages/dist-packages rejected"),
         (lambda rt: rt.__setitem__("numpy_root", rt["formal_wheel"]["root"]), "must be distinct"),
-        (lambda rt: rt.__setitem__("import_paths", [rt["numpy_root"]]), "must contain numpy_root and formal_wheel.root once each"),
+        (lambda rt: rt.__setitem__("import_paths", [rt["numpy_root"]]), "must contain every wheel root once each"),
     ):
         bad = copy.deepcopy(base_rt)
         fn(bad)
@@ -4242,7 +4244,7 @@ def test_ex_final_survivors_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     fw_root.mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(entry, "derive_actual_stdlib_roots", lambda: list(stdlib))
-        with pytest.raises(entry.CheckError, match="numpy_root and formal_wheel.root must be distinct"):
+        with pytest.raises(entry.CheckError, match="wheel roots must be distinct"):
             entry.verify_checker_import_paths(
                 declared_import_paths=list(stdlib) + [str(np_root), str(np_root), str(co_ok)],
                 default_sys_path=list(stdlib),
@@ -4351,3 +4353,219 @@ def test_ex_final_survivors_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             expected_deployment_sha256="0" * 64,
             expected_checkout="relative/checkout",
         )
+
+
+def test_decisions29_dependency_wheels_and_import_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DECISIONS-29-SHARED: dependency_wheels schema, isolation, full order, and removal of all wheel roots."""
+    fake_stdlib = tmp_path / "fake_stdlib"
+    fake_stdlib.mkdir()
+    stdlib = [str(fake_stdlib)]
+    co = tmp_path / "co"
+    co.mkdir()
+    np_root = tmp_path / "np_root"
+    np_root.mkdir()
+    fw_root = tmp_path / "fw_root"
+    fw_root.mkdir()
+    dep_a = tmp_path / "dep_a_root"
+    dep_a.mkdir()
+    dep_b = tmp_path / "site-packages" / "dep_b_root"
+    dep_b.mkdir(parents=True)
+    extra_root = tmp_path / "extra_root"
+    extra_root.mkdir()
+
+    # 1. verify_checker_import_paths accepts 2 dependency wheel roots in arbitrary middle order,
+    #    including a dependency wheel root containing site-packages, and removes all 4 wheel roots.
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "derive_actual_stdlib_roots", lambda: list(stdlib))
+        mp.setattr(sys, "path", [*stdlib, str(co)])
+        derived = entry.verify_checker_import_paths(
+            declared_import_paths=[*stdlib, str(dep_b), str(np_root), str(dep_a), str(fw_root), str(co)],
+            checkout=str(co),
+            default_sys_path=list(stdlib),
+            numpy_root=str(np_root),
+            formal_wheel_root=str(fw_root),
+            dependency_wheel_roots=[str(dep_a), str(dep_b)],
+            stdlib_roots=list(stdlib),
+        )
+        assert derived == [*stdlib, str(co)]
+
+        # Bad dependency_wheel_roots type / non-abs / duplicate across wheel roots
+        with pytest.raises(entry.CheckError, match="expected list or tuple"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(np_root), str(fw_root), str(co)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots="not-a-list",  # type: ignore[arg-type]
+                stdlib_roots=list(stdlib),
+            )
+        with pytest.raises(entry.CheckError, match="non-canonical absolute path"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(np_root), str(fw_root), str(co)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=["relative/dep"],
+                stdlib_roots=list(stdlib),
+            )
+        with pytest.raises(entry.CheckError, match="wheel roots must be distinct"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(np_root), str(fw_root), str(dep_a), str(co)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=[str(dep_a), str(dep_a)],
+                stdlib_roots=list(stdlib),
+            )
+        with pytest.raises(entry.CheckError, match="wheel roots must be distinct"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(np_root), str(fw_root), str(co)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=[str(np_root)],
+                stdlib_roots=list(stdlib),
+            )
+
+        # 14号's two counterexamples applied to a dependency wheel root:
+        # (a) dependency wheel root placed before default_sys_path
+        with pytest.raises(entry.CheckError, match="must appear contiguously first"):
+            entry.verify_checker_import_paths(
+                [str(dep_a), *stdlib, str(np_root), str(fw_root), str(dep_b), str(co)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=[str(dep_a), str(dep_b)],
+                stdlib_roots=list(stdlib),
+            )
+        # (b) dependency wheel root placed after checkout
+        with pytest.raises(entry.CheckError, match="must appear immediately after default sys.path"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(np_root), str(fw_root), str(dep_b), str(co), str(dep_a)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=[str(dep_a), str(dep_b)],
+                stdlib_roots=list(stdlib),
+            )
+        # (c) omitting a dependency wheel root / replacing it with an unapproved root
+        with pytest.raises(entry.CheckError, match="unexpected length"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(np_root), str(fw_root), str(dep_a), str(co)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=[str(dep_a), str(dep_b)],
+                stdlib_roots=list(stdlib),
+            )
+        with pytest.raises(entry.CheckError, match="must appear immediately after default sys.path"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(np_root), str(fw_root), str(dep_a), str(extra_root), str(co)],
+                checkout=str(co),
+                default_sys_path=list(stdlib),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=[str(dep_a), str(dep_b)],
+                stdlib_roots=list(stdlib),
+            )
+        # (d) dependency wheel root present in default_sys_path
+        mp.setattr(entry, "derive_actual_stdlib_roots", lambda: [*stdlib, str(dep_a)])
+        with pytest.raises(entry.CheckError, match="must not contain checkout or wheel roots"):
+            entry.verify_checker_import_paths(
+                [*stdlib, str(dep_a), str(np_root), str(fw_root), str(co)],
+                checkout=str(co),
+                default_sys_path=[*stdlib, str(dep_a)],
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+                dependency_wheel_roots=[str(dep_a)],
+                stdlib_roots=[*stdlib, str(dep_a)],
+            )
+
+    # 2. _validate_fit_runtime_paths schema checks for dependency_wheels
+    rt_base = {
+        "interpreter": NO_SYMLINK_PYTHON,
+        "numpy_wheel": str(tmp_path / "build" / "numpy.whl"),
+        "numpy_root": str(np_root),
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "0.3.0",
+            "archive": str(tmp_path / "build" / "vgpu.whl"),
+            "root": str(fw_root),
+            "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
+        },
+        "dependency_wheels": [
+            {"wheel": str(tmp_path / "wheels" / "attrs.whl"), "root": str(dep_a)},
+            {"wheel": str(tmp_path / "wheels" / "jsonschema.whl"), "root": str(dep_b)},
+        ],
+        "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
+        "import_paths": [*NO_SYMLINK_PROBE["sys_path"], str(dep_b), str(np_root), str(fw_root), str(dep_a), str(co)],
+        "expectation": str(tmp_path / SPEC_PRIVATE_RUNTIME_FILENAME),
+        "runtime_expectation_sha256": "4" * 64,
+    }
+    entry._validate_fit_runtime_paths(rt_base, label="rt")
+
+    for mut, msg in (
+        (lambda r: r.__setitem__("dependency_wheels", "bad"), "expected list"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": str(tmp_path / "a.whl")}]), "object keys do not match exact schema"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": "rel/a.whl", "root": str(dep_a)}]), "non-canonical absolute path"),
+        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": str(tmp_path / "a.whl"), "root": "rel/root"}]), "non-canonical absolute path"),
+        (lambda r: r.__setitem__("dependency_wheels", [
+            {"wheel": str(tmp_path / "b.whl"), "root": str(dep_b)},
+            {"wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
+        ]), "strictly sorted by unique root"),
+        (lambda r: r.__setitem__("dependency_wheels", [
+            {"wheel": str(tmp_path / "same.whl"), "root": str(dep_a)},
+            {"wheel": str(tmp_path / "same.whl"), "root": str(dep_b)},
+        ]), "duplicate wheel path"),
+        (lambda r: r.__setitem__("dependency_wheels", [
+            {"wheel": str(tmp_path / "a.whl"), "root": str(np_root)},
+        ]), "wheel roots must be distinct"),
+        (lambda r: r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], str(np_root), str(fw_root), str(dep_a), str(co)]), "must contain every wheel root once each"),
+    ):
+        bad_rt = copy.deepcopy(rt_base)
+        mut(bad_rt)
+        with pytest.raises(entry.CheckError, match=msg):
+            entry._validate_fit_runtime_paths(bad_rt, label="rt")
+
+    # 3. load_verified_checker_deployment enforces checkout/output_root isolation on dependency_wheels
+    ctx = _build_end_to_end_temp_repo(tmp_path / "d29_dep")
+    dep_path = Path(ctx["mat_dep_path"])  # type: ignore[arg-type]
+    repo_dir = Path(ctx["repo"])  # type: ignore[arg-type]
+    pub_dir = Path(ctx["mat_dep_obj"]["output_root"]["path"])  # type: ignore[index]
+    for field_name, bad_val, expected_msg in (
+        ("wheel", f"{repo_dir}/dep.whl", "must be outside checkout"),
+        ("root", f"{repo_dir}/dep_root", "must be outside checkout"),
+        ("wheel", f"{pub_dir}/dep.whl", "must be outside output_root"),
+        ("root", f"{pub_dir}/dep_root", "must be outside output_root"),
+    ):
+        dep_obj = json.loads(dep_path.read_text(encoding="utf-8"))
+        dw = {
+            "wheel": str(tmp_path / "ext_dw" / "jsonschema.whl"),
+            "root": str(tmp_path / "ext_dw" / "jsonschema_root"),
+        }
+        dw[field_name] = bad_val
+        dep_obj["runtime"]["dependency_wheels"] = [dw]
+        dep_obj["runtime"]["import_paths"] = [
+            *dep_obj["runtime"]["import_paths"][:-1],
+            dw["root"],
+            dep_obj["runtime"]["import_paths"][-1],
+        ]
+        bad_dep_path = tmp_path / f"bad_d29_{field_name}_{'co' if 'checkout' in expected_msg else 'out'}" / "v03-matrix-deployment.json"
+        bad_sha = _write_canonical(bad_dep_path, dep_obj)
+        with pytest.raises(entry.CheckError, match=expected_msg):
+            entry.load_verified_checker_deployment(
+                str(bad_dep_path),
+                expected_stage="matrix",
+                expected_deployment_sha256=bad_sha,
+                expected_checkout=str(repo_dir),
+            )

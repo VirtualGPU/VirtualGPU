@@ -1234,36 +1234,46 @@ def verify_checker_import_paths(
     default_sys_path: list[str],
     numpy_root: str,
     formal_wheel_root: str,
+    dependency_wheel_roots: list[str] | tuple[str, ...] = (),
     stdlib_roots: list[str] | None = None,
 ) -> list[str]:
-    """Verify full import_paths order and checker sys.path per DECISIONS-16 A2, 17A, 17B-1 & 20.
+    """Verify full import_paths order and checker sys.path per DECISIONS-16 A2, 17A, 17B-1, 20 & 29.
 
     1. Validates ``default_sys_path`` against actual interpreter stdlib roots (and
        ``stdlib_roots`` when supplied) per DECISIONS-20 §4.
-    2. Checks the FULL ``declared_import_paths`` BEFORE removing the two wheel roots:
+    2. Checks the FULL ``declared_import_paths`` BEFORE removing all wheel roots:
        - ``default_sys_path`` appears contiguously first in exact original order;
-       - ``numpy_root`` and ``formal_wheel_root`` (distinct) appear once each immediately
-         after ``default_sys_path`` and before ``checkout`` (in either relative order);
+       - every wheel root (``numpy_root``, ``formal_wheel_root``, and each entry of
+         ``dependency_wheel_roots``, all pairwise distinct) appears once immediately
+         after ``default_sys_path`` and before ``checkout`` (in any relative order);
        - ``checkout`` appears once as the final element;
        - no extra entries, no duplicates.
-       Per DECISIONS-20 §1, ``site-packages``/``dist-packages`` is NOT rejected inside
-       producer ``numpy_root`` or ``formal_wheel_root``; it is rejected only in stdlib,
-       ``default_sys_path``, and the checker's ``sys.path`` after removing the two roots.
-    3. Removes ONLY ``numpy_root`` and ``formal_wheel_root``, verifies absent pythonXY.zip
+       Per DECISIONS-20 §1 & 29, ``site-packages``/``dist-packages`` is NOT rejected inside
+       producer wheel roots; it is rejected only in stdlib, ``default_sys_path``, and the
+       checker's ``sys.path`` after removing all wheel roots.
+    3. Removes ONLY the approved wheel roots, verifies absent pythonXY.zip
        or real no-follow directories, and requires exact equality to current ``list(sys.path)``
        without reassigning or reordering ``sys.path``.
     """
     validate_private_abs_path(checkout, label="import_paths.checkout")
     validate_private_abs_path(numpy_root, label="import_paths.numpy_root")
     validate_private_abs_path(formal_wheel_root, label="import_paths.formal_wheel_root")
-    if numpy_root == formal_wheel_root:
-        raise CheckError("import_paths: numpy_root and formal_wheel.root must be distinct")
+    if type(dependency_wheel_roots) not in (list, tuple):
+        raise CheckError("import_paths.dependency_wheel_roots: expected list or tuple")
+    dep_roots: list[str] = []
+    for idx, dep_root in enumerate(dependency_wheel_roots):
+        validate_private_abs_path(dep_root, label=f"import_paths.dependency_wheel_roots[{idx}]")
+        dep_roots.append(dep_root)
+    all_wheel_roots = [numpy_root, formal_wheel_root, *dep_roots]
+    wheel_root_set = set(all_wheel_roots)
+    if len(wheel_root_set) != len(all_wheel_roots):
+        raise CheckError("import_paths: wheel roots must be distinct")
 
     validated_def = verify_default_sys_path(
         default_sys_path, expected_stdlib_roots=stdlib_roots
     )
     seen_def = set(validated_def)
-    if checkout in seen_def or numpy_root in seen_def or formal_wheel_root in seen_def:
+    if checkout in seen_def or any(wr in seen_def for wr in all_wheel_roots):
         raise CheckError("import_paths.default_sys_path: must not contain checkout or wheel roots")
 
     if type(declared_import_paths) is not list or not declared_import_paths:
@@ -1276,22 +1286,23 @@ def verify_checker_import_paths(
             raise CheckError("import_paths: duplicate entry rejected")
         seen.add(item)
 
-    # DECISIONS-17B-1: validate FULL import_paths order BEFORE removing the two wheel roots
+    # DECISIONS-17B-1 & DECISIONS-29: validate FULL import_paths order BEFORE removing all wheel roots
     n_def = len(validated_def)
-    if len(declared_import_paths) != n_def + 3:
-        raise CheckError("import_paths: unexpected length (must be default_sys_path + 2 wheel roots + checkout)")
+    n_wheels = len(all_wheel_roots)
+    if len(declared_import_paths) != n_def + n_wheels + 1:
+        raise CheckError("import_paths: unexpected length (must be default_sys_path + wheel roots + checkout)")
     if declared_import_paths[:n_def] != validated_def:
         raise CheckError("import_paths: default interpreter sys.path items must appear contiguously first")
-    middle_two = declared_import_paths[n_def : n_def + 2]
-    if set(middle_two) != {numpy_root, formal_wheel_root}:
+    middle_wheels = declared_import_paths[n_def : n_def + n_wheels]
+    if set(middle_wheels) != wheel_root_set:
         raise CheckError(
-            "import_paths: numpy_root and formal_wheel.root must appear immediately after default sys.path and before checkout"
+            "import_paths: wheel roots must appear immediately after default sys.path and before checkout"
         )
     if declared_import_paths[-1] != checkout:
         raise CheckError("import_paths: checkout must appear once as the final element")
 
     expected_checker_paths = [
-        item for item in declared_import_paths if item not in (numpy_root, formal_wheel_root)
+        item for item in declared_import_paths if item not in wheel_root_set
     ]
 
     actual_stdlib = _validate_real_stdlib_roots_list(
@@ -3337,6 +3348,7 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
                 "numpy_wheel",
                 "numpy_root",
                 "formal_wheel",
+                "dependency_wheels",
                 "libraries",
                 "standard_library",
                 "import_paths",
@@ -3354,6 +3366,28 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
         raise CheckError(f"{label}.runtime_expectation_sha256: invalid sha256")
 
     fw = _validate_private_core_wheel(rec["formal_wheel"], label=f"{label}.formal_wheel")
+
+    dep_wheels = rec["dependency_wheels"]
+    if type(dep_wheels) is not list:
+        raise CheckError(f"{label}.dependency_wheels: expected list")
+    prev_dep_root: str | None = None
+    seen_dep_wheels: set[str] = set()
+    dep_roots: list[str] = []
+    for idx, dw_raw in enumerate(dep_wheels):
+        dw = _require_exact_keys(
+            dw_raw,
+            frozenset({"wheel", "root"}),
+            label=f"{label}.dependency_wheels[{idx}]",
+        )
+        validate_private_abs_path(dw["wheel"], label=f"{label}.dependency_wheels[{idx}].wheel")
+        validate_private_abs_path(dw["root"], label=f"{label}.dependency_wheels[{idx}].root")
+        if prev_dep_root is not None and not (prev_dep_root < dw["root"]):
+            raise CheckError(f"{label}.dependency_wheels: must be strictly sorted by unique root")
+        if dw["wheel"] in seen_dep_wheels:
+            raise CheckError(f"{label}.dependency_wheels: duplicate wheel path rejected")
+        prev_dep_root = dw["root"]
+        seen_dep_wheels.add(dw["wheel"])
+        dep_roots.append(dw["root"])
 
     libs = rec["libraries"]
     if type(libs) is not dict or "libm" not in libs:
@@ -3377,10 +3411,14 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
         if _has_site_or_dist_packages(parts):
             raise CheckError(f"{label}.standard_library.roots: site-packages/dist-packages rejected")
 
+    all_wheel_roots = [rec["numpy_root"], fw["root"], *dep_roots]
+    wheel_roots = set(all_wheel_roots)
+    if len(wheel_roots) != len(all_wheel_roots):
+        raise CheckError(f"{label}: wheel roots must be distinct")
+
     imp = rec["import_paths"]
     if type(imp) is not list or not imp:
         raise CheckError(f"{label}.import_paths: expected non-empty list")
-    wheel_roots = {rec["numpy_root"], fw["root"]}
     seen_imp: set[str] = set()
     for item in imp:
         parts = validate_private_abs_path(item, label=f"{label}.import_paths")
@@ -3390,10 +3428,9 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
         if item not in wheel_roots and _has_site_or_dist_packages(parts):
             raise CheckError(f"{label}.import_paths: site-packages/dist-packages rejected")
 
-    if rec["numpy_root"] == fw["root"]:
-        raise CheckError(f"{label}: numpy_root and formal_wheel.root must be distinct")
-    if imp.count(rec["numpy_root"]) != 1 or imp.count(fw["root"]) != 1:
-        raise CheckError(f"{label}.import_paths: must contain numpy_root and formal_wheel.root once each")
+    for wr in all_wheel_roots:
+        if imp.count(wr) != 1:
+            raise CheckError(f"{label}.import_paths: must contain every wheel root once each")
 
     return rec
 
@@ -3486,14 +3523,18 @@ def load_verified_checker_deployment(
 
     rt = _validate_fit_runtime_paths(rec["runtime"], label=f"deployment.{expected_stage}.runtime")
 
-    # §5 L824-826: interpreter env & unpacked wheels outside checkout and output_root
-    for rt_path_name, rt_path_val in (
+    # §5 L824-826 & DECISIONS-29: interpreter env & unpacked wheels outside checkout and output_root
+    rt_isolated_paths: list[tuple[str, str]] = [
         ("interpreter", rt["interpreter"]),
         ("numpy_wheel", rt["numpy_wheel"]),
         ("numpy_root", rt["numpy_root"]),
         ("formal_wheel.archive", rt["formal_wheel"]["archive"]),
         ("formal_wheel.root", rt["formal_wheel"]["root"]),
-    ):
+    ]
+    for idx, dw in enumerate(rt["dependency_wheels"]):
+        rt_isolated_paths.append((f"dependency_wheels[{idx}].wheel", dw["wheel"]))
+        rt_isolated_paths.append((f"dependency_wheels[{idx}].root", dw["root"]))
+    for rt_path_name, rt_path_val in rt_isolated_paths:
         if _paths_overlap(rt_path_val, expected_checkout):
             raise CheckError(f"deployment.runtime.{rt_path_name}: must be outside checkout")
         if _paths_overlap(rt_path_val, out_id["path"]):
@@ -3608,6 +3649,9 @@ def bootstrap_checker_context(
             default_sys_path=default_sys_path,
             numpy_root=deployment["runtime"]["numpy_root"],
             formal_wheel_root=deployment["runtime"]["formal_wheel"]["root"],
+            dependency_wheel_roots=[
+                dw["root"] for dw in deployment["runtime"]["dependency_wheels"]
+            ],
             stdlib_roots=stdlib_roots,
         )
 
