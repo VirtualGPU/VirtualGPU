@@ -17,7 +17,8 @@ import pytest
 from validation import v03_approvals, v03_plan, v03_predict, v03_score
 from validation import v03_near_l2_diagnostic as diag
 from validation.holdout import sha256
-from validation.v03_artifacts import canonical_json
+from validation.v02_inputs import DRAWS, SEED
+from validation.v03_artifacts import ReleaseFailed, canonical_json
 from validation.v03_dependencies import APPROVED_SITES, import_closure
 from validation.v03_geometry import (
     DIAGNOSTIC_SOURCES,
@@ -133,6 +134,7 @@ def _build_fixture(tmp_path: Path):
         },
     }
     sources = {path: sha256(path.encode()) for path in DIAGNOSTIC_SOURCES}
+    fits_ref = {"path": "v03-fit-bundle.json", "sha256": "8" * 64}
     checkout = {
         "revision": REVISION,
         "tag_object": TAG_OBJECT,
@@ -140,6 +142,7 @@ def _build_fixture(tmp_path: Path):
         "score_approval_sha256": APPROVAL_SHA,
         "score_code_commit": SCORE_COMMIT,
         "profiles": profiles,
+        "fits": fits_ref,
         "gb10_profile_text": PROFILE_TEXT,
         "gb10_profile_sha256": PROFILE_SHA,
         "diagnostic_sources_sha256": sources,
@@ -152,7 +155,11 @@ def _build_fixture(tmp_path: Path):
         "build": build,
         "prediction_code_commit": SCORE_COMMIT,
         "profiles": profiles,
+        "fits": fits_ref,
         "inputs": release_inputs,
+        "draws": DRAWS,
+        "seed": SEED,
+        "forecasts": {},
         "ir": {
             "gb10-gemm": {
                 "gemm-case-1": {
@@ -394,7 +401,7 @@ def test_rejects_missing_or_replaced_ir_file(tmp_path):
     target = fx["root"] / "ir" / f"{fx['ir_digests']['low_m1']}.json"
 
     target.unlink()
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ValueError, match="missing or is a link"):
         diag.build_geometry_artifact(
             fx["root"],
             fx["official"],
@@ -449,7 +456,7 @@ def test_rejects_symlink_ir_file_directory_and_official_archive(tmp_path):
     ir_file.unlink()
     os.symlink(outside, ir_file)
 
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="missing or is a link"):
         diag.build_geometry_artifact(
             fx["root"],
             fx["official"],
@@ -466,7 +473,7 @@ def test_rejects_symlink_ir_file_directory_and_official_archive(tmp_path):
     (fx["root"] / "ir").rename(real_ir_dir)
     os.symlink(real_ir_dir, fx["root"] / "ir")
 
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="missing or reached through a link"):
         diag.build_geometry_artifact(
             fx["root"],
             fx["official"],
@@ -482,7 +489,7 @@ def test_rejects_symlink_ir_file_directory_and_official_archive(tmp_path):
     (fx["root"] / "official.json").unlink()
     os.symlink(real_official, fx["root"] / "official.json")
 
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="missing or is a link"):
         diag.read_official_archive(fx["root"], "official.json", fx["official_sha"])
 
 
@@ -680,7 +687,7 @@ def test_rejects_bad_official_identity_and_bad_resident_wave(tmp_path):
 
     bad_official = deepcopy(fx["official"])
     bad_official["prediction_code_commit"] = "0" * 40
-    with pytest.raises(ValueError, match="prediction_code_commit"):
+    with pytest.raises(ValueError, match="archive identity differs from the approved freeze"):
         diag.build_geometry_artifact(
             fx["root"],
             bad_official,
@@ -2123,7 +2130,78 @@ _FORMAL_REPO_MODULES = (
     "validation/v03_geometry.py",
     "validation/v03_ldmatrix.py",
     "validation/v03_near_l2_diagnostic.py",
+    "validation/v03_ptxas.py",
+    "validation/v03_score_code.py",
+    "validation/v03_toolchain.py",
 )
+
+
+def _synthetic_difference():
+    return {
+        "official": "1.0",
+        "reference": "1.0",
+        "absolute": "0",
+        "relative": "0",
+        "normalized": "0",
+    }
+
+
+def _synthetic_fit_bundle_fits():
+    from validation.v03_geometry import STAGE2_FAMILY_ROWS, STAGE2_FEATURE_WIDTH
+
+    return {
+        family: {
+            "target": [0.5] * STAGE2_FAMILY_ROWS[family],
+            "coefficients": {
+                "center": [0.0] * STAGE2_FEATURE_WIDTH[family],
+                "scale": [1.0] * STAGE2_FEATURE_WIDTH[family],
+                "weights": [0.1] * STAGE2_FEATURE_WIDTH[family],
+                "intercept": 0.25,
+            },
+        }
+        for family in ("gemm", "attention")
+    }
+
+
+def _synthetic_stage2_families(stage2_status: str):
+    from validation.v03_geometry import STAGE2_FAMILY_ROWS, STAGE2_FEATURE_WIDTH
+
+    passed = stage2_status == "PASS"
+    out = {}
+    for family in ("gemm", "attention"):
+        n_rows = STAGE2_FAMILY_ROWS[family]
+        width = STAGE2_FEATURE_WIDTH[family]
+        diff = _synthetic_difference()
+        out[family] = {
+            "class_a": {"pass": passed, "checked_rows": n_rows, "failures": []},
+            "class_b": {
+                "pass": passed,
+                "checked_rows": n_rows,
+                "failures": [],
+                "maxima": {
+                    "a": "0.0000001",
+                    "b": "0.0000001",
+                    "c": "0.0000001",
+                    "d": "0.0000001",
+                    "e": "0.0000001",
+                },
+                "e_worst_row": {
+                    "source": "gb10-v02",
+                    "case_id": "case-0",
+                    "config_id": "cfg-0",
+                    "cache": "warm",
+                },
+                "diagnostics": {
+                    "center": [dict(diff) for _ in range(width)],
+                    "scale": [dict(diff) for _ in range(width)],
+                    "intercept": dict(diff),
+                    "weights": [dict(diff) for _ in range(width)],
+                    "kappa_inf": "12.5",
+                    "residual_l2_approx": "0.00000001",
+                },
+            },
+        }
+    return out
 
 
 def _git_run(cwd: Path, *args: str) -> bytes:
@@ -2293,6 +2371,8 @@ def _build_formal_geometry_env(
     dep_wheel_extra_files: dict[str, bytes] | None = None,
     dep_omit_native_role: bool = False,
     core_wheel_tag: str | None = None,
+    drift_score_code_after_approval: bool = False,
+    official_drop_fields: tuple[str, ...] = (),
 ):
     """Create a complete synthetic bare+clone Git repo, provisioned O, wheels, and deployment."""
     interpreter = (
@@ -2422,48 +2502,19 @@ def _build_formal_geometry_env(
         "capture_profiles": {"gb10": {}, "rtx4070": {}},
     }
     release_raw = canonical_ir(release_doc)
-    score_approval_doc = {
-        "status": "score_approved",
-        "timestamp_utc": "2026-12-02T10:00:00+00:00",
-        "score_code_commit": reg_commit,
-        "control_ids": ["ldmatrix"],
-        "profiles": {
-            "gb10": {"path": "profiles/gb10-0.23.0.json", "sha256": gb10_profile_sha},
-            "rtx4070": {
-                "path": "validation/v03-prediction-profiles/rtx4070-carry-over.json",
-                "sha256": rtx_profile_sha,
-            },
-        },
-    }
-    score_approval_raw = canonical_ir(score_approval_doc)
-    toolchain_expectation_doc = {
-        "status": "prediction_toolchain_expected",
-        "git": {"executable": "/usr/bin/git", "sha256": git_sha},
-        "core": {"dirty": False, "result_class": "formal"},
-        "python": {"implementation": rt["implementation"], "version": rt["version"]},
-        "startup_flags": {"isolated": True, "no_site": True, "dont_write_bytecode": True},
-        "wheels": [],
-        "assemblers": [],
-        "native_files": [{"role": "interpreter", "sha256": interp_sha}],
-        "environment": dict(diag.PUBLIC_NONPATH_ENV),
-    }
-    toolchain_expectation_raw = canonical_json(toolchain_expectation_doc)
-    fit_environment_doc = {
-        "python": {
-            "implementation": rt["implementation"],
-            "version": rt["version"],
-            "executable_sha256": interp_sha,
-        },
-        "git": {"executable": "/usr/bin/git", "sha256": git_sha},
-        "numpy": {"version": "2.5.5", "wheel_sha256": "1" * 64},
-        "libraries": {"libm": "2" * 64},
-        "openblas_version": "0.3.29",
-        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
-        "dependency_wheels": dep_pins,
-    }
-    fit_environment_raw = canonical_json(fit_environment_doc)
 
-    # Copy real validation modules into synthetic repo, pinning v03_approvals constants to local repo.
+    # 2a. Plan release commit (adds v03-manifest-release.json + holdout inputs + profiles).
+    write_rel("profiles/gb10-0.23.0.json", gb10_profile_raw)
+    write_rel("validation/v03-prediction-profiles/rtx4070-carry-over.json", rtx_profile_raw)
+    write_rel("validation/v03-holdout-history.json", history_raw)
+    write_rel("validation/v03-gemm-holdout.json", gemm_raw)
+    write_rel("validation/v03-attention-holdout.json", attn_raw)
+    write_rel("validation/v03-holdout-aot-audit.json", aot_raw)
+    write_rel("validation/v03-manifest-release.json", release_raw)
+    _git_run(work, "add", ".")
+    _git_run(work, "commit", "-m", "Publish synthetic manifest release")
+
+    # 2b. Reviewed score-code commit (all SCORE_CODE files frozen BEFORE score approval and tag).
     repo_root = v03_plan.REPO_ROOT
     for rel in _FORMAL_REPO_MODULES:
         raw = (repo_root / rel).read_bytes()
@@ -2519,17 +2570,77 @@ def _build_formal_geometry_env(
         write_rel(f"python/{rel}", raw)
     vgpu_core_bytes = _SYNTHETIC_CORE_PY.encode("utf-8")
     write_rel("python/virtualgpu/_core.py", vgpu_core_bytes)
+    _git_run(work, "add", ".")
+    _git_run(work, "commit", "-m", "Freeze reviewed score and geometry code")
+    score_code_commit = _git_run(work, "rev-parse", "HEAD").decode().strip()
 
-    write_rel("profiles/gb10-0.23.0.json", gb10_profile_raw)
-    write_rel("validation/v03-prediction-profiles/rtx4070-carry-over.json", rtx_profile_raw)
-    write_rel("validation/v03-holdout-history.json", history_raw)
-    write_rel("validation/v03-gemm-holdout.json", gemm_raw)
-    write_rel("validation/v03-attention-holdout.json", attn_raw)
-    write_rel("validation/v03-holdout-aot-audit.json", aot_raw)
-    write_rel("validation/v03-manifest-release.json", release_raw)
+    # 2c. Score approval commit (follows both manifest release and score_code_commit).
+    score_approval_doc = {
+        "status": "score_approved",
+        "timestamp_utc": "2026-12-02T10:00:00.000000+00:00",
+        "release_sha256": sha256(release_raw),
+        "score_code_commit": score_code_commit,
+        "control_ids": ["ldmatrix"],
+        "profiles": {
+            "gb10": {"path": "profiles/gb10-0.23.0.json", "sha256": gb10_profile_sha},
+            "rtx4070": {
+                "path": "validation/v03-prediction-profiles/rtx4070-carry-over.json",
+                "sha256": rtx_profile_sha,
+            },
+        },
+    }
+    score_approval_raw = canonical_ir(score_approval_doc)
     write_rel("validation/v03-score-approval.json", score_approval_raw)
+    _git_run(work, "add", "validation/v03-score-approval.json")
+    _git_run(work, "commit", "-m", "Add score approval")
+
+    # 2d. Tag commit (adds toolchain/fit expectations without changing any SCORE_CODE file).
+    toolchain_expectation_doc = {
+        "status": "prediction_toolchain_expected",
+        "git": {"executable": "/usr/bin/git", "sha256": git_sha},
+        "core": {"dirty": False, "result_class": "formal"},
+        "python": {"implementation": rt["implementation"], "version": rt["version"]},
+        "startup_flags": {"isolated": True, "no_site": True, "dont_write_bytecode": True},
+        "wheels": [
+            {"distribution": "triton", "version": "3.0.0", "sha256": "a" * 64},
+        ],
+        "assemblers": [
+            {
+                "target": "sm_121",
+                "basename": "ptxas-blackwell",
+                "sha256": "b" * 64,
+                "version_output_sha256": "c" * 64,
+            },
+            {
+                "target": "sm_89",
+                "basename": "ptxas",
+                "sha256": "d" * 64,
+                "version_output_sha256": "e" * 64,
+            },
+        ],
+        "native_files": [{"role": "interpreter", "sha256": interp_sha}],
+        "environment": dict(diag.PUBLIC_NONPATH_ENV),
+    }
+    toolchain_expectation_raw = canonical_json(toolchain_expectation_doc)
+    fit_environment_doc = {
+        "python": {
+            "implementation": rt["implementation"],
+            "version": rt["version"],
+            "executable_sha256": interp_sha,
+        },
+        "git": {"executable": "/usr/bin/git", "sha256": git_sha},
+        "numpy": {"version": "2.5.5", "wheel_sha256": "1" * 64},
+        "libraries": {"libm": "2" * 64},
+        "openblas_version": "0.3.29",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "dependency_wheels": dep_pins,
+    }
+    fit_environment_raw = canonical_json(fit_environment_doc)
     write_rel("validation/v03-prediction-toolchain.json", toolchain_expectation_raw)
     write_rel("validation/v03-fit-environment.json", fit_environment_raw)
+    if drift_score_code_after_approval:
+        geom_path = work / "validation/v03_geometry.py"
+        geom_path.write_bytes(geom_path.read_bytes() + b"\n# unreviewed post-approval edit\n")
 
     _git_run(work, "add", ".")
     _git_run(work, "commit", "-m", "Tag v0.3-final synthetic tree")
@@ -2658,7 +2769,7 @@ def _build_formal_geometry_env(
         "build_receipt": matrix_record["build_receipt"],
         "sources": {},
         "settings": {},
-        "fits": {"gemm": {}, "attention": {}},
+        "fits": _synthetic_fit_bundle_fits(),
     }
     fit_bundle_raw = canonical_json(fit_bundle_doc)
     fit_run_ref = _write_synthetic_stage_run(
@@ -2692,13 +2803,7 @@ def _build_formal_geometry_env(
         "environment_receipt": fit_env_ref,
         "epsilon": "0.000001",
         "penalty": "1.0",
-        "families": {
-            family: {
-                "class_a": {"pass": stage2_status == "PASS", "checked_rows": 1, "failures": []},
-                "class_b": {"pass": stage2_status == "PASS", "checked_rows": 1, "failures": []},
-            }
-            for family in ("gemm", "attention")
-        },
+        "families": _synthetic_stage2_families(stage2_status),
     }
     stage2_raw = canonical_json(stage2_doc)
     (out_dir / "v03-fit-stage2-receipt.json").write_bytes(stage2_raw)
@@ -2810,9 +2915,13 @@ def _build_formal_geometry_env(
         "revision": tag_commit,
         "tag_object": tag_object,
         "build": {"commit": tag_commit, "dirty": False, "result_class": "formal"},
-        "prediction_code_commit": reg_commit,
+        "prediction_code_commit": score_code_commit,
         "profiles": identity["profiles"],
+        "fits": fits_ref,
         "inputs": release_doc["inputs"],
+        "draws": DRAWS,
+        "seed": SEED,
+        "forecasts": {},
         "ir": {
             "gb10-gemm": {
                 "g1": {
@@ -2834,6 +2943,8 @@ def _build_formal_geometry_env(
             "rtx4070-attention": {"ra1": {"r0": {"status": "ok", "sha256": ir_rtx}}},
         },
     }
+    for dropped in official_drop_fields:
+        official_doc.pop(dropped, None)
     official_raw = (
         (json.dumps(official_doc, indent=2, sort_keys=True) + "\n").encode("ascii")
         if noncanonical_official
@@ -3141,54 +3252,132 @@ def test_import_paths_reject_existing_standard_zip_per_decisions_23():
             )
 
 
-def test_stdlib_wheel_and_ir_helpers_match_shared_toolchain_and_archives():
-    import tempfile
+def test_decisions30_toolchain_stdlib_import_score_code_and_official_parity(tmp_path):
+    import subprocess
 
-    from validation import v03_archives, v03_toolchain
+    from validation import v03_archives, v03_score_code, v03_toolchain
 
-    assert diag._GEOMETRY_REVIEWED_CLOSURE <= set(v03_plan.SCORE_CODE)
+    # DECISIONS-30 item 1 & 3: SCORE_CODE in stdlib module matches v03_plan and includes itself.
+    assert v03_score_code.SCORE_CODE == v03_plan.SCORE_CODE
+    assert "validation/v03_score_code.py" in v03_score_code.SCORE_CODE
+    assert diag._GEOMETRY_REVIEWED_CLOSURE <= set(v03_score_code.SCORE_CODE)
 
-    with tempfile.TemporaryDirectory(prefix="v03-geom-parity-") as temp:
-        base = Path(temp) / "wheel"
-        core_wheel, wheel_sha, formal_core, _ = _build_synthetic_core_wheel(base)
-        module_files = tuple(tuple(row) for row in core_wheel["modules"])
-        pin = v03_toolchain.WheelPin(
-            archive=Path(core_wheel["archive"]),
-            sha256=wheel_sha,
-            root=Path(core_wheel["root"]),
-            distribution=core_wheel["distribution"],
-            version=core_wheel["version"],
-            module_files=module_files,
-        )
-        assert (
-            diag._verify_wheel_pin_stdlib(
-                core_wheel["archive"],
-                wheel_sha,
-                core_wheel["root"],
-                core_wheel["distribution"],
-                core_wheel["version"],
-                module_files,
+    # DECISIONS-30 item 3: importing validation.v03_toolchain under -I -S -B loads zero NumPy.
+    interpreter = (
+        _FORMAL_INTERPRETER
+        if Path(_FORMAL_INTERPRETER).exists()
+        else os.path.realpath(sys.executable)
+    )
+    proc = subprocess.run(
+        [
+            interpreter,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            (
+                "import sys; sys.path.append(sys.argv[1]); "
+                "import validation.v03_toolchain as tc; "
+                "assert not any(m == 'numpy' or m.startswith('numpy.') for m in sys.modules); "
+                "assert 'validation/v03_score_code.py' in tc.SCORE_CODE"
+            ),
+            str(v03_plan.REPO_ROOT),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # DECISIONS-30 item 2: geometry directly uses v03_toolchain & provenance primitives (no fork).
+    assert diag.WheelPin is v03_toolchain.WheelPin
+    assert diag.formal_build is v03_toolchain.formal_build
+    assert diag.verify_imports is v03_toolchain.verify_imports
+    assert not hasattr(diag, "_formal_build_stdlib")
+    assert not hasattr(diag, "_verify_wheel_pin_stdlib")
+    assert not hasattr(diag, "_verify_wheel_imports_stdlib")
+
+    # Toolchain expectation A alignment: empty assemblers and unknown native roles are rejected.
+    valid_base = {
+        "status": v03_toolchain.EXPECTATION_STATUS,
+        "git": {"executable": "/usr/bin/git", "sha256": "a" * 64},
+        "core": {"dirty": False, "result_class": "formal"},
+        "python": {"implementation": "cpython", "version": "3.12.3"},
+        "startup_flags": dict.fromkeys(v03_toolchain.STARTUP_FLAGS, True),
+        "wheels": [{"distribution": "triton", "version": "3.0.0", "sha256": "b" * 64}],
+        "assemblers": [
+            {
+                "target": "sm_121",
+                "basename": "ptxas-blackwell",
+                "sha256": "c" * 64,
+                "version_output_sha256": "d" * 64,
+            },
+            {
+                "target": "sm_89",
+                "basename": "ptxas",
+                "sha256": "e" * 64,
+                "version_output_sha256": "f" * 64,
+            },
+        ],
+        "native_files": [{"role": "interpreter", "sha256": "1" * 64}],
+        "environment": dict(v03_toolchain.PUBLIC_ENVIRONMENT),
+    }
+    diag._load_geometry_toolchain_expectation(canonical_json(valid_base))
+    bad_empty_asm = {**valid_base, "assemblers": []}
+    with pytest.raises(ValueError):
+        diag._load_geometry_toolchain_expectation(canonical_json(bad_empty_asm))
+    bad_role = {
+        **valid_base,
+        "native_files": [
+            {"role": "interpreter", "sha256": "1" * 64},
+            {"role": "unregistered_role", "sha256": "2" * 64},
+        ],
+    }
+    with pytest.raises(ValueError):
+        diag._load_geometry_toolchain_expectation(canonical_json(bad_role))
+
+    # Positive & negative parity with v03_archives.check_archive_identity("official", ...) and IR.
+    fx = _build_fixture(tmp_path)
+    v03_archives.check_archive_identity(
+        "official", fx["official"], fx["checkout"], fx["release_inputs"]
+    )
+    diag.verify_official_archive_bindings(
+        fx["official"], fx["checkout"], fx["inputs"], fx["release_inputs"]
+    )
+    for bad_case in (
+        {k: v for k, v in fx["official"].items() if k != "fits"},
+        {k: v for k, v in fx["official"].items() if k != "draws"},
+        {k: v for k, v in fx["official"].items() if k != "seed"},
+        {k: v for k, v in fx["official"].items() if k != "forecasts"},
+        {**fx["official"], "extra": 1},
+        {**fx["official"], "draws": DRAWS + 1},
+        {**fx["official"], "seed": SEED + 1},
+        {**fx["official"], "fits": {"path": "v03-fit-bundle.json", "sha256": "0" * 64}},
+    ):
+        with pytest.raises(ValueError):
+            v03_archives.check_archive_identity(
+                "official", bad_case, fx["checkout"], fx["release_inputs"]
             )
-            == pin.verify()
-        )
-        pkg_mod = SimpleNamespace(
-            __file__=str(Path(core_wheel["root"]) / "virtualgpu/__init__.py"),
-            __path__=[str(Path(core_wheel["root"]) / "virtualgpu")],
-        )
-        modules = {"virtualgpu": pkg_mod, "virtualgpu._core": formal_core}
-        paths = [core_wheel["root"]]
-        v03_toolchain.verify_imports((pin,), modules, paths, paths)
-        diag._verify_wheel_imports_stdlib(core_wheel["root"], module_files, modules, paths, paths)
+        with pytest.raises(ValueError):
+            diag.verify_official_archive_bindings(
+                bad_case, fx["checkout"], fx["inputs"], fx["release_inputs"]
+            )
 
-        build = {"commit": REVISION, "dirty": False, "result_class": "formal"}
-        assert diag._formal_build_stdlib(build, REVISION) == v03_toolchain.formal_build(
-            build, REVISION
-        )
-
-        inv = {"gb10-gemm": {"c1": {"case_id": "c1", "config_ids": ["k1"]}}}
-        bindings = {"gb10-gemm": {"c1": {"k1": {"status": "ok", "sha256": "a" * 64}}}}
-        v03_archives.checked_ir_bindings(bindings, inv)
-        diag._checked_ir_bindings_stdlib(bindings, inv)
+    inv = {"gb10-gemm": {"c1": {"case_id": "c1", "config_ids": ["k1"]}}}
+    for bindings, ok in (
+        ({"gb10-gemm": {"c1": {"k1": {"status": "ok", "sha256": "a" * 64}}}}, True),
+        ({"gb10-gemm": {"c1": {}}}, False),
+        ({"gb10-gemm": {"c1": {"k1": {"status": "ok", "sha256": "z" * 64}}}}, False),
+        ({"gb10-gemm": {"c1": {"k1": {"status": "bogus"}}}}, False),
+    ):
+        if ok:
+            v03_archives.checked_ir_bindings(bindings, inv)
+            diag._checked_ir_bindings(bindings, inv)
+        else:
+            with pytest.raises(ValueError):
+                v03_archives.checked_ir_bindings(bindings, inv)
+            with pytest.raises(ValueError):
+                diag._checked_ir_bindings(bindings, inv)
 
 
 @pytest.mark.parametrize(
@@ -3200,8 +3389,17 @@ def test_stdlib_wheel_and_ir_helpers_match_shared_toolchain_and_archives():
         "stage2_family_fail",
         "stage2_wrong_matrix_ref",
         "stage2_noncanonical",
+        "stage2_wrong_checked_rows",
+        "stage2_class_b_missing_maxima",
+        "stage2_class_b_missing_e_worst_row",
+        "stage2_class_b_missing_diagnostics",
+        "stage2_class_b_null_e_on_pass",
+        "stage2_class_b_e_over_epsilon",
+        "stage2_class_b_zero_e_with_worst_row",
+        "stage2_class_b_wrong_diag_width",
         "bundle_wrong_build_receipt",
         "bundle_noncanonical",
+        "bundle_empty_fits",
     ],
 )
 def test_verify_fit_prerequisites_rejects_invalid_metadata_or_binding_graph(monkeypatch, mutation):
@@ -3229,71 +3427,84 @@ def test_verify_fit_prerequisites_rejects_invalid_metadata_or_binding_graph(monk
         pred_record = deepcopy(fx["pred_record"])
         fit_auth_ref = stage2_doc["authorization"]
 
+        def _rewrite_stage2():
+            raw = canonical_json(stage2_doc)
+            stage2_path.write_bytes(raw)
+            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+
+        def _rewrite_bundle(raw):
+            fit_env_raw = (out_dir / "v03-fit-environment-receipt.json").read_bytes()
+            fit_run_ref = _write_synthetic_stage_run(
+                out_dir,
+                "fit",
+                fx["identity"],
+                fit_doc["deployment_sha256"],
+                fit_auth_ref,
+                {
+                    "v03-fit-bundle.json": raw,
+                    "v03-fit-environment-receipt.json": fit_env_raw,
+                },
+            )
+            pred_record["fit_run"] = fit_run_ref
+            pred_record["fits"] = {"path": "v03-fit-bundle.json", "sha256": sha256(raw)}
+
         if mutation == "stage2_fail_status":
             stage2_doc["status"] = "FAIL"
-            raw = canonical_json(stage2_doc)
-            stage2_path.write_bytes(raw)
-            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+            _rewrite_stage2()
         elif mutation == "stage2_wrong_stage":
             stage2_doc["stage"] = 1
-            raw = canonical_json(stage2_doc)
-            stage2_path.write_bytes(raw)
-            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+            _rewrite_stage2()
         elif mutation == "stage2_wrong_epsilon":
             stage2_doc["epsilon"] = "0.01"
-            raw = canonical_json(stage2_doc)
-            stage2_path.write_bytes(raw)
-            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+            _rewrite_stage2()
         elif mutation == "stage2_family_fail":
             stage2_doc["families"]["gemm"]["class_b"]["pass"] = False
-            raw = canonical_json(stage2_doc)
-            stage2_path.write_bytes(raw)
-            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+            _rewrite_stage2()
         elif mutation == "stage2_wrong_matrix_ref":
             stage2_doc["matrix"] = {"path": "v03-fit-matrix.json", "sha256": "0" * 64}
-            raw = canonical_json(stage2_doc)
-            stage2_path.write_bytes(raw)
-            pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+            _rewrite_stage2()
         elif mutation == "stage2_noncanonical":
             raw = (json.dumps(stage2_doc, indent=2, sort_keys=True) + "\n").encode("ascii")
             stage2_path.write_bytes(raw)
             pred_record["stage2_receipt"]["sha256"] = sha256(raw)
+        elif mutation == "stage2_wrong_checked_rows":
+            stage2_doc["families"]["gemm"]["class_a"]["checked_rows"] = 1
+            _rewrite_stage2()
+        elif mutation == "stage2_class_b_missing_maxima":
+            del stage2_doc["families"]["gemm"]["class_b"]["maxima"]
+            _rewrite_stage2()
+        elif mutation == "stage2_class_b_missing_e_worst_row":
+            del stage2_doc["families"]["gemm"]["class_b"]["e_worst_row"]
+            _rewrite_stage2()
+        elif mutation == "stage2_class_b_missing_diagnostics":
+            del stage2_doc["families"]["gemm"]["class_b"]["diagnostics"]
+            _rewrite_stage2()
+        elif mutation == "stage2_class_b_null_e_on_pass":
+            stage2_doc["families"]["gemm"]["class_b"]["maxima"]["e"] = None
+            stage2_doc["families"]["gemm"]["class_b"]["e_worst_row"] = None
+            _rewrite_stage2()
+        elif mutation == "stage2_class_b_e_over_epsilon":
+            stage2_doc["families"]["gemm"]["class_b"]["maxima"]["e"] = "0.000002"
+            _rewrite_stage2()
+        elif mutation == "stage2_class_b_zero_e_with_worst_row":
+            stage2_doc["families"]["gemm"]["class_b"]["maxima"]["e"] = "0"
+            _rewrite_stage2()
+        elif mutation == "stage2_class_b_wrong_diag_width":
+            stage2_doc["families"]["gemm"]["class_b"]["diagnostics"]["center"].pop()
+            _rewrite_stage2()
         elif mutation == "bundle_wrong_build_receipt":
             bundle_doc["build_receipt"] = {
                 "path": "v03-fit-build-receipt.json",
                 "sha256": "0" * 64,
             }
-            bundle_raw = canonical_json(bundle_doc)
-            fit_env_raw = (out_dir / "v03-fit-environment-receipt.json").read_bytes()
-            fit_run_ref = _write_synthetic_stage_run(
-                out_dir,
-                "fit",
-                fx["identity"],
-                fit_doc["deployment_sha256"],
-                fit_auth_ref,
-                {
-                    "v03-fit-bundle.json": bundle_raw,
-                    "v03-fit-environment-receipt.json": fit_env_raw,
-                },
-            )
-            pred_record["fit_run"] = fit_run_ref
-            pred_record["fits"] = {"path": "v03-fit-bundle.json", "sha256": sha256(bundle_raw)}
+            _rewrite_bundle(canonical_json(bundle_doc))
         elif mutation == "bundle_noncanonical":
-            bundle_raw = (json.dumps(bundle_doc, indent=2, sort_keys=True) + "\n").encode("ascii")
-            fit_env_raw = (out_dir / "v03-fit-environment-receipt.json").read_bytes()
-            fit_run_ref = _write_synthetic_stage_run(
-                out_dir,
-                "fit",
-                fx["identity"],
-                fit_doc["deployment_sha256"],
-                fit_auth_ref,
-                {
-                    "v03-fit-bundle.json": bundle_raw,
-                    "v03-fit-environment-receipt.json": fit_env_raw,
-                },
+            _rewrite_bundle(
+                (json.dumps(bundle_doc, indent=2, sort_keys=True) + "\n").encode("ascii")
             )
-            pred_record["fit_run"] = fit_run_ref
-            pred_record["fits"] = {"path": "v03-fit-bundle.json", "sha256": sha256(bundle_raw)}
+        elif mutation == "bundle_empty_fits":
+            bundle_doc["fits"] = {"gemm": {}, "attention": {}}
+            _rewrite_bundle(canonical_json(bundle_doc))
 
         authority_view = SimpleNamespace(
             record=pred_record,
@@ -3443,3 +3654,214 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
             {},
             [str(typing_real.parent)],
         )
+
+
+# --- Regression tests for all 11's review findings (items 1, 2, 4, 5, 6, 7, 8) ---
+
+
+def test_formal_geometry_refuses_score_code_drift_after_score_approval():
+    """Review item 1: changing any SCORE_CODE file between score_code_commit and tag fails authority."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-drift-") as temp:
+        fx = _build_formal_geometry_env(Path(temp), drift_score_code_after_approval=True)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: authority\n"
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+def test_formal_geometry_does_not_open_official_predictions_before_marker():
+    """Review item 2: official predictions body is opened ONLY after reserving the geometry marker."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-postopen-") as temp:
+        fx = _build_formal_geometry_env(Path(temp))
+        out_dir = fx["out_dir"]
+        official = out_dir / OFFICIAL_PREDICTIONS_NAME
+        parked = out_dir / "parked.json"
+        official.rename(parked)
+
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: official_archive\n"
+        marker_name = v03_approvals.marker_name("geometry", fx["pred_auth_ref"]["sha256"])
+        assert (out_dir / marker_name).is_file()
+        assert not (out_dir / GEOMETRY_ARTIFACT_NAME).exists()
+        assert not (out_dir / "v03-geometry-run.json").exists()
+
+        # Restoring official predictions still refuses retry because the marker exists.
+        parked.rename(official)
+        retry = _run_formal_cli(fx)
+        assert retry.returncode == 1
+        assert retry.stderr == "Formal geometry failed: marker\n"
+
+
+@pytest.mark.parametrize("dropped", [("fits",), ("draws",), ("seed",), ("forecasts",)])
+def test_formal_geometry_refuses_official_archive_missing_identity_fields(dropped):
+    """Review item 5: missing fits/draws/seed/forecasts in official archive fails post-marker."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-offid-") as temp:
+        fx = _build_formal_geometry_env(Path(temp), official_drop_fields=dropped)
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: diagnostic\n"
+        marker_name = v03_approvals.marker_name("geometry", fx["pred_auth_ref"]["sha256"])
+        assert (fx["out_dir"] / marker_name).is_file()
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+        assert not (fx["out_dir"] / "v03-geometry-run.json").exists()
+
+
+def test_publish_geometry_index_hashes_only_semantically_verified_bytes(monkeypatch):
+    """Review item 6: semantic check and index SHA use the exact single read of artifact bytes."""
+    import tempfile
+    from unittest.mock import patch
+
+    from validation import v03_geometry as geo
+    from validation.v03_artifacts import read_canonical
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-singlebyte-") as temp:
+        fx = _build_formal_geometry_env(Path(temp))
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 0, proc.stderr
+        out = fx["out_dir"]
+        marker_name = v03_approvals.marker_name("geometry", fx["pred_auth_ref"]["sha256"])
+        index_path = out / v03_approvals.index_name("geometry")
+        artifact_path = out / GEOMETRY_ARTIFACT_NAME
+        original_sha = sha256(artifact_path.read_bytes())
+        index_path.unlink()
+        marker_ref = {"path": marker_name, "sha256": sha256((out / marker_name).read_bytes())}
+
+        read_count = 0
+        orig_read_regular = geo.read_regular
+
+        def counting_read_regular(directory, name):
+            nonlocal read_count
+            if name == GEOMETRY_ARTIFACT_NAME:
+                read_count += 1
+            return orig_read_regular(directory, name)
+
+        monkeypatch.setattr(v03_approvals, "PROFILES", fx["identity"]["profiles"])
+        root = v03_approvals.open_root(fx["output_root_ref"], "public_output")
+        try:
+            with patch.object(geo, "read_regular", counting_read_regular):
+                # Swapping artifact to a mismatched expected SHA is also immediately refused.
+                with pytest.raises(v03_approvals.AuthorityError, match="published digest"):
+                    publish_geometry_index(
+                        root,
+                        marker_ref,
+                        prediction_authorization=fx["pred_record"],
+                        expected_artifact_sha256="0" * 64,
+                    )
+                read_count = 0
+                publish_geometry_index(
+                    root,
+                    marker_ref,
+                    prediction_authorization=fx["pred_record"],
+                    expected_artifact_sha256=original_sha,
+                )
+            assert read_count == 1
+            index = read_canonical(index_path.read_bytes())
+            assert {"path": GEOMETRY_ARTIFACT_NAME, "sha256": original_sha} in index["artifacts"]
+        finally:
+            root.close()
+
+
+def test_formal_geometry_cli_usage_and_interrupt_boundaries():
+    """Review item 7: exact single-line usage error; interrupts never print traceback/payload at CLI."""
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-cli-") as temp:
+        fx = _build_formal_geometry_env(Path(temp))
+        missing_arg = subprocess.run(
+            [fx["interpreter"], "-I", "-S", "-B", str(fx["entry"])],
+            capture_output=True,
+            text=True,
+            env=fx["env"],
+            check=False,
+        )
+        assert missing_arg.returncode == 2
+        assert missing_arg.stdout == ""
+        assert missing_arg.stderr == "Formal geometry failed: usage\n"
+
+    for exc_name, expected_code, secret in (
+        ("KeyboardInterrupt", 130, "secret-interrupt-payload"),
+        ("SystemExit", 1, "secret-exit-payload"),
+    ):
+        program = (
+            "from validation import v03_near_l2_diagnostic as entry\n"
+            f"def failing(*a, **k): raise {exc_name}({secret!r})\n"
+            "entry.run_formal_geometry = failing\n"
+            "raise SystemExit(entry.main(['--deployment', 'fixture']))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", program],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(v03_plan.REPO_ROOT)},
+            check=False,
+        )
+        assert proc.returncode == expected_code
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: interrupted\n"
+        assert secret not in proc.stderr
+        assert "Traceback" not in proc.stderr
+
+    # Callable execution layer (_step) still propagates KeyboardInterrupt/SystemExit with cause intact.
+    cause = ValueError("internal cause")
+    with pytest.raises(KeyboardInterrupt) as ki_info:
+
+        def _raise_ki():
+            raise KeyboardInterrupt("inner") from cause
+
+        diag._step("authority", _raise_ki)
+    assert ki_info.value.__cause__ is cause
+
+
+def test_read_canonical_ir_file_releases_fds_and_preserves_first_error_on_close_eio():
+    """Review item 8: close EIO on parent dir fd does not leak ir/ fd or replace with EBADF."""
+    import errno
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-fd-") as temp:
+        directory = Path(temp)
+        (directory / "ir").mkdir()
+        contents = b"{}"
+        digest = sha256(contents)
+        (directory / "ir" / f"{digest}.json").write_bytes(contents)
+
+        original_open = os.open
+        original_close = os.close
+        opened_fds = []
+        closed_fds = set()
+        first_err = OSError(errno.EIO, "synthetic parent close failure")
+        target_fd = None
+
+        def tracked_open(path, flags, *args, **kwargs):
+            nonlocal target_fd
+            fd = original_open(path, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            if path == "ir" and "dir_fd" in kwargs:
+                target_fd = kwargs["dir_fd"]
+            return fd
+
+        def tracked_close(fd):
+            closed_fds.add(fd)
+            original_close(fd)
+            if target_fd is not None and fd == target_fd:
+                raise first_err
+
+        with patch.object(os, "open", tracked_open), patch.object(os, "close", tracked_close):
+            with pytest.raises(ReleaseFailed):
+                diag.read_canonical_ir_file(directory, digest)
+
+        # Every opened fd (including ir/) was closed exactly once; zero leaked fds.
+        assert target_fd is not None
+        assert set(opened_fds) <= closed_fds

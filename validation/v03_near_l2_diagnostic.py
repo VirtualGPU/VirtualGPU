@@ -2,13 +2,11 @@
 
 import argparse
 import base64
-import csv
 import hashlib
 import io
 import os
 import platform
 import re
-import stat
 import sys
 import sysconfig
 from email.parser import BytesHeaderParser
@@ -17,17 +15,19 @@ from zipfile import ZipFile
 
 if __name__ != "__main__":
     from validation.holdout import sha256
-    from validation.provenance import REPO_ROOT
-    from validation.v02_inputs import TARGETS
+    from validation.provenance import REPO_ROOT, require_formal_build
+    from validation.v02_inputs import DRAWS, SEED, TARGETS
     from validation.v03_artifacts import (
+        ReleaseFailed,
         Releases,
         canonical_json,
-        open_archive,
+        open_child,
         open_directory,
         private_path,
         publish_exclusive,
         read_canonical,
         read_private_file,
+        read_regular,
         strict_json,
     )
     from validation.v03_geometry import (
@@ -43,6 +43,8 @@ if __name__ != "__main__":
         diagnostic_source_digests,
         official_ir_unavailable,
         publish_geometry_index,
+        read_forecast_index_metadata,
+        read_relative_regular,
         require_digest,
         reserve_geometry_marker,
         resident_wave_triplet,
@@ -66,6 +68,12 @@ if __name__ != "__main__":
         verify_prediction_profiles,
         verify_score_approval,
     )
+    from validation.v03_toolchain import (
+        WheelPin,
+        formal_build,
+        verify_imports,
+    )
+    from validation.v03_toolchain import _member_name as _toolchain_member_name
 
 U64_MAX = (1 << 64) - 1
 CORE_WHEEL_KEYS = frozenset({"distribution", "version", "archive", "root", "modules"})
@@ -122,6 +130,7 @@ _PRE_AUTH_ALLOWED_REPO_MODULES = frozenset(
         "validation.holdout",
         "validation.v03_approvals",
         "validation.v03_artifacts",
+        "validation.v03_score_code",
     }
 )
 _ENTRY_RELATIVE_PATH = "validation/v03_near_l2_diagnostic.py"
@@ -145,6 +154,7 @@ GEOMETRY_FAILURE_RULES = frozenset(
         "environment_after",
         "publication",
         "cleanup",
+        "interrupted",
         "unexpected",
     }
 )
@@ -213,14 +223,14 @@ def _require_pre_auth_isolation(checkout, modules):
 
 
 def _load_geometry_toolchain_expectation(raw):
-    """Parse canonical v03-prediction-toolchain.json and extract geometry's applicable pins."""
+    """Parse canonical v03-prediction-toolchain.json via v03_toolchain.load_expectation + git/core."""
+    from validation import v03_toolchain as _v03_toolchain
+    from validation.v03_artifacts import canonical_json as _canonical_json
     from validation.v03_artifacts import read_canonical as _read_canonical
 
     record = _read_canonical(raw)
     if type(record) is not dict or set(record) != TOOLCHAIN_EXPECTATION_KEYS:
         raise ValueError("Toolchain expectation has unexpected keys")
-    if record["status"] != "prediction_toolchain_expected":
-        raise ValueError("Toolchain expectation status mismatch")
     git_pin = record["git"]
     if (
         type(git_pin) is not dict
@@ -238,47 +248,11 @@ def _load_geometry_toolchain_expectation(raw):
         or core_rule["result_class"] != "formal"
     ):
         raise ValueError("Toolchain expectation core rule is invalid")
-    py_info = record["python"]
-    if (
-        type(py_info) is not dict
-        or set(py_info) != {"implementation", "version"}
-        or py_info["implementation"] != "cpython"
-        or type(py_info["version"]) is not str
-        or _PYTHON_VERSION_RE.fullmatch(py_info["version"]) is None
-    ):
-        raise ValueError("Toolchain expectation python pin is invalid")
-    flags = record["startup_flags"]
-    if (
-        type(flags) is not dict
-        or set(flags) != set(STARTUP_FLAG_NAMES)
-        or any(flags[name] is not True for name in STARTUP_FLAG_NAMES)
-    ):
-        raise ValueError("Toolchain expectation startup_flags is invalid")
-    if record["environment"] != PUBLIC_NONPATH_ENV:
-        raise ValueError("Toolchain expectation environment differs from the five fixed values")
-    if type(record["wheels"]) is not list or type(record["assemblers"]) is not list:
-        raise ValueError("Toolchain expectation wheels and assemblers must be lists")
-    natives = record["native_files"]
-    if (
-        type(natives) is not list
-        or not natives
-        or any(
-            type(row) is not dict
-            or set(row) != {"role", "sha256"}
-            or type(row["role"]) is not str
-            or not row["role"]
-            or type(row["sha256"]) is not str
-            or _DIGEST_RE.fullmatch(row["sha256"]) is None
-            for row in natives
-        )
-    ):
-        raise ValueError("Toolchain expectation native_files is invalid")
-    roles = [row["role"] for row in natives]
-    if roles != sorted(set(roles)) or "interpreter" not in roles:
-        raise ValueError(
-            "Toolchain expectation native_files must sort unique roles with interpreter"
-        )
-    interpreter_sha = next(row["sha256"] for row in natives if row["role"] == "interpreter")
+    base_fields = ("status", *_v03_toolchain.OBSERVED_FIELDS)
+    _v03_toolchain.load_expectation(_canonical_json({k: record[k] for k in base_fields}))
+    interpreter_sha = next(
+        row["sha256"] for row in record["native_files"] if row["role"] == "interpreter"
+    )
     return record, interpreter_sha
 
 
@@ -563,7 +537,7 @@ _FORMAL_INPUTS = {
     "gemm": "validation/v03-gemm-holdout.json",
     "attention": "validation/v03-attention-holdout.json",
 }
-# Stdlib-only allowlist of geometry's reviewed repository modules (no NumPy/v03_plan import needed).
+# Stdlib-only allowlist of geometry's reviewed repository modules (DECISIONS-30, zero NumPy).
 _GEOMETRY_REVIEWED_CLOSURE = frozenset(
     {
         "validation/holdout.py",
@@ -574,165 +548,14 @@ _GEOMETRY_REVIEWED_CLOSURE = frozenset(
         "validation/v03_geometry.py",
         "validation/v03_ldmatrix.py",
         "validation/v03_near_l2_diagnostic.py",
+        "validation/v03_ptxas.py",
+        "validation/v03_score_code.py",
+        "validation/v03_toolchain.py",
     }
 )
 
 
-def _formal_build_stdlib(build, revision):
-    """Require the three-field formal build identity of one commit without importing NumPy."""
-    if (
-        type(build) is not dict
-        or build.keys() != {"commit", "dirty", "result_class"}
-        or type(revision) is not str
-        or _COMMIT_RE.fullmatch(revision) is None
-        or build["commit"] != revision
-        or build["dirty"] is not False
-        or build["result_class"] != "formal"
-    ):
-        raise ValueError("Toolchain receipt: expected the formal build of the tagged revision")
-    return build
-
-
-def _wheel_member_name(name):
-    path = PurePosixPath(name)
-    if (
-        not path.parts
-        or name != path.as_posix()
-        or path.is_absolute()
-        or ".." in path.parts
-        or "\\" in name
-        or "\x00" in name
-    ):
-        raise ValueError("Noncanonical wheel entry")
-    if (
-        "__pycache__" in path.parts
-        or path.suffix in (".pyc", ".pth", ".egg-link")
-        or any(part.startswith("__editable__") or part.endswith(".data") for part in path.parts)
-        or path.name == "direct_url.json"
-    ):
-        raise ValueError("Wheel entry requires an unregistered install or import mechanism")
-    return name
-
-
-def _wheel_members_stdlib(source, distribution, version):
-    files = {}
-    with ZipFile(source) as archive:
-        for item in archive.infolist():
-            name = _wheel_member_name(
-                item.filename.removesuffix("/") if item.is_dir() else item.filename
-            )
-            mode = item.external_attr >> 16
-            kind = stat.S_IFMT(mode)
-            if kind not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG):
-                raise ValueError("Wheel contains a special file")
-            if item.is_dir():
-                continue
-            if name in files:
-                raise ValueError("Duplicate wheel entry")
-            with archive.open(item) as stream:
-                files[name] = (
-                    base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest())
-                    .rstrip(b"=")
-                    .decode("ascii"),
-                    item.file_size,
-                    bool(mode & 0o111),
-                )
-        records = [name for name in files if name.endswith(".dist-info/RECORD")]
-        if len(records) != 1 or len(PurePosixPath(records[0]).parts) != 2:
-            raise ValueError("Wheel requires a unique RECORD")
-        record = records[0]
-        metadata_name = record.removesuffix("RECORD") + "METADATA"
-        if metadata_name not in files:
-            raise ValueError("Wheel METADATA is missing")
-        metadata = BytesHeaderParser().parsebytes(archive.read(metadata_name))
-        if metadata.get_all("Name") != [distribution] or metadata.get_all("Version") != [version]:
-            raise ValueError("Wheel name or version differs from its audited identity")
-        rows = archive.read(record).decode("utf-8")
-    entries = {}
-    for name, digest, size in csv.reader(io.StringIO(rows)):
-        _wheel_member_name(name)
-        if name in entries or name not in files:
-            raise ValueError("Wheel RECORD contains a duplicate or absent entry")
-        file_digest, length, executable = files[name]
-        expected = ("", "") if name == record else ("sha256=" + file_digest, str(length))
-        if (digest, size) != expected:
-            raise ValueError("Wheel RECORD digest or size mismatch")
-        entries[name] = (file_digest, executable)
-    if entries.keys() != files.keys():
-        raise ValueError("Wheel contains entries absent from RECORD")
-    return entries
-
-
-def _directory_files_stdlib(root):
-    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
-        raise ValueError("Wheel root must be an absolute ordinary directory")
-    files = {}
-    pending = [root]
-    while pending:
-        for path in pending.pop().iterdir():
-            name = _wheel_member_name(path.relative_to(root).as_posix())
-            mode = path.lstat().st_mode
-            if stat.S_ISDIR(mode):
-                pending.append(path)
-            elif stat.S_ISREG(mode):
-                with path.open("rb") as stream:
-                    files[name] = (
-                        base64.urlsafe_b64encode(hashlib.file_digest(stream, "sha256").digest())
-                        .rstrip(b"=")
-                        .decode("ascii"),
-                        bool(mode & 0o111),
-                    )
-            else:
-                raise ValueError("Unpacked wheel contains a link or special file")
-    return files
-
-
-def _verify_wheel_pin_stdlib(archive, expected_sha256, root, distribution, version, module_files):
-    archive_path = Path(archive)
-    root_path = Path(root)
-    with archive_path.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != expected_sha256:
-            raise ValueError("Wheel archive SHA-256 mismatch")
-        source.seek(0)
-        members = _wheel_members_stdlib(source, distribution, version)
-    if _directory_files_stdlib(root_path) != members:
-        raise ValueError("Unpacked wheel file tree, mode or bytes differ from the reviewed wheel")
-    for module, name in module_files:
-        if not module or name not in members:
-            raise ValueError("Invalid wheel module binding")
-    return members
-
-
-def _verify_wheel_imports_stdlib(root, module_files, modules, import_paths, expected_paths):
-    if tuple(import_paths) != tuple(expected_paths):
-        raise ValueError("Unreviewed Python import path")
-    root_path = Path(root)
-    bindings = {name: root_path / path for name, path in module_files}
-    if len(bindings) != len(module_files):
-        raise ValueError("Overlapping wheel module bindings")
-    for name, path in bindings.items():
-        module = modules.get(name)
-        if module is None or getattr(module, "__file__", None) != str(path):
-            raise ValueError(f"Package import origin differs from the reviewed wheel: {name}")
-        if path.name == "__init__.py" and list(getattr(module, "__path__", ())) != [
-            str(path.parent)
-        ]:
-            raise ValueError(f"Package import search path differs from the reviewed wheel: {name}")
-    for name, module in modules.items():
-        parents = [package for package in bindings if name.startswith(package + ".")]
-        if parents and name not in bindings:
-            parent = bindings[max(parents, key=len)].parent
-            origin = getattr(module, "__file__", None)
-            if (
-                not origin
-                or not Path(origin).is_relative_to(parent)
-                or Path(origin).resolve() != Path(origin)
-                or not Path(origin).is_file()
-            ):
-                raise ValueError(f"Nested module origin differs from the reviewed wheel: {name}")
-
-
-def _checked_ir_bindings_stdlib(bindings, inventory):
+def _checked_ir_bindings(bindings, inventory):
     if bindings.keys() != inventory.keys():
         raise ValueError("Archive IR cohort coverage differs from the registered inventory")
     for cohort, cases in inventory.items():
@@ -753,25 +576,33 @@ def _checked_ir_bindings_stdlib(bindings, inventory):
 
 def _load_post_auth_modules():
     """Import only stdlib-only geometry modules after authorization (zero NumPy dependency)."""
-    from validation import v03_artifacts, v03_geometry
+    from validation import v03_artifacts, v03_geometry, v03_toolchain
     from validation.holdout import sha256 as _sha256
+    from validation.provenance import require_formal_build as _require_formal_build
+    from validation.v02_inputs import DRAWS as _DRAWS
+    from validation.v02_inputs import SEED as _SEED
     from validation.v02_inputs import TARGETS as _TARGETS
     from validation.v03_ldmatrix import canonical_ir as _canonical_ir
 
     globals().update(
         {
             "sha256": _sha256,
+            "require_formal_build": _require_formal_build,
+            "DRAWS": _DRAWS,
+            "SEED": _SEED,
             "TARGETS": _TARGETS,
             "CACHES": v03_geometry.CACHES,
             "require_digest": v03_geometry.require_digest,
+            "ReleaseFailed": v03_artifacts.ReleaseFailed,
             "Releases": v03_artifacts.Releases,
             "canonical_json": v03_artifacts.canonical_json,
-            "open_archive": v03_artifacts.open_archive,
+            "open_child": v03_artifacts.open_child,
             "open_directory": v03_artifacts.open_directory,
             "private_path": v03_artifacts.private_path,
             "publish_exclusive": v03_artifacts.publish_exclusive,
             "read_canonical": v03_artifacts.read_canonical,
             "read_private_file": v03_artifacts.read_private_file,
+            "read_regular": v03_artifacts.read_regular,
             "strict_json": v03_artifacts.strict_json,
             "DIAGNOSTIC_SOURCES": v03_geometry.DIAGNOSTIC_SOURCES,
             "FAMILIES": v03_geometry.FAMILIES,
@@ -784,12 +615,18 @@ def _load_post_auth_modules():
             "diagnostic_source_digests": v03_geometry.diagnostic_source_digests,
             "official_ir_unavailable": v03_geometry.official_ir_unavailable,
             "publish_geometry_index": v03_geometry.publish_geometry_index,
+            "read_forecast_index_metadata": v03_geometry.read_forecast_index_metadata,
+            "read_relative_regular": v03_geometry.read_relative_regular,
             "reserve_geometry_marker": v03_geometry.reserve_geometry_marker,
             "resident_wave_triplet": v03_geometry.resident_wave_triplet,
             "verify_fit_prerequisites": v03_geometry.verify_fit_prerequisites,
             "verify_geometry": v03_geometry.verify_geometry,
             "verify_geometry_forecast_binding": v03_geometry.verify_geometry_forecast_binding,
             "canonical_ir": _canonical_ir,
+            "WheelPin": v03_toolchain.WheelPin,
+            "formal_build": v03_toolchain.formal_build,
+            "verify_imports": v03_toolchain.verify_imports,
+            "_toolchain_member_name": v03_toolchain._member_name,
             "DEVICES": _FORMAL_DEVICES,
             "INPUTS": _FORMAL_INPUTS,
         }
@@ -1019,7 +856,7 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
                 or _DIGEST_RE.fullmatch(role["sha256"]) is None
             ):
                 raise ValueError("Dependency wheel role has invalid fields")
-            _wheel_member_name(role["member"])
+            _toolchain_member_name(role["member"])
             if role["member"] in seen_members:
                 raise ValueError("Dependency wheel roles must have unique members")
             seen_members.add(role["member"])
@@ -1082,14 +919,14 @@ def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout)
         with Releases(lambda: ValueError("Wheel directory descriptor could not be closed")) as held:
             held.acquire(open_directory, root)
 
-        members = _verify_wheel_pin_stdlib(
-            wheel,
+        members = WheelPin(
+            Path(wheel),
             pin["wheel_sha256"],
-            root,
+            Path(root),
             pin["distribution"],
             pin["version"],
             (),
-        )
+        ).verify()
         _verify_wheel_interpreter_tag(archive_raw)
 
         for member in members:
@@ -1120,8 +957,7 @@ def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout)
         for member, expected_sha in sorted(pinned_roles.items()):
             if member not in members:
                 raise ValueError(f"Pinned dependency wheel role absent from wheel: {member}")
-            with open_archive(root, member) as (stream, _):
-                raw = stream.read()
+            raw, _ = read_relative_regular(root, member)
             if sha256(raw) != expected_sha or _urlsafe_sha256(raw) != members[member][0]:
                 raise ValueError(f"Dependency wheel native member digest mismatch: {member}")
 
@@ -1164,14 +1000,15 @@ def _verify_core_wheel_archive_and_tree(
     with Releases(lambda: ValueError("Wheel directory descriptor could not be closed")) as held:
         held.acquire(open_directory, root)
 
-    members = _verify_wheel_pin_stdlib(
-        archive,
+    pin = WheelPin(
+        Path(archive),
         expected_wheel_sha256,
-        root,
+        Path(root),
         distribution,
         version,
         module_files,
     )
+    members = pin.verify()
     _verify_wheel_interpreter_tag(archive_raw)
 
     for member in members:
@@ -1194,7 +1031,7 @@ def _verify_core_wheel_archive_and_tree(
     core_member = dict(module_files)["virtualgpu._core"]
     if PurePosixPath(core_member).parts[0] != "virtualgpu":
         raise ValueError("Core wheel virtualgpu._core must reside under virtualgpu/")
-    return module_files, members, core_member
+    return pin, members, core_member
 
 
 def verify_geometry_core_wheel(
@@ -1209,7 +1046,7 @@ def verify_geometry_core_wheel(
     expected_import_paths=None,
 ):
     """Verify the approved core wheel archive, members, RECORD, unpacked tree, and loaded _core."""
-    module_files, members, core_member = _verify_core_wheel_archive_and_tree(
+    pin, members, core_member = _verify_core_wheel_archive_and_tree(
         core_wheel,
         expected_wheel_sha256,
         revision,
@@ -1219,15 +1056,14 @@ def verify_geometry_core_wheel(
     expected_core_file = str(Path(root) / core_member)
     if getattr(core, "__file__", None) != expected_core_file:
         raise ValueError("Loaded virtualgpu._core file differs from the verified core wheel")
-    with open_archive(root, core_member) as (stream, _):
-        core_bytes = stream.read()
+    core_bytes, _ = read_relative_regular(root, core_member)
     if _urlsafe_sha256(core_bytes) != members[core_member][0]:
         raise ValueError("Loaded virtualgpu._core bytes differ from the verified core wheel")
 
     build_info = getattr(core, "build_info", None)
     if not callable(build_info):
         raise ValueError("Loaded virtualgpu._core lacks callable build_info()")
-    build = _formal_build_stdlib(build_info(), revision)
+    build = formal_build(build_info(), revision)
 
     if modules is not None or import_paths is not None or expected_import_paths is not None:
         if modules is None or import_paths is None or expected_import_paths is None:
@@ -1236,9 +1072,7 @@ def verify_geometry_core_wheel(
             )
         if modules.get("virtualgpu._core") is not core:
             raise ValueError("Loaded virtualgpu._core module differs from sys.modules binding")
-        _verify_wheel_imports_stdlib(
-            root, module_files, modules, import_paths, expected_import_paths
-        )
+        verify_imports((pin,), modules, import_paths, expected_import_paths)
 
     return {
         "distribution": core_wheel["distribution"],
@@ -1253,11 +1087,20 @@ def verify_geometry_core_wheel(
 
 
 def read_canonical_ir_file(root, digest):
-    """Read root/ir/<sha256>.json without symlinks, verifying digest and canonical bytes."""
+    """Read root/ir/<sha256>.json via Releases + descriptor-relative reads, verifying digest/canonical bytes."""
     require_digest(digest, "Official IR")
-    relative = f"ir/{digest}.json"
-    with open_archive(root, relative) as (stream, _):
-        raw = stream.read()
+    filename = f"{digest}.json"
+    relative = f"ir/{filename}"
+    with Releases(lambda: ReleaseFailed("Official IR directory could not be closed")) as held:
+        if hasattr(root, "descriptor"):
+            root.recheck()
+            ir_fd = held.acquire(open_child, root.descriptor, "ir")
+        else:
+            root_fd = held.acquire(open_directory, os.fspath(root))
+            ir_fd = held.acquire(open_child, root_fd, "ir")
+            if not held.release(root_fd):
+                raise ReleaseFailed("Official IR directory could not be closed")
+        raw, _ = read_regular(ir_fd, filename)
     if sha256(raw) != digest:
         raise ValueError(f"{relative}: official IR SHA-256 mismatch")
     parsed = _strict_json_object(raw, relative)
@@ -1267,10 +1110,9 @@ def read_canonical_ir_file(root, digest):
 
 
 def read_official_archive(root, relative, expected_sha256, *, canonical=False):
-    """Open the official forecast archive once, verify its digest, and parse strictly."""
+    """Open the official forecast archive once via Releases + descriptor reads, verify digest and parse."""
     require_digest(expected_sha256, "Official predictions")
-    with open_archive(root, relative) as (stream, _):
-        raw = stream.read()
+    raw, _ = read_relative_regular(root, relative)
     if sha256(raw) != expected_sha256:
         raise ValueError("Official predictions archive SHA-256 mismatch")
     if canonical:
@@ -1290,8 +1132,7 @@ def verify_diagnostic_sources(revision, read_tagged_file, repo_root=None):
         raise ValueError("Incomplete tagged near-L2 diagnostic sources")
     for path, digest in tagged.items():
         require_digest(digest, "Near-L2 source")
-        with open_archive(repo_root, path) as (stream, _):
-            working = stream.read()
+        working, _ = read_relative_regular(repo_root, path)
         if sha256(working) != digest:
             raise ValueError(f"{path}: working tree source differs from tagged {revision}")
     return tagged
@@ -1366,7 +1207,9 @@ def _inventory(inputs):
 
 
 def verify_official_archive_bindings(official, checkout, inputs, release_inputs):
-    """Check official archive identity and full IR index coverage against the plan."""
+    """Check exact official archive identity (matching check_archive_identity) and IR index."""
+    if "fits" not in checkout:
+        raise ValueError("Official archive verification requires bound fits reference")
     expected = {
         "role": "official",
         "id": "official",
@@ -1375,16 +1218,22 @@ def verify_official_archive_bindings(official, checkout, inputs, release_inputs)
         "build": checkout["build"],
         "prediction_code_commit": checkout["score_code_commit"],
         "profiles": checkout["profiles"],
+        "fits": checkout["fits"],
         "inputs": release_inputs,
+        "draws": DRAWS,
+        "seed": SEED,
     }
-    for key, value in expected.items():
-        if official.get(key) != value:
-            raise ValueError(f"Official archive {key} differs from the checked freeze inputs")
-    _formal_build_stdlib(official.get("build"), checkout["revision"])
-    ir_index = official.get("ir")
+    if not isinstance(official, dict) or official.keys() != expected.keys() | {"forecasts", "ir"}:
+        raise ValueError("official: archive fields differ from its registered role")
+    if any(official[key] != value for key, value in expected.items()):
+        raise ValueError("official: archive identity differs from the approved freeze")
+    require_formal_build(official.get("build"), checkout["revision"], "official archive")
+    if not isinstance(official["forecasts"], dict):
+        raise ValueError("official: forecasts must be a JSON object")
+    ir_index = official["ir"]
     if not isinstance(ir_index, dict):
         raise ValueError("Official archive lacks an IR index")
-    _checked_ir_bindings_stdlib(ir_index, _inventory(inputs))
+    _checked_ir_bindings(ir_index, _inventory(inputs))
 
 
 def _validate_diagnostic_output(result, expected_cache):
@@ -1568,10 +1417,60 @@ def _enumerate_checkout_python_paths(checkout):
     return sorted(candidates)
 
 
+def _verify_reviewed_score_code(history, revision, release_raw, score_approval_raw):
+    """Verify registered score-approval history chain and require_reviewed_code over SCORE_CODE."""
+    from validation.v03_approvals import require_stage_timestamp as _require_stage_timestamp
+    from validation.v03_artifacts import strict_json as _strict_json
+    from validation.v03_score_code import SCORE_CODE as _SCORE_CODE
+
+    release = _strict_json(release_raw)
+    if type(release) is not dict or release.get("status") != "released":
+        raise ValueError("Manifest release status mismatch")
+    release_code_commit = release.get("code_commit")
+    if type(release_code_commit) is not str or _COMMIT_RE.fullmatch(release_code_commit) is None:
+        raise ValueError("Manifest release lacks a valid code_commit")
+
+    score_approval = _strict_json(score_approval_raw)
+    if type(score_approval) is not dict or score_approval.get("status") != "score_approved":
+        raise ValueError("Score approval status mismatch")
+    _require_stage_timestamp(score_approval.get("timestamp_utc"), "Score approval")
+    if "fits" in score_approval:
+        raise ValueError("Score approval precedes the fit output and cannot bind it")
+    if score_approval.get("release_sha256") != hashlib.sha256(release_raw).hexdigest():
+        raise ValueError("Score approval release_sha256 differs from manifest release")
+    if score_approval.get("control_ids") != ["ldmatrix"]:
+        raise ValueError("Score approval must identify exactly the registered controls")
+
+    score_commit = score_approval.get("score_code_commit")
+    if type(score_commit) is not str or _COMMIT_RE.fullmatch(score_commit) is None:
+        raise ValueError("Score approval lacks a valid score_code_commit")
+
+    plan_commit = history.introduction("validation/v03-manifest-release.json")
+    approved_at = history.introduction("validation/v03-score-approval.json")
+    if not history.reaches(plan_commit, release_code_commit):
+        raise ValueError("Manifest release code_commit is not an ancestor of the plan commit")
+    history.require_before(plan_commit, approved_at, "Score approval")
+    if not history.reaches(score_commit, release_code_commit):
+        raise ValueError("score_code_commit must descend from release code_commit")
+    history.require_before(score_commit, approved_at, "Score approval")
+    if not history.reaches(revision, approved_at):
+        raise ValueError("Score approval commit is not an ancestor of the tagged revision")
+    if not history.reaches(revision, score_commit):
+        raise ValueError("score_code_commit is not an ancestor of the tagged revision")
+
+    for path in _SCORE_CODE:
+        if history.entry(score_commit, path) != history.entry(revision, path):
+            raise ValueError(f"Reviewed code differs between score_code_commit and tag: {path}")
+    return score_commit
+
+
 def _collect_tag_inputs(history, tag_object, revision, checkout):
-    """Read all required tagged repository blobs through the verified strict Git reader."""
+    """Read required tagged blobs and verify registered score-code review through strict Git."""
     release_raw = history.blob(history.pin, "validation/v03-manifest-release.json")
     score_approval_raw = history.blob(revision, "validation/v03-score-approval.json")
+    verified_score_commit = _verify_reviewed_score_code(
+        history, revision, release_raw, score_approval_raw
+    )
     fit_environment_raw = history.blob(revision, "validation/v03-fit-environment.json")
     input_blobs = {
         "gemm": history.blob(revision, "validation/v03-gemm-holdout.json"),
@@ -1593,6 +1492,7 @@ def _collect_tag_inputs(history, tag_object, revision, checkout):
     return {
         "release_raw": release_raw,
         "score_approval_raw": score_approval_raw,
+        "verified_score_commit": verified_score_commit,
         "fit_environment_raw": fit_environment_raw,
         "input_blobs": input_blobs,
         "gb10_profile_raw": gb10_profile_raw,
@@ -1631,8 +1531,13 @@ def _parse_tagged_plan_and_profile(authority):
         raise ValueError("Score approval digest differs from prediction authorization")
     score_approval = _strict_json_object(score_raw, "validation/v03-score-approval.json")
     score_code_commit = score_approval.get("score_code_commit")
-    if type(score_code_commit) is not str or _COMMIT_RE.fullmatch(score_code_commit) is None:
-        raise ValueError("Score approval lacks a valid score_code_commit")
+    if (
+        type(score_code_commit) is not str
+        or _COMMIT_RE.fullmatch(score_code_commit) is None
+        or score_code_commit != extra["verified_score_commit"]
+        or score_approval.get("profiles") != authority.identity["profiles"]
+    ):
+        raise ValueError("Score approval lacks a valid bound score_code_commit or profiles")
 
     profile_raw = extra["gb10_profile_raw"]
     profile_sha = authority.identity["profiles"]["gb10"]["sha256"]
@@ -1830,9 +1735,10 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 authority.revision, read_tag_blob, repo_root=Path(checkout)
             )
             verify_fit_prerequisites(root, authority)
-            forecast_run = v03_approvals.read_run(root, "forecast")
+            # Read ONLY forecast index and marker metadata before marking; never open output bodies.
+            forecast_meta = read_forecast_index_metadata(root)
             verify_geometry_forecast_binding(
-                forecast_run,
+                forecast_meta,
                 authorization=authority.authorization,
                 identity=authority.identity,
                 geometry_deployment_sha256=authority.deployment_sha256,
@@ -1846,13 +1752,14 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 "score_approval_sha256": authority.record["score_approval_sha256"],
                 "score_code_commit": score_code_commit,
                 "profiles": authority.identity["profiles"],
+                "fits": authority.record["fits"],
                 "gb10_profile_text": profile_text,
                 "gb10_profile_sha256": profile_sha,
                 "diagnostic_sources_sha256": sources,
             }
-            return release, parsed_inputs, forecast_run, checkout_info
+            return release, parsed_inputs, forecast_meta, checkout_info
 
-        release, parsed_inputs, forecast_run, checkout_info = _step(
+        release, parsed_inputs, forecast_meta, checkout_info = _step(
             "prerequisites", _verify_prereqs
         )
 
@@ -1864,13 +1771,24 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 authority.identity,
                 authority.deployment_sha256,
                 authority.authorization,
-                forecast_run,
+                forecast_meta,
                 prediction_authorization=authority.record,
             ),
         )
 
-        # 7. Post-marker: parse canonical official forecast archive from verified run bytes.
+        # 7. Post-marker: read full forecast run (opening official predictions body only now) and parse.
         def _parse_official():
+            forecast_run = v03_approvals.read_run(
+                root, "forecast", forecast_meta.reference["sha256"]
+            )
+            verify_geometry_forecast_binding(
+                forecast_run,
+                authorization=authority.authorization,
+                identity=authority.identity,
+                geometry_deployment_sha256=authority.deployment_sha256,
+                forecast_run_ref=forecast_meta.reference,
+                prediction_authorization=authority.record,
+            )
             if OFFICIAL_PREDICTIONS_NAME not in forecast_run.outputs:
                 raise ValueError("Forecast run is missing official predictions bytes")
             official_raw = forecast_run.outputs[OFFICIAL_PREDICTIONS_NAME]
@@ -1881,11 +1799,11 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
 
         official, official_sha = _step("official_archive", _parse_official)
 
-        # 8. Post-marker: read canonical IR files and run virtualgpu._core.diagnose_l2_geometry.
+        # 8. Post-marker: read canonical IR files via verified Root fd and run diagnose_l2_geometry.
         artifact = _step(
             "diagnostic",
             lambda: build_geometry_artifact(
-                Path(deployment["output_root"]["path"]),
+                root,
                 official,
                 official_sha,
                 parsed_inputs,
@@ -1903,11 +1821,14 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
 
         _step("environment_after", _verify_env_after)
 
-        # 10. Publish canonical geometry artifact, then completion index last.
+        # 10. Publish canonical geometry artifact, then completion index from single verified read.
         def _publish():
             artifact_ref = publish_geometry_artifact(root, artifact)
             index_ref = publish_geometry_index(
-                root, marker, prediction_authorization=authority.record
+                root,
+                marker,
+                prediction_authorization=authority.record,
+                expected_artifact_sha256=artifact_ref["sha256"],
             )
             return artifact_ref, index_ref
 
@@ -1915,19 +1836,33 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
         return {"marker": marker, "artifact": artifact_ref, "index": index_ref}
 
 
+class _SilentArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that never writes usage, program name, or details to stdout/stderr."""
+
+    def error(self, message):
+        raise GeometryRuleError("usage")
+
+    def exit(self, status=0, message=None):
+        raise GeometryRuleError("usage")
+
+    def print_usage(self, file=None):
+        pass
+
+    def print_help(self, file=None):
+        pass
+
+
 def main(argv=None):
-    """CLI entry point: emits only fixed public failure text to stderr on error."""
-    parser = argparse.ArgumentParser(add_help=False)
+    """CLI entry point: emits only fixed public failure text to stderr, never tracebacks or payloads."""
+    parser = _SilentArgumentParser(add_help=False)
     parser.add_argument("--deployment", required=True)
     try:
-        args, extra = parser.parse_known_args(argv)
-        if extra:
-            raise GeometryRuleError("usage")
-    except SystemExit:
-        sys.stderr.write("Formal geometry failed: usage\n")
-        return 2
+        args = parser.parse_args(argv)
     except GeometryRuleError as error:
         sys.stderr.write(f"{error}\n")
+        return 2
+    except Exception:
+        sys.stderr.write("Formal geometry failed: usage\n")
         return 2
 
     try:
@@ -1938,8 +1873,26 @@ def main(argv=None):
     except Exception:
         sys.stderr.write("Formal geometry failed: unexpected\n")
         return 1
+    except KeyboardInterrupt:
+        sys.stderr.write("Formal geometry failed: interrupted\n")
+        return 130
+    except SystemExit as exc:
+        sys.stderr.write("Formal geometry failed: interrupted\n")
+        code = exc.code
+        return code if type(code) is int and code != 0 else 1
+    except BaseException:
+        sys.stderr.write("Formal geometry failed: interrupted\n")
+        return 1
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        _exit_code = main()
+    except KeyboardInterrupt:
+        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _exit_code = 130
+    except BaseException:
+        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _exit_code = 1
+    raise SystemExit(_exit_code)

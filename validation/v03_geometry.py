@@ -1,27 +1,69 @@
 """Validate the independent pre-opening GB10 geometry artifact."""
 
 import json
+import math
+import os
 import re
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import PurePosixPath
 
 from validation.holdout import sha256
 from validation.v02_inputs import TARGETS
 from validation.v03_approvals import (
+    INDEX_KEYS,
+    STAGE_OUTPUTS,
     AuthorityError,
+    Root,
     Run,
     checked_identity,
-    publish_index,
+    index_name,
+    marker_name,
+    output_names,
     read_run,
     require_bound_run,
     require_stage_timestamp,
-    reserve_marker,
+    utc_now,
 )
-from validation.v03_artifacts import open_archive, read_canonical, read_regular, strict_json
+from validation.v03_artifacts import (
+    ReleaseFailed,
+    Releases,
+    canonical_json,
+    create_exclusive,
+    open_child,
+    open_directory,
+    publish_exclusive,
+    read_canonical,
+    read_regular,
+    strict_json,
+)
 from validation.v03_ldmatrix import canonical_ir
 
 CACHES = ("warm", "cold")
 FAMILIES = ("gemm", "attention")
 SHARED_FAILURE_STAGES = frozenset({"capture_aot", "frozen_frontend", "artifact_match"})
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_DECIMAL_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:E[+-][0-9]+)?")
+STAGE2_FAMILY_ROWS = {"gemm": 3612, "attention": 1128}
+STAGE2_FEATURE_WIDTH = {"gemm": 13, "attention": 14}
+_CLASS_A_KEYS = frozenset({"pass", "checked_rows", "failures"})
+_CLASS_B_KEYS = frozenset(
+    {"pass", "checked_rows", "failures", "maxima", "e_worst_row", "diagnostics"}
+)
+_MAXIMA_KEYS = frozenset({"a", "b", "c", "d", "e"})
+_ROW_KEY_FIELDS = frozenset({"source", "case_id", "config_id", "cache"})
+_DIAGNOSTICS_KEYS = frozenset(
+    {"center", "scale", "intercept", "weights", "kappa_inf", "residual_l2_approx"}
+)
+_DIFFERENCE_KEYS = frozenset({"official", "reference", "absolute", "relative", "normalized"})
+_FIT_ENTRY_KEYS = frozenset({"target", "coefficients"})
+_FIT_COEFF_KEYS = frozenset({"center", "scale", "weights", "intercept"})
+_FORECAST_MARKER_KEYS = frozenset(
+    {"status", "stage", "timestamp_utc", "identity", "deployment_sha256", "authorization"}
+)
+_GEOMETRY_MARKER_KEYS = _FORECAST_MARKER_KEYS | {"forecast_run"}
+_PREDICTION_AUTH_PATH = "validation/v03-approvals/prediction.json"
 
 
 def require_digest(value, label):
@@ -308,11 +350,28 @@ def verify_geometry(artifact, freeze, inputs, release_inputs, official, sources)
     return artifact
 
 
+def read_relative_regular(root, relative):
+    """Read a canonical relative file under root using Releases, open_directory, open_child, read_regular."""
+    if type(relative) is not str:
+        raise ValueError("An archive needs a relative path")
+    path = PurePosixPath(relative)
+    if path.is_absolute() or not path.parts or ".." in path.parts or path.as_posix() != relative:
+        raise ValueError(f"Noncanonical archive path: {relative!r}")
+    root_str = os.fspath(root)
+    with Releases(lambda: ReleaseFailed("Archive directory could not be closed")) as held:
+        directory = held.acquire(open_directory, root_str)
+        for part in path.parts[:-1]:
+            child = held.acquire(open_child, directory, part)
+            if not held.release(directory):
+                raise ReleaseFailed("Archive directory could not be closed")
+            directory = child
+        return read_regular(directory, path.name)
+
+
 def read_geometry_artifact(root, relative, expected_sha256):
     """Read a geometry artifact once without symlinks, verifying SHA-256 and canonical bytes."""
     require_digest(expected_sha256, "Near-L2 geometry")
-    with open_archive(root, relative) as (stream, _):
-        raw = stream.read()
+    raw, _ = read_relative_regular(root, relative)
     if sha256(raw) != expected_sha256:
         raise ValueError("near_l2: archive SHA-256 mismatch")
     record = read_canonical(raw)
@@ -329,14 +388,12 @@ def verify_geometry_before_release(root, freeze, inputs, release_inputs, officia
     for role, reference in (("official", official_ref), ("near_l2", near_l2_ref)):
         if type(reference) is not dict or reference.keys() != {"path", "sha256"}:
             raise ValueError(f"{role}: expected an archive path and SHA-256")
-    with (
-        open_archive(root, official_ref["path"]) as (official_stream, official_id),
-        open_archive(root, near_l2_ref["path"]) as (geometry_stream, geometry_id),
-    ):
-        if official_ref["path"] == near_l2_ref["path"] or official_id == geometry_id:
-            raise ValueError("Multiple archive roles refer to the same path or file")
-        official_raw = official_stream.read()
-        geometry_raw = geometry_stream.read()
+    if official_ref["path"] == near_l2_ref["path"]:
+        raise ValueError("Multiple archive roles refer to the same path or file")
+    official_raw, official_id = read_relative_regular(root, official_ref["path"])
+    geometry_raw, geometry_id = read_relative_regular(root, near_l2_ref["path"])
+    if official_id == geometry_id:
+        raise ValueError("Multiple archive roles refer to the same path or file")
     if sha256(official_raw) != official_ref["sha256"]:
         raise ValueError("official: archive SHA-256 mismatch")
     if sha256(geometry_raw) != near_l2_ref["sha256"]:
@@ -345,6 +402,128 @@ def verify_geometry_before_release(root, freeze, inputs, release_inputs, officia
         raise ValueError("Official archive differs from the geometry binding")
     artifact = read_canonical(geometry_raw)
     return verify_geometry(artifact, freeze, inputs, release_inputs, official, sources)
+
+
+@dataclass(frozen=True)
+class ForecastIndexMetadata:
+    """Verified forecast completion index and marker metadata, read without opening output bodies."""
+
+    stage: str
+    index: dict
+    marker: dict
+    reference: dict
+    root: Root
+
+
+def _require_public_root(root):
+    if not isinstance(root, Root) or root.purpose != "public_output":
+        raise AuthorityError("Expected an open public_output root")
+    root.recheck()
+
+
+def _verify_prediction_auth_ref(ref, label):
+    if (
+        type(ref) is not dict
+        or set(ref) != {"path", "commit", "sha256"}
+        or ref["path"] != _PREDICTION_AUTH_PATH
+        or type(ref["commit"]) is not str
+        or _COMMIT_RE.fullmatch(ref["commit"]) is None
+        or type(ref["sha256"]) is not str
+        or _DIGEST_RE.fullmatch(ref["sha256"]) is None
+    ):
+        raise AuthorityError(f"{label}: invalid prediction authorization reference")
+    return ref
+
+
+def _verify_stage_marker_record(raw, stage):
+    try:
+        started = read_canonical(raw)
+    except ValueError:
+        raise AuthorityError(f"Marker: {stage} attempt marker is not canonical JSON") from None
+    expected_keys = _GEOMETRY_MARKER_KEYS if stage == "geometry" else _FORECAST_MARKER_KEYS
+    if type(started) is not dict or set(started) != expected_keys:
+        raise AuthorityError(f"Marker: malformed {stage} attempt marker")
+    if started["status"] != "started" or started["stage"] != stage:
+        raise AuthorityError(f"Marker: unexpected status or stage for {stage}")
+    require_stage_timestamp(started["timestamp_utc"], f"{stage} marker")
+    checked_identity(started["identity"])
+    _verify_prediction_auth_ref(started["authorization"], f"{stage} marker")
+    if (
+        type(started["deployment_sha256"]) is not str
+        or _DIGEST_RE.fullmatch(started["deployment_sha256"]) is None
+    ):
+        raise AuthorityError(f"Marker: invalid deployment digest for {stage}")
+    if stage == "geometry":
+        ref = started["forecast_run"]
+        if (
+            type(ref) is not dict
+            or set(ref) != {"path", "sha256"}
+            or ref["path"] != index_name("forecast")
+            or type(ref["sha256"]) is not str
+            or _DIGEST_RE.fullmatch(ref["sha256"]) is None
+        ):
+            raise AuthorityError("Marker: invalid geometry forecast_run reference")
+    return started
+
+
+def read_forecast_index_metadata(root, expected_sha256=None):
+    """Read and verify only forecast index and marker metadata without opening forecast outputs."""
+    _require_public_root(root)
+    try:
+        raw, _ = read_regular(root.descriptor, index_name("forecast"))
+        index = read_canonical(raw)
+    except ValueError:
+        raise AuthorityError(
+            "Index: forecast completion index is missing or not canonical"
+        ) from None
+    index_sha = sha256(raw)
+    if expected_sha256 is not None and index_sha != expected_sha256:
+        raise AuthorityError("Index: forecast completion index bytes differ from the bound digest")
+    if type(index) is not dict or set(index) != set(INDEX_KEYS):
+        raise AuthorityError("Index: forecast completion index has unexpected keys")
+    if index["status"] != "complete" or index["stage"] != "forecast":
+        raise AuthorityError("Index: unexpected forecast status or stage")
+    require_stage_timestamp(index["timestamp_utc"], "Forecast index")
+    checked_identity(index["identity"])
+    auth = _verify_prediction_auth_ref(index["authorization"], "Forecast index")
+    if (
+        type(index["deployment_sha256"]) is not str
+        or _DIGEST_RE.fullmatch(index["deployment_sha256"]) is None
+    ):
+        raise AuthorityError("Index: unexpected forecast deployment digest")
+    f_marker_name = marker_name("forecast", auth["sha256"])
+    expected_paths = sorted((f_marker_name, *STAGE_OUTPUTS["forecast"]))
+    artifacts = index["artifacts"]
+    if (
+        type(artifacts) is not list
+        or any(
+            type(entry) is not dict
+            or set(entry) != {"path", "sha256"}
+            or type(entry["path"]) is not str
+            or type(entry["sha256"]) is not str
+            or _DIGEST_RE.fullmatch(entry["sha256"]) is None
+            for entry in artifacts
+        )
+        or [entry["path"] for entry in artifacts] != expected_paths
+    ):
+        raise AuthorityError("Index: forecast artifacts list differs from the registered outputs")
+    marker_digest = {entry["path"]: entry["sha256"] for entry in artifacts}[f_marker_name]
+    try:
+        marker_raw, _ = read_regular(root.descriptor, f_marker_name)
+    except ValueError:
+        raise AuthorityError("Index: forecast attempt marker is missing") from None
+    if sha256(marker_raw) != marker_digest:
+        raise AuthorityError("Index: forecast attempt marker digest differs from index")
+    started = _verify_stage_marker_record(marker_raw, "forecast")
+    if any(started[k] != index[k] for k in ("identity", "deployment_sha256", "authorization")):
+        raise AuthorityError("Index: forecast attempt marker differs from index")
+    return ForecastIndexMetadata(
+        stage="forecast",
+        index=index,
+        marker=started,
+        reference={"path": index_name("forecast"), "sha256": index_sha},
+        root=root,
+    )
 
 
 def verify_geometry_forecast_binding(
@@ -359,11 +538,13 @@ def verify_geometry_forecast_binding(
 ):
     """Verify that geometry and forecast share the exact prediction authorization and identity.
 
-    Used across marker reservation, completion index publication, and completed run reading.
-    Forecast and geometry deployments remain distinct and are checked against the prediction
-    authorization when supplied; this helper never requires their deployment digests to match.
+    Accepts either ForecastIndexMetadata (pre-marker, without opening forecast output bodies)
+    or a full Run (post-marker, required when geometry_artifact is verified).
     """
-    if not isinstance(forecast_run, Run) or forecast_run.stage != "forecast":
+    if (
+        not isinstance(forecast_run, (Run, ForecastIndexMetadata))
+        or forecast_run.stage != "forecast"
+    ):
         raise AuthorityError("Geometry requires a verified forecast run")
     checked_identity(identity)
     require_digest(geometry_deployment_sha256, "Geometry deployment")
@@ -396,8 +577,11 @@ def verify_geometry_forecast_binding(
             raise AuthorityError(
                 "Forecast or geometry deployment differs from the prediction authorization"
             )
-        require_bound_run(forecast_run, authorization, deployments["forecast"], identity)
+        if isinstance(forecast_run, Run):
+            require_bound_run(forecast_run, authorization, deployments["forecast"], identity)
     if geometry_artifact is not None:
+        if not isinstance(forecast_run, Run):
+            raise AuthorityError("Artifact verification requires the full verified forecast run")
         if type(geometry_artifact) is not dict or type(geometry_artifact.get("inputs")) is not dict:
             raise ValueError("Geometry artifact inputs must be a JSON object")
         if OFFICIAL_PREDICTIONS_NAME not in forecast_run.outputs:
@@ -430,7 +614,8 @@ def reserve_geometry_marker(
     *,
     prediction_authorization=None,
 ):
-    """Reserve the geometry attempt marker only when forecast shares authorization and identity."""
+    """Reserve the geometry attempt marker exclusively from verified forecast metadata or Run."""
+    _require_public_root(root)
     verify_geometry_forecast_binding(
         forecast_run,
         authorization=authorization,
@@ -438,44 +623,67 @@ def reserve_geometry_marker(
         geometry_deployment_sha256=geometry_deployment_sha256,
         prediction_authorization=prediction_authorization,
     )
-    return reserve_marker(
-        root,
-        "geometry",
-        identity,
-        geometry_deployment_sha256,
-        authorization,
-        forecast=forecast_run,
-    )
+    if forecast_run.root is not root:
+        raise AuthorityError("Marker: geometry needs the verified forecast run of this root")
+    record = {
+        "status": "started",
+        "stage": "geometry",
+        "timestamp_utc": utc_now(),
+        "identity": identity,
+        "deployment_sha256": geometry_deployment_sha256,
+        "authorization": authorization,
+        "forecast_run": forecast_run.reference,
+    }
+    try:
+        raw = canonical_json(record)
+    except (TypeError, ValueError):
+        raise AuthorityError("Marker: unexpected fields") from None
+    _verify_stage_marker_record(raw, "geometry")
+    pattern = re.compile(r"\.v03-geometry-[0-9a-f]{64}\.started\.json")
+    names = set(os.listdir(root.descriptor))
+    if names & set(output_names("geometry")) or any(pattern.fullmatch(n) for n in names):
+        raise FileExistsError("This stage already has a marker or outputs")
+    name = marker_name("geometry", authorization["sha256"])
+    root.recheck()
+    create_exclusive(root.descriptor, name, raw)
+    return {"path": name, "sha256": sha256(raw)}
 
 
-def publish_geometry_index(root, marker, *, prediction_authorization=None):
-    """Publish the geometry completion index after verifying marker, artifact, and forecast binding."""
+def publish_geometry_index(
+    root,
+    marker,
+    *,
+    prediction_authorization=None,
+    expected_artifact_sha256=None,
+):
+    """Verify marker and geometry artifact bytes once and publish the index from those same bytes."""
+    _require_public_root(root)
     if (
         type(marker) is not dict
         or set(marker) != {"path", "sha256"}
         or type(marker["path"]) is not str
         or not marker["path"].startswith(".v03-geometry-")
+        or type(marker["sha256"]) is not str
+        or _DIGEST_RE.fullmatch(marker["sha256"]) is None
     ):
         raise AuthorityError("Index: expected a geometry attempt marker reference")
     try:
         marker_raw, _ = read_regular(root.descriptor, marker["path"])
-        started = read_canonical(marker_raw)
     except ValueError:
-        raise AuthorityError("Index: geometry attempt marker is missing or not canonical") from None
+        raise AuthorityError("Index: geometry attempt marker is missing") from None
     if sha256(marker_raw) != marker["sha256"]:
         raise AuthorityError("Index: the attempt marker belongs to another attempt")
-    if (
-        type(started) is not dict
-        or not {"authorization", "identity", "deployment_sha256", "forecast_run"} <= set(started)
-        or type(started["forecast_run"]) is not dict
-        or set(started["forecast_run"]) != {"path", "sha256"}
-    ):
-        raise AuthorityError("Index: malformed geometry attempt marker")
+    started = _verify_stage_marker_record(marker_raw, "geometry")
+    if marker["path"] != marker_name("geometry", started["authorization"]["sha256"]):
+        raise AuthorityError("Index: the attempt marker belongs to another attempt")
     try:
         artifact_raw, _ = read_regular(root.descriptor, GEOMETRY_ARTIFACT_NAME)
         artifact = read_canonical(artifact_raw)
     except ValueError:
         raise AuthorityError("Index: geometry artifact is missing or not canonical") from None
+    artifact_sha = sha256(artifact_raw)
+    if expected_artifact_sha256 is not None and artifact_sha != expected_artifact_sha256:
+        raise AuthorityError("Index: geometry artifact bytes differ from the published digest")
     forecast_run = read_run(root, "forecast", started["forecast_run"]["sha256"])
     verify_geometry_forecast_binding(
         forecast_run,
@@ -486,7 +694,26 @@ def publish_geometry_index(root, marker, *, prediction_authorization=None):
         prediction_authorization=prediction_authorization,
         geometry_artifact=artifact,
     )
-    return publish_index(root, "geometry", marker)
+    references = sorted(
+        (
+            {"path": marker["path"], "sha256": marker["sha256"]},
+            {"path": GEOMETRY_ARTIFACT_NAME, "sha256": artifact_sha},
+        ),
+        key=lambda entry: entry["path"],
+    )
+    record = {
+        "status": "complete",
+        "stage": "geometry",
+        "timestamp_utc": utc_now(),
+        "identity": started["identity"],
+        "authorization": started["authorization"],
+        "deployment_sha256": started["deployment_sha256"],
+        "artifacts": references,
+    }
+    raw = canonical_json(record)
+    root.recheck()
+    publish_exclusive(root.descriptor, index_name("geometry"), raw)
+    return {"path": index_name("geometry"), "sha256": sha256(raw)}
 
 
 def read_geometry_run(
@@ -528,11 +755,137 @@ def read_geometry_run(
     return geometry_run, forecast_run, artifact
 
 
+def _require_decimal(value, label):
+    if type(value) is not str or _DECIMAL_RE.fullmatch(value) is None:
+        raise AuthorityError(f"{label}: expected a canonical Decimal string")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation:
+        raise AuthorityError(f"{label}: invalid Decimal string") from None
+    if not parsed.is_finite():
+        raise AuthorityError(f"{label}: non-finite Decimal string")
+    return parsed
+
+
+def _verify_difference(value, label):
+    if type(value) is not dict or set(value) != _DIFFERENCE_KEYS:
+        raise AuthorityError(f"{label}: Difference must have exact five registered fields")
+    for field in ("official", "reference", "absolute", "normalized"):
+        _require_decimal(value[field], f"{label}.{field}")
+    if value["relative"] is not None:
+        _require_decimal(value["relative"], f"{label}.relative")
+
+
+def _verify_row_key(value, label):
+    if type(value) is not dict or set(value) != _ROW_KEY_FIELDS:
+        raise AuthorityError(f"{label}: RowKey must have exact four registered fields")
+    for field in ("source", "case_id", "config_id", "cache"):
+        if type(value[field]) is not str or not value[field]:
+            raise AuthorityError(f"{label}.{field}: expected a non-empty string")
+    if value["cache"] not in CACHES:
+        raise AuthorityError(f"{label}.cache: unexpected cache regime")
+
+
+def _verify_fit_entry(entry, family):
+    expected_rows = STAGE2_FAMILY_ROWS[family]
+    expected_width = STAGE2_FEATURE_WIDTH[family]
+    if type(entry) is not dict or set(entry) != _FIT_ENTRY_KEYS:
+        raise AuthorityError(f"Fit bundle {family} entry has unexpected fields")
+    targets = entry["target"]
+    if (
+        type(targets) is not list
+        or len(targets) != expected_rows
+        or any(type(val) is not float or not math.isfinite(val) or val < 0.0 for val in targets)
+    ):
+        raise AuthorityError(f"Fit bundle {family} target array is invalid")
+    coeffs = entry["coefficients"]
+    if type(coeffs) is not dict or set(coeffs) != _FIT_COEFF_KEYS:
+        raise AuthorityError(f"Fit bundle {family} coefficients have unexpected fields")
+    if type(coeffs["intercept"]) is not float or not math.isfinite(coeffs["intercept"]):
+        raise AuthorityError(f"Fit bundle {family} intercept must be a finite float")
+    for name in ("center", "scale", "weights"):
+        vec = coeffs[name]
+        if (
+            type(vec) is not list
+            or len(vec) != expected_width
+            or any(type(val) is not float or not math.isfinite(val) for val in vec)
+        ):
+            raise AuthorityError(f"Fit bundle {family} {name} vector is invalid")
+    if any(val <= 0.0 for val in coeffs["scale"]):
+        raise AuthorityError(f"Fit bundle {family} scale values must be positive")
+
+
+def _verify_stage2_family_pass(family, entry, epsilon_dec):
+    expected_rows = STAGE2_FAMILY_ROWS[family]
+    expected_width = STAGE2_FEATURE_WIDTH[family]
+    if type(entry) is not dict or set(entry) != {"class_a", "class_b"}:
+        raise AuthorityError("Stage 2 receipt family result has unexpected fields")
+
+    class_a = entry["class_a"]
+    if (
+        type(class_a) is not dict
+        or set(class_a) != _CLASS_A_KEYS
+        or class_a["pass"] is not True
+        or type(class_a["checked_rows"]) is not int
+        or class_a["checked_rows"] != expected_rows
+        or class_a["failures"] != []
+    ):
+        raise AuthorityError("Stage 2 receipt class_a did not PASS with expected schema")
+
+    class_b = entry["class_b"]
+    if (
+        type(class_b) is not dict
+        or set(class_b) != _CLASS_B_KEYS
+        or class_b["pass"] is not True
+        or type(class_b["checked_rows"]) is not int
+        or class_b["checked_rows"] != expected_rows
+        or class_b["failures"] != []
+    ):
+        raise AuthorityError("Stage 2 receipt class_b did not PASS with expected schema")
+
+    maxima = class_b["maxima"]
+    if type(maxima) is not dict or set(maxima) != _MAXIMA_KEYS:
+        raise AuthorityError("Stage 2 receipt class_b maxima has unexpected fields")
+    e_val = None
+    for key in ("a", "b", "c", "d", "e"):
+        val = _require_decimal(maxima[key], f"Stage 2 {family}.class_b.maxima.{key}")
+        if val < 0 or val > epsilon_dec:
+            raise AuthorityError(f"Stage 2 {family}.class_b.maxima.{key} out of PASS bounds")
+        if key == "e":
+            e_val = val
+    worst = class_b["e_worst_row"]
+    if e_val == 0:
+        if worst is not None:
+            raise AuthorityError("Stage 2 class_b e_worst_row must be null when maxima.e is zero")
+    else:
+        _verify_row_key(worst, f"Stage 2 {family}.class_b.e_worst_row")
+
+    diagnostics = class_b["diagnostics"]
+    if type(diagnostics) is not dict or set(diagnostics) != _DIAGNOSTICS_KEYS:
+        raise AuthorityError("Stage 2 receipt class_b diagnostics has unexpected fields")
+    for vec_name in ("center", "scale", "weights"):
+        vec = diagnostics[vec_name]
+        if type(vec) is not list or len(vec) != expected_width:
+            raise AuthorityError(
+                f"Stage 2 {family}.class_b.diagnostics.{vec_name} has unexpected length"
+            )
+        for idx, diff in enumerate(vec):
+            _verify_difference(diff, f"Stage 2 {family}.class_b.diagnostics.{vec_name}[{idx}]")
+    _verify_difference(diagnostics["intercept"], f"Stage 2 {family}.class_b.diagnostics.intercept")
+    _require_decimal(diagnostics["kappa_inf"], f"Stage 2 {family}.class_b.diagnostics.kappa_inf")
+    if diagnostics["residual_l2_approx"] is not None:
+        _require_decimal(
+            diagnostics["residual_l2_approx"],
+            f"Stage 2 {family}.class_b.diagnostics.residual_l2_approx",
+        )
+
+
 def verify_fit_prerequisites(root, authority):
     """Verify fit_run, fits bundle, and stage 2 PASS receipt metadata before geometry marking.
 
-    Checks canonical bytes, exact SHAs, identical Identity, PASS status, and the full binding
-    graph between matrix, fit, and prediction authorizations without recalculating coefficients.
+    Checks canonical bytes, exact SHAs, identical Identity, PASS status, complete Class A/B
+    schema, and the full binding graph between matrix, fit, and prediction authorizations
+    without recalculating coefficients.
     """
     pred_record = authority.record
     matrix_record, _ = authority.authorizations["matrix"]
@@ -579,6 +932,8 @@ def verify_fit_prerequisites(root, authority):
         or set(bundle["fits"]) != set(FAMILIES)
     ):
         raise AuthorityError("Fit bundle metadata differs from the bound authorizations")
+    for family in FAMILIES:
+        _verify_fit_entry(bundle["fits"][family], family)
 
     stage2_ref = pred_record["stage2_receipt"]
     if stage2_ref["path"] != STAGE2_RECEIPT_NAME:
@@ -615,19 +970,10 @@ def verify_fit_prerequisites(root, authority):
     ):
         raise AuthorityError("Stage 2 receipt is not PASS or differs from the binding graph")
 
+    epsilon_dec = Decimal(receipt["epsilon"])
     families = receipt["families"]
     if type(families) is not dict or set(families) != set(FAMILIES):
         raise AuthorityError("Stage 2 receipt families differ from the registered set")
     for family in FAMILIES:
-        entry = families[family]
-        if type(entry) is not dict or set(entry) != {"class_a", "class_b"}:
-            raise AuthorityError("Stage 2 receipt family result has unexpected fields")
-        for cls in ("class_a", "class_b"):
-            section = entry[cls]
-            if (
-                type(section) is not dict
-                or section.get("pass") is not True
-                or section.get("failures") != []
-            ):
-                raise AuthorityError("Stage 2 receipt family check did not PASS")
+        _verify_stage2_family_pass(family, families[family], epsilon_dec)
     return fit_run, bundle, receipt
