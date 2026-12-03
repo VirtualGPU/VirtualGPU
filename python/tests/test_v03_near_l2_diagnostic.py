@@ -3455,6 +3455,9 @@ def test_verify_fit_prerequisites_rejects_invalid_metadata_or_binding_graph(monk
             )
             pred_record["fit_run"] = fit_run_ref
             pred_record["fits"] = {"path": "v03-fit-bundle.json", "sha256": sha256(raw)}
+            stage2_doc["fit_run"] = fit_run_ref
+            stage2_doc["fits"] = pred_record["fits"]
+            _rewrite_stage2()
 
         if mutation == "stage2_fail_status":
             stage2_doc["status"] = "FAIL"
