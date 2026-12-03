@@ -40,7 +40,7 @@ if __name__ != "__main__":
     from validation.v03_artifacts import (
         ReleaseFailed,
         Releases,
-        open_archive,
+        open_child,
         open_directory,
         publish_exclusive,
         read_canonical,
@@ -317,18 +317,20 @@ def read_fixed_json(raw, expected_sha256):
 def read_fixed_file(path, expected_sha256):
     """Read the same bytes that are SHA-checked, rejecting symlinked path components."""
     path = Path(path).absolute()
-    relative = path.relative_to(path.anchor).as_posix()
-    with open_archive(path.anchor, relative) as (stream, identity):
-        before = os.fstat(stream.fileno())
-        raw = stream.read()
-        with open_archive(path.anchor, relative) as (current, current_identity):
-            after = os.fstat(current.fileno())
-            if current_identity != identity or (
-                before.st_size,
-                before.st_mtime_ns,
-                before.st_ctime_ns,
-            ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-                raise ValueError("Fixed historical JSON path was replaced while reading")
+    with Releases(
+        lambda: ReleaseFailed("Fixed historical JSON directory could not be closed")
+    ) as held:
+        directory = held.acquire(open_directory, str(path.parent))
+        raw, identity = read_regular(directory, path.name)
+        current = held.acquire(open_directory, str(path.parent))
+        directory_stat, current_stat = os.fstat(directory), os.fstat(current)
+        if (directory_stat.st_dev, directory_stat.st_ino) != (
+            current_stat.st_dev,
+            current_stat.st_ino,
+        ):
+            raise ValueError("Fixed historical JSON path was replaced while reading")
+        if read_regular(current, path.name) != (raw, identity):
+            raise ValueError("Fixed historical JSON path was replaced while reading")
     return read_fixed_json(raw, expected_sha256)
 
 
@@ -483,7 +485,7 @@ def _verify_retry(seal, retry, retry_digest):
 
 
 def _identity_and_protocol(source, case, report, ordinal, caches, manifest_sha, receipt, seal):
-    """K01/K03/K05–K08/K11–K14: checks whose operands are in one report."""
+    """K01/K03/K05-K08/K11-K14: checks whose operands are in one report."""
     _, device, split, _ = SOURCES[source]
     if (
         report["case_id"] != case["case_id"]
@@ -1219,13 +1221,17 @@ def _verified_matrix_inputs(root, history, revision, history_sha):
     return _bound_copy(root, filenames, receipts, declared=declared), public_plan
 
 
-def _ir_records(root, index, cohort, case_id, declared):
+def _ir_records(root, index, cohort, case_id, eligible):
+    if not eligible:
+        return {}
     result = {}
-    for config in sorted(declared):
-        relative = f"ir/{cohort}/{case_id}/{config}.json"
-        with open_archive(root, relative) as (stream, _):
-            raw = stream.read()
-        result[config] = _historical_json(raw, index[cohort, case_id, config])
+    with Releases(lambda: ReleaseFailed("Historical IR directory could not be closed")) as held:
+        directory = held.acquire(open_directory, os.fspath(root))
+        for name in ("ir", cohort, case_id):
+            directory = held.acquire(open_child, directory, name)
+        for config in sorted(eligible):
+            raw, _ = read_regular(directory, f"{config}.json")
+            result[config] = _historical_json(raw, index[cohort, case_id, config])
     return result
 
 
@@ -1335,7 +1341,8 @@ def _prepare_matrix_rows(inputs, ir_root, public_plan):
         case = cases[case_id]
         profile = training_profiles[device]
         if source in _IR_COHORTS:
-            irs = _ir_records(ir_root, ir_index, _IR_COHORTS[source], case_id, case["config_ids"])
+            eligible = {config for _, _, timings in group.values() for config in timings}
+            irs = _ir_records(ir_root, ir_index, _IR_COHORTS[source], case_id, eligible)
             pairs = _ir_case_rows(
                 source, case, configs, group, irs, manifest_raw, suite_raw, profile
             )

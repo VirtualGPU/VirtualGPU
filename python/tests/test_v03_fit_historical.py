@@ -3,7 +3,6 @@
 import math
 import os
 import struct
-from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
 
@@ -268,7 +267,7 @@ def test_read_fixed_file_rejects_symlink_components(tmp_path, placement):
         parent = tmp_path / "linked"
         parent.symlink_to(real, target_is_directory=True)
         link = parent / "matrix.json"
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="link"):
         workflow.read_fixed_file(link, sha256(data).hexdigest())
 
 
@@ -286,16 +285,15 @@ def test_read_fixed_file_rejects_same_byte_path_replacement(tmp_path, monkeypatc
     replacement = tmp_path / "replacement.json"
     for path in (matrix, replacement):
         path.write_bytes(data)
-    open_archive = workflow.open_archive
+    read_regular = workflow.read_regular
 
-    @contextmanager
-    def replace_after_open(root, relative):
-        with open_archive(root, relative) as opened:
-            if replacement.exists():
-                replacement.replace(matrix)
-            yield opened
+    def replace_after_read(directory, name):
+        result = read_regular(directory, name)
+        if replacement.exists():
+            replacement.replace(matrix)
+        return result
 
-    monkeypatch.setattr(workflow, "open_archive", replace_after_open)
+    monkeypatch.setattr(workflow, "read_regular", replace_after_read)
     with pytest.raises(ValueError, match="replaced while reading"):
         workflow.read_fixed_file(matrix, sha256(data).hexdigest())
 
@@ -1734,3 +1732,83 @@ def test_producer_one_attempt_uses_completed_matrix_and_index(tmp_path, monkeypa
         fit_evidence.close()
         matrix_evidence.close()
         output.close()
+
+
+def _ir_fixture(root):
+    case_dir = root / "ir" / "gb10-gemm" / "case"
+    case_dir.mkdir(parents=True)
+    raw = b'{"ok":1}\n'
+    (case_dir / "eligible.json").write_bytes(raw)
+    digest = sha256(raw).hexdigest()
+    return case_dir, {
+        ("gb10-gemm", "case", "eligible"): digest,
+        ("gb10-gemm", "case", "excluded"): "a" * 64,
+    }
+
+
+def test_ir_reader_rejects_symlink_in_root_ancestor(tmp_path):
+    root = tmp_path / "actual" / "root"
+    _, index = _ir_fixture(root)
+    link = tmp_path / "linked"
+    link.symlink_to(root.parent, target_is_directory=True)
+    with pytest.raises(ValueError, match="through a link"):
+        workflow._ir_records(link / "root", index, "gb10-gemm", "case", {"eligible"})
+
+
+def test_ir_reader_keeps_fifo_error_when_release_fails(tmp_path, monkeypatch):
+    import stat
+
+    case_dir, index = _ir_fixture(tmp_path)
+    member = case_dir / "eligible.json"
+    member.unlink()
+    os.mkfifo(member)
+    close = os.close
+    failures = []
+
+    def close_with_error(descriptor):
+        is_fifo = stat.S_ISFIFO(os.fstat(descriptor).st_mode)
+        close(descriptor)
+        if is_fifo:
+            failures.append(descriptor)
+            raise OSError("Synthetic FIFO close failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "close", close_with_error)
+        with pytest.raises(ValueError, match="not a regular file") as caught:
+            workflow._ir_records(tmp_path, index, "gb10-gemm", "case", {"eligible"})
+    assert len(failures) == 1
+    assert "Synthetic FIFO close failure" not in str(caught.value)
+
+
+def test_ir_reader_opens_only_the_eligible_keys(tmp_path):
+    _, index = _ir_fixture(tmp_path)
+    assert workflow._ir_records(tmp_path, index, "gb10-gemm", "case", {"eligible"}) == {
+        "eligible": {"ok": 1}
+    }
+    assert workflow._ir_records(tmp_path / "absent", index, "gb10-gemm", "case", set()) == {}
+
+
+@pytest.mark.parametrize("mismatch", ["median", "sample_count"])
+def test_old_row_replay_rejects_a_timing_mismatch_with_a_bound_index(
+    tmp_path, monkeypatch, mismatch
+):
+    index = old_index_fixture("attention")
+    indexed = index["rows"][0]
+    if mismatch == "median":
+        indexed["measured_ns"] = 31
+    fixed = synthetic_old_index(monkeypatch, "attention", index)
+    manifest = "".join(f"{digest}  {name}\n" for name, digest in fixed.files.items()).encode()
+    (tmp_path / "SHA256SUMS").write_bytes(manifest)
+    monkeypatch.setattr(workflow, "MANIFEST_SHA256", sha256(manifest).hexdigest())
+    assert workflow._declared_copy(tmp_path) == fixed.files
+    rows = workflow._read_legacy_index(fixed, "attention")
+    key = ("rtx4070-attention-development", "fixture-0000", "fixture", "warm")
+    effective_samples = [30] * (29 if mismatch == "sample_count" else 30)
+    case, report, _, _ = report_fixture(key[0])
+    case["case_id"] = key[1]
+    group = {"warm": ([report], ["a" * 64] * 3, {"fixture": effective_samples})}
+    monkeypatch.setattr(
+        workflow, "_rebuilt_legacy_tile", lambda *_: pytest.fail("invalid row rebuilt")
+    )
+    with pytest.raises(ValueError, match="^Historical replay differs from the indexed timing$"):
+        workflow._old_case_rows(key[0], case, {"fixture": {}}, group, rows, b"", {})
