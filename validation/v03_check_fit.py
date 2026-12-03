@@ -37,11 +37,13 @@ checks are intentionally NOT exposed in Part 1.
 
 from __future__ import annotations
 
+import _imp
 from collections import deque
 import copy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
+import importlib.machinery
 import json
 import math
 import os
@@ -49,11 +51,12 @@ import platform
 import re
 import secrets
 import selectors
+import signal
 import stat
 import subprocess
 import sys
 import sysconfig
-from typing import Any
+from typing import Any, Callable
 
 from validation import v03_fit_checker as checker
 
@@ -305,6 +308,25 @@ def validate_repo_relative_path(path: Any, *, label: str = "relative_path") -> t
         _validate_path_component(comp, label=label)
     if os.path.normpath(path) != path:
         raise CheckError(f"{label}: relative path failed normpath equality")
+    return tuple(parts)
+
+
+def validate_wheel_member_path(path: Any, *, label: str = "wheel_member") -> tuple[str, ...]:
+    """Validate wheel member path per SCHEMAS-v10 §9 / DECISIONS-20 §1 (NOT §1 private charset).
+
+    Requires a non-empty POSIX relative path with no leading/trailing '/', no empty
+    segments, no '.' or '..', no backslash, and no NUL byte.
+    """
+    if type(path) is not str or not path:
+        raise CheckError(f"{label}: expected non-empty wheel member path")
+    if "\x00" in path or "\\" in path:
+        raise CheckError(f"{label}: wheel member path contains disallowed backslash or NUL")
+    if path.startswith("/") or path.endswith("/"):
+        raise CheckError(f"{label}: wheel member path must be relative without leading/trailing '/'")
+    parts = path.split("/")
+    for comp in parts:
+        if not comp or comp in (".", ".."):
+            raise CheckError(f"{label}: wheel member path contains empty, '.', or '..' segment")
     return tuple(parts)
 
 
@@ -800,7 +822,7 @@ def verify_no_forbidden_preauth_modules() -> None:
 
 
 def _resolve_git_in_path(path_env: str) -> str | None:
-    """Resolve 'git' along path_env; reject shadowing symlinks or empty PATH segments (N-1)."""
+    """Resolve 'git' along path_env; reject shadowing symlink dirs/entries or empty PATH segments."""
     if type(path_env) is not str or not path_env:
         raise CheckError("git_pin: fixed PATH must be a non-empty string")
     for entry in path_env.split(":"):
@@ -810,6 +832,19 @@ def _resolve_git_in_path(path_env: str) -> str | None:
         try:
             dir_fd, _ = _open_dir_nofollow_parts(dir_parts)
         except CheckError:
+            # Missing directory in PATH is allowed to be skipped, but an existing symlink
+            # or non-directory component earlier in PATH must be rejected.
+            cur = ""
+            for comp in dir_parts:
+                cur = f"{cur}/{comp}"
+                try:
+                    st_c = os.lstat(cur)
+                except FileNotFoundError:
+                    break
+                except OSError as exc:
+                    raise CheckError("git_pin: failed inspecting PATH directory") from exc
+                if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISDIR(st_c.st_mode):
+                    raise CheckError("git_pin: symlink or non-directory PATH component rejected")
             continue
         try:
             try:
@@ -906,7 +941,7 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
         )
         if type(wr["distribution"]) is not str or not wr["distribution"]:
             raise CheckError(f"environment_expectation.libraries.{role_name}.distribution: invalid")
-        validate_repo_relative_path(
+        validate_wheel_member_path(
             wr["member"], label=f"environment_expectation.libraries.{role_name}.member"
         )
         if not is_sha256_hex(wr["sha256"]):
@@ -943,8 +978,8 @@ def _parse_proc_maps_libm(maps_text: str) -> list[tuple[str, int, int, int]]:
         pathname = parts[5].strip()
         if not pathname.startswith("/"):
             continue
-        # Match any mapping whose path basename (before any ' (deleted)') starts with libm.so
-        base_candidate = os.path.basename(pathname.split(" ", 1)[0])
+        # Match any mapping whose path basename starts with libm.so (supports spaces in parent dirs and ' (deleted)')
+        base_candidate = os.path.basename(pathname)
         if not base_candidate.startswith("libm.so"):
             continue
         if HEX_DEV_RE.fullmatch(dev_str) is None or INDEX_TOKEN_RE.fullmatch(ino_str) is None:
@@ -1010,7 +1045,8 @@ def observe_and_verify_checker_environment(
     # 3. Actual mapped libm path (full field incl. '(deleted)'), (dev, ino), and real-file SHA-256
     validate_private_abs_path(dep_libm, label="checker_env.libm.path")
     try:
-        maps_text = open("/proc/self/maps", "r", encoding="utf-8").read()
+        with open("/proc/self/maps", "r", encoding="utf-8") as maps_fh:
+            maps_text = maps_fh.read()
     except OSError as exc:
         raise CheckError("checker_env.libm: cannot read /proc/self/maps") from exc
 
@@ -1092,6 +1128,85 @@ def verify_standard_library(declared: Any) -> list[str]:
     return roots
 
 
+def verify_default_sys_path(
+    default_sys_path: Any,
+    *,
+    expected_stdlib_roots: list[str] | None = None,
+    expected_checkout: str | None = None,
+) -> list[str]:
+    """Validate interpreter default_sys_path against observed stdlib roots per DECISIONS-20 §4.
+
+    Every entry in ``default_sys_path`` must be canonical, unique, and free of
+    ``site-packages``/``dist-packages``. Aside from absent standard ``pythonXY.zip``
+    entries, the remaining entries must match the ordered interpreter standard-library
+    roots (and ``expected_stdlib_roots`` when provided) in exact order. If
+    ``expected_checkout`` is given, current ``list(sys.path)`` must already equal
+    ``[*default_sys_path, expected_checkout]`` without reassigning or reordering.
+
+    Trust-boundary limitation (DECISIONS-20 §4): already-running code in the process can
+    forge ``default_sys_path``, module objects, specs, or ``sys.modules``; the checker
+    cannot defend against an already-compromised interpreter or launcher.
+    """
+    if type(default_sys_path) is not list or not default_sys_path:
+        raise CheckError("import_paths.default_sys_path: expected non-empty list")
+
+    actual_stdlib = _validate_real_stdlib_roots_list(
+        derive_actual_stdlib_roots(), label="standard_library.observed"
+    )
+    if expected_stdlib_roots is not None:
+        declared_stdlib = _validate_real_stdlib_roots_list(
+            expected_stdlib_roots, label="standard_library.roots"
+        )
+        if declared_stdlib != actual_stdlib:
+            raise CheckError("import_paths.default_sys_path: stdlib roots disagree with observed interpreter")
+
+    seen_def: set[str] = set()
+    non_zip_entries: list[str] = []
+    for item in default_sys_path:
+        parts = validate_private_abs_path(item, label="import_paths.default_sys_path")
+        if item in seen_def:
+            raise CheckError("import_paths.default_sys_path: duplicate entry rejected")
+        seen_def.add(item)
+        if _has_site_or_dist_packages(parts):
+            raise CheckError("import_paths.default_sys_path: site-packages/dist-packages rejected")
+        leaf = parts[-1]
+        if PYTHON_ZIP_RE.fullmatch(leaf) is not None:
+            parent_fd, _ = _open_dir_nofollow_parts(parts[:-1])
+            try:
+                try:
+                    os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise CheckError("import_paths: pythonXY.zip entry must not exist")
+            finally:
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    pass
+        else:
+            dir_fd, _ = _open_dir_nofollow_parts(parts)
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+            non_zip_entries.append(item)
+
+    if non_zip_entries != actual_stdlib:
+        raise CheckError(
+            "import_paths.default_sys_path: non-zip entries do not match observed interpreter stdlib roots"
+        )
+
+    if expected_checkout is not None:
+        validate_private_abs_path(expected_checkout, label="import_paths.checkout")
+        if expected_checkout in seen_def:
+            raise CheckError("import_paths.default_sys_path: must not contain checkout")
+        if list(sys.path) != [*default_sys_path, expected_checkout]:
+            raise CheckError("import_paths: actual sys.path disagrees with default_sys_path + checkout")
+
+    return list(default_sys_path)
+
+
 def verify_checker_import_paths(
     declared_import_paths: Any,
     *,
@@ -1099,17 +1214,21 @@ def verify_checker_import_paths(
     default_sys_path: list[str],
     numpy_root: str,
     formal_wheel_root: str,
+    stdlib_roots: list[str] | None = None,
 ) -> list[str]:
-    """Verify full import_paths order and checker sys.path per DECISIONS-16 A2, 17A & 17B-1.
+    """Verify full import_paths order and checker sys.path per DECISIONS-16 A2, 17A, 17B-1 & 20.
 
-    1. Validates ``default_sys_path`` (recorded by the entry under ``-I -S -B`` before
-       appending ``checkout``, never reverse-derived from ``declared_import_paths``).
+    1. Validates ``default_sys_path`` against actual interpreter stdlib roots (and
+       ``stdlib_roots`` when supplied) per DECISIONS-20 §4.
     2. Checks the FULL ``declared_import_paths`` BEFORE removing the two wheel roots:
        - ``default_sys_path`` appears contiguously first in exact original order;
        - ``numpy_root`` and ``formal_wheel_root`` (distinct) appear once each immediately
          after ``default_sys_path`` and before ``checkout`` (in either relative order);
        - ``checkout`` appears once as the final element;
-       - no extra entries, no duplicates, no site-packages/dist-packages.
+       - no extra entries, no duplicates.
+       Per DECISIONS-20 §1, ``site-packages``/``dist-packages`` is NOT rejected inside
+       producer ``numpy_root`` or ``formal_wheel_root``; it is rejected only in stdlib,
+       ``default_sys_path``, and the checker's ``sys.path`` after removing the two roots.
     3. Removes ONLY ``numpy_root`` and ``formal_wheel_root``, verifies absent pythonXY.zip
        or real no-follow directories, and requires exact equality to current ``list(sys.path)``
        without reassigning or reordering ``sys.path``.
@@ -1120,16 +1239,10 @@ def verify_checker_import_paths(
     if numpy_root == formal_wheel_root:
         raise CheckError("import_paths: numpy_root and formal_wheel.root must be distinct")
 
-    if type(default_sys_path) is not list or not default_sys_path:
-        raise CheckError("import_paths.default_sys_path: expected non-empty list")
-    seen_def: set[str] = set()
-    for item in default_sys_path:
-        parts = validate_private_abs_path(item, label="import_paths.default_sys_path")
-        if item in seen_def:
-            raise CheckError("import_paths.default_sys_path: duplicate entry rejected")
-        seen_def.add(item)
-        if _has_site_or_dist_packages(parts):
-            raise CheckError("import_paths.default_sys_path: site-packages/dist-packages rejected")
+    validated_def = verify_default_sys_path(
+        default_sys_path, expected_stdlib_roots=stdlib_roots
+    )
+    seen_def = set(validated_def)
     if checkout in seen_def or numpy_root in seen_def or formal_wheel_root in seen_def:
         raise CheckError("import_paths.default_sys_path: must not contain checkout or wheel roots")
 
@@ -1138,18 +1251,16 @@ def verify_checker_import_paths(
 
     seen: set[str] = set()
     for item in declared_import_paths:
-        parts = validate_private_abs_path(item, label="import_paths")
+        validate_private_abs_path(item, label="import_paths")
         if item in seen:
             raise CheckError("import_paths: duplicate entry rejected")
         seen.add(item)
-        if _has_site_or_dist_packages(parts):
-            raise CheckError("import_paths: site-packages/dist-packages rejected")
 
     # DECISIONS-17B-1: validate FULL import_paths order BEFORE removing the two wheel roots
-    n_def = len(default_sys_path)
+    n_def = len(validated_def)
     if len(declared_import_paths) != n_def + 3:
         raise CheckError("import_paths: unexpected length (must be default_sys_path + 2 wheel roots + checkout)")
-    if declared_import_paths[:n_def] != default_sys_path:
+    if declared_import_paths[:n_def] != validated_def:
         raise CheckError("import_paths: default interpreter sys.path items must appear contiguously first")
     middle_two = declared_import_paths[n_def : n_def + 2]
     if set(middle_two) != {numpy_root, formal_wheel_root}:
@@ -1165,6 +1276,8 @@ def verify_checker_import_paths(
 
     for item in expected_checker_paths:
         parts = validate_private_abs_path(item, label="import_paths.checker")
+        if _has_site_or_dist_packages(parts):
+            raise CheckError("import_paths: site-packages/dist-packages rejected")
         leaf = parts[-1]
         if PYTHON_ZIP_RE.fullmatch(leaf) is not None:
             parent_fd, _ = _open_dir_nofollow_parts(parts[:-1])
@@ -1199,6 +1312,9 @@ def _path_within_any_root(path: str, roots: list[str]) -> bool:
     return False
 
 
+CHECKER_ENTRY_REL_PATH = "validation/v03_check_fit.py"
+
+
 def _verify_module_whitelist(
     *,
     checkout: str,
@@ -1208,10 +1324,29 @@ def _verify_module_whitelist(
     tag_blobs_by_path: dict[str, bytes] | None,
     require_all_checker_roots: bool,
 ) -> dict[str, str]:
-    """Full whitelist audit of sys.modules per DECISIONS-16 B-5."""
+    """Full whitelist audit of sys.modules per DECISIONS-16 B-5 & DECISIONS-20 §4.
+
+    Categories permitted:
+      - Built-in: name in ``sys.builtin_module_names``, ``ModuleSpec`` with
+        ``origin == 'built-in'`` and ``loader is importlib.machinery.BuiltinImporter``.
+      - Frozen: ``_imp.is_frozen(name)`` is True, ``ModuleSpec`` with
+        ``origin == 'frozen'`` and ``loader is importlib.machinery.FrozenImporter``.
+      - Stdlib: real no-follow regular file under verified ``stdlib_roots`` (plus
+        exact identity check for stdlib ``typing.io`` / ``typing.re``).
+      - Repo checker code: real no-follow regular file in ``allowed_checkout_paths``
+        (and matching ``comparison_code_sha256`` + tagged Git blobs post-auth).
+      - Namespace package: ONLY ``validation``, with ``__path__ == [f'{checkout}/validation']``.
+      - ``__main__``: must be the exact checker entry file ``<checkout>/validation/v03_check_fit.py``.
+
+    Limitation (DECISIONS-20 §4): code already running in the process can forge module
+    objects, specs, or ``sys.modules``; the checker cannot defend against an already
+    compromised interpreter or launcher.
+    """
     checkout_parts = validate_private_abs_path(checkout, label="checkout")
     validated_stdlib = _validate_real_stdlib_roots_list(stdlib_roots, label="stdlib_roots")
     prefix = checkout + "/"
+    expected_main_file = f"{checkout}/{CHECKER_ENTRY_REL_PATH}"
+    expected_validation_dir = f"{checkout}/validation"
 
     main_mod = sys.modules.get("__main__")
     if main_mod is None:
@@ -1219,6 +1354,8 @@ def _verify_module_whitelist(
     main_file = getattr(main_mod, "__file__", None)
     if type(main_file) is not str or not main_file:
         raise CheckError("Loaded module audit: __main__ must be a real file (rejecting -c)")
+    if main_file != expected_main_file:
+        raise CheckError("Loaded module audit: __main__ must be the exact checker entry file")
 
     verified_paths: dict[str, str] = {}
 
@@ -1255,7 +1392,7 @@ def _verify_module_whitelist(
                 verified_paths[rel] = actual_sha
             elif _path_within_any_root(mod_file, validated_stdlib):
                 if mod_name == "__main__":
-                    raise CheckError("Loaded module audit: __main__ must reside inside approved checkout")
+                    raise CheckError("Loaded module audit: __main__ must be the exact checker entry file")
                 # Confirm stdlib file is a real no-follow regular file (does not hash all stdlib)
                 dir_fd, _ = _open_dir_nofollow_parts(parts[:-1])
                 try:
@@ -1292,31 +1429,37 @@ def _verify_module_whitelist(
                         continue
                 raise CheckError(f"Loaded module without __file__ or __spec__ rejected: {mod_name}")
             origin = getattr(spec, "origin", None)
-            if origin in ("built-in", "frozen"):
+            loader = getattr(spec, "loader", None)
+            if (
+                origin == "built-in"
+                and isinstance(spec, importlib.machinery.ModuleSpec)
+                and mod_name in sys.builtin_module_names
+                and loader is importlib.machinery.BuiltinImporter
+            ):
+                continue
+            if (
+                origin == "frozen"
+                and isinstance(spec, importlib.machinery.ModuleSpec)
+                and _imp.is_frozen(mod_name)
+                and loader is importlib.machinery.FrozenImporter
+            ):
                 continue
             search_locs = getattr(spec, "submodule_search_locations", None)
             mod_path = getattr(mod, "__path__", None)
             if origin is None and search_locs is not None and mod_path is not None:
+                if mod_name != "validation":
+                    raise CheckError(f"Disallowed namespace package rejected: {mod_name}")
                 path_list = list(mod_path)
-                if not path_list:
-                    raise CheckError(f"Namespace package has empty __path__: {mod_name}")
-                expected_repo_pkg_dir = f"{checkout}/{'/'.join(mod_name.split('.'))}"
-                for p_item in path_list:
-                    p_parts = validate_private_abs_path(p_item, label="namespace_package.__path__")
-                    if _has_site_or_dist_packages(p_parts):
-                        raise CheckError(f"Namespace package points into site/dist-packages: {mod_name}")
-                    dir_fd, _ = _open_dir_nofollow_parts(p_parts)
-                    try:
-                        os.close(dir_fd)
-                    except OSError:
-                        pass
-                    if p_item == expected_repo_pkg_dir:
-                        continue
-                    if _path_within_any_root(p_item, validated_stdlib):
-                        continue
+                if path_list != [expected_validation_dir]:
                     raise CheckError(f"Namespace package __path__ outside allowed directories: {mod_name}")
-            else:
-                raise CheckError(f"Loaded module without approved classification rejected: {mod_name}")
+                p_parts = validate_private_abs_path(expected_validation_dir, label="namespace_package.__path__")
+                dir_fd, _ = _open_dir_nofollow_parts(p_parts)
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+                continue
+            raise CheckError(f"Loaded module without approved classification rejected: {mod_name}")
 
     if require_all_checker_roots:
         for req_path in CHECKER_REQUIRED_CODE_PATHS:
@@ -1334,20 +1477,10 @@ def _verify_module_whitelist(
 def verify_preauth_loaded_modules(checkout: str) -> dict[str, str]:
     """Whitelist audit of sys.modules before authorization using derived interpreter stdlib."""
     actual_stdlib = derive_actual_stdlib_roots()
-    # Allow __main__ to be either a checker root or a file under checkout/validation before auth
-    # (post-auth verify_loaded_checker_modules enforces exact comparison_code_sha256 & tag blobs).
-    allowed = set(CHECKER_REQUIRED_CODE_PATHS)
-    main_mod = sys.modules.get("__main__")
-    main_file = getattr(main_mod, "__file__", None) if main_mod is not None else None
-    prefix = checkout + "/"
-    if type(main_file) is str and main_file.startswith(prefix):
-        rel = main_file[len(prefix):]
-        validate_repo_relative_path(rel, label="preauth.__main__")
-        allowed.add(rel)
     return _verify_module_whitelist(
         checkout=checkout,
         stdlib_roots=actual_stdlib,
-        allowed_checkout_paths=allowed,
+        allowed_checkout_paths=CHECKER_REQUIRED_CODE_PATHS,
         comparison_code_sha256=None,
         tag_blobs_by_path=None,
         require_all_checker_roots=True,
@@ -1455,27 +1588,24 @@ def _check_pack_dir_for_promisor(pack_fd: int) -> None:
             raise CheckError("repo_admission: promisor file rejected")
 
 
-def admit_repository(checkout: str) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Admit .git directory, exact .git/config bytes, and DECISIONS-16 A1 checks before Git.
+def _admit_repository_open(
+    checkout: str,
+) -> tuple[int, tuple[int, int], int, tuple[int, int]]:
+    """Open and admit checkout/.git fds, exact .git/config bytes, and A1/17B checks.
 
-    Returns ``((checkout_dev, checkout_ino), (git_dev, git_ino))``.
-    Note (N-3): Python cannot eliminate the kernel TOCTOU window between admission/recheck
-    and subprocess execve on a compromised host.
+    On success returns ``(checkout_fd, checkout_id, git_fd, git_id)`` with both directory
+    descriptors open (caller owns closing each exactly once). On any error, closes both
+    descriptors before raising.
     """
     parts = validate_private_abs_path(checkout, label="checkout")
     checkout_fd, checkout_id = _open_dir_nofollow_parts(parts)
+    git_fd: int | None = None
+    succeeded = False
     try:
         try:
             git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=checkout_fd)
         except OSError as exc:
             raise CheckError("repo_admission: .git must be a real non-symlink directory") from exc
-    finally:
-        try:
-            os.close(checkout_fd)
-        except OSError:
-            pass
-
-    try:
         try:
             git_st = os.fstat(git_fd)
         except OSError as exc:
@@ -1582,13 +1712,41 @@ def admit_repository(checkout: str) -> tuple[tuple[int, int], tuple[int, int]]:
                 parts_line = line.split(b" ", 1)
                 if len(parts_line) == 2 and parts_line[1].startswith(b"refs/replace/"):
                     raise CheckError("repo_admission: refs/replace found in packed-refs")
+        succeeded = True
+        return checkout_fd, checkout_id, git_fd, git_id
+    finally:
+        if not succeeded:
+            if git_fd is not None:
+                try:
+                    os.close(git_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(checkout_fd)
+            except OSError:
+                pass
+
+
+def admit_repository(checkout: str) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Admit .git directory, exact .git/config bytes, and DECISIONS-16 A1 / 17B checks before Git.
+
+    Returns ``((checkout_dev, checkout_ino), (git_dev, git_ino))``.
+    Note (N-3 / DECISIONS-20 §5): holding directory FDs prevents inode reuse while open,
+    but Python still cannot eliminate kernel TOCTOU during subprocess execve or bind mounts
+    on a compromised host.
+    """
+    checkout_fd, checkout_id, git_fd, git_id = _admit_repository_open(checkout)
+    try:
+        return checkout_id, git_id
     finally:
         try:
             os.close(git_fd)
         except OSError:
             pass
-
-    return checkout_id, git_id
+        try:
+            os.close(checkout_fd)
+        except OSError:
+            pass
 
 
 def _strict_git_env() -> dict[str, str]:
@@ -1605,87 +1763,143 @@ def _strict_git_env() -> dict[str, str]:
     }
 
 
-def _safe_close_pipe(pipe: Any) -> None:
+def _safe_close_pipe(pipe: Any, notes: list[str] | None = None) -> None:
     if pipe is not None:
         try:
             pipe.close()
-        except OSError:
+        except OSError as exc:
+            if notes is not None:
+                notes.append(f"pipe_close_error:{type(exc).__name__}")
+
+
+def _require_default_sigchld() -> None:
+    """Require SIGCHLD == SIG_DFL before spawning Git (DECISIONS-20 §2); never mutate it."""
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise CheckError("Git subprocess launch requires SIGCHLD to be SIG_DFL")
+
+
+def _terminate_and_reap_process_group(
+    proc: subprocess.Popen[bytes],
+    notes: list[str],
+) -> bool:
+    """Verify child ownership via waitid(WNOWAIT|WNOHANG) before signaling process group.
+
+    Implements DECISIONS-20 §2:
+      - Never relies on ``Popen.returncode is None`` alone before signaling.
+      - Calls ``os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)`` immediately
+        before sending any signal:
+        * None -> child is alive and managed by this object; send SIGKILL to process group
+          (falling back to direct PID), then reap only if SIGKILL was confirmed sent.
+        * si_pid == pid -> child exited but unreaped; send SIGKILL to process group for
+          remaining descendants, then reap the exited child.
+        * ECHILD / OSError / unrecognized result -> do NOT send any signal; record
+          unconfirmed cleanup and do not block.
+    Limitations:
+      - Uninterruptible kernel waits have no wall-clock bound.
+      - Descendants that left the process group cannot be guaranteed terminated.
+      - An interrupt arriving before Popen returns cannot claim child termination.
+    """
+    pid = getattr(proc, "pid", None)
+    if type(pid) is not int or pid <= 0:
+        notes.append("cleanup_unconfirmed:invalid_pid")
+        return False
+
+    try:
+        wid = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    except OSError as exc:
+        notes.append(f"cleanup_unconfirmed:waitid_{type(exc).__name__}")
+        return False
+
+    if wid is None:
+        sigkill_sent = False
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            sigkill_sent = True
+        except OSError as exc:
+            notes.append(f"killpg_error:{type(exc).__name__}")
+            try:
+                os.kill(pid, signal.SIGKILL)
+                sigkill_sent = True
+            except OSError as exc2:
+                notes.append(f"kill_error:{type(exc2).__name__}")
+        if sigkill_sent:
+            try:
+                proc.wait()
+                return True
+            except OSError as exc:
+                notes.append(f"wait_after_kill_error:{type(exc).__name__}")
+                return False
+        # SIGKILL was not confirmed sent: only attempt non-blocking poll, never block
+        try:
+            return proc.poll() is not None
+        except OSError as exc:
+            notes.append(f"poll_error:{type(exc).__name__}")
+            return False
+
+    si_pid = getattr(wid, "si_pid", None)
+    if si_pid == pid:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
             pass
+        except OSError as exc:
+            notes.append(f"killpg_exited_error:{type(exc).__name__}")
+        try:
+            proc.wait()
+            return True
+        except OSError as exc:
+            notes.append(f"wait_exited_error:{type(exc).__name__}")
+            return False
+
+    notes.append("cleanup_unconfirmed:unrecognized_waitid_result")
+    return False
+
+
+_NON_EXCEPTION_INTERRUPTS = (KeyboardInterrupt, SystemExit, GeneratorExit)
+
+
+def _run_cleanup_steps_preserving_interrupts(
+    first_err: BaseException | None,
+    steps: list[Callable[[], None]],
+) -> None:
+    """Run independent cleanup steps; never mask first_err with ordinary cleanup errors.
+
+    Per DECISIONS-20 §2:
+      - Ordinary cleanup errors are absorbed inside each step into private notes.
+      - If first_err is already a non-Exception interrupt (KeyboardInterrupt/SystemExit),
+        finish remaining cleanup steps and let caller re-raise first_err unchanged.
+      - If first_err is an ordinary Exception and a non-Exception interrupt arrives
+        during cleanup, finish remaining cleanup steps and raise the interrupt with
+        ``__cause__ = first_err``.
+    """
+    interrupt: BaseException | None = None
+    for step in steps:
+        try:
+            step()
+        except _NON_EXCEPTION_INTERRUPTS as exc:
+            if interrupt is None:
+                interrupt = exc
+    if interrupt is not None:
+        if first_err is not None and isinstance(first_err, Exception):
+            raise interrupt from first_err
+        if first_err is None:
+            raise interrupt
 
 
 def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
-    """Run one allowed offline Git command with strict env and 64 MiB / 64 KiB I/O caps."""
-    proc = subprocess.Popen(
-        [
-            FORMAL_GIT_EXECUTABLE,
-            "--no-pager",
-            "-C",
-            checkout,
-            "-c",
-            "core.commitGraph=false",
-            *git_args,
-        ],
-        bufsize=0,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=_strict_git_env(),
-        close_fds=True,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
+    """Run one allowed offline Git command with strict env and 64 MiB / 64 KiB I/O caps.
 
-    sel = selectors.DefaultSelector()
-    sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-    sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
-
-    out_chunks: list[bytes] = []
-    out_total = 0
-    err_total = 0
-    rc: int | None = None
+    Single-threaded non-blocking selector loop (DECISIONS-20 §2):
+      - When no error occurs, drains stdout and stderr to both EOFs before ``proc.wait()``
+        (descendants keeping pipes open without error or Git hanging after closing pipes
+        belong to the documented no-timeout limitation).
+      - On any error (cap exceeded, I/O/selector error, interrupt), stops waiting for EOF
+        immediately, verifies ownership via ``waitid(WNOWAIT|WNOHANG)``, terminates the
+        process group, closes all pipes, and preserves the first error.
+    """
+    _require_default_sigchld()
     try:
-        while sel.get_map():
-            for key, _ in sel.select():
-                chunk = os.read(key.fd, 65536)
-                if not chunk:
-                    sel.unregister(key.fileobj)
-                    continue
-                if key.data == "stdout":
-                    out_total += len(chunk)
-                    if out_total > GIT_STDOUT_LIMIT:
-                        raise CheckError("Git stdout exceeded 64 MiB limit")
-                    out_chunks.append(chunk)
-                else:
-                    err_total += len(chunk)
-                    if err_total > GIT_STDERR_LIMIT:
-                        raise CheckError("Git stderr exceeded 64 KiB limit")
-        rc = proc.wait()
-    finally:
-        try:
-            sel.close()
-        except OSError:
-            pass
-        if rc is None and proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait()
-            except OSError:
-                pass
-        _safe_close_pipe(proc.stdout)
-        _safe_close_pipe(proc.stderr)
-
-    if rc != 0:
-        raise CheckError(f"Git command failed with exit status {rc}")
-    return b"".join(out_chunks)
-
-
-class _CatFileBatch:
-    """Single persistent ``git cat-file --batch`` process with multiplexed I/O caps and SHA-1 check."""
-
-    def __init__(self, checkout: str) -> None:
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [
                 FORMAL_GIT_EXECUTABLE,
                 "--no-pager",
@@ -1693,16 +1907,148 @@ class _CatFileBatch:
                 checkout,
                 "-c",
                 "core.commitGraph=false",
-                "cat-file",
-                "--batch",
+                *git_args,
             ],
             bufsize=0,
-            stdin=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_strict_git_env(),
             close_fds=True,
+            start_new_session=True,
         )
+    except OSError as exc:
+        raise CheckError("Failed to launch offline Git subprocess") from exc
+
+    assert proc.stdout is not None and proc.stderr is not None
+    notes: list[str] = []
+    sel: selectors.BaseSelector | None = None
+    out_chunks: list[bytes] = []
+    out_total = 0
+    err_total = 0
+    rc: int | None = None
+    first_err: BaseException | None = None
+    reaped = False
+
+    try:
+        try:
+            os.set_blocking(proc.stdout.fileno(), False)
+            os.set_blocking(proc.stderr.fileno(), False)
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+            sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+        except (OSError, ValueError) as exc:
+            first_err = CheckError("I/O error initializing Git pipes/selector")
+            raise first_err from exc
+
+        while sel.get_map():
+            try:
+                events = sel.select()
+            except (OSError, ValueError) as exc:
+                first_err = CheckError("Selector error reading from Git subprocess")
+                raise first_err from exc
+            for key, _ in events:
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    first_err = CheckError("I/O error reading from Git subprocess")
+                    raise first_err from exc
+                if not chunk:
+                    try:
+                        sel.unregister(key.fileobj)
+                    except (OSError, ValueError, KeyError) as exc:
+                        first_err = CheckError("Selector error unregistering Git pipe")
+                        raise first_err from exc
+                    continue
+                if key.data == "stdout":
+                    out_total += len(chunk)
+                    if out_total > GIT_STDOUT_LIMIT:
+                        first_err = CheckError("Git stdout exceeded 64 MiB limit")
+                        raise first_err
+                    out_chunks.append(chunk)
+                else:
+                    err_total += len(chunk)
+                    if err_total > GIT_STDERR_LIMIT:
+                        first_err = CheckError("Git stderr exceeded 64 KiB limit")
+                        raise first_err
+
+        try:
+            rc = proc.wait()
+            reaped = True
+        except OSError as exc:
+            first_err = CheckError("Failed waiting for Git subprocess exit")
+            raise first_err from exc
+    except _NON_EXCEPTION_INTERRUPTS as exc:
+        if first_err is None:
+            first_err = exc
+        raise
+    finally:
+        def _close_sel() -> None:
+            if sel is not None:
+                try:
+                    sel.close()
+                except OSError as exc:
+                    notes.append(f"sel_close:{type(exc).__name__}")
+
+        def _term_reap() -> None:
+            nonlocal reaped
+            if not reaped:
+                reaped = _terminate_and_reap_process_group(proc, notes)
+
+        _run_cleanup_steps_preserving_interrupts(
+            first_err,
+            [
+                _close_sel,
+                _term_reap,
+                lambda: _safe_close_pipe(proc.stdout, notes),
+                lambda: _safe_close_pipe(proc.stderr, notes),
+            ],
+        )
+
+    if rc != 0:
+        raise CheckError(f"Git command failed with exit status {rc}")
+    return b"".join(out_chunks)
+
+
+class _CatFileBatch:
+    """Single persistent ``git cat-file --batch`` process with non-blocking multiplexed I/O.
+
+    Follows DECISIONS-20 §2:
+      - Single-threaded non-blocking selector loop handling stdin writes (with partial
+        write handling) simultaneously with stdout and stderr reads.
+      - No pidfd, SIGCHLD wakeup, waitid polling, timeout, or sleep for normal exit.
+      - On any error, stops waiting for EOF immediately, permanently marks failed,
+        verifies child ownership via ``waitid(WNOWAIT|WNOHANG)``, terminates the process
+        group, closes all pipes independently, and preserves the first error.
+    """
+
+    def __init__(self, checkout: str) -> None:
+        _require_default_sigchld()
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    FORMAL_GIT_EXECUTABLE,
+                    "--no-pager",
+                    "-C",
+                    checkout,
+                    "-c",
+                    "core.commitGraph=false",
+                    "cat-file",
+                    "--batch",
+                ],
+                bufsize=0,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=_strict_git_env(),
+                close_fds=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise CheckError("Failed to launch git cat-file --batch subprocess") from exc
+
         self._stdout_total = 0
         self._stderr_total = 0
         self._stdout_eof = False
@@ -1711,32 +2057,96 @@ class _CatFileBatch:
         self._cache: dict[str, tuple[str, bytes]] = {}
         self._closed = False
         self._failed = False
+        self._reaped = False
+        self._cleanup_notes: list[str] = []
 
-    def _fail(self, message: str) -> None:
-        self._abort()
-        raise CheckError(message)
-
-    def _pump_until(self, predicate: Any, *, eof_error: str) -> None:
-        """Multiplex stdout and stderr simultaneously until predicate() is True."""
-        assert self._proc.stdout is not None and self._proc.stderr is not None
-        sel = selectors.DefaultSelector()
+        assert (
+            self._proc.stdin is not None
+            and self._proc.stdout is not None
+            and self._proc.stderr is not None
+        )
         try:
-            if not self._stdout_eof:
-                sel.register(self._proc.stdout, selectors.EVENT_READ, data="stdout")
-            if not self._stderr_eof:
-                sel.register(self._proc.stderr, selectors.EVENT_READ, data="stderr")
-            while not predicate():
-                if self._stdout_eof:
+            os.set_blocking(self._proc.stdin.fileno(), False)
+            os.set_blocking(self._proc.stdout.fileno(), False)
+            os.set_blocking(self._proc.stderr.fileno(), False)
+        except OSError as exc:
+            err = CheckError("Failed configuring non-blocking pipes for git cat-file --batch")
+            self._abort(first_err=err)
+            raise err from exc
+
+    def _fail(self, message: str, *, cause: BaseException | None = None) -> None:
+        err = CheckError(message)
+        self._abort(first_err=err)
+        if cause is not None:
+            raise err from cause
+        raise err
+
+    def _pump_io(
+        self,
+        predicate: Callable[[], bool],
+        *,
+        eof_error: str,
+        pending_write: bytes = b"",
+    ) -> None:
+        """Multiplex optional stdin write with stdout/stderr reads until write done and predicate() True."""
+        assert self._proc.stdout is not None and self._proc.stderr is not None
+        sel: selectors.BaseSelector | None = None
+        write_view = memoryview(pending_write)
+        write_pos = 0
+        write_len = len(pending_write)
+        first_err: BaseException | None = None
+        try:
+            try:
+                sel = selectors.DefaultSelector()
+                if not self._stdout_eof:
+                    sel.register(self._proc.stdout, selectors.EVENT_READ, data="stdout")
+                if not self._stderr_eof:
+                    sel.register(self._proc.stderr, selectors.EVENT_READ, data="stderr")
+                if write_pos < write_len:
+                    if self._proc.stdin is None or self._proc.stdin.closed:
+                        self._fail("cat-file --batch stdin unavailable")
+                    sel.register(self._proc.stdin, selectors.EVENT_WRITE, data="stdin")
+            except (OSError, ValueError) as exc:
+                self._fail("Selector setup error for git cat-file --batch", cause=exc)
+
+            while write_pos < write_len or not predicate():
+                if write_pos >= write_len and self._stdout_eof:
                     self._fail(eof_error)
                 if not sel.get_map():
                     self._fail(eof_error)
-                for key, _ in sel.select():
+                try:
+                    events = sel.select()
+                except (OSError, ValueError) as exc:
+                    self._fail("Selector error communicating with git cat-file --batch", cause=exc)
+                for key, _ in events:
+                    if key.data == "stdin":
+                        try:
+                            written = os.write(key.fd, write_view[write_pos:])
+                        except BlockingIOError:
+                            continue
+                        except OSError as exc:
+                            self._fail("Failed writing request to git cat-file --batch", cause=exc)
+                        if written <= 0:
+                            self._fail("Short zero write to git cat-file --batch stdin")
+                        write_pos += written
+                        if write_pos >= write_len:
+                            try:
+                                sel.unregister(key.fileobj)
+                            except (OSError, ValueError, KeyError) as exc:
+                                self._fail("Selector error unregistering stdin", cause=exc)
+                        continue
+
                     try:
                         chunk = os.read(key.fd, 65536)
-                    except OSError:
-                        self._fail("I/O error reading from git cat-file --batch")
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        self._fail("I/O error reading from git cat-file --batch", cause=exc)
                     if not chunk:
-                        sel.unregister(key.fileobj)
+                        try:
+                            sel.unregister(key.fileobj)
+                        except (OSError, ValueError, KeyError) as exc:
+                            self._fail("Selector error unregistering pipe", cause=exc)
                         if key.data == "stdout":
                             self._stdout_eof = True
                         else:
@@ -1751,22 +2161,36 @@ class _CatFileBatch:
                         self._stderr_total += len(chunk)
                         if self._stderr_total > GIT_STDERR_LIMIT:
                             self._fail("Git cat-file stderr exceeded 64 KiB limit")
+        except (CheckError, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            first_err = exc
+            if not self._failed:
+                self._abort(first_err=exc)
+            raise
         finally:
-            try:
-                sel.close()
-            except OSError:
-                pass
+            if sel is not None:
+                def _close_sel() -> None:
+                    try:
+                        sel.close()
+                    except OSError as exc:
+                        self._cleanup_notes.append(f"sel_close:{type(exc).__name__}")
+                _run_cleanup_steps_preserving_interrupts(first_err, [_close_sel])
 
-    def _read_header_line(self) -> bytes:
+    def _read_header_line(self, *, pending_write: bytes = b"") -> bytes:
         def _has_nl() -> bool:
             idx = self._buf.find(b"\n")
             if idx >= 0:
+                if idx > 4096:
+                    self._fail("Malformed oversized header from git cat-file --batch")
                 return True
             if len(self._buf) > 4096:
                 self._fail("Malformed oversized header from git cat-file --batch")
             return False
 
-        self._pump_until(_has_nl, eof_error="Invalid or truncated header from git cat-file --batch")
+        self._pump_io(
+            _has_nl,
+            eof_error="Invalid or truncated header from git cat-file --batch",
+            pending_write=pending_write,
+        )
         nl = self._buf.find(b"\n")
         line = bytes(self._buf[:nl + 1])
         del self._buf[:nl + 1]
@@ -1775,7 +2199,7 @@ class _CatFileBatch:
     def _read_exact(self, n: int) -> bytes:
         if self._stdout_total - len(self._buf) + n > GIT_STDOUT_LIMIT:
             self._fail("Git cat-file cumulative stdout exceeded 64 MiB limit")
-        self._pump_until(
+        self._pump_io(
             lambda: len(self._buf) >= n,
             eof_error="Truncated output from git cat-file --batch",
         )
@@ -1797,13 +2221,7 @@ class _CatFileBatch:
         if self._proc.stdin is None or self._proc.stdout is None:
             self._fail("cat-file --batch pipes unavailable")
 
-        try:
-            self._proc.stdin.write(oid.encode("ascii") + b"\n")
-            self._proc.stdin.flush()
-        except OSError:
-            self._fail("Failed writing request to git cat-file --batch")
-
-        header = self._read_header_line()
+        header = self._read_header_line(pending_write=oid.encode("ascii") + b"\n")
         parts = header[:-1].split(b" ")
         if len(parts) != 3:
             self._fail("Missing or malformed Git object in cat-file --batch")
@@ -1812,8 +2230,8 @@ class _CatFileBatch:
             resp_oid = parts[0].decode("ascii", errors="strict")
             obj_type = parts[1].decode("ascii", errors="strict")
             size_str = parts[2].decode("ascii", errors="strict")
-        except UnicodeDecodeError:
-            self._fail("Non-ASCII header from git cat-file --batch")
+        except UnicodeDecodeError as exc:
+            self._fail("Non-ASCII header from git cat-file --batch", cause=exc)
 
         if resp_oid != oid or obj_type not in ("blob", "tree", "commit", "tag"):
             self._fail("Mismatched OID or unknown object type from cat-file --batch")
@@ -1836,23 +2254,25 @@ class _CatFileBatch:
             self._fail(f"Unexpected Git object type (expected {expected_type})")
         return obj_type, payload
 
-    def _abort(self) -> None:
+    def _abort(self, *, first_err: BaseException | None = None) -> None:
         self._closed = True
         self._failed = True
         self._cache.clear()
         self._buf.clear()
-        if self._proc.poll() is None:
-            try:
-                self._proc.kill()
-            except OSError:
-                pass
-            try:
-                self._proc.wait()
-            except OSError:
-                pass
-        _safe_close_pipe(self._proc.stdin)
-        _safe_close_pipe(self._proc.stdout)
-        _safe_close_pipe(self._proc.stderr)
+
+        def _term_reap() -> None:
+            if not self._reaped:
+                self._reaped = _terminate_and_reap_process_group(self._proc, self._cleanup_notes)
+
+        _run_cleanup_steps_preserving_interrupts(
+            first_err,
+            [
+                _term_reap,
+                lambda: _safe_close_pipe(self._proc.stdin, self._cleanup_notes),
+                lambda: _safe_close_pipe(self._proc.stdout, self._cleanup_notes),
+                lambda: _safe_close_pipe(self._proc.stderr, self._cleanup_notes),
+            ],
+        )
 
     def close(self) -> None:
         if self._failed:
@@ -1864,27 +2284,40 @@ class _CatFileBatch:
         extra_buf = bytes(self._buf)
         self._buf.clear()
 
-        sel = selectors.DefaultSelector()
-        rc: int | None = None
+        sel: selectors.BaseSelector | None = None
+        first_err: BaseException | None = None
         try:
-            _safe_close_pipe(self._proc.stdin)
+            _safe_close_pipe(self._proc.stdin, self._cleanup_notes)
             if extra_buf:
                 self._fail("Unexpected trailing stdout from git cat-file --batch")
 
             assert self._proc.stdout is not None and self._proc.stderr is not None
-            if not self._stdout_eof:
-                sel.register(self._proc.stdout, selectors.EVENT_READ, data="stdout")
-            if not self._stderr_eof:
-                sel.register(self._proc.stderr, selectors.EVENT_READ, data="stderr")
+            try:
+                sel = selectors.DefaultSelector()
+                if not self._stdout_eof:
+                    sel.register(self._proc.stdout, selectors.EVENT_READ, data="stdout")
+                if not self._stderr_eof:
+                    sel.register(self._proc.stderr, selectors.EVENT_READ, data="stderr")
+            except (OSError, ValueError) as exc:
+                self._fail("Selector setup error draining git cat-file --batch", cause=exc)
 
             while sel.get_map():
-                for key, _ in sel.select():
+                try:
+                    events = sel.select()
+                except (OSError, ValueError) as exc:
+                    self._fail("Selector error draining git cat-file --batch", cause=exc)
+                for key, _ in events:
                     try:
                         chunk = os.read(key.fd, 65536)
-                    except OSError:
-                        self._fail("I/O error draining git cat-file --batch")
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        self._fail("I/O error draining git cat-file --batch", cause=exc)
                     if not chunk:
-                        sel.unregister(key.fileobj)
+                        try:
+                            sel.unregister(key.fileobj)
+                        except (OSError, ValueError, KeyError) as exc:
+                            self._fail("Selector error unregistering pipe on close", cause=exc)
                         if key.data == "stdout":
                             self._stdout_eof = True
                         else:
@@ -1898,34 +2331,48 @@ class _CatFileBatch:
                         if self._stderr_total > GIT_STDERR_LIMIT:
                             self._fail("Git cat-file stderr exceeded 64 KiB limit")
 
-            rc = self._proc.wait()
+            try:
+                rc = self._proc.wait()
+                self._reaped = True
+            except OSError as exc:
+                self._fail("Failed waiting for git cat-file --batch exit", cause=exc)
             if rc != 0:
                 self._failed = True
                 raise CheckError(f"git cat-file --batch exited with status {rc}")
+        except (CheckError, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            first_err = exc
+            if not self._failed:
+                self._abort(first_err=exc)
+            raise
         finally:
-            try:
-                sel.close()
-            except OSError:
-                pass
-            if rc is None and self._proc.poll() is None:
-                try:
-                    self._proc.kill()
-                except OSError:
-                    pass
-                try:
-                    self._proc.wait()
-                except OSError:
-                    pass
-            _safe_close_pipe(self._proc.stdin)
-            _safe_close_pipe(self._proc.stdout)
-            _safe_close_pipe(self._proc.stderr)
+            def _close_sel() -> None:
+                if sel is not None:
+                    try:
+                        sel.close()
+                    except OSError as exc:
+                        self._cleanup_notes.append(f"sel_close:{type(exc).__name__}")
+
+            def _ensure_reaped() -> None:
+                if not self._reaped:
+                    self._reaped = _terminate_and_reap_process_group(self._proc, self._cleanup_notes)
+
+            _run_cleanup_steps_preserving_interrupts(
+                first_err,
+                [
+                    _close_sel,
+                    _ensure_reaped,
+                    lambda: _safe_close_pipe(self._proc.stdin, self._cleanup_notes),
+                    lambda: _safe_close_pipe(self._proc.stdout, self._cleanup_notes),
+                    lambda: _safe_close_pipe(self._proc.stderr, self._cleanup_notes),
+                ],
+            )
 
     def __enter__(self) -> _CatFileBatch:
         return self
 
-    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
         if exc_type is not None:
-            self._abort()
+            self._abort(first_err=exc_val)
         else:
             self.close()
 
@@ -1994,8 +2441,11 @@ def _parse_tag_object(payload: bytes) -> tuple[str, str, str]:
     return target_oid, target_type, tag_name
 
 
+ALLOWED_GIT_TREE_MODES = frozenset({"100644", "100755", "120000", "40000", "160000"})
+
+
 def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
-    """Parse raw Git tree payload into {name: (mode_str, oid_hex)}."""
+    """Parse raw Git tree payload into {name: (mode_str, oid_hex)} per DECISIONS-20 §3."""
     entries: dict[str, tuple[str, str]] = {}
     i = 0
     n = len(payload)
@@ -2007,6 +2457,8 @@ def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
             mode = payload[i:sp].decode("ascii", errors="strict")
         except UnicodeDecodeError as exc:
             raise CheckError("Non-ASCII mode in Git tree entry") from exc
+        if mode not in ALLOWED_GIT_TREE_MODES:
+            raise CheckError("Invalid Git tree entry mode")
         nul = payload.find(b"\0", sp + 1)
         if nul < 0 or nul + 21 > n:
             raise CheckError("Malformed Git tree entry (truncated)")
@@ -2014,6 +2466,8 @@ def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
             name = payload[sp + 1:nul].decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise CheckError("Invalid UTF-8 entry name in Git tree") from exc
+        if not name or "/" in name or "\x00" in name or name in (".", "..", ".git"):
+            raise CheckError("Invalid Git tree entry name")
         oid = payload[nul + 1:nul + 21].hex()
         if name in entries:
             raise CheckError("Duplicate entry name in Git tree")
@@ -2023,33 +2477,39 @@ def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
 
 
 class StrictOfflineGitReader:
-    """Offline 6-command strict Git reader per SCHEMAS-v10 §10 & DECISIONS-16.
+    """Offline 6-command strict Git reader per SCHEMAS-v10 §10, DECISIONS-16 & DECISIONS-20.
 
-    Re-checks repository admission and /usr/bin/git SHA-256 before subprocess launches
-    and on clean close (N-3), permanently invalidates all state/caches on any failure
-    or close (B-2), and never invokes ls-remote.
+    Holds open directory descriptors for ``checkout`` and ``.git`` throughout its lifetime
+    (preventing inode reuse while open), re-checks repository admission and ``/usr/bin/git``
+    SHA-256 before subprocess launches and on clean close, permanently invalidates all
+    state/caches on any failure or close, and never invokes ``ls-remote``.
     """
 
     def __init__(self, checkout: str, *, git_pin: dict[str, str]) -> None:
         validate_private_abs_path(checkout, label="checkout")
         verify_git_pin(git_pin)
-        checkout_id, git_id = admit_repository(checkout)
+        checkout_fd, checkout_id, git_fd, git_id = _admit_repository_open(checkout)
 
         self._checkout = checkout
         self._git_pin = dict(git_pin)
+        self._checkout_fd: int | None = checkout_fd
+        self._git_fd: int | None = git_fd
         self._checkout_id = checkout_id
         self._git_id = git_id
         self._closed = False
         self._failed = False
+        self._cleanup_notes: list[str] = []
         self._tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._commits: dict[str, tuple[str, tuple[str, ...]]] = {}
         self._first_parent_chain: tuple[str, ...] = ()
         self._first_parent_index: dict[str, int] = {}
         self._v03_tag_cache: tuple[str, str] | None = None
-        self._batch = _CatFileBatch(checkout)
+        self._batch: _CatFileBatch | None = None
 
         initialized = False
+        first_err: BaseException | None = None
         try:
+            self._batch = _CatFileBatch(checkout)
             # Command 1: rev-parse --is-shallow-repository
             shallow = self._run_git(["rev-parse", "--is-shallow-repository"])
             if shallow != b"false\n":
@@ -2093,35 +2553,77 @@ class StrictOfflineGitReader:
             self._load_full_reachable_graph(self._main_pin)
             self._verify_first_parent_chain()
             initialized = True
+        except (CheckError, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            first_err = exc
+            raise
         finally:
             if not initialized:
-                self._abort()
+                self._abort(first_err=first_err)
 
     def _ensure_usable(self) -> None:
-        if self._closed or self._failed or self._batch._closed or self._batch._failed:
+        if (
+            self._closed
+            or self._failed
+            or self._batch is None
+            or self._batch._closed
+            or self._batch._failed
+            or self._checkout_fd is None
+            or self._git_fd is None
+        ):
             self._abort()
             raise CheckError("StrictOfflineGitReader is closed or failed")
 
     def _recheck_repo_and_git(self) -> None:
+        if self._checkout_fd is None or self._git_fd is None:
+            raise CheckError("Repository directory descriptors are closed")
         verify_git_pin(self._git_pin)
+        try:
+            held_co_st = os.fstat(self._checkout_fd)
+            held_git_st = os.fstat(self._git_fd)
+        except OSError as exc:
+            raise CheckError("Failed inspecting held repository directory descriptors") from exc
+        held_co_id = (held_co_st.st_dev, held_co_st.st_ino)
+        held_git_id = (held_git_st.st_dev, held_git_st.st_ino)
         cur_checkout_id, cur_git_id = admit_repository(self._checkout)
-        if cur_checkout_id != self._checkout_id or cur_git_id != self._git_id:
+        if (
+            cur_checkout_id != held_co_id
+            or cur_git_id != held_git_id
+            or cur_checkout_id != self._checkout_id
+            or cur_git_id != self._git_id
+        ):
             raise CheckError("Repository checkout or .git directory was replaced during operation")
 
     def _run_git(self, git_args: list[str]) -> bytes:
+        ok = False
+        first_err: BaseException | None = None
         try:
             self._recheck_repo_and_git()
-            return _run_capped_git(self._checkout, git_args)
-        except CheckError:
-            self._abort()
+            out = _run_capped_git(self._checkout, git_args)
+            ok = True
+            return out
+        except (CheckError, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            first_err = exc
             raise
+        finally:
+            if not ok:
+                self._abort(first_err=first_err)
 
     def _read_batch_object(self, oid: str, *, expected_type: str | None = None) -> tuple[str, bytes]:
-        try:
-            return self._batch.read_object(oid, expected_type=expected_type)
-        except CheckError:
+        if self._batch is None:
             self._abort()
+            raise CheckError("StrictOfflineGitReader is closed or failed")
+        ok = False
+        first_err: BaseException | None = None
+        try:
+            res = self._batch.read_object(oid, expected_type=expected_type)
+            ok = True
+            return res
+        except (CheckError, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            first_err = exc
             raise
+        finally:
+            if not ok:
+                self._abort(first_err=first_err)
 
     @property
     def checkout(self) -> str:
@@ -2352,11 +2854,38 @@ class StrictOfflineGitReader:
         self._first_parent_index.clear()
         self._v03_tag_cache = None
 
-    def _abort(self) -> None:
+    def _release_dir_fds(self) -> None:
+        git_fd = self._git_fd
+        self._git_fd = None
+        co_fd = self._checkout_fd
+        self._checkout_fd = None
+        if git_fd is not None:
+            try:
+                os.close(git_fd)
+            except OSError as exc:
+                self._cleanup_notes.append(f"close_git_fd:{type(exc).__name__}")
+        if co_fd is not None:
+            try:
+                os.close(co_fd)
+            except OSError as exc:
+                self._cleanup_notes.append(f"close_checkout_fd:{type(exc).__name__}")
+
+    def _abort(self, *, first_err: BaseException | None = None) -> None:
         self._closed = True
         self._failed = True
         self._clear_state()
-        self._batch._abort()
+
+        def _abort_batch() -> None:
+            if self._batch is not None:
+                self._batch._abort(first_err=first_err)
+
+        _run_cleanup_steps_preserving_interrupts(
+            first_err,
+            [
+                _abort_batch,
+                self._release_dir_fds,
+            ],
+        )
 
     def close(self) -> None:
         if self._failed:
@@ -2365,20 +2894,28 @@ class StrictOfflineGitReader:
             return
         self._closed = True
         self._clear_state()
+        ok = False
+        first_err: BaseException | None = None
         try:
             self._recheck_repo_and_git()
-            self._batch.close()
-        except CheckError:
-            self._failed = True
-            self._batch._abort()
+            if self._batch is not None:
+                self._batch.close()
+            ok = True
+        except (CheckError, KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            first_err = exc
             raise
+        finally:
+            if not ok:
+                self._abort(first_err=first_err)
+            else:
+                self._release_dir_fds()
 
     def __enter__(self) -> StrictOfflineGitReader:
         return self
 
-    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
         if exc_type is not None:
-            self._abort()
+            self._abort(first_err=exc_val)
         else:
             self.close()
 
@@ -2742,7 +3279,7 @@ def _validate_private_core_wheel(obj: Any, *, label: str) -> dict[str, Any]:
         imp_name, rel_file = pair
         if type(imp_name) is not str or not imp_name:
             raise CheckError(f"{label}.modules[{idx}][0]: expected non-empty import name")
-        validate_repo_relative_path(rel_file, label=f"{label}.modules[{idx}][1]")
+        validate_wheel_member_path(rel_file, label=f"{label}.modules[{idx}][1]")
         if prev_name is not None and not (prev_name < imp_name):
             raise CheckError(f"{label}.modules: must be strictly sorted by unique import_name")
         prev_name = imp_name
@@ -2801,13 +3338,14 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
     imp = rec["import_paths"]
     if type(imp) is not list or not imp:
         raise CheckError(f"{label}.import_paths: expected non-empty list")
+    wheel_roots = {rec["numpy_root"], fw["root"]}
     seen_imp: set[str] = set()
     for item in imp:
         parts = validate_private_abs_path(item, label=f"{label}.import_paths")
         if item in seen_imp:
             raise CheckError(f"{label}.import_paths: duplicate entry rejected")
         seen_imp.add(item)
-        if _has_site_or_dist_packages(parts):
+        if item not in wheel_roots and _has_site_or_dist_packages(parts):
             raise CheckError(f"{label}.import_paths: site-packages/dist-packages rejected")
 
     if rec["numpy_root"] == fw["root"]:
@@ -2984,6 +3522,7 @@ def bootstrap_checker_context(
     validate_private_abs_path(running_checkout, label="bootstrap.running_checkout")
 
     verify_preauth_loaded_modules(running_checkout)
+    verify_default_sys_path(default_sys_path, expected_checkout=running_checkout)
 
     # Step 3: read initially untrusted bootstrap expectation and extract only 'git'
     env_path = f"{running_checkout}/validation/v03-fit-environment.json"
@@ -3027,6 +3566,7 @@ def bootstrap_checker_context(
             default_sys_path=default_sys_path,
             numpy_root=deployment["runtime"]["numpy_root"],
             formal_wheel_root=deployment["runtime"]["formal_wheel"]["root"],
+            stdlib_roots=stdlib_roots,
         )
 
         cmp_map = matrix_auth["comparison_code_sha256"]
@@ -3213,7 +3753,13 @@ def _validate_difference(obj: Any, *, label: str) -> dict[str, Any]:
         raise CheckError(f"{label}.reference: invalid decimal string")
     _require_nonnegative_decimal(rec["absolute"], label=f"{label}.absolute")
     _require_nonnegative_decimal(rec["normalized"], label=f"{label}.normalized")
-    if rec["relative"] is not None:
+    ref_is_zero = Decimal(rec["reference"]) == 0
+    if ref_is_zero:
+        if rec["relative"] is not None:
+            raise CheckError(f"{label}.relative: must be null when reference is zero")
+    else:
+        if rec["relative"] is None:
+            raise CheckError(f"{label}.relative: must not be null when reference is non-zero")
         _require_nonnegative_decimal(rec["relative"], label=f"{label}.relative")
     return rec
 
