@@ -30,6 +30,7 @@ import selectors
 import signal
 import stat
 import subprocess
+import sys
 from datetime import datetime, timezone
 
 from validation.v03_artifacts import (
@@ -240,6 +241,101 @@ def _authorization_reference(value, stage, label):
     return value
 
 
+# Cleanup that keeps the first error.
+
+
+class _Cleanup:
+    """Run cleanup steps one by one and keep what each of them raises.
+
+    A step that fails never stops the steps after it. A descriptor is closed once:
+    after a failed close its number may already belong to something else, so it is
+    never closed again, and it is kept in ``unconfirmed`` instead.
+    """
+
+    def __init__(self):
+        self.notes, self.interruptions, self.unconfirmed = [], [], []
+
+    def attempt(self, step, *arguments):
+        try:
+            step(*arguments)
+        except Exception as error:
+            self.notes.append(error)
+        except BaseException as error:
+            self.notes.append(error)
+            self.interruptions.append(error)
+        else:
+            return True
+        return False
+
+    def close(self, descriptors):
+        for descriptor in descriptors:
+            if not self.attempt(os.close, descriptor):
+                self.unconfirmed.append(descriptor)
+
+    def settle(self, first):
+        """After the cleanup of a failure: an interruption met on the way is raised from it."""
+        if self.interruptions and isinstance(first, Exception):
+            raise self.interruptions[0] from first
+
+    def require_clean(self, message):
+        """After the cleanup of a success: whatever went wrong fails the operation."""
+        if self.interruptions:
+            raise self.interruptions[0]
+        if self.notes:
+            raise AuthorityError(message)
+
+
+class _Closing:
+    """Close descriptors when a block ends, each once, without hiding the block's error."""
+
+    def __init__(self, message):
+        self.descriptors, self._message = [], message
+
+    def __enter__(self):
+        return self.descriptors
+
+    def __exit__(self, kind, first, traceback):
+        cleanup = _Cleanup()
+        cleanup.close(self.descriptors)
+        if first is None:
+            cleanup.require_clean(self._message)
+        else:
+            cleanup.settle(first)
+        return False
+
+
+# The interpreter's own archive entry on the import path.
+
+
+def require_standard_zip(paths, stdlib):
+    """Check the one archive entry that an import path may have. Return it, or None.
+
+    ``paths`` is a default import path or an approved list, ``stdlib`` the directory
+    of the standard library that is really in use. At most one entry may name an
+    archive. It must be the first entry and exactly the interpreter's conventional
+    one: ``python<major><minor>.zip`` beside the standard library directory, for the
+    running interpreter. No file or link may exist there. This allows no new path.
+    """
+    if type(paths) not in (list, tuple) or not all(type(item) is str for item in paths):
+        raise AuthorityError("Import paths: expected a list of paths")
+    if not private_path(stdlib):
+        raise AuthorityError("Import paths: the standard library path is not written canonically")
+    name = f"python{sys.version_info[0]}{sys.version_info[1]}.zip"
+    expected = os.path.dirname(stdlib) + "/" + name
+    archives = [
+        position
+        for position, item in enumerate(paths)
+        if any(part.lower().endswith(".zip") for part in item.split("/"))
+    ]
+    if not archives:
+        return None
+    if archives != [0] or paths[0] != expected or not private_path(expected):
+        raise AuthorityError("Import paths: not the one standard archive entry in first place")
+    if os.path.lexists(expected):
+        raise AuthorityError("Import paths: the standard archive entry exists")
+    return expected
+
+
 # Repository admission. Nothing here runs Git.
 
 
@@ -330,21 +426,23 @@ def _open_admitted(checkout):
     """Admit a checkout and keep it open: (checkout fd, .git fd, identities, configuration).
 
     The caller closes the two descriptors. Every other descriptor is closed here, and
-    all of them when the checkout is refused.
+    all of them when the checkout is refused, each on its own.
     """
     try:
         root = open_directory(checkout)
     except ValueError:
         raise AuthorityError("The checkout is not a canonical real directory") from None
-    opened = [root]
+    opened, cleanup = [root], _Cleanup()
     try:
         identities, config = _admit(root, opened)
-    except BaseException:
-        for descriptor in opened:
-            os.close(descriptor)
+    except BaseException as first:
+        cleanup.close(opened)
+        cleanup.settle(first)
         raise
-    for descriptor in opened[2:]:
-        os.close(descriptor)
+    cleanup.close(opened[2:])
+    if cleanup.notes:
+        cleanup.close(opened[:2])
+    cleanup.require_clean("The checkout could not be closed")
     return root, opened[1], identities, config
 
 
@@ -360,8 +458,9 @@ def admit_repository(checkout):
     Returns the identities of the checkout and .git directories and the configuration bytes.
     """
     root, git, identities, config = _open_admitted(checkout)
-    os.close(root)
-    os.close(git)
+    cleanup = _Cleanup()
+    cleanup.close((root, git))
+    cleanup.require_clean("The checkout could not be closed")
     return identities, config
 
 
@@ -374,19 +473,17 @@ def read_checkout_file(checkout, relative):
         directory = open_directory(checkout)
     except ValueError:
         raise AuthorityError("The checkout is not a canonical real directory") from None
-    try:
+    with _Closing("The checkout could not be closed") as opened:
+        opened.append(directory)
         for part in parts[:-1]:
-            child = _subdirectory(directory, part)
-            if child is None:
+            directory = _subdirectory(directory, part)
+            if directory is None:
                 raise AuthorityError("A required repository file is missing")
-            os.close(directory)
-            directory = child
+            opened.append(directory)
         try:
             return read_regular(directory, parts[-1])[0]
         except ValueError:
             raise AuthorityError("A required repository file is missing") from None
-    finally:
-        os.close(directory)
 
 
 def _require_git(sha256):
@@ -436,9 +533,7 @@ def _guarded(method):
         try:
             return method(owner, *arguments)
         except BaseException as first:
-            interruption = reader.abandon(first)
-            if interruption is not None and isinstance(first, Exception):
-                raise interruption from first
+            reader.fail(first)
             raise
 
     guarded.__name__, guarded.__doc__ = method.__name__, method.__doc__
@@ -464,6 +559,7 @@ class _Process:
         self._pending = b""
         self._selector = None
         self._pipes = {}
+        self._closed = set()
 
     def _prepare(self):
         if self._selector is not None:
@@ -546,34 +642,48 @@ class _Process:
             raise AuthorityError("A Git object is missing or truncated")
         return self.take(size)
 
-    def end(self):
-        """Read both pipes to their end, then wait for the direct child. Return its status."""
-        self.pump(lambda: False)
-        try:
-            status = self.process.wait()
-            self._close()
-        except OSError:
-            raise AuthorityError("A Git process could not be closed") from None
-        return status
+    def end(self, silent=False):
+        """Read both pipes to their end, then wait for the direct child. Return its status.
+
+        With ``silent`` no further output may come at all: its first byte is an error
+        at once, and nothing more is waited for.
+        """
+        self.pump((lambda: bool(self.output)) if silent else (lambda: False))
+        if silent and self.output:
+            raise AuthorityError("A Git batch reader wrote output that was not asked for")
+        cleanup = _Cleanup()
+        cleanup.attempt(self.process.wait)
+        self.release(cleanup)
+        cleanup.require_clean("A Git process could not be closed")
+        return self.process.returncode
 
     def close_input(self):
         stream = self.process.stdin
         try:
             if self._selector is not None and stream.fileno() in self._selector.get_map():
                 self._selector.unregister(stream.fileno())
+            self._closed.add("stdin")
             stream.close()
         except OSError:
             raise AuthorityError("A Git process could not be closed") from None
 
-    def _close(self):
-        """Release every descriptor of this side. Closing a closed file object does nothing."""
+    def release(self, cleanup):
+        """Close the selector and each pipe of this side, each once and on its own.
+
+        A file object gives up its descriptor when its close is attempted, also when
+        that close reports an error. Such a pipe is counted as unconfirmed and is not
+        closed a second time.
+        """
         self._pipes.clear()
         selector, self._selector = self._selector, None
         if selector is not None:
-            selector.close()
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
-            if stream is not None:
-                stream.close()
+            cleanup.attempt(selector.close)
+        for name in ("stdin", "stdout", "stderr"):
+            stream = getattr(self.process, name)
+            if stream is not None and name not in self._closed:
+                self._closed.add(name)
+                if not cleanup.attempt(stream.close):
+                    cleanup.unconfirmed.append(name)
 
     def _owned(self):
         """Ask once, without reaping, whether the direct child is still ours.
@@ -585,20 +695,22 @@ class _Process:
         result = os.waitid(os.P_PID, self.process.pid, flags)
         if result is None:
             return "running"
-        if result.si_pid != self.process.pid:
+        ended = (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)
+        if getattr(result, "si_pid", None) != self.process.pid:
             raise ChildProcessError("another process answered")
+        if getattr(result, "si_code", None) not in ended:
+            raise ChildProcessError("not an exit")
         return "ended"
 
-    def destroy(self, attempt):
+    def destroy(self, cleanup):
         """Stop the process group, close this side and reap, each step on its own.
 
-        ``attempt(step)`` runs one step and keeps what it raises. A signal is sent
-        only right after one check that the direct child is still unreaped, so that
-        its ID cannot belong to anything else. When that check fails, nothing is
-        signalled or waited for and the process stays, unconfirmed. The pipes are
-        closed without waiting for anyone who holds them. The child is waited for
-        only after a signal reached it or it had ended. Otherwise it is asked once
-        without blocking.
+        A signal is sent only right after one check that the direct child is still
+        unreaped, so that its ID cannot belong to anything else. When that check
+        fails, nothing is signalled or waited for and the process stays, unconfirmed.
+        The pipes are closed without waiting for anyone who holds them. The child is
+        waited for only after a signal reached it or it had ended. Otherwise it is
+        asked once without blocking.
         """
         seen = {"owned": self.process.returncode is None, "ending": False}
 
@@ -617,12 +729,12 @@ class _Process:
             seen["ending"] = True
 
         if seen["owned"]:
-            attempt(signal_group)
+            cleanup.attempt(signal_group)
         if seen["owned"] and not seen["ending"]:
-            attempt(signal_child)
-        attempt(self._close)
+            cleanup.attempt(signal_child)
+        self.release(cleanup)
         if seen["owned"]:
-            attempt(self.process.wait if seen["ending"] else self.process.poll)
+            cleanup.attempt(self.process.wait if seen["ending"] else self.process.poll)
         self.confirmed = self.process.returncode is not None
 
 
@@ -650,13 +762,15 @@ class _StrictGit:
         self._checkout = checkout
         self._command = self._batch = None
         self._unreaped, self._cleanup_notes, self._failure = [], [], None
-        self._held = None
+        self._held, self._unconfirmed = None, []
         root, git, self._identities, self._config = _open_admitted(checkout)
         self._held = (root, git)
         try:
             self._git_sha256 = verify_git_pin(expectation_raw)
-        except BaseException:
-            self._release()
+        except BaseException as first:
+            cleanup = _Cleanup()
+            self._release(cleanup)
+            cleanup.settle(first)
             raise
         self._environment = {
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -682,11 +796,10 @@ class _StrictGit:
         if self._state != "open":
             raise AuthorityError("This Git reader failed and cannot be used again")
 
-    def _release(self):
-        """Close the two held descriptors, once."""
+    def _release(self, cleanup):
+        """Close the two held descriptors, each once and on its own."""
         held, self._held = self._held, None
-        for descriptor in held or ():
-            os.close(descriptor)
+        cleanup.close(held or ())
 
     def _recheck(self):
         """Compare the fixed path, reopened, with the held descriptors and what was admitted.
@@ -697,8 +810,9 @@ class _StrictGit:
         if signal.getsignal(signal.SIGCHLD) is not signal.SIG_DFL:
             raise AuthorityError("Git is started only with the default child signal handling")
         root, git, identities, config = _open_admitted(self._checkout)
-        os.close(root)
-        os.close(git)
+        cleanup = _Cleanup()
+        cleanup.close((root, git))
+        cleanup.require_clean("The checkout could not be closed")
         try:
             held = tuple((d.st_dev, d.st_ino) for d in map(os.fstat, self._held))
             held_config = read_regular(self._held[1], "config")[0]
@@ -853,17 +967,16 @@ class _StrictGit:
         batch = self._batch
         if batch is not None:
             batch.close_input()
-            status = batch.end()
+            status = batch.end(silent=True)
             self._batch = None
-            if batch.output:
-                raise AuthorityError("A Git command exceeded its output limit")
             if status:
                 raise AuthorityError("A Git command failed")
         self._recheck()
-        try:
-            self._release()
-        except OSError:
-            raise AuthorityError("The checkout could not be closed") from None
+        cleanup = _Cleanup()
+        self._release(cleanup)
+        self._cleanup_notes.extend(cleanup.notes)
+        self._unconfirmed.extend(cleanup.unconfirmed)
+        cleanup.require_clean("The checkout could not be closed")
         self._state = "finished"
 
     def abandon(self, first=None):
@@ -874,31 +987,35 @@ class _StrictGit:
         ``_cleanup_notes`` and not raised, so the first error stays the one the caller
         sees. The first interruption that arrives during the cleanup is returned
         after the remaining steps ran. A process that could not be confirmed as
-        reaped stays in ``_unreaped`` and is never signalled by its old ID. Safe to
-        repeat, and safe after a clean finish, which it leaves finished.
+        reaped stays in ``_unreaped`` and is never signalled by its old ID, and a
+        descriptor whose close failed stays in ``_unconfirmed`` and is never closed
+        again. Safe to repeat, and safe after a clean finish, which it leaves finished.
         """
         if self._state == "open":
             self._state = "failed"
             self._failure = first
-        interruptions = []
-
-        def attempt(step):
-            try:
-                step()
-            except Exception as error:
-                self._cleanup_notes.append(error)
-            except BaseException as error:
-                self._cleanup_notes.append(error)
-                interruptions.append(error)
-
+        cleanup = _Cleanup()
         jobs = [job for job in (self._command, self._batch) if job is not None]
         self._command = self._batch = None
         for job in jobs:
-            job.destroy(attempt)
+            job.destroy(cleanup)
             if not job.confirmed:
                 self._unreaped.append(job)
-        attempt(self._release)
-        return interruptions[0] if interruptions else None
+        self._release(cleanup)
+        self._cleanup_notes.extend(cleanup.notes)
+        self._unconfirmed.extend(cleanup.unconfirmed)
+        return cleanup.interruptions[0] if cleanup.interruptions else None
+
+    def fail(self, first):
+        """The one way to fail: record ``first``, clean up, and let an interruption through.
+
+        The caller raises ``first`` again when this returns. An interruption that
+        arrived during the cleanup is raised here instead, with ``first`` as its
+        cause, unless ``first`` is an interruption itself.
+        """
+        interruption = self.abandon(first)
+        if interruption is not None and isinstance(first, Exception):
+            raise interruption from first
 
 
 # History.
@@ -1155,8 +1272,12 @@ def verify_identity(history, identity, tag_object, revision):
         record = identity["registrations"][name]
         if REGISTRATIONS[name] is None or record != REGISTRATIONS[name]:
             raise AuthorityError("Identity: a registration is not the approved one")
-        if history.introduction(path) != record["commit"]:
+        added = history.introduction(path)
+        if added != record["commit"]:
             raise AuthorityError("Identity: a registration was not added once at its pin")
+        # Bound before the tag: the tagged commit is that addition or descends from it.
+        if added != revision and not history.reaches(revision, added):
+            raise AuthorityError("Identity: a registration was not merged before the tag")
         tagged = history.blob(revision, path)
         if tagged != history.blob(record["commit"], path) or _sha256(tagged) != record["sha256"]:
             raise AuthorityError("Identity: a tagged registration differs from its pin")
@@ -1390,8 +1511,8 @@ def read_authority(checkout, stage, reader=None):
         if name != "prediction" and (head != revision or status != b""):
             raise AuthorityError("The checkout is not the clean tagged revision")
         extra = None if reader is None else reader(history, tag_object, revision)
-    except BaseException:
-        git.abandon()
+    except BaseException as first:
+        git.fail(first)
         raise
     git.finish()
     return Authority(
@@ -1484,11 +1605,10 @@ def provision_root(path, purpose):
         directory = open_directory(path)
     except ValueError:
         raise AuthorityError("Root identity: not a canonical real directory") from None
-    try:
+    with _Closing("Root identity: the directory could not be closed") as opened:
+        opened.append(directory)
         raw = canonical_json({"schema": ROOT_SCHEMA, "purpose": purpose, "nonce": nonce})
         create_exclusive(directory, ROOT_ID, raw)
-    finally:
-        os.close(directory)
     return _sha256(raw)
 
 
@@ -1508,8 +1628,10 @@ class Root:
             raise AuthorityError("Root identity: not a canonical real directory") from None
         try:
             self._seen = self._observe(self.descriptor)
-        except BaseException:
-            self.close()
+        except BaseException as first:
+            cleanup = _Cleanup()
+            cleanup.attempt(self.close)
+            cleanup.settle(first)
             raise
 
     def _observe(self, descriptor):
@@ -1536,16 +1658,18 @@ class Root:
             again = open_directory(self._identity["path"])
         except ValueError:
             raise AuthorityError("Root identity: the directory was replaced") from None
-        try:
+        with _Closing("Root identity: the directory could not be closed") as opened:
+            opened.append(again)
             if self._observe(again) != self._seen or self._observe(self.descriptor) != self._seen:
                 raise AuthorityError("Root identity: the directory was replaced")
-        finally:
-            os.close(again)
 
     def close(self):
-        if self.descriptor is not None:
-            os.close(self.descriptor)
-            self.descriptor = None
+        """Close the root once. A failed close is not tried again."""
+        descriptor, self.descriptor = self.descriptor, None
+        if descriptor is not None:
+            cleanup = _Cleanup()
+            cleanup.close((descriptor,))
+            cleanup.require_clean("Root identity: the directory could not be closed")
 
 
 def open_root(identity, purpose):
