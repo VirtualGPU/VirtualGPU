@@ -4124,6 +4124,34 @@ def test_root_is_closed_and_forgotten_when_handing_it_over_fails(deployed, monke
     assert descriptors() == before
 
 
+@pytest.mark.parametrize("name", ("_environment", "_pin", "_pin_attempted", "_state"))
+def test_reader_builds_all_it_needs_before_it_holds_a_descriptor(cloned, name):
+    """What a new reader sets besides its descriptors: failing there leaves nothing open."""
+    order, error = [], RuntimeError("fixture")
+
+    class Reader(approvals._StrictGit):
+        failing = None
+
+        def __setattr__(self, attribute, value):
+            order.append(attribute)
+            if attribute == Reader.failing:
+                raise error
+            super().__setattr__(attribute, value)
+
+    before = descriptors()
+    Reader(str(cloned.clone), EXPECTATION).abandon()
+    # The environment and the pin state are in place before the keeper is even made.
+    built, keeper = ("_environment", "_pin", "_pin_attempted"), order.index("_releases")
+    assert all(order.index(attribute) < keeper for attribute in built)
+    # After that, only what is taken into the keeper and checked inside its boundary.
+    assert order[keeper + 1 :][:4] == ["_identities", "_config", "_held", "_git_sha256"]
+    assert order[keeper + 5] == "_state" and descriptors() == before
+    Reader.failing = name
+    with pytest.raises(RuntimeError) as caught:
+        Reader(str(cloned.clone), EXPECTATION)
+    assert caught.value is error and descriptors() == before
+
+
 class Failing(set):
     """The set of released parts of one process, made to fail when one part is added."""
 

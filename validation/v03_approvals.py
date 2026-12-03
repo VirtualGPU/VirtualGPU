@@ -767,21 +767,6 @@ class _StrictGit:
         self._checkout = checkout
         self._command = self._batch = None
         self._unreaped, self._failure, self._held = [], None, None
-        # The one keeper of everything this reader has to release, for all its life.
-        self._releases = _closing("The checkout could not be closed")
-        try:
-            root, git, others, self._identities, self._config = _admit_into(
-                self._releases, checkout
-            )
-            self._held = (root, git)
-            # Stop at the first close that fails: nothing more is opened after it.
-            all(self._releases.release(descriptor) for descriptor in others)
-            self._releases.settle()
-            self._git_sha256 = verify_git_pin(expectation_raw)
-        except BaseException as first:
-            self._held = None
-            self._releases.abort(first)
-            raise
         self._environment = {
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -795,7 +780,24 @@ class _StrictGit:
         }
         self._pin = None
         self._pin_attempted = False
-        self._state = "open"
+        # Everything else this reader needs is built above: once a descriptor is held,
+        # nothing is done outside the boundary that releases it again.
+        # The one keeper of everything this reader has to release, for all its life.
+        self._releases = _closing("The checkout could not be closed")
+        try:
+            root, git, others, self._identities, self._config = _admit_into(
+                self._releases, checkout
+            )
+            self._held = (root, git)
+            # Stop at the first close that fails: nothing more is opened after it.
+            all(self._releases.release(descriptor) for descriptor in others)
+            self._releases.settle()
+            self._git_sha256 = verify_git_pin(expectation_raw)
+            self._state = "open"
+        except BaseException as first:
+            self._held = None
+            self._releases.abort(first)
+            raise
 
     def _reader(self):
         return self

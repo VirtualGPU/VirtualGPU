@@ -507,15 +507,23 @@ def publish_exclusive(directory, name, raw):
         _write_new(directory, temporary, raw)
     except OSError:
         raise PublicationInterrupted() from None
+    # Prepared before the link, so that nothing has to be built once its answer is known.
+    exists, held = FileExistsError("The file already exists"), Releases(PublicationInterrupted)
+
+    def remove():
+        os.unlink(temporary, dir_fd=directory)
+
     try:
         os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
     except FileExistsError:
-        # The target appeared after the first check. That is the error, known now. This
-        # call wrote only its own temporary file, which the keeper removes afterwards:
-        # what that meets does not replace the error, and an interruption carries it.
-        with Releases(PublicationInterrupted) as held:
-            held.hold(temporary, lambda: os.unlink(temporary, dir_fd=directory))
-            raise FileExistsError("The file already exists") from None
+        # The target appeared after the first check. That is the error, recorded before
+        # anything else runs. This call wrote only its own temporary file, which the
+        # keeper removes afterwards: what that meets does not replace the error, and an
+        # interruption carries it.
+        held.operation(exists)
+        held.hold(temporary, remove)
+        held.abort(exists)
+        raise exists from None
     except OSError:
         raise PublicationInterrupted() from None
     try:

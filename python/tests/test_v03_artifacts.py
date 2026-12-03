@@ -945,6 +945,40 @@ def test_no_descriptor_is_left_open_whichever_recording_fails(tmp_path, monkeypa
 # A target that appears during publication is the first error.
 
 
+def test_target_that_appears_is_recorded_before_its_cleanup_is_handed_over(tmp_path, monkeypatch):
+    """The keeper exists before the link, and knows the error before it is given the cleanup."""
+    events, real_init, real_hold = [], artifacts.Releases.__init__, artifacts.Releases.hold
+    real_link = os.link
+
+    def init(keeper, *arguments):
+        events.append("keeper")
+        real_init(keeper, *arguments)
+
+    def link(source, target, **options):
+        events.append("link")
+        (tmp_path / "result.json").write_bytes(b"other writer\n")
+        return real_link(source, target, **options)
+
+    def hold(keeper, label, release):
+        # The earliest thing this keeper knows of at this moment.
+        events.append(keeper.operation(None))
+        return real_hold(keeper, label, release)
+
+    descriptor = artifacts.open_directory(str(tmp_path))
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.os, "link", link)
+        patch.setattr(artifacts.Releases, "hold", hold)
+        events.clear()
+        patch.setattr(artifacts.Releases, "__init__", init)
+        with pytest.raises(FileExistsError) as caught:
+            artifacts.publish_exclusive(descriptor, "result.json", b"complete\n")
+    # No keeper is built after the link. The cleanup is handed to one that has the error.
+    assert events[-2:] == ["link", caught.value] and "keeper" in events[:-2]
+    assert str(caught.value) == "The file already exists" and caught.value.__cause__ is None
+    assert os.listdir(tmp_path) == ["result.json"]
+    os.close(descriptor)
+
+
 def racing_publication(tmp_path, monkeypatch, cleanup):
     """Publish while another writer creates the target, and make removing the temporary fail."""
     descriptor = artifacts.open_directory(str(tmp_path))
