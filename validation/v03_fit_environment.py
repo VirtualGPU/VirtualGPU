@@ -189,7 +189,7 @@ def _digest(value):
 def _expectation(raw):
     expected = _shape(
         read_canonical(raw),
-        ("python", "git", "numpy", "libraries", "openblas_version", "threads"),
+        ("python", "git", "numpy", "libraries", "openblas_version", "threads", "dependency_wheels"),
         "tagged numerical expectation",
     )
     python = _shape(
@@ -222,7 +222,68 @@ def _expectation(raw):
         if pin["distribution"] != "numpy" or not _digest(pin["sha256"]):
             raise ValueError("The tagged numerical wheel role differs")
         _wheel_member(pin["member"])
+    _dependency_pins(expected["dependency_wheels"])
     return expected
+
+
+def _dependency_pins(rows):
+    if type(rows) is not list:
+        raise ValueError("The tagged dependency wheel list is invalid")
+    pins = {}
+    for row in rows:
+        _shape(row, ("distribution", "version", "wheel_sha256", "roles"), "dependency wheel pin")
+        distribution = row["distribution"]
+        if (
+            type(distribution) is not str
+            or not distribution
+            or distribution in pins
+            or distribution in ("numpy", "virtualgpu")
+            or type(row["version"]) is not str
+            or not row["version"]
+            or not _digest(row["wheel_sha256"])
+            or type(row["roles"]) is not list
+        ):
+            raise ValueError("The tagged dependency wheel pin is invalid")
+        members = set()
+        for role in row["roles"]:
+            _shape(role, ("distribution", "member", "sha256"), "dependency native role")
+            member = _wheel_member(role["member"])
+            if (
+                role["distribution"] != distribution
+                or not _digest(role["sha256"])
+                or member in members
+            ):
+                raise ValueError("The tagged dependency native role is invalid")
+            members.add(member)
+        pins[distribution] = row
+    if list(pins) != sorted(pins):
+        raise ValueError("The tagged dependency wheel pins are not ordered")
+    return pins
+
+
+def _dependency_paths(rows, pins):
+    if type(rows) is not list:
+        raise ValueError("The deployed dependency wheel list is invalid")
+    seen = set()
+    roots = []
+    for row in rows:
+        _shape(row, ("distribution", "wheel", "root"), "deployed dependency wheel")
+        name = row["distribution"]
+        if (
+            type(name) is not str
+            or name not in pins
+            or name in seen
+            or not private_path(row["wheel"])
+            or not private_path(row["root"])
+        ):
+            raise ValueError("The deployed dependency wheels differ from the tagged pins")
+        seen.add(name)
+        roots.append(row["root"])
+    if seen != pins.keys():
+        raise ValueError("The deployed dependency wheels differ from the tagged pins")
+    if roots != sorted(set(roots)):
+        raise ValueError("The deployed dependency wheel roots are not unique and ordered")
+    return tuple((row, pins[row["distribution"]]) for row in rows)
 
 
 def _wheel_member(name):
@@ -247,12 +308,13 @@ def _wheel_member(name):
     return name
 
 
-def _wheel_archive(path, expected_digest, distribution, version):
+def _wheel_archive(path, expected_digest, distribution, version, *, native_roles=None):
     raw = read_private_file(path)
     if sha256(raw).hexdigest() != expected_digest:
         raise ValueError("Numerical wheel archive SHA-256 differs")
     members = {}
     names = set()
+    native = {}
     with ZipFile(io.BytesIO(raw)) as wheel:
         for entry in wheel.infolist():
             name = _wheel_member(
@@ -267,7 +329,14 @@ def _wheel_archive(path, expected_digest, distribution, version):
             names.add(name)
             if not entry.is_dir():
                 with wheel.open(entry) as stream:
+                    header = stream.read(4) if native_roles is not None else None
+                    if header is not None:
+                        stream.seek(0)
                     digest = file_digest(stream, "sha256").digest()
+                if header == b"\x7fELF" or (
+                    native_roles is not None and re.search(r"\.so(?:\..+)?$", name)
+                ):
+                    native[name] = digest.hex()
                 members[name] = (digest, entry.file_size, bool(mode & 0o111))
         records = [name for name in members if name.endswith(".dist-info/RECORD")]
         if len(records) != 1 or len(PurePosixPath(records[0]).parts) != 2:
@@ -280,6 +349,8 @@ def _wheel_archive(path, expected_digest, distribution, version):
         if metadata.get_all("Name") != [distribution] or metadata.get_all("Version") != [version]:
             raise ValueError("Numerical wheel distribution or version differs")
         _require_record(wheel.read(record).decode("utf-8"), record, members)
+    if native_roles is not None and native != native_roles:
+        raise ValueError("Dependency wheel native members differ from the tagged roles")
     return members
 
 
@@ -342,6 +413,21 @@ def _wheel_module(member):
     return None
 
 
+def _require_disjoint_wheel_modules(wheels):
+    """No wheel may claim an importable package or module of another wheel."""
+    owners = {}
+    for root, members in wheels.items():
+        for member in members:
+            module = _wheel_module(member)
+            if module is None:
+                continue
+            package = module.partition(".")[0]
+            if package.isidentifier() and (
+                package in sys.stdlib_module_names or owners.setdefault(package, root) != root
+            ):
+                raise ValueError("Approved wheel roots contain shadowing importable modules")
+
+
 def _core_modules(rows, members):
     declared = {}
     if type(rows) is not list:
@@ -395,18 +481,23 @@ def _stdlib(declared):
     return roots
 
 
-def _import_paths(paths, default_paths, numpy_root, core_root, checkout):
-    if not private_path(numpy_root) or not private_path(core_root) or numpy_root == core_root:
+def _import_paths(paths, default_paths, numpy_root, core_root, checkout, dependency_roots=()):
+    roots = (numpy_root, core_root, *dependency_roots)
+    if not all(private_path(root) for root in roots) or any(
+        _inside(left, right)
+        for i, left in enumerate(roots)
+        for j, right in enumerate(roots)
+        if i != j
+    ):
         raise ValueError("Invalid or aliased wheel extraction roots")
-    expected_roots = {numpy_root, core_root}
     if (
         type(paths) is not list
         or not all(private_path(path) for path in paths)
-        or len(paths) != len(default_paths) + 3
+        or len(paths) != len(default_paths) + len(roots) + 1
         or len(set(paths)) != len(paths)
         or paths[: len(default_paths)] != default_paths
         or paths[-1] != checkout
-        or expected_roots != set(paths[len(default_paths) : -1])
+        or set(roots) != set(paths[len(default_paths) : -1])
         or any({"site-packages", "dist-packages"} & set(path.split("/")) for path in paths)
     ):
         raise ValueError("Approved import paths differ from the isolated startup order")
@@ -434,6 +525,7 @@ class ProducerRuntime:
                 "numpy_wheel",
                 "numpy_root",
                 "formal_wheel",
+                "dependency_wheels",
                 "libraries",
                 "standard_library",
                 "import_paths",
@@ -453,6 +545,9 @@ class ProducerRuntime:
             ),
             "formal wheel",
         )
+        self.dependencies = _dependency_paths(
+            runtime["dependency_wheels"], _dependency_pins(self.expected["dependency_wheels"])
+        )
         self.paths = tuple(
             _import_paths(
                 runtime["import_paths"],
@@ -460,6 +555,7 @@ class ProducerRuntime:
                 runtime["numpy_root"],
                 self.core["root"],
                 self.checkout,
+                tuple(row["root"] for row, _ in self.dependencies),
             )
         )
         self.stdlib = _stdlib(runtime["standard_library"])
@@ -488,6 +584,7 @@ class ProducerRuntime:
                 runtime["numpy_root"],
                 self.core["archive"],
                 self.core["root"],
+                *(row[key] for row, _ in self.dependencies for key in ("wheel", "root")),
             )
         ):
             raise ValueError("The numerical runtime must be outside the checkout")
@@ -565,6 +662,30 @@ class ProducerRuntime:
                 raise ValueError("Formal wheel source bytes differ from the tagged source")
         self.numpy_members = numpy
         self.core_members = core
+        self.dependency_members = {}
+        self.dependency_native = {}
+        for row, pin in self.dependencies:
+            root = row["root"]
+            roles = {role["member"]: role["sha256"] for role in pin["roles"]}
+            members = _wheel_archive(
+                row["wheel"],
+                pin["wheel_sha256"],
+                pin["distribution"],
+                pin["version"],
+                native_roles=roles,
+            )
+            _require_extraction(root, members)
+            self.dependency_members[root] = members
+            self.dependency_native.update(
+                {root + "/" + name: digest for name, digest in roles.items()}
+            )
+        _require_disjoint_wheel_modules(
+            {
+                self.runtime["numpy_root"]: numpy,
+                self.core["root"]: core,
+                **self.dependency_members,
+            }
+        )
 
     def _interpreter(self):
         expected = self.expected["python"]
@@ -591,7 +712,7 @@ class ProducerRuntime:
             raise ValueError("Producer import paths changed after admission")
         require_standard_zip(sys.path, self.stdlib[0])
         self._wheels()
-        self._loaded_modules()
+        loaded_native = self._loaded_modules()
         expected_build = {
             key: self.identity["build"][key] for key in ("commit", "dirty", "result_class")
         }
@@ -604,6 +725,7 @@ class ProducerRuntime:
         native = _only_match(mappings, "formal core", lambda path: str(path) == native_path)
         if _mapped_private_digest(native) != self.core_members[member][0].hex():
             raise ValueError("Mapped formal core differs from the verified wheel")
+        self._dependency_mappings(mappings, loaded_native)
         if np.__version__ != self.expected["numpy"]["version"] or any(
             os.environ.get(name) != "1" for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")
         ):
@@ -659,7 +781,26 @@ class ProducerRuntime:
             result[role] = {"path": path, "sha256": digest}
         return result
 
+    def _dependency_mappings(self, mappings, loaded_native):
+        seen = set()
+        for mapping in mappings:
+            path = str(mapping[0])
+            if any(_inside(path, root) for root in self.dependency_members):
+                if (
+                    path in seen
+                    or path not in self.dependency_native
+                    or _mapped_private_digest(mapping) != self.dependency_native[path]
+                ):
+                    raise ValueError(
+                        "A mapped dependency native member differs from its approved wheel"
+                    )
+                seen.add(path)
+        if not loaded_native <= seen:
+            raise ValueError("A loaded dependency native module has no verified file mapping")
+
     def _loaded_modules(self):
+        loaded_roots = set()
+        loaded_native = set()
         for name, module in tuple(sys.modules.items()):
             if module is None:
                 continue
@@ -703,7 +844,28 @@ class ProducerRuntime:
                 ):
                     raise ValueError("A loaded NumPy module has another origin")
                 continue
+            dependency_root = next(
+                (
+                    root
+                    for root in self.dependency_members
+                    if type(origin) is str and origin.startswith(root + "/")
+                ),
+                None,
+            )
+            if dependency_root is not None:
+                member = origin[len(dependency_root) + 1 :]
+                if member not in self.dependency_members[dependency_root]:
+                    raise ValueError("A loaded dependency module differs from the verified wheel")
+                loaded_roots.add(dependency_root)
+                if origin in self.dependency_native:
+                    loaded_native.add(origin)
+                continue
             _stdlib_module(origin, self.stdlib)
+        if loaded_roots != self.dependency_members.keys():
+            raise ValueError(
+                "The approved dependency wheels differ from the actually loaded wheels"
+            )
+        return loaded_native
 
     def require_build(self, receipt):
         _shape(

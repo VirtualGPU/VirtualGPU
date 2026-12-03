@@ -414,3 +414,261 @@ def test_command_line_interruption_hides_private_traceback(tmp_path):
     assert process.returncode in (130, -2)
     assert process.stdout == ""
     assert process.stderr == environment.PUBLIC_FAILURE + "\n"
+
+
+def _test_wheel(parent, directory, distribution, version, content):
+    """Write an exact synthetic archive and its own complete extraction."""
+    import base64
+    from zipfile import ZipFile
+
+    root = parent / directory
+    root.mkdir()
+    archive = parent / (directory + ".whl")
+    record = f"{directory}-1.dist-info/RECORD"
+    files = {
+        **content,
+        record.removesuffix("RECORD")
+        + "METADATA": f"Name: {distribution}\nVersion: {version}\n".encode(),
+    }
+    rows = []
+    for name, data in files.items():
+        digest = base64.urlsafe_b64encode(sha256(data).digest()).decode().rstrip("=")
+        rows.append(f"{name},sha256={digest},{len(data)}\n")
+    files[record] = ("".join(rows) + f"{record},,\n").encode()
+    with ZipFile(archive, "w") as wheel:
+        for name, data in files.items():
+            wheel.writestr(name, data)
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+    return str(archive), str(root), sha256(archive.read_bytes()).hexdigest()
+
+
+def test_producer_dependency_gate_with_real_package_sources(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    checkout = Path(__file__).resolve().parents[2]
+    package = {
+        member.relative_to(checkout / "python").as_posix(): member.read_bytes()
+        for member in (checkout / "python/virtualgpu").rglob("*.py")
+    }
+    package["virtualgpu/_core.py"] = b"__version__ = 'fixture'\n"
+    formal_wheel, formal_root, formal_sha = _test_wheel(
+        tmp_path, "formal", "virtualgpu", "1", package
+    )
+    json_wheel, json_root, json_sha = _test_wheel(
+        tmp_path,
+        "jsonschema",
+        "jsonschema",
+        "1",
+        {"jsonschema/__init__.py": b"class Draft202012Validator: pass\n"},
+    )
+    numpy_content = {
+        "numpy/core.so": b"fixture core",
+        "numpy/linalg.so": b"fixture linalg",
+        "numpy/openblas.so": b"fixture OpenBLAS",
+    }
+    np_wheel, np_root, np_sha = _test_wheel(tmp_path, "numpy", "numpy", "2.5.5", numpy_content)
+    libs = {
+        role: {
+            "distribution": "numpy",
+            "member": f"numpy/{name}.so",
+            "sha256": sha256(numpy_content[f"numpy/{name}.so"]).hexdigest(),
+        }
+        for role, name in (
+            ("numpy_core", "core"),
+            ("numpy_linalg", "linalg"),
+            ("openblas", "openblas"),
+        )
+    }
+    expectation = {
+        "python": {"version": "3.12.3", "implementation": "cpython", "executable_sha256": "1" * 64},
+        "git": {},
+        "numpy": {"version": "2.5.5", "wheel_sha256": np_sha},
+        "libraries": {"libm": "2" * 64, **libs},
+        "openblas_version": "fixture",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "dependency_wheels": [
+            {"distribution": "jsonschema", "version": "1", "wheel_sha256": json_sha, "roles": []}
+        ],
+    }
+    authority = SimpleNamespace(
+        identity={"build": {"wheel_sha256": formal_sha}},
+        expectation=environment.canonical_json(expectation),
+        authorizations={"matrix": ({"environment_expectation": {}}, {})},
+        extra={
+            "tagged_sources": {
+                f"python/{name}": sha256(data).hexdigest() for name, data in package.items()
+            }
+        },
+    )
+    modules = sorted(
+        [name.removesuffix(".py").removesuffix("/__init__").replace("/", "."), name]
+        for name in package
+    )
+    default = ["/fixture/stdlib"]
+    runtime = {
+        "interpreter": "/fixture/python",
+        "numpy_wheel": np_wheel,
+        "numpy_root": np_root,
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "1",
+            "archive": formal_wheel,
+            "root": formal_root,
+            "modules": modules,
+        },
+        "dependency_wheels": [],
+        "libraries": {
+            "libm": "/fixture/libm.so",
+            **{role: f"{np_root}/{pin['member']}" for role, pin in libs.items()},
+        },
+        "standard_library": {"roots": default},
+        "import_paths": [*default, formal_root, np_root, str(checkout)],
+        "expectation": str(tmp_path / "v03-fit-private-runtime.json"),
+        "runtime_expectation_sha256": "3" * 64,
+    }
+    deployment = {
+        "checkout": str(checkout),
+        "runtime": runtime,
+        "input_roots": {"build": {"path": str(tmp_path)}},
+        "output_root": {"path": str(tmp_path / "output")},
+        "private_evidence_root": {"path": str(tmp_path / "evidence")},
+    }
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    monkeypatch.setattr(environment, "_stdlib", lambda *_: default)
+    monkeypatch.setattr(environment.ProducerRuntime, "_interpreter", lambda *_: None)
+    monkeypatch.setattr(environment.ProducerRuntime, "_baseline", lambda *_: {})
+    with pytest.raises(
+        ValueError, match="^The deployed dependency wheels differ from the tagged pins$"
+    ):
+        environment.ProducerRuntime(authority, deployment, default)
+
+    runtime["dependency_wheels"] = [
+        {"distribution": "jsonschema", "wheel": json_wheel, "root": json_root}
+    ]
+    runtime["import_paths"].insert(-1, json_root)
+    verified = environment.ProducerRuntime(authority, deployment, default)
+    assert set(verified.dependency_members) == {json_root}
+    assert list(verified.paths) == runtime["import_paths"]
+
+    # Use the real checkout package bytes carried inside the synthetic wheel.
+    # Only the native extension and the separately provided test dependency
+    # are substitutes. Import succeeds with no ambient site-packages.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            "import sys; sys.path.extend(sys.argv[1:]); "
+            "from virtualgpu import _core; import jsonschema; "
+            "assert _core.__version__ == 'fixture'; print(jsonschema.__file__)",
+            formal_root,
+            json_root,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (probe.returncode, probe.stdout.strip()) == (0, f"{json_root}/jsonschema/__init__.py")
+    Path(json_root, "jsonschema/__init__.py").write_text("modified\n")
+    with pytest.raises(ValueError, match="Unpacked numerical wheel differs"):
+        verified._wheels()
+
+
+def test_dependency_native_members_are_checked_as_an_exact_set(tmp_path):
+    member = "fixture/native.so"
+    data = b"\x7fELFsynthetic"
+    wheel, root, digest = _test_wheel(tmp_path, "dependency", "fixture", "1", {member: data})
+    good = {member: sha256(data).hexdigest()}
+    archive = environment._wheel_archive(wheel, digest, "fixture", "1", native_roles=good)
+    environment._require_extraction(root, archive)
+    for roles in ({}, {member: "2" * 64}, {**good, "fixture/extra.so": "3" * 64}):
+        with pytest.raises(ValueError, match="native members differ"):
+            environment._wheel_archive(wheel, digest, "fixture", "1", native_roles=roles)
+    with pytest.raises(ValueError, match="archive SHA-256 differs"):
+        environment._wheel_archive(wheel, "4" * 64, "fixture", "1", native_roles=good)
+
+
+def test_dependency_roles_check_actual_mapped_identity(tmp_path):
+    module = tmp_path / "native.so"
+    module.write_bytes(b"fixture")
+    status = module.stat()
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    runtime.dependency_members = {str(tmp_path): {"native.so": ()}}
+    runtime.dependency_native = {str(module): sha256(b"fixture").hexdigest()}
+    mappings = {(module, status.st_dev, status.st_ino)}
+    runtime._dependency_mappings(mappings, {str(module)})
+    with pytest.raises(ValueError, match="no verified file mapping"):
+        runtime._dependency_mappings(set(), {str(module)})
+    module.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="native member differs"):
+        runtime._dependency_mappings(mappings, {str(module)})
+
+
+def test_dependency_wheels_cannot_shadow_another_wheel_or_the_checkout():
+    with pytest.raises(ValueError, match="shadowing importable"):
+        environment._require_disjoint_wheel_modules(
+            {
+                "/formal": {"virtualgpu/__init__.py": ()},
+                "/dependency": {"virtualgpu.py": ()},
+            }
+        )
+    with pytest.raises(ValueError, match="shadow repository"):
+        environment._wheel_member("validation/__init__.py")
+
+
+def test_dependency_pin_and_deployment_sets_are_exact_and_independently_ordered():
+    pins = [
+        {"distribution": name, "version": "1", "wheel_sha256": "a" * 64, "roles": []}
+        for name in ("alpha", "beta")
+    ]
+    private = [
+        {"distribution": "beta", "wheel": "/wheels/beta.whl", "root": "/extract/a"},
+        {"distribution": "alpha", "wheel": "/wheels/alpha.whl", "root": "/extract/b"},
+    ]
+    ordered = environment._dependency_pins(pins)
+    assert environment._dependency_paths(private, ordered) == (
+        (private[0], pins[1]),
+        (private[1], pins[0]),
+    )
+    with pytest.raises(ValueError, match="pins are not ordered"):
+        environment._dependency_pins(list(reversed(pins)))
+    with pytest.raises(ValueError, match="pin is invalid"):
+        environment._dependency_pins([pins[0], pins[0]])
+    with pytest.raises(ValueError, match="roots are not unique and ordered"):
+        environment._dependency_paths(list(reversed(private)), ordered)
+    with pytest.raises(ValueError, match="roots are not unique and ordered"):
+        environment._dependency_paths(
+            [private[0], {**private[1], "root": private[0]["root"]}], ordered
+        )
+    with pytest.raises(ValueError, match="differ from the tagged pins"):
+        environment._dependency_paths(
+            [private[0], {**private[1], "distribution": "gamma"}], ordered
+        )
+
+
+def test_dependency_path_order_requires_every_wheel_root_once(monkeypatch):
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    default = ["/stdlib"]
+    wheel, formal, checkout = "/numpy", "/formal", "/checkout"
+    deps = ("/dep-a", "/dep-b")
+    good = [*default, deps[1], wheel, deps[0], formal, checkout]
+    assert environment._import_paths(good, default, wheel, formal, checkout, deps) == good
+    with pytest.raises(ValueError, match="approved import paths|Approved import paths"):
+        environment._import_paths(good[1:], default, wheel, formal, checkout, deps)
+    with pytest.raises(ValueError, match="Approved import paths"):
+        environment._import_paths(
+            [*good[:-1], "/other", checkout], default, wheel, formal, checkout, deps
+        )
+    with pytest.raises(ValueError, match="aliased wheel extraction roots"):
+        environment._import_paths(good, default, wheel, formal, checkout, ("/formal/child",))
+
+
+def test_dependency_cannot_shadow_standard_library():
+    with pytest.raises(ValueError, match="shadowing importable"):
+        environment._require_disjoint_wheel_modules({"/dependency": {"argparse.py": ()}})
