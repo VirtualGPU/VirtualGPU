@@ -1202,45 +1202,7 @@ def _environment_reference(tag):
     return {"path": EXPECTATION_PATH, "sha256": sha256(tag.expectation).hexdigest()}
 
 
-def _formal_build(revision, build, wheel_sha):
-    if (
-        type(build) is not dict
-        or build != {"commit": revision, "dirty": False, "result_class": "formal"}
-        or build["dirty"] is not False
-    ):
-        raise ValueError("The wheel lacks the clean formal build of the tagged revision")
-    return {**build, "wheel_sha256": wheel_sha}
-
-
-def _load_core_build(path, digest, default_paths, checkout):
-    """Inspect the exact native wheel member without installing or importing its wrapper."""
-    from importlib.machinery import ExtensionFileLoader
-    from importlib.util import find_spec
-
-    if "_core" in sys.modules:
-        raise ValueError("The formal native inspection requires a fresh interpreter")
-    parent = path.rpartition("/")[0]
-    previous = sys.path[:]
-    try:
-        sys.path[:] = [*default_paths, parent, checkout]
-        candidate = find_spec("_core")
-        if (
-            candidate is None
-            or type(candidate.loader) is not ExtensionFileLoader
-            or candidate.origin != path
-        ):
-            raise ValueError("The formal native member cannot be loaded at its verified path")
-        import _core
-
-        mapped = _only_match(_mapped_files(), "formal core", lambda origin: str(origin) == path)
-        if _core.__file__ != path or _mapped_private_digest(mapped) != digest:
-            raise ValueError("Mapped formal core differs from the verified wheel")
-        return _core.build_info()
-    finally:
-        sys.path[:] = previous
-
-
-def _build_receipt(tag, checkout, default_paths, output, wheel_path, private_pathname):
+def _build_receipt(tag, checkout, output, wheel_path, private_pathname):
     identity = tag.tag_identity
     expectation = _expectation(tag.expectation)
     reference = _environment_reference(tag)
@@ -1274,20 +1236,24 @@ def _build_receipt(tag, checkout, default_paths, output, wheel_path, private_pat
         raise ValueError("The private build record differs from the provisioning inputs")
     _require_interpreter(record["interpreter"], expectation["python"])
     wheel_sha = sha256(read_private_file(wheel_path)).hexdigest()
-    modules, members = _verified_core(wheel, wheel_sha, tag.extra)
+    modules, _ = _verified_core(wheel, wheel_sha, tag.extra)
     core = modules["virtualgpu._core"]
     if not core.endswith(tuple(EXTENSION_SUFFIXES)):
         raise ValueError("The formal wheel core is not a native member")
     with Releases(lambda: ReleaseFailed("Build receipt directory could not be closed")) as held:
         root = open_root(root_identity, "public_output")
         held.hold("build receipt output", root.close)
-        build = _load_core_build(
-            wheel["root"] + "/" + core, members[core][0].hex(), default_paths, checkout
-        )
         receipt = {
             "identity": {
                 **identity,
-                "build": _formal_build(identity["revision"], build, wheel_sha),
+                # This is the agreed build of the verified tag. The loaded
+                # extension proves its embedded identity during observation.
+                "build": {
+                    "commit": identity["revision"],
+                    "dirty": False,
+                    "result_class": "formal",
+                    "wheel_sha256": wheel_sha,
+                },
             },
             "environment_expectation": reference,
             "python": expectation["python"],
@@ -1398,9 +1364,7 @@ def run_provisioning(checkout, default_paths, args):
         raise ValueError("Unknown provisioning command")
     tag = _tagged_provision_context(checkout, default_paths)
     if args.command == "build-receipt":
-        _build_receipt(
-            tag, checkout, default_paths, args.public_output, args.formal_wheel, args.private_build
-        )
+        _build_receipt(tag, checkout, args.public_output, args.formal_wheel, args.private_build)
     else:
         _observe_provisioning(tag, checkout, default_paths, args)
 

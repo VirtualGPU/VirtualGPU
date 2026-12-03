@@ -714,6 +714,7 @@ def _real_formal_fixture(tmp_path):
     }
     native = "virtualgpu/_core.abi3.so"
     content[native] = b"synthetic native extension"
+    content["formal-1.dist-info/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: fixture\n"
     archive, root, digest = _test_wheel(tmp_path, "formal", "virtualgpu", "1", content)
     modules = sorted(
         [name.removesuffix(".py").removesuffix("/__init__").replace("/", "."), name]
@@ -737,7 +738,9 @@ def _real_formal_fixture(tmp_path):
     return result, digest, tagged
 
 
-@pytest.mark.parametrize("fault", [None, "dirty", "wrong-wheel", "wrong-source", "existing"])
+@pytest.mark.parametrize(
+    "fault", [None, "wrong-wheel", "wrong-source", "wrong-metadata", "missing-core", "existing"]
+)
 def test_build_receipt_extends_verified_tag_identity_atomically(tmp_path, monkeypatch, fault):
     import json
 
@@ -760,27 +763,27 @@ def test_build_receipt_extends_verified_tag_identity_atomically(tmp_path, monkey
     path.write_bytes(raw)
     receipt_path = output / "v03-fit-build-receipt.json"
 
-    def inspect_core(member, digest, default, checkout):
-        assert member == wheel["root"] + "/virtualgpu/_core.abi3.so"
-        assert digest == sha256(b"synthetic native extension").hexdigest()
-        return {"commit": "a" * 40, "dirty": fault == "dirty", "result_class": "formal"}
-
     monkeypatch.setattr(environment, "_require_interpreter", lambda *_: None)
-    monkeypatch.setattr(environment, "_load_core_build", inspect_core)
     if fault == "existing":
         receipt_path.write_bytes(b"prior receipt")
     if fault == "wrong-source":
         tagged["python/virtualgpu/profile.py"] = "f" * 64
+    if fault == "wrong-metadata":
+        Path(wheel["root"], "formal-1.dist-info/WHEEL").write_bytes(b"Changed build metadata\n")
+    if fault == "missing-core":
+        wheel["modules"] = [row for row in wheel["modules"] if row[0] != "virtualgpu._core"]
+        path.write_bytes(environment.canonical_json(record))
     supplied = "/private/another.whl" if fault == "wrong-wheel" else wheel["archive"]
 
     def provision():
-        environment._build_receipt(tag, "/checkout", ["/stdlib"], str(output), supplied, str(path))
+        environment._build_receipt(tag, "/checkout", str(output), supplied, str(path))
 
     if fault:
         reason = {
-            "dirty": "lacks the clean formal build",
             "wrong-wheel": "private build record differs",
             "wrong-source": "source bytes differ",
+            "wrong-metadata": "Unpacked numerical wheel differs",
+            "missing-core": "Formal wheel module inventory differs",
             "existing": "exists",
         }[fault]
         expected = FileExistsError if fault == "existing" else ValueError
@@ -963,3 +966,110 @@ def test_matrix_producer_rejects_a_tag_only_result_before_deployment(monkeypatch
         environment.run_producer(
             "/checkout", "matrix", "/private/v03-matrix-deployment.json", ["/stdlib"]
         )
+
+
+def test_isolated_build_receipt_publishes_without_importing_any_wheel(tmp_path):
+    import subprocess
+    import sys
+
+    from validation.v03_approvals import provision_root
+
+    checkout = Path(__file__).resolve().parents[2]
+    entry = checkout / "validation/v03_fit_environment.py"
+    wheel, _, tagged = _real_formal_fixture(tmp_path)
+    tagged["validation/v03_fit_environment.py"] = sha256(entry.read_bytes()).hexdigest()
+    output = tmp_path / "output"
+    output.mkdir()
+    root = {"path": str(output), "root_id_sha256": provision_root(str(output), "public_output")}
+    expectation = _provisioning_expectation()
+    expectation["dependency_wheels"] = [
+        {"distribution": name, "version": "fixture", "wheel_sha256": "5" * 64, "roles": []}
+        for name in (
+            "attrs",
+            "jsonschema",
+            "jsonschema-specifications",
+            "referencing",
+            "rpds-py",
+            "typing_extensions",
+        )
+    ]
+    expectation_raw = environment.canonical_json(expectation)
+    private = tmp_path / "v03-fit-build-private.json"
+    private.write_bytes(
+        environment.canonical_json(
+            {
+                "nonce": "6" * 32,
+                "output_root": root,
+                "wheel": wheel,
+                "expectation_sha256": sha256(expectation_raw).hexdigest(),
+                "interpreter": sys.executable,
+            }
+        )
+    )
+    checkout_fixture = tmp_path / "checked-tag.json"
+    checkout_fixture.write_bytes(
+        environment.canonical_json({"tagged": tagged, "expectation": expectation})
+    )
+    script = """
+import json
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+checkout, entry, output, wheel, private, case = sys.argv[1:]
+fixture = json.loads(Path(case).read_bytes())
+sys.path.append(checkout)
+from validation import v03_fit_environment as env
+sys.path.pop()
+
+banned = {
+    'virtualgpu', '_core', 'numpy', 'attrs', 'attr', 'jsonschema', 'jsonschema_specifications',
+    'referencing', 'rpds', 'typing_extensions',
+}
+attempts = []
+class NoWheelImport:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition('.')[0] in banned:
+            attempts.append(fullname)
+            raise AssertionError('A wheel import was attempted')
+
+sys.meta_path.insert(0, NoWheelImport())
+env.TagAuthority = SimpleNamespace
+env.read_tag = lambda checkout, reader: SimpleNamespace(
+    tag_identity={'revision': 'a' * 40, 'tag_object': 'b' * 40, 'profiles': {}, 'registrations': {}},
+    expectation=env.canonical_json(fixture['expectation']), extra=fixture['tagged'],
+)
+# The isolated runtime test substitutes prior tag/interpreter verification only.
+env._require_interpreter = lambda *args: None
+sys.argv = [entry, 'build-receipt', '--public-output', output, '--formal-wheel', wheel, '--private-build', private]
+runpy.run_path(entry, run_name='__main__')
+assert not attempts
+assert banned.isdisjoint(name.partition('.')[0] for name in sys.modules)
+assert (Path(output) / 'v03-fit-build-receipt.json').is_file()
+print('static build receipt; no wheel imports')
+"""
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            script,
+            str(checkout),
+            str(entry),
+            str(output),
+            wheel["archive"],
+            str(private),
+            str(checkout_fixture),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        0,
+        "static build receipt; no wheel imports\n",
+        "",
+    )
