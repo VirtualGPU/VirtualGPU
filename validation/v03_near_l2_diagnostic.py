@@ -9,6 +9,8 @@ import platform
 import re
 import sys
 import sysconfig
+import typing as _STDLIB_TYPING
+from datetime import datetime, timedelta
 from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
@@ -43,12 +45,12 @@ if __name__ != "__main__":
         diagnostic_source_digests,
         official_ir_unavailable,
         publish_geometry_index,
-        read_forecast_index_metadata,
         read_relative_regular,
         require_digest,
         reserve_geometry_marker,
         resident_wave_triplet,
         verify_fit_prerequisites,
+        verify_forecast_index_prerequisites,
         verify_geometry,
         verify_geometry_forecast_binding,
     )
@@ -353,6 +355,8 @@ def _verify_reviewed_sources(reviewed_sources, checkout, tag_blobs, allowed_path
         module = entry["module"]
         rel = entry["path"]
         digest = entry["sha256"]
+        if module in ("__main__", "__mp_main__"):
+            raise ValueError("Reserved entry module name is not allowed in reviewed_sources")
         if (
             type(module) is not str
             or _MODULE_RE.fullmatch(module) is None
@@ -378,14 +382,16 @@ def _verify_reviewed_sources(reviewed_sources, checkout, tag_blobs, allowed_path
     return by_module, by_path
 
 
-def _is_verified_stdlib_typing_alias(name, module, modules, stdlib_paths):
-    """Allow only Python's own deprecated typing.io / typing.re aliases bound to stdlib typing."""
+def _is_verified_stdlib_typing_alias(
+    name, module, modules, stdlib_paths, expected_typing=_STDLIB_TYPING
+):
+    """Allow only Python's own deprecated typing.io / typing.re bound to bootstrap stdlib typing."""
     if name not in ("typing.io", "typing.re"):
         return False
     if getattr(module, "__spec__", None) is not None:
         return False
     parent = modules.get("typing")
-    if parent is None:
+    if parent is None or parent is not expected_typing:
         return False
     parent_file = getattr(parent, "__file__", None)
     if type(parent_file) is not str:
@@ -400,7 +406,7 @@ def _is_verified_stdlib_typing_alias(name, module, modules, stdlib_paths):
     ):
         return False
     sub = name.partition(".")[2]
-    return module is getattr(parent, sub, None)
+    return module is getattr(expected_typing, sub, None)
 
 
 def _verify_geometry_loaded_modules(
@@ -413,6 +419,7 @@ def _verify_geometry_loaded_modules(
     actual_stdlib,
     *,
     dependency_roots=None,
+    expected_typing=_STDLIB_TYPING,
 ):
     from validation.v03_approvals import read_checkout_file
 
@@ -428,6 +435,8 @@ def _verify_geometry_loaded_modules(
         top = name.partition(".")[0]
         if top in FORBIDDEN_POST_LOAD_MODULES:
             raise ValueError(f"Forbidden package loaded in geometry process: {name}")
+        if name == "typing" and module is not expected_typing:
+            raise ValueError("Loaded typing module differs from bootstrap stdlib typing")
         origin = getattr(module, "__file__", None)
         if origin is None:
             spec_origin = getattr(getattr(module, "__spec__", None), "origin", None)
@@ -436,7 +445,7 @@ def _verify_geometry_loaded_modules(
                     raise ValueError("Namespace package validation path differs from checkout")
                 continue
             if spec_origin is None and _is_verified_stdlib_typing_alias(
-                name, module, modules, stdlib_paths
+                name, module, modules, stdlib_paths, expected_typing=expected_typing
             ):
                 continue
             if spec_origin not in BUILTIN_ORIGINS:
@@ -477,9 +486,14 @@ def _verify_geometry_loaded_modules(
             rel = path.relative_to(checkout_path).as_posix()
             if rel not in reviewed_by_path:
                 raise ValueError(f"Loaded repository module is not in reviewed_sources: {name}")
-            if name == "__main__" or (name == "__mp_main__" and module is modules.get("__main__")):
+            if name == "__main__":
                 if rel != _ENTRY_RELATIVE_PATH:
-                    raise ValueError(f"Entry {name} file differs from the geometry script")
+                    raise ValueError("Entry __main__ file differs from the geometry script")
+            elif name == "__mp_main__":
+                if module is not modules.get("__main__") or rel != _ENTRY_RELATIVE_PATH:
+                    raise ValueError(
+                        "Loaded __mp_main__ must be the exact __main__ geometry entry module"
+                    )
             else:
                 expected = reviewed_by_module.get(name)
                 if expected != (rel, reviewed_by_path[rel]):
@@ -615,11 +629,11 @@ def _load_post_auth_modules():
             "diagnostic_source_digests": v03_geometry.diagnostic_source_digests,
             "official_ir_unavailable": v03_geometry.official_ir_unavailable,
             "publish_geometry_index": v03_geometry.publish_geometry_index,
-            "read_forecast_index_metadata": v03_geometry.read_forecast_index_metadata,
             "read_relative_regular": v03_geometry.read_relative_regular,
             "reserve_geometry_marker": v03_geometry.reserve_geometry_marker,
             "resident_wave_triplet": v03_geometry.resident_wave_triplet,
             "verify_fit_prerequisites": v03_geometry.verify_fit_prerequisites,
+            "verify_forecast_index_prerequisites": v03_geometry.verify_forecast_index_prerequisites,
             "verify_geometry": v03_geometry.verify_geometry,
             "verify_geometry_forecast_binding": v03_geometry.verify_geometry_forecast_binding,
             "canonical_ir": _canonical_ir,
@@ -667,8 +681,7 @@ def _checked_core_wheel_modules(rows):
     return tuple((row[0], row[1]) for row in rows)
 
 
-_PY_MINOR_TAG_RE = re.compile(r"py([0-9])([0-9]+)")
-_CP_MINOR_TAG_RE = re.compile(r"cp([0-9])([0-9]+)")
+_ABI3_PY_TAG_RE = re.compile(r"cp3([2-9]|[1-9][0-9]+)")
 _MANYLINUX_RE = re.compile(r"manylinux_([0-9]+)_([0-9]+)_(.+)")
 
 
@@ -688,62 +701,8 @@ def _host_glibc_version():
     return int(nums[0]), int(nums[1])
 
 
-def _wheel_tag_compatible(
-    tag,
-    *,
-    py_major=None,
-    py_minor=None,
-    is_cpython=None,
-    plat_system=None,
-    machine=None,
-    glibc_version=None,
-):
-    """Check whether one PEP 425 wheel Tag fits the geometry interpreter."""
-    if py_major is None:
-        py_major = sys.version_info.major
-    if py_minor is None:
-        py_minor = sys.version_info.minor
-    if is_cpython is None:
-        is_cpython = platform.python_implementation().lower() == "cpython"
-    if plat_system is None:
-        plat_system = sys.platform
-    if machine is None:
-        machine = platform.machine()
-    if glibc_version is None:
-        glibc_version = _host_glibc_version()
-    if type(tag) is not str or tag.count("-") != 2 or not is_cpython:
-        return False
-    py_tag, abi_tag, plat_tag = tag.split("-")
-    cp_exact = f"cp{py_major}{py_minor}"
-
-    if abi_tag == "none":
-        py_match = _PY_MINOR_TAG_RE.fullmatch(py_tag)
-        py_ok = (
-            py_tag == f"py{py_major}"
-            or py_tag == cp_exact
-            or (
-                py_match is not None
-                and int(py_match.group(1)) == py_major
-                and int(py_match.group(2)) <= py_minor
-            )
-        )
-    elif abi_tag == cp_exact:
-        py_ok = py_tag == cp_exact
-    elif abi_tag == "abi3":
-        cp_match = _CP_MINOR_TAG_RE.fullmatch(py_tag)
-        py_ok = py_tag == f"cp{py_major}" or (
-            cp_match is not None
-            and int(cp_match.group(1)) == py_major
-            and int(cp_match.group(2)) <= py_minor
-        )
-    else:
-        py_ok = False
-    if not py_ok:
-        return False
-
-    if plat_tag == "any":
-        return True
-    if plat_system != "linux" or not machine:
+def _linux_platform_tag_compatible(plat_tag, machine, glibc_version):
+    if not machine:
         return False
     if plat_tag == f"linux_{machine}":
         return True
@@ -758,6 +717,58 @@ def _wheel_tag_compatible(
     if ml_match is not None and ml_match.group(3) == machine:
         req = (int(ml_match.group(1)), int(ml_match.group(2)))
         return glibc_version is not None and glibc_version >= req
+    return False
+
+
+def _wheel_tag_compatible(
+    tag,
+    *,
+    py_major=None,
+    py_minor=None,
+    is_cpython=None,
+    plat_system=None,
+    machine=None,
+    glibc_version=None,
+):
+    """Check one wheel Tag against the closed approved allowlist for the geometry interpreter.
+
+    For CPython 3.12 on Linux x86_64 accepts only:
+    - py3-none-any, py312-none-any
+    - cp312-cp312-{linux_<arch>, manylinux*_<arch>}
+    - cp3N-abi3-{linux_<arch>, manylinux*_<arch>} with 2 <= N <= py_minor
+    """
+    if py_major is None:
+        py_major = sys.version_info.major
+    if py_minor is None:
+        py_minor = sys.version_info.minor
+    if is_cpython is None:
+        is_cpython = platform.python_implementation().lower() == "cpython"
+    if plat_system is None:
+        plat_system = sys.platform
+    if machine is None:
+        machine = platform.machine()
+    if glibc_version is None:
+        glibc_version = _host_glibc_version()
+    if type(tag) is not str or tag.count("-") != 2 or not is_cpython or plat_system != "linux":
+        return False
+    py_tag, abi_tag, plat_tag = tag.split("-")
+    cp_exact = f"cp{py_major}{py_minor}"
+
+    if abi_tag == "none":
+        return plat_tag == "any" and py_tag in (f"py{py_major}", f"py{py_major}{py_minor}")
+    if plat_tag == "any":
+        return False
+    if abi_tag == cp_exact:
+        return py_tag == cp_exact and _linux_platform_tag_compatible(
+            plat_tag, machine, glibc_version
+        )
+    if abi_tag == "abi3":
+        if py_major != 3:
+            return False
+        match = _ABI3_PY_TAG_RE.fullmatch(py_tag)
+        if match is None or not (2 <= int(match.group(1)) <= py_minor):
+            return False
+        return _linux_platform_tag_compatible(plat_tag, machine, glibc_version)
     return False
 
 
@@ -1417,15 +1428,27 @@ def _enumerate_checkout_python_paths(checkout):
     return sorted(candidates)
 
 
+def _require_legacy_utc_timestamp(value, label):
+    """Exact stdlib equivalent of validation.v02_score.require_timestamp for legacy records."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label}: expected a UTC timestamp")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{label}: expected a UTC timestamp") from None
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(f"{label}: expected a UTC timestamp")
+
+
 def _verify_reviewed_score_code(history, revision, release_raw, score_approval_raw):
     """Verify registered score-approval history chain and require_reviewed_code over SCORE_CODE."""
-    from validation.v03_approvals import require_stage_timestamp as _require_stage_timestamp
     from validation.v03_artifacts import strict_json as _strict_json
     from validation.v03_score_code import SCORE_CODE as _SCORE_CODE
 
     release = _strict_json(release_raw)
     if type(release) is not dict or release.get("status") != "released":
         raise ValueError("Manifest release status mismatch")
+    _require_legacy_utc_timestamp(release.get("timestamp_utc"), "Manifest release")
     release_code_commit = release.get("code_commit")
     if type(release_code_commit) is not str or _COMMIT_RE.fullmatch(release_code_commit) is None:
         raise ValueError("Manifest release lacks a valid code_commit")
@@ -1433,7 +1456,7 @@ def _verify_reviewed_score_code(history, revision, release_raw, score_approval_r
     score_approval = _strict_json(score_approval_raw)
     if type(score_approval) is not dict or score_approval.get("status") != "score_approved":
         raise ValueError("Score approval status mismatch")
-    _require_stage_timestamp(score_approval.get("timestamp_utc"), "Score approval")
+    _require_legacy_utc_timestamp(score_approval.get("timestamp_utc"), "Score approval")
     if "fits" in score_approval:
         raise ValueError("Score approval precedes the fit output and cannot bind it")
     if score_approval.get("release_sha256") != hashlib.sha256(release_raw).hexdigest():
@@ -1513,6 +1536,9 @@ def _parse_tagged_plan_and_profile(authority):
     release_inputs = release.get("inputs")
     if type(release_inputs) is not dict or set(release_inputs) != set(INPUTS):
         raise ValueError("Manifest release inputs are incomplete")
+    capture_profiles = release.get("capture_profiles")
+    if type(capture_profiles) is not dict or set(capture_profiles) != set(DEVICES):
+        raise ValueError("Manifest release capture_profiles are incomplete")
 
     parsed_inputs = {}
     for key in ("gemm", "attention", "aot", "history"):
@@ -1664,6 +1690,11 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
             actual_stdlib,
         )
 
+        # Capture verified bootstrap stdlib typing before modifying sys.path or loading wheels.
+        expected_typing = _STDLIB_TYPING
+        if sys.modules.get("typing") is not expected_typing:
+            raise ValueError("Stdlib typing module was altered before loading wheels")
+
         # Set exact approved sys.path and load virtualgpu._core from the verified formal wheel.
         sys.path[:] = list(env["import_paths"])
         from virtualgpu import _core as loaded_core
@@ -1704,6 +1735,7 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 reviewed_by_path,
                 actual_stdlib,
                 dependency_roots=verified_dep_roots,
+                expected_typing=expected_typing,
             )
             stamps = (
                 interp_stamp,
@@ -1736,9 +1768,8 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
             )
             verify_fit_prerequisites(root, authority)
             # Read ONLY forecast index and marker metadata before marking; never open output bodies.
-            forecast_meta = read_forecast_index_metadata(root)
-            verify_geometry_forecast_binding(
-                forecast_meta,
+            verify_forecast_index_prerequisites(
+                root,
                 authorization=authority.authorization,
                 identity=authority.identity,
                 geometry_deployment_sha256=authority.deployment_sha256,
@@ -1757,13 +1788,11 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 "gb10_profile_sha256": profile_sha,
                 "diagnostic_sources_sha256": sources,
             }
-            return release, parsed_inputs, forecast_meta, checkout_info
+            return release, parsed_inputs, checkout_info
 
-        release, parsed_inputs, forecast_meta, checkout_info = _step(
-            "prerequisites", _verify_prereqs
-        )
+        release, parsed_inputs, checkout_info = _step("prerequisites", _verify_prereqs)
 
-        # 6. Exclusive attempt marker BEFORE opening official forecast payload or IR bodies.
+        # 6. Exclusive attempt marker: strictly re-reads forecast index & marker from root.
         marker = _step(
             "marker",
             lambda: reserve_geometry_marker(
@@ -1771,22 +1800,24 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 authority.identity,
                 authority.deployment_sha256,
                 authority.authorization,
-                forecast_meta,
                 prediction_authorization=authority.record,
             ),
         )
 
-        # 7. Post-marker: read full forecast run (opening official predictions body only now) and parse.
+        # 7. Post-marker: read full forecast run bound by the written marker (opening body only now).
         def _parse_official():
-            forecast_run = v03_approvals.read_run(
-                root, "forecast", forecast_meta.reference["sha256"]
-            )
+            marker_raw, _ = read_regular(root.descriptor, marker["path"])
+            if sha256(marker_raw) != marker["sha256"]:
+                raise ValueError("Geometry attempt marker changed after reservation")
+            marker_record = read_canonical(marker_raw)
+            forecast_run_ref = marker_record["forecast_run"]
+            forecast_run = v03_approvals.read_run(root, "forecast", forecast_run_ref["sha256"])
             verify_geometry_forecast_binding(
                 forecast_run,
                 authorization=authority.authorization,
                 identity=authority.identity,
                 geometry_deployment_sha256=authority.deployment_sha256,
-                forecast_run_ref=forecast_meta.reference,
+                forecast_run_ref=forecast_run_ref,
                 prediction_authorization=authority.record,
             )
             if OFFICIAL_PREDICTIONS_NAME not in forecast_run.outputs:
@@ -1852,6 +1883,10 @@ class _SilentArgumentParser(argparse.ArgumentParser):
         pass
 
 
+def _normalize_interrupt_exit_code(code):
+    return code if type(code) is int and 1 <= code <= 255 else 1
+
+
 def main(argv=None):
     """CLI entry point: emits only fixed public failure text to stderr, never tracebacks or payloads."""
     parser = _SilentArgumentParser(add_help=False)
@@ -1878,8 +1913,7 @@ def main(argv=None):
         return 130
     except SystemExit as exc:
         sys.stderr.write("Formal geometry failed: interrupted\n")
-        code = exc.code
-        return code if type(code) is int and code != 0 else 1
+        return _normalize_interrupt_exit_code(exc.code)
     except BaseException:
         sys.stderr.write("Formal geometry failed: interrupted\n")
         return 1
@@ -1892,6 +1926,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.stderr.write("Formal geometry failed: interrupted\n")
         _exit_code = 130
+    except SystemExit as _exc:
+        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _exit_code = _normalize_interrupt_exit_code(_exc.code)
     except BaseException:
         sys.stderr.write("Formal geometry failed: interrupted\n")
         _exit_code = 1

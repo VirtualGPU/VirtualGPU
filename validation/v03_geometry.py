@@ -4,7 +4,6 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
 
@@ -59,6 +58,68 @@ _DIAGNOSTICS_KEYS = frozenset(
 _DIFFERENCE_KEYS = frozenset({"official", "reference", "absolute", "relative", "normalized"})
 _FIT_ENTRY_KEYS = frozenset({"target", "coefficients"})
 _FIT_COEFF_KEYS = frozenset({"center", "scale", "weights", "intercept"})
+_FIT_SOURCE_ENTRY_KEYS = frozenset({"family", "device", "original_split", "rows"})
+FIT_BUNDLE_SOURCES = {
+    "gb10-phase2-primary": {
+        "family": "gemm",
+        "device": "gb10",
+        "original_split": "development",
+        "rows": 510,
+    },
+    "gb10-phase2-secondary": {
+        "family": "gemm",
+        "device": "gb10",
+        "original_split": "holdout",
+        "rows": 648,
+    },
+    "gb10-v02-gemm": {
+        "family": "gemm",
+        "device": "gb10",
+        "original_split": "holdout",
+        "rows": 648,
+    },
+    "rtx4070-m2-development": {
+        "family": "gemm",
+        "device": "rtx4070",
+        "original_split": "development",
+        "rows": 510,
+    },
+    "rtx4070-phase1-workload": {
+        "family": "gemm",
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "rows": 648,
+    },
+    "rtx4070-v02-gemm": {
+        "family": "gemm",
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "rows": 648,
+    },
+    "gb10-v02-attention": {
+        "family": "attention",
+        "device": "gb10",
+        "original_split": "holdout",
+        "rows": 376,
+    },
+    "rtx4070-attention-development": {
+        "family": "attention",
+        "device": "rtx4070",
+        "original_split": "development",
+        "rows": 376,
+    },
+    "rtx4070-attention-holdout": {
+        "family": "attention",
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "rows": 376,
+    },
+}
+FIT_BUNDLE_SETTINGS = {
+    "target": "log(max(((measured_ns - launch_ns) / waves) / wave_floor_ns, 1.0))",
+    "normalization": "feature_mean_population_std",
+    "ridge_penalty": 1.0,
+}
 _FORECAST_MARKER_KEYS = frozenset(
     {"status", "stage", "timestamp_utc", "identity", "deployment_sha256", "authorization"}
 )
@@ -404,17 +465,6 @@ def verify_geometry_before_release(root, freeze, inputs, release_inputs, officia
     return verify_geometry(artifact, freeze, inputs, release_inputs, official, sources)
 
 
-@dataclass(frozen=True)
-class ForecastIndexMetadata:
-    """Verified forecast completion index and marker metadata, read without opening output bodies."""
-
-    stage: str
-    index: dict
-    marker: dict
-    reference: dict
-    root: Root
-
-
 def _require_public_root(root):
     if not isinstance(root, Root) or root.purpose != "public_output":
         raise AuthorityError("Expected an open public_output root")
@@ -466,8 +516,8 @@ def _verify_stage_marker_record(raw, stage):
     return started
 
 
-def read_forecast_index_metadata(root, expected_sha256=None):
-    """Read and verify only forecast index and marker metadata without opening forecast outputs."""
+def _read_forecast_index_metadata(root, expected_sha256=None):
+    """Strictly read and verify only forecast index and marker metadata from root (no output bodies)."""
     _require_public_root(root)
     try:
         raw, _ = read_regular(root.descriptor, index_name("forecast"))
@@ -517,47 +567,28 @@ def read_forecast_index_metadata(root, expected_sha256=None):
     started = _verify_stage_marker_record(marker_raw, "forecast")
     if any(started[k] != index[k] for k in ("identity", "deployment_sha256", "authorization")):
         raise AuthorityError("Index: forecast attempt marker differs from index")
-    return ForecastIndexMetadata(
-        stage="forecast",
-        index=index,
-        marker=started,
-        reference={"path": index_name("forecast"), "sha256": index_sha},
-        root=root,
-    )
+    return index, started, {"path": index_name("forecast"), "sha256": index_sha}
 
 
-def verify_geometry_forecast_binding(
-    forecast_run,
+def _verify_forecast_index_binding(
+    forecast_index,
+    forecast_reference,
     *,
     authorization,
     identity,
     geometry_deployment_sha256,
     forecast_run_ref=None,
     prediction_authorization=None,
-    geometry_artifact=None,
 ):
-    """Verify that geometry and forecast share the exact prediction authorization and identity.
-
-    Accepts either ForecastIndexMetadata (pre-marker, without opening forecast output bodies)
-    or a full Run (post-marker, required when geometry_artifact is verified).
-    """
-    if (
-        not isinstance(forecast_run, (Run, ForecastIndexMetadata))
-        or forecast_run.stage != "forecast"
-    ):
-        raise AuthorityError("Geometry requires a verified forecast run")
     checked_identity(identity)
     require_digest(geometry_deployment_sha256, "Geometry deployment")
-    if (
-        forecast_run.index["authorization"] != authorization
-        or forecast_run.index["identity"] != identity
-    ):
+    if forecast_index["authorization"] != authorization or forecast_index["identity"] != identity:
         raise AuthorityError("Geometry and forecast differ in authorization or identity")
-    if forecast_run_ref is not None and forecast_run.reference != forecast_run_ref:
+    if forecast_run_ref is not None and forecast_reference != forecast_run_ref:
         raise AuthorityError(
             "Geometry marker forecast_run differs from the verified forecast index"
         )
-    forecast_deployment = forecast_run.index["deployment_sha256"]
+    forecast_deployment = forecast_index["deployment_sha256"]
     if forecast_deployment == geometry_deployment_sha256:
         raise AuthorityError("Geometry and forecast must use distinct deployments")
     if prediction_authorization is not None:
@@ -577,11 +608,59 @@ def verify_geometry_forecast_binding(
             raise AuthorityError(
                 "Forecast or geometry deployment differs from the prediction authorization"
             )
-        if isinstance(forecast_run, Run):
-            require_bound_run(forecast_run, authorization, deployments["forecast"], identity)
+
+
+def verify_forecast_index_prerequisites(
+    root,
+    *,
+    authorization,
+    identity,
+    geometry_deployment_sha256,
+    prediction_authorization=None,
+):
+    """Verify forecast completion index and marker metadata from root without opening forecast bodies."""
+    index, _started, reference = _read_forecast_index_metadata(root)
+    _verify_forecast_index_binding(
+        index,
+        reference,
+        authorization=authorization,
+        identity=identity,
+        geometry_deployment_sha256=geometry_deployment_sha256,
+        prediction_authorization=prediction_authorization,
+    )
+    return dict(reference)
+
+
+def verify_geometry_forecast_binding(
+    forecast_run,
+    *,
+    authorization,
+    identity,
+    geometry_deployment_sha256,
+    forecast_run_ref=None,
+    prediction_authorization=None,
+    geometry_artifact=None,
+):
+    """Verify that geometry and a verified forecast Run share exact prediction authorization and identity."""
+    if not isinstance(forecast_run, Run) or forecast_run.stage != "forecast":
+        raise AuthorityError("Geometry requires a verified forecast run")
+    _verify_forecast_index_binding(
+        forecast_run.index,
+        forecast_run.reference,
+        authorization=authorization,
+        identity=identity,
+        geometry_deployment_sha256=geometry_deployment_sha256,
+        forecast_run_ref=forecast_run_ref,
+        prediction_authorization=prediction_authorization,
+    )
+    if prediction_authorization is not None:
+        require_bound_run(
+            forecast_run,
+            authorization,
+            prediction_authorization["deployments"]["forecast"],
+            identity,
+        )
     if geometry_artifact is not None:
-        if not isinstance(forecast_run, Run):
-            raise AuthorityError("Artifact verification requires the full verified forecast run")
         if type(geometry_artifact) is not dict or type(geometry_artifact.get("inputs")) is not dict:
             raise ValueError("Geometry artifact inputs must be a JSON object")
         if OFFICIAL_PREDICTIONS_NAME not in forecast_run.outputs:
@@ -610,21 +689,36 @@ def reserve_geometry_marker(
     identity,
     geometry_deployment_sha256,
     authorization,
-    forecast_run,
+    forecast_run=None,
     *,
     prediction_authorization=None,
 ):
-    """Reserve the geometry attempt marker exclusively from verified forecast metadata or Run."""
+    """Reserve the geometry marker after strictly re-reading forecast index and marker from root.
+
+    Does not trust any externally constructed metadata object; opens only the forecast
+    index and forecast marker on disk (never forecast output bodies). If a verified
+    Run is passed for compatibility, it must belong to the same root and match the
+    freshly read forecast index.
+    """
     _require_public_root(root)
-    verify_geometry_forecast_binding(
-        forecast_run,
+    index, _started, reference = _read_forecast_index_metadata(root)
+    _verify_forecast_index_binding(
+        index,
+        reference,
         authorization=authorization,
         identity=identity,
         geometry_deployment_sha256=geometry_deployment_sha256,
         prediction_authorization=prediction_authorization,
     )
-    if forecast_run.root is not root:
-        raise AuthorityError("Marker: geometry needs the verified forecast run of this root")
+    if forecast_run is not None:
+        if not isinstance(forecast_run, Run) or forecast_run.stage != "forecast":
+            raise AuthorityError("Marker: externally constructed forecast metadata is not accepted")
+        if forecast_run.root is not root:
+            raise AuthorityError("Marker: geometry needs the verified forecast run of this root")
+        if forecast_run.reference != reference or forecast_run.index != index:
+            raise AuthorityError(
+                "Marker: supplied forecast run differs from the root forecast index"
+            )
     record = {
         "status": "started",
         "stage": "geometry",
@@ -632,7 +726,7 @@ def reserve_geometry_marker(
         "identity": identity,
         "deployment_sha256": geometry_deployment_sha256,
         "authorization": authorization,
-        "forecast_run": forecast_run.reference,
+        "forecast_run": reference,
     }
     try:
         raw = canonical_json(record)
@@ -786,6 +880,32 @@ def _verify_row_key(value, label):
         raise AuthorityError(f"{label}.cache: unexpected cache regime")
 
 
+def _verify_fit_bundle_sources(sources):
+    if type(sources) is not dict or set(sources) != set(FIT_BUNDLE_SOURCES):
+        raise AuthorityError("Fit bundle sources must match the nine registered historical sources")
+    for source_id, expected in FIT_BUNDLE_SOURCES.items():
+        row = sources[source_id]
+        if (
+            type(row) is not dict
+            or set(row) != _FIT_SOURCE_ENTRY_KEYS
+            or type(row["rows"]) is not int
+            or row != expected
+        ):
+            raise AuthorityError(f"Fit bundle source {source_id} differs from the registered table")
+
+
+def _verify_fit_bundle_settings(settings):
+    if (
+        type(settings) is not dict
+        or set(settings) != set(FIT_BUNDLE_SETTINGS)
+        or settings["target"] != FIT_BUNDLE_SETTINGS["target"]
+        or settings["normalization"] != FIT_BUNDLE_SETTINGS["normalization"]
+        or type(settings["ridge_penalty"]) is not float
+        or settings["ridge_penalty"] != FIT_BUNDLE_SETTINGS["ridge_penalty"]
+    ):
+        raise AuthorityError("Fit bundle settings differ from the registered values")
+
+
 def _verify_fit_entry(entry, family):
     expected_rows = STAGE2_FAMILY_ROWS[family]
     expected_width = STAGE2_FEATURE_WIDTH[family]
@@ -926,12 +1046,12 @@ def verify_fit_prerequisites(root, authority):
         or bundle["row_inventory"] != fit_record["row_inventory"]
         or bundle["environment_receipt"] != fit_env_ref
         or bundle["build_receipt"] != matrix_record["build_receipt"]
-        or type(bundle["sources"]) is not dict
-        or type(bundle["settings"]) is not dict
         or type(bundle["fits"]) is not dict
         or set(bundle["fits"]) != set(FAMILIES)
     ):
         raise AuthorityError("Fit bundle metadata differs from the bound authorizations")
+    _verify_fit_bundle_sources(bundle["sources"])
+    _verify_fit_bundle_settings(bundle["settings"])
     for family in FAMILIES:
         _verify_fit_entry(bundle["fits"][family], family)
 

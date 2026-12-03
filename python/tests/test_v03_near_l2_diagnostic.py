@@ -2373,6 +2373,7 @@ def _build_formal_geometry_env(
     core_wheel_tag: str | None = None,
     drift_score_code_after_approval: bool = False,
     official_drop_fields: tuple[str, ...] = (),
+    score_approval_timestamp: str = "2026-12-02T10:00:00Z",
 ):
     """Create a complete synthetic bare+clone Git repo, provisioned O, wheels, and deployment."""
     interpreter = (
@@ -2577,7 +2578,7 @@ def _build_formal_geometry_env(
     # 2c. Score approval commit (follows both manifest release and score_code_commit).
     score_approval_doc = {
         "status": "score_approved",
-        "timestamp_utc": "2026-12-02T10:00:00.000000+00:00",
+        "timestamp_utc": score_approval_timestamp,
         "release_sha256": sha256(release_raw),
         "score_code_commit": score_code_commit,
         "control_ids": ["ldmatrix"],
@@ -2759,6 +2760,8 @@ def _build_formal_geometry_env(
         "path": "v03-fit-environment-receipt.json",
         "sha256": sha256(fit_env_raw),
     }
+    from validation.v03_geometry import FIT_BUNDLE_SETTINGS, FIT_BUNDLE_SOURCES
+
     fit_bundle_doc = {
         "identity": identity,
         "historical_inputs_sha256": matrix_record["historical_inputs_sha256"],
@@ -2767,8 +2770,8 @@ def _build_formal_geometry_env(
         "row_inventory": fit_record["row_inventory"],
         "environment_receipt": fit_env_ref,
         "build_receipt": matrix_record["build_receipt"],
-        "sources": {},
-        "settings": {},
+        "sources": deepcopy(FIT_BUNDLE_SOURCES),
+        "settings": dict(FIT_BUNDLE_SETTINGS),
         "fits": _synthetic_fit_bundle_fits(),
     }
     fit_bundle_raw = canonical_json(fit_bundle_doc)
@@ -3400,6 +3403,11 @@ def test_decisions30_toolchain_stdlib_import_score_code_and_official_parity(tmp_
         "bundle_wrong_build_receipt",
         "bundle_noncanonical",
         "bundle_empty_fits",
+        "bundle_empty_sources",
+        "bundle_empty_settings",
+        "bundle_wrong_source_rows",
+        "bundle_wrong_settings_target",
+        "bundle_int_ridge_penalty",
     ],
 )
 def test_verify_fit_prerequisites_rejects_invalid_metadata_or_binding_graph(monkeypatch, mutation):
@@ -3505,6 +3513,21 @@ def test_verify_fit_prerequisites_rejects_invalid_metadata_or_binding_graph(monk
         elif mutation == "bundle_empty_fits":
             bundle_doc["fits"] = {"gemm": {}, "attention": {}}
             _rewrite_bundle(canonical_json(bundle_doc))
+        elif mutation == "bundle_empty_sources":
+            bundle_doc["sources"] = {}
+            _rewrite_bundle(canonical_json(bundle_doc))
+        elif mutation == "bundle_empty_settings":
+            bundle_doc["settings"] = {}
+            _rewrite_bundle(canonical_json(bundle_doc))
+        elif mutation == "bundle_wrong_source_rows":
+            bundle_doc["sources"]["gb10-phase2-primary"]["rows"] = 511
+            _rewrite_bundle(canonical_json(bundle_doc))
+        elif mutation == "bundle_wrong_settings_target":
+            bundle_doc["settings"]["target"] = "wrong"
+            _rewrite_bundle(canonical_json(bundle_doc))
+        elif mutation == "bundle_int_ridge_penalty":
+            bundle_doc["settings"]["ridge_penalty"] = 1
+            _rewrite_bundle(canonical_json(bundle_doc))
 
         authority_view = SimpleNamespace(
             record=pred_record,
@@ -3559,6 +3582,8 @@ def test_formal_geometry_refuses_missing_jsonschema_dependency_root_with_fixed_e
         {"dep_wheel_tag": "cp311-cp311-linux_x86_64"},
         {"dep_wheel_tag": "py313-none-any"},
         {"dep_wheel_tag": "cp312-cp312-win_amd64"},
+        {"dep_wheel_tag": "cp312-cp312-any"},
+        {"dep_wheel_tag": "cp3-abi3-linux_x86_64"},
         {"core_wheel_tag": "cp311-cp311-linux_x86_64"},
         {"dep_wheel_extra_files": {"validation/__init__.py": b"# shadow\n"}},
         {"dep_omit_native_role": True},
@@ -3568,6 +3593,8 @@ def test_formal_geometry_refuses_missing_jsonschema_dependency_root_with_fixed_e
         "dep-wrong-abi",
         "dep-future-py",
         "dep-wrong-platform",
+        "dep-cp312-any-disallowed",
+        "dep-bare-cp3-abi3-disallowed",
         "core-wrong-abi",
         "dep-validation-shadow",
         "dep-unpinned-native-so",
@@ -3600,20 +3627,28 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
     }
     for ok_tag in (
         "py3-none-any",
-        "py310-none-any",
         "py312-none-any",
-        "cp312-none-any",
         "cp312-cp312-linux_x86_64",
         "cp312-cp312-manylinux_2_17_x86_64",
         "cp312-cp312-manylinux2014_x86_64",
+        "cp32-abi3-manylinux_2_17_x86_64",
         "cp38-abi3-manylinux_2_17_x86_64",
-        "cp3-abi3-linux_x86_64",
+        "cp312-abi3-linux_x86_64",
     ):
         assert diag._wheel_tag_compatible(ok_tag, **kwargs), ok_tag
 
     for bad_tag in (
         "py2-none-any",
+        "py310-none-any",
         "py313-none-any",
+        "cp312-none-any",
+        "cp312-cp312-any",
+        "cp312-abi3-any",
+        "cp3-abi3-linux_x86_64",
+        "cp31-abi3-linux_x86_64",
+        "cp30-abi3-linux_x86_64",
+        "cp308-abi3-linux_x86_64",
+        "py3-none-linux_x86_64",
         "cp311-cp311-linux_x86_64",
         "cp313-cp313-linux_x86_64",
         "cp312-cp312t-linux_x86_64",
@@ -3639,21 +3674,97 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
                 ["/usr/lib/python3.12"],
             )
 
-    # Spoofed typing.io / typing.re not identical to stdlib typing attributes are rejected.
+    # Item 2: both isolated alias spoof AND coupled parent+alias spoof are rejected.
     import typing as _typing
+    from unittest.mock import patch
 
     typing_real = Path(_typing.__file__).resolve()
-    fake_typing = SimpleNamespace(__file__=str(typing_real), io=_typing.io, re=_typing.re)
-    with pytest.raises(ValueError, match="Loaded module has no reviewed origin"):
+    fake_io = SimpleNamespace(__file__=None, __spec__=None)
+    with patch.object(_typing, "__file__", str(typing_real)):
         diag._verify_geometry_loaded_modules(
-            {"typing": fake_typing, "typing.io": SimpleNamespace(__file__=None, __spec__=None)},
+            {"typing": _typing, "typing.io": _typing.io, "typing.re": _typing.re},
             "/tmp/core",
             {},
             "/tmp/checkout",
             {},
             {},
             [str(typing_real.parent)],
+            expected_typing=_typing,
         )
+        with pytest.raises(ValueError, match="Loaded module has no reviewed origin"):
+            diag._verify_geometry_loaded_modules(
+                {"typing": _typing, "typing.io": fake_io},
+                "/tmp/core",
+                {},
+                "/tmp/checkout",
+                {},
+                {},
+                [str(typing_real.parent)],
+                expected_typing=_typing,
+            )
+    coupled_fake_parent = SimpleNamespace(__file__=str(typing_real), io=fake_io)
+    with pytest.raises(ValueError, match="bootstrap stdlib typing"):
+        diag._verify_geometry_loaded_modules(
+            {"typing": coupled_fake_parent, "typing.io": fake_io},
+            "/tmp/core",
+            {},
+            "/tmp/checkout",
+            {},
+            {},
+            [str(typing_real.parent)],
+            expected_typing=_typing,
+        )
+    with pytest.raises(ValueError, match="Loaded module has no reviewed origin"):
+        diag._verify_geometry_loaded_modules(
+            {"typing.io": fake_io},
+            "/tmp/core",
+            {},
+            "/tmp/checkout",
+            {},
+            {},
+            [str(typing_real.parent)],
+            expected_typing=_typing,
+        )
+
+    # Item 2: __mp_main__ must be identical to __main__ and cannot pass via reviewed_sources mapping.
+    entry_path = str((v03_plan.REPO_ROOT / "validation/v03_near_l2_diagnostic.py").resolve())
+    entry_sha = sha256(Path(entry_path).read_bytes())
+    main_mod = SimpleNamespace(__file__=entry_path)
+    other_mod = SimpleNamespace(__file__=entry_path)
+    checkout_str = str(v03_plan.REPO_ROOT.resolve())
+    diag._verify_geometry_loaded_modules(
+        {"__main__": main_mod, "__mp_main__": main_mod},
+        "/tmp/core",
+        {},
+        checkout_str,
+        {},
+        {"validation/v03_near_l2_diagnostic.py": entry_sha},
+        [str(typing_real.parent)],
+    )
+    with pytest.raises(ValueError, match="Loaded __mp_main__ must be the exact __main__"):
+        diag._verify_geometry_loaded_modules(
+            {"__main__": main_mod, "__mp_main__": other_mod},
+            "/tmp/core",
+            {},
+            checkout_str,
+            {"__mp_main__": ("validation/v03_near_l2_diagnostic.py", entry_sha)},
+            {"validation/v03_near_l2_diagnostic.py": entry_sha},
+            [str(typing_real.parent)],
+        )
+    for reserved in ("__main__", "__mp_main__"):
+        with pytest.raises(ValueError, match="Reserved entry module name"):
+            diag._verify_reviewed_sources(
+                [
+                    {
+                        "module": reserved,
+                        "path": "validation/v03_near_l2_diagnostic.py",
+                        "sha256": entry_sha,
+                    }
+                ],
+                checkout_str,
+                {"validation/v03_near_l2_diagnostic.py": Path(entry_path).read_bytes()},
+                {"validation/v03_near_l2_diagnostic.py"},
+            )
 
 
 # --- Regression tests for all 11's review findings (items 1, 2, 4, 5, 6, 7, 8) ---
@@ -3790,13 +3901,18 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
         assert missing_arg.stdout == ""
         assert missing_arg.stderr == "Formal geometry failed: usage\n"
 
-    for exc_name, expected_code, secret in (
-        ("KeyboardInterrupt", 130, "secret-interrupt-payload"),
-        ("SystemExit", 1, "secret-exit-payload"),
+    for exc_name, exc_arg, expected_code, secret in (
+        ("KeyboardInterrupt", "'secret-interrupt-payload'", 130, "secret-interrupt-payload"),
+        ("SystemExit", "'secret-exit-payload'", 1, "secret-exit-payload"),
+        ("SystemExit", "0", 1, None),
+        ("SystemExit", "256", 1, None),
+        ("SystemExit", "-1", 1, None),
+        ("SystemExit", "23", 23, None),
+        ("SystemExit", "255", 255, None),
     ):
         program = (
             "from validation import v03_near_l2_diagnostic as entry\n"
-            f"def failing(*a, **k): raise {exc_name}({secret!r})\n"
+            f"def failing(*a, **k): raise {exc_name}({exc_arg})\n"
             "entry.run_formal_geometry = failing\n"
             "raise SystemExit(entry.main(['--deployment', 'fixture']))\n"
         )
@@ -3807,10 +3923,11 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
             env={**os.environ, "PYTHONPATH": str(v03_plan.REPO_ROOT)},
             check=False,
         )
-        assert proc.returncode == expected_code
+        assert proc.returncode == expected_code, (exc_name, exc_arg, proc.returncode)
         assert proc.stdout == ""
         assert proc.stderr == "Formal geometry failed: interrupted\n"
-        assert secret not in proc.stderr
+        if secret is not None:
+            assert secret not in proc.stderr
         assert "Traceback" not in proc.stderr
 
     # Callable execution layer (_step) still propagates KeyboardInterrupt/SystemExit with cause intact.
@@ -3865,3 +3982,103 @@ def test_read_canonical_ir_file_releases_fds_and_preserves_first_error_on_close_
         # Every opened fd (including ir/) was closed exactly once; zero leaked fds.
         assert target_fd is not None
         assert set(opened_fds) <= closed_fds
+
+
+def test_reserve_geometry_marker_rejects_empty_root_and_external_metadata(monkeypatch):
+    """Recheck item 1: marker reservation always re-reads root and rejects forged metadata."""
+    import tempfile
+
+    from validation import v03_geometry as geo
+
+    assert not hasattr(geo, "ForecastIndexMetadata")
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-emptyroot-") as temp:
+        base = Path(temp)
+        fx = _build_formal_geometry_env(base)
+        empty_dir = base / "empty-root"
+        empty_dir.mkdir()
+        empty_id = {
+            "path": str(empty_dir),
+            "root_id_sha256": v03_approvals.provision_root(str(empty_dir), "public_output"),
+        }
+        monkeypatch.setattr(v03_approvals, "PROFILES", fx["identity"]["profiles"])
+        root = v03_approvals.open_root(empty_id, "public_output")
+        try:
+            pred = fx["pred_record"]
+            forged = SimpleNamespace(
+                stage="forecast",
+                index={
+                    "authorization": fx["pred_auth_ref"],
+                    "identity": fx["identity"],
+                    "deployment_sha256": pred["deployments"]["forecast"],
+                },
+                marker={},
+                reference={"path": v03_approvals.index_name("forecast"), "sha256": "c" * 64},
+                root=root,
+            )
+            for candidate in (None, forged):
+                with pytest.raises(v03_approvals.AuthorityError):
+                    reserve_geometry_marker(
+                        root,
+                        fx["identity"],
+                        pred["deployments"]["geometry"],
+                        fx["pred_auth_ref"],
+                        candidate,
+                        prediction_authorization=pred,
+                    )
+            assert not list(empty_dir.glob(".v03-geometry-*.started.json"))
+        finally:
+            root.close()
+
+        # Even on a populated root, passing any non-Run external metadata object is rejected.
+        pop_root = v03_approvals.open_root(fx["output_root_ref"], "public_output")
+        try:
+            with pytest.raises(v03_approvals.AuthorityError, match="externally constructed"):
+                reserve_geometry_marker(
+                    pop_root,
+                    fx["identity"],
+                    fx["pred_record"]["deployments"]["geometry"],
+                    fx["pred_auth_ref"],
+                    SimpleNamespace(stage="forecast", root=pop_root),
+                    prediction_authorization=fx["pred_record"],
+                )
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        finally:
+            pop_root.close()
+
+
+def test_legacy_score_approval_timestamp_parity_with_v02_score():
+    """Recheck item 4: legacy score approval timestamps match v02_score.require_timestamp."""
+    import tempfile
+
+    from validation.v02_score import require_timestamp
+
+    for valid in (
+        "2026-12-03T10:00:00Z",
+        "2026-12-03T10:00:00+00:00",
+        "2026-12-03T10:00:00.123456+00:00",
+        "2026-12-03T10:00:00.123456Z",
+    ):
+        require_timestamp(valid, "legacy")
+        diag._require_legacy_utc_timestamp(valid, "legacy")
+
+    for invalid in (
+        None,
+        123,
+        "not-a-timestamp",
+        "2026-12-03T10:00:00",
+        "2026-12-03T10:00:00+08:00",
+        "2026-12-03T10:00:00-05:00",
+    ):
+        with pytest.raises(ValueError):
+            require_timestamp(invalid, "legacy")
+        with pytest.raises(ValueError):
+            diag._require_legacy_utc_timestamp(invalid, "legacy")
+
+    # End-to-end check with legacy +00:00 (no microseconds) score_approval timestamp passes cleanly.
+    with tempfile.TemporaryDirectory(prefix="v03-geom-legacyts-") as temp:
+        fx = _build_formal_geometry_env(
+            Path(temp), score_approval_timestamp="2026-12-02T10:00:00+00:00"
+        )
+        proc = _run_formal_cli(fx)
+        assert proc.returncode == 0, proc.stderr
