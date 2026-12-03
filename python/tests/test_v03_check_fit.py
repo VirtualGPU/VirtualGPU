@@ -4231,44 +4231,48 @@ def test_ex_final_survivors_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         entry.read_strict_json_file("/tmp/a.json", role="x", expected_sha256="bad")
 
     # R130, R138, R141: verify_checker_import_paths distinct wheel roots & checkout path checks
-    stdlib = entry.derive_actual_stdlib_roots()
+    fake_stdlib = tmp_path / "fake_stdlib"
+    fake_stdlib.mkdir()
+    stdlib = [str(fake_stdlib)]
     co_ok = tmp_path / "co_ok"
     co_ok.mkdir()
     np_root = tmp_path / "np_root"
     np_root.mkdir()
     fw_root = tmp_path / "fw_root"
     fw_root.mkdir()
-    with pytest.raises(entry.CheckError, match="numpy_root and formal_wheel.root must be distinct"):
-        entry.verify_checker_import_paths(
-            declared_import_paths=list(stdlib) + [str(np_root), str(np_root), str(co_ok)],
-            default_sys_path=list(stdlib),
-            stdlib_roots=list(stdlib),
-            checkout=str(co_ok),
-            numpy_root=str(np_root),
-            formal_wheel_root=str(np_root),
-        )
-    co_sp = tmp_path / "site-packages" / "co"
-    co_sp.mkdir(parents=True)
-    with pytest.raises(entry.CheckError, match="site-packages/dist-packages rejected"):
-        entry.verify_checker_import_paths(
-            declared_import_paths=list(stdlib) + [str(np_root), str(fw_root), str(co_sp)],
-            default_sys_path=list(stdlib),
-            stdlib_roots=list(stdlib),
-            checkout=str(co_sp),
-            numpy_root=str(np_root),
-            formal_wheel_root=str(fw_root),
-        )
-    co_zip = tmp_path / "python312.zip"
-    co_zip.mkdir()
-    with pytest.raises(entry.CheckError, match="non-standard or misplaced pythonXY.zip"):
-        entry.verify_checker_import_paths(
-            declared_import_paths=list(stdlib) + [str(np_root), str(fw_root), str(co_zip)],
-            default_sys_path=list(stdlib),
-            stdlib_roots=list(stdlib),
-            checkout=str(co_zip),
-            numpy_root=str(np_root),
-            formal_wheel_root=str(fw_root),
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "derive_actual_stdlib_roots", lambda: list(stdlib))
+        with pytest.raises(entry.CheckError, match="numpy_root and formal_wheel.root must be distinct"):
+            entry.verify_checker_import_paths(
+                declared_import_paths=list(stdlib) + [str(np_root), str(np_root), str(co_ok)],
+                default_sys_path=list(stdlib),
+                stdlib_roots=list(stdlib),
+                checkout=str(co_ok),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(np_root),
+            )
+        co_sp = tmp_path / "site-packages" / "co"
+        co_sp.mkdir(parents=True)
+        with pytest.raises(entry.CheckError, match="site-packages/dist-packages rejected"):
+            entry.verify_checker_import_paths(
+                declared_import_paths=list(stdlib) + [str(np_root), str(fw_root), str(co_sp)],
+                default_sys_path=list(stdlib),
+                stdlib_roots=list(stdlib),
+                checkout=str(co_sp),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+            )
+        co_zip = tmp_path / "other" / "python312.zip"
+        co_zip.mkdir(parents=True)
+        with pytest.raises(entry.CheckError, match="non-standard or misplaced pythonXY.zip"):
+            entry.verify_checker_import_paths(
+                declared_import_paths=list(stdlib) + [str(np_root), str(fw_root), str(co_zip)],
+                default_sys_path=list(stdlib),
+                stdlib_roots=list(stdlib),
+                checkout=str(co_zip),
+                numpy_root=str(np_root),
+                formal_wheel_root=str(fw_root),
+            )
 
     # R147 & R162: _verify_module_whitelist forbidden preauth module & required checker roots
     fake_np = types.ModuleType("numpy")
