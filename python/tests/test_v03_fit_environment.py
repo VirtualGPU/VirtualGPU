@@ -122,3 +122,195 @@ def test_runtime_prototype_rejects_ambiguous_blas_library_mapping(monkeypatch):
     )
     with pytest.raises(ValueError, match="^Expected one mapped library for BLAS/LAPACK$"):
         environment.observe_runtime()
+
+
+def test_exact_wheel_paths_and_record(tmp_path):
+    import base64
+    from zipfile import ZipFile
+
+    wheel_path = tmp_path / "numpy.whl"
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir()
+    record = "numpy-2.5.5.dist-info/RECORD"
+    files = {
+        "numpy/__init__.py": b"# synthetic\n",
+        "numpy-2.5.5.dist-info/METADATA": b"Name: numpy\nVersion: 2.5.5\n",
+    }
+    rows = []
+    for path, value in files.items():
+        digest = base64.urlsafe_b64encode(sha256(value).digest()).rstrip(b"=").decode("ascii")
+        rows.append(f"{path},sha256={digest},{len(value)}\n")
+    files[record] = ("".join(rows) + f"{record},,\n").encode()
+    with ZipFile(wheel_path, "w") as wheel:
+        for path, value in files.items():
+            wheel.writestr(path, value)
+            destination = unpacked / path
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(value)
+    identity = sha256(wheel_path.read_bytes()).hexdigest()
+    members = environment._wheel_archive(str(wheel_path), identity, "numpy", "2.5.5")
+    environment._require_extraction(str(unpacked), members)
+    extra = unpacked / "validation.py"
+    extra.write_text("# shadow")
+    with pytest.raises(ValueError, match="shadow"):
+        environment._require_extraction(str(unpacked), members)
+    extra.unlink()
+    with ZipFile(wheel_path, "a") as wheel:
+        wheel.writestr("validation/__init__.py", "")
+    with pytest.raises(ValueError, match="archive SHA"):
+        environment._wheel_archive(str(wheel_path), identity, "numpy", "2.5.5")
+    with pytest.raises(ValueError, match="shadow"):
+        environment._wheel_archive(
+            str(wheel_path), sha256(wheel_path.read_bytes()).hexdigest(), "numpy", "2.5.5"
+        )
+
+
+@pytest.mark.parametrize(
+    "member", ["foo/../x.py", "numpy.pth", "validation.so", "a/__pycache__/x.pyc"]
+)
+def test_wheel_members_refuse_overrides(member):
+    with pytest.raises(ValueError):
+        environment._wheel_member(member)
+
+
+def test_import_list_accepts_only_two_wheel_roots_and_checkout_last(monkeypatch):
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/example/stdlib"])
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    default = ["/example/stdlib", "/example/stdlib/lib-dynload"]
+    wheel = "/private/numpy"
+    formal = "/private/formal"
+    checkout = "/private/checkout"
+    for order in [(wheel, formal), (formal, wheel)]:
+        approved = [*default, *order, checkout]
+        assert environment._import_paths(approved, default, wheel, formal, checkout) == approved
+    for rejected in (
+        [checkout, *default, wheel, formal],
+        [*reversed(default), wheel, formal, checkout],
+        [*default, wheel, wheel, checkout],
+        [*default, wheel, formal, "/private/unapproved", checkout],
+    ):
+        with pytest.raises(ValueError, match="import paths"):
+            environment._import_paths(rejected, default, wheel, formal, checkout)
+
+
+def test_private_observation_public_receipt_does_not_copy_private_paths():
+    import json
+
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    runtime.baseline = {"private": "/private/fixture", "cpu_dispatch": "private-fixture"}
+    runtime.expectation_ref = {"path": "validation/v03-fit-environment.json", "sha256": "1" * 64}
+    runtime.expected = {
+        "python": {},
+        "numpy": {},
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "libraries": {"libm": "2" * 64, "openblas": {"sha256": "3" * 64}},
+        "openblas_version": "fixture",
+    }
+    runtime.runtime = {"runtime_expectation_sha256": "4" * 64}
+    private, public = runtime.receipts("matrix", runtime.baseline, runtime.baseline)
+    assert b"/private/fixture" in private and b"private-fixture" in private
+    assert b"/private/fixture" not in public and b"private-fixture" not in public
+    receipt = json.loads(public)
+    assert receipt["private_environment_sha256"] == sha256(private).hexdigest()
+    runtime.require_receipt(receipt, "matrix")
+    receipt["runtime_expectation_sha256"] = "9" * 64
+    with pytest.raises(ValueError, match="upstream producer environment"):
+        runtime.require_receipt(receipt, "matrix")
+    with pytest.raises(ValueError, match="observations differ"):
+        runtime.receipts("fit", runtime.baseline, {**runtime.baseline, "cpu_dispatch": "new"})
+
+
+def test_isolated_file_entry_loads_no_numerical_modules_before_authority(tmp_path):
+    import subprocess
+    import sys
+
+    repo = tmp_path / "checkout"
+    validation = repo / "validation"
+    validation.mkdir(parents=True)
+    entry = validation / "v03_fit_historical.py"
+    real = Path(__file__).resolve().parents[2] / "validation" / entry.name
+    entry.write_bytes(real.read_bytes())
+    (repo / "json.py").write_text("raise RuntimeError('checkout shadow was imported')\n")
+    (validation / "v03_fit_environment.py").write_text(
+        "import json\n"
+        "import sys\n"
+        "def run_producer(checkout, stage, deployment, default_paths):\n"
+        "    assert stage == 'matrix'\n"
+        "    assert sys.path == [*default_paths, checkout]\n"
+        "    assert not any(name.split('.')[0] in ('numpy', 'virtualgpu', 'torch', 'triton')\n"
+        "                   for name in sys.modules)\n"
+        "    assert not json.__file__.startswith(checkout)\n"
+        "    print('synthetic authority boundary reached')\n"
+    )
+    process = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(entry), "matrix", "/private/deployment.json"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        0,
+        "synthetic authority boundary reached\n",
+        "",
+    )
+    invalid = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            str(entry),
+            "matrix",
+            "/private/deployment.json",
+            "/private/secret",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert invalid.returncode == 2
+    assert "/private/" not in invalid.stdout + invalid.stderr
+
+
+def test_tagged_source_binding_detects_missing_import_or_changed_checkout(tmp_path):
+    checkout = str(tmp_path)
+    contents = {
+        "validation/v03_fit_environment.py": b"from validation import dependency\n",
+        "validation/v03_fit_historical.py": b"",
+        "validation/v03_historical_fit.py": b"",
+        "validation/dependency.py": b"LIMIT = 1\n",
+        "validation/legal_independent.py": b"",
+    }
+    for name, raw in contents.items():
+        target = tmp_path / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(raw)
+    hashes = {name: sha256(raw).hexdigest() for name, raw in contents.items()}
+    fit = {name: digest for name, digest in hashes.items() if "independent" not in name}
+    comparison = {"validation/legal_independent.py": hashes["validation/legal_independent.py"]}
+
+    class History:
+        pin = "main"
+
+        def entry(self, revision, path):
+            assert revision == "tag"
+            return (b"100644", "synthetic") if path in contents else None
+
+        def blob(self, revision, path):
+            if revision == "main" and path == "validation/v03-approvals/matrix.json":
+                return environment.canonical_json(
+                    {"fit_code_sha256": fit, "comparison_code_sha256": comparison}
+                )
+            assert revision == "tag"
+            return contents[path]
+
+    history = History()
+    assert environment._tagged_source_bindings(checkout, history, "tag")["fit"] == fit
+    name = "validation/dependency.py"
+    omitted = fit.pop(name)
+    with pytest.raises(ValueError, match="recursive closure"):
+        environment._tagged_source_bindings(checkout, history, "tag")
+    fit[name] = omitted
+    (tmp_path / name).write_bytes(b"LIMIT = 2\n")
+    with pytest.raises(ValueError, match="running checkout"):
+        environment._tagged_source_bindings(checkout, history, "tag")

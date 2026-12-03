@@ -1,14 +1,39 @@
-"""Observe the numerical runtime without authorizing or executing a fit."""
+"""Verify the approved numerical runtime at the historical producer boundaries."""
 
+import base64
+import csv
 import ctypes
+import io
 import os
+import platform
 import re
+import stat
 import sys
-from hashlib import file_digest
-from pathlib import Path
+import sysconfig
+from email.parser import BytesHeaderParser
+from hashlib import file_digest, sha256
+from importlib.machinery import EXTENSION_SUFFIXES
+from pathlib import Path, PurePosixPath
+from zipfile import ZipFile
 
-import numpy as np
-from numpy.lib.introspect import opt_func_info
+from validation.v03_approvals import (
+    CODE_ROOTS,
+    load_deployment,
+    open_root,
+    read_authority,
+    read_checkout_file,
+    require_standard_zip,
+)
+from validation.v03_artifacts import (
+    ReleaseFailed,
+    Releases,
+    canonical_json,
+    open_directory,
+    private_path,
+    read_canonical,
+    read_private_file,
+    read_regular,
+)
 
 EXPECTATION_PATH = "validation/v03-fit-environment.json"
 
@@ -31,6 +56,12 @@ _OPENBLAS_GETTERS = {
     "corename": ("get_corename", ctypes.c_char_p),
     "threads": ("get_num_threads", ctypes.c_int),
 }
+
+
+def opt_func_info():
+    from numpy.lib.introspect import opt_func_info as inspect
+
+    return inspect()
 
 
 def numpy_dispatch():
@@ -110,6 +141,8 @@ def observe_runtime():
         raise ValueError(
             "Expected environment settings OPENBLAS_NUM_THREADS=1 and OMP_NUM_THREADS=1"
         )
+    import numpy as np
+
     files = _mapped_files()
     interpreter = Path(sys.executable).resolve(strict=True)
     core = Path(np._core._multiarray_umath.__file__).resolve(strict=True)
@@ -138,3 +171,765 @@ def observe_runtime():
         "numpy_dispatch": numpy_dispatch(),
         "openblas": _openblas_receipt(blas_path),
     }
+
+
+def _shape(record, fields, label):
+    if type(record) is not dict or record.keys() != set(fields):
+        raise ValueError(f"Unexpected {label} fields")
+    return record
+
+
+def _digest(value):
+    return type(value) is str and len(value) == 64 and re.fullmatch("[0-9a-f]+", value) is not None
+
+
+def _expectation(raw):
+    expected = _shape(
+        read_canonical(raw),
+        ("python", "git", "numpy", "libraries", "openblas_version", "threads"),
+        "tagged numerical expectation",
+    )
+    python = _shape(
+        expected["python"], ("implementation", "version", "executable_sha256"), "Python pin"
+    )
+    numpy = _shape(expected["numpy"], ("version", "wheel_sha256"), "NumPy pin")
+    threads = _shape(expected["threads"], ("openblas", "omp_num_threads_env"), "thread pin")
+    if (
+        (python["implementation"], python["version"]) != ("cpython", "3.12.3")
+        or not _digest(python["executable_sha256"])
+        or numpy["version"] != "2.5.5"
+        or not _digest(numpy["wheel_sha256"])
+        or type(expected["openblas_version"]) is not str
+        or not expected["openblas_version"]
+        or type(threads["openblas"]) is not int
+        or threads != {"openblas": 1, "omp_num_threads_env": "1"}
+    ):
+        raise ValueError("The tagged numerical runtime pins differ")
+    libraries = expected["libraries"]
+    if (
+        type(libraries) is not dict
+        or not {"libm", "numpy_core", "numpy_linalg", "openblas"} <= libraries.keys()
+        or not _digest(libraries["libm"])
+    ):
+        raise ValueError("The tagged numerical library roles differ")
+    for role, pin in libraries.items():
+        if role == "libm":
+            continue
+        _shape(pin, ("distribution", "member", "sha256"), "wheel library role")
+        if pin["distribution"] != "numpy" or not _digest(pin["sha256"]):
+            raise ValueError("The tagged numerical wheel role differs")
+        _wheel_member(pin["member"])
+    return expected
+
+
+def _wheel_member(name):
+    if type(name) is not str:
+        raise ValueError("Noncanonical wheel member")
+    path = PurePosixPath(name)
+    if (
+        not path.parts
+        or name != path.as_posix()
+        or path.is_absolute()
+        or ".." in path.parts
+        or "\\" in name
+        or "\x00" in name
+        or "__pycache__" in path.parts
+        or path.suffix in (".pyc", ".pth", ".egg-link")
+        or any(part.startswith("__editable__") or part.endswith(".data") for part in path.parts)
+        or path.name == "direct_url.json"
+    ):
+        raise ValueError("Noncanonical wheel member")
+    if path.parts[0] == "validation" or path.parts[0].split(".")[0] == "validation":
+        raise ValueError("A numerical wheel would shadow repository validation modules")
+    return name
+
+
+def _wheel_archive(path, expected_digest, distribution, version):
+    raw = read_private_file(path)
+    if sha256(raw).hexdigest() != expected_digest:
+        raise ValueError("Numerical wheel archive SHA-256 differs")
+    members = {}
+    names = set()
+    with ZipFile(io.BytesIO(raw)) as wheel:
+        for entry in wheel.infolist():
+            name = _wheel_member(
+                entry.filename.removesuffix("/") if entry.is_dir() else entry.filename
+            )
+            mode = entry.external_attr >> 16
+            if name in names or stat.S_IFMT(mode) not in (
+                0,
+                stat.S_IFDIR if entry.is_dir() else stat.S_IFREG,
+            ):
+                raise ValueError("Duplicate or special wheel member")
+            names.add(name)
+            if not entry.is_dir():
+                with wheel.open(entry) as stream:
+                    digest = file_digest(stream, "sha256").digest()
+                members[name] = (digest, entry.file_size, bool(mode & 0o111))
+        records = [name for name in members if name.endswith(".dist-info/RECORD")]
+        if len(records) != 1 or len(PurePosixPath(records[0]).parts) != 2:
+            raise ValueError("Numerical wheel needs one RECORD")
+        record = records[0]
+        metadata_name = record.removesuffix("RECORD") + "METADATA"
+        if metadata_name not in members:
+            raise ValueError("Numerical wheel is missing METADATA")
+        metadata = BytesHeaderParser().parsebytes(wheel.read(metadata_name))
+        if metadata.get_all("Name") != [distribution] or metadata.get_all("Version") != [version]:
+            raise ValueError("Numerical wheel distribution or version differs")
+        _require_record(wheel.read(record).decode("utf-8"), record, members)
+    return members
+
+
+def _require_record(text, record, members):
+    seen = set()
+    for row in csv.reader(io.StringIO(text), strict=True):
+        if len(row) != 3 or row[0] in seen or row[0] not in members:
+            raise ValueError("Numerical wheel RECORD members differ")
+        name, digest, size = row
+        actual, length, _ = members[name]
+        encoded = base64.urlsafe_b64encode(actual).decode("ascii").rstrip("=")
+        expected = ("", "") if name == record else ("sha256=" + encoded, str(length))
+        if (digest, size) != expected:
+            raise ValueError("Numerical wheel RECORD digest or size differs")
+        seen.add(name)
+    if seen != members.keys():
+        raise ValueError("Numerical wheel RECORD is incomplete")
+
+
+def _tree_members(directory, prefix, result):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    for name in os.listdir(directory):
+        relative = _wheel_member(prefix + name)
+        details = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        with Releases(lambda: ReleaseFailed("Wheel entry could not be closed")) as held:
+            if stat.S_ISDIR(details.st_mode):
+                child = held.acquire(os.open, name, flags | os.O_DIRECTORY, dir_fd=directory)
+                _tree_members(child, relative + "/", result)
+                continue
+            if not stat.S_ISREG(details.st_mode):
+                raise ValueError("Unpacked wheel has a link or special file")
+            descriptor = held.acquire(os.open, name, flags, dir_fd=directory)
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+                details.st_dev,
+                details.st_ino,
+            ):
+                raise ValueError("Unpacked wheel entry was replaced")
+            digest = sha256()
+            while chunk := os.read(descriptor, 1 << 20):
+                digest.update(chunk)
+            result[relative] = (digest.digest(), opened.st_size, bool(opened.st_mode & 0o111))
+
+
+def _require_extraction(root, members):
+    extracted = {}
+    with Releases(lambda: ReleaseFailed("Wheel directory could not be closed")) as held:
+        directory = held.acquire(open_directory, root)
+        _tree_members(directory, "", extracted)
+    if extracted != members:
+        raise ValueError("Unpacked numerical wheel differs from the verified archive")
+
+
+def _wheel_module(member):
+    if member.endswith("/__init__.py"):
+        return member.removesuffix("/__init__.py").replace("/", ".")
+    suffix = next((suffix for suffix in EXTENSION_SUFFIXES if member.endswith(suffix)), ".py")
+    if member.endswith(suffix):
+        return member.removesuffix(suffix).replace("/", ".")
+    return None
+
+
+def _core_modules(rows, members):
+    declared = {}
+    if type(rows) is not list:
+        raise ValueError("Invalid formal wheel module list")
+    for row in rows:
+        if type(row) is not list or len(row) != 2:
+            raise ValueError("Invalid formal wheel module binding")
+        module, member = row
+        if (
+            type(module) is not str
+            or type(member) is not str
+            or module in declared
+            or member not in members
+            or _wheel_module(member) != module
+            or (module != "virtualgpu" and not module.startswith("virtualgpu."))
+        ):
+            raise ValueError("Invalid formal wheel module binding")
+        declared[module] = member
+    expected = {
+        _wheel_module(name): name
+        for name in members
+        if name.startswith("virtualgpu/") and _wheel_module(name) is not None
+    }
+    if (
+        list(declared) != sorted(declared)
+        or declared != expected
+        or "virtualgpu._core" not in declared
+    ):
+        raise ValueError("Formal wheel module inventory differs")
+    return declared
+
+
+def _stdlib_roots():
+    stdlib, platstdlib = (sysconfig.get_path(name) for name in ("stdlib", "platstdlib"))
+    if not all(private_path(path) for path in (stdlib, platstdlib)):
+        raise ValueError("Interpreter standard-library paths are unavailable")
+    return list(dict.fromkeys((stdlib, platstdlib, platstdlib + "/lib-dynload")))
+
+
+def _stdlib(declared):
+    roots = _stdlib_roots()
+    if _shape(declared, ("roots",), "standard library")["roots"] != roots:
+        raise ValueError("Declared standard-library directory list differs")
+    for path in roots:
+        if {"site-packages", "dist-packages"} & set(path.split("/")):
+            raise ValueError("A standard-library directory points to packages")
+        with Releases(
+            lambda: ReleaseFailed("Standard-library directory could not be closed")
+        ) as held:
+            held.acquire(open_directory, path)
+    return roots
+
+
+def _import_paths(paths, default_paths, numpy_root, core_root, checkout):
+    if not private_path(numpy_root) or not private_path(core_root) or numpy_root == core_root:
+        raise ValueError("Invalid or aliased wheel extraction roots")
+    expected_roots = {numpy_root, core_root}
+    if (
+        type(paths) is not list
+        or not all(private_path(path) for path in paths)
+        or len(paths) != len(default_paths) + 3
+        or len(set(paths)) != len(paths)
+        or paths[: len(default_paths)] != default_paths
+        or paths[-1] != checkout
+        or expected_roots != set(paths[len(default_paths) : -1])
+        or any({"site-packages", "dist-packages"} & set(path.split("/")) for path in paths)
+    ):
+        raise ValueError("Approved import paths differ from the isolated startup order")
+    require_standard_zip(paths, _stdlib_roots()[0])
+    return paths
+
+
+def _inside(path, root):
+    return path == root or path.startswith(root + "/")
+
+
+class ProducerRuntime:
+    """Approved wheel and observation bindings used before and after one stage."""
+
+    def __init__(self, authority, deployment, default_paths):
+        self.identity = authority.identity
+        matrix_approval, _ = authority.authorizations["matrix"]
+        self.expectation_ref = matrix_approval["environment_expectation"]
+        self.expected = _expectation(authority.expectation)
+        self.checkout = deployment["checkout"]
+        runtime = self.runtime = _shape(
+            deployment["runtime"],
+            (
+                "interpreter",
+                "numpy_wheel",
+                "numpy_root",
+                "formal_wheel",
+                "libraries",
+                "standard_library",
+                "import_paths",
+                "expectation",
+                "runtime_expectation_sha256",
+            ),
+            "producer runtime",
+        )
+        self.core = _shape(
+            runtime["formal_wheel"],
+            (
+                "distribution",
+                "version",
+                "archive",
+                "root",
+                "modules",
+            ),
+            "formal wheel",
+        )
+        self.paths = tuple(
+            _import_paths(
+                runtime["import_paths"],
+                default_paths,
+                runtime["numpy_root"],
+                self.core["root"],
+                self.checkout,
+            )
+        )
+        self.stdlib = _stdlib(runtime["standard_library"])
+        libraries = runtime["libraries"]
+        if type(libraries) is not dict or libraries.keys() != self.expected["libraries"].keys():
+            raise ValueError("Approved numerical library path roles differ")
+        if not all(
+            private_path(path)
+            for path in (
+                runtime["interpreter"],
+                runtime["numpy_wheel"],
+                runtime["expectation"],
+                self.core["archive"],
+                *libraries.values(),
+            )
+        ):
+            raise ValueError("Noncanonical numerical runtime path")
+        roots = [deployment[key]["path"] for key in ("output_root", "private_evidence_root")]
+        if any(_inside(runtime["expectation"], root) for root in roots + [self.checkout]):
+            raise ValueError("Private runtime consensus path is in an excluded root")
+        if any(
+            _inside(path, self.checkout)
+            for path in (
+                runtime["interpreter"],
+                runtime["numpy_wheel"],
+                runtime["numpy_root"],
+                self.core["archive"],
+                self.core["root"],
+            )
+        ):
+            raise ValueError("The numerical runtime must be outside the checkout")
+        build = deployment["input_roots"]["build"]["path"]
+        if self.core["archive"] == build or not _inside(self.core["archive"], build):
+            raise ValueError("The formal wheel is outside the approved build input root")
+        self.numpy_args = (
+            runtime["numpy_wheel"],
+            self.expected["numpy"]["wheel_sha256"],
+            "numpy",
+            "2.5.5",
+        )
+        self.core_args = (
+            self.core["archive"],
+            self.identity["build"]["wheel_sha256"],
+            self.core["distribution"],
+            self.core["version"],
+        )
+        self.tagged = authority.extra["tagged_sources"]
+        self.baseline = self._baseline()
+        self._wheels()
+        self._interpreter()
+
+    def _baseline(self):
+        path, digest = self.runtime["expectation"], self.runtime["runtime_expectation_sha256"]
+        if path.rpartition("/")[2] != "v03-fit-private-runtime.json" or not _digest(digest):
+            raise ValueError("Wrong private runtime expectation reference")
+        raw = read_private_file(path)
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError("Private runtime expectation SHA-256 differs")
+        value = _shape(
+            read_canonical(raw),
+            (
+                "nonce",
+                "revision",
+                "environment_expectation",
+                "formal_wheel_sha256",
+                "observation",
+            ),
+            "private runtime expectation",
+        )
+        if (
+            type(value["nonce"]) is not str
+            or re.fullmatch("[0-9a-f]{32}", value["nonce"]) is None
+            or value["revision"] != self.identity["revision"]
+            or value["environment_expectation"] != self.expectation_ref
+            or value["formal_wheel_sha256"] != self.identity["build"]["wheel_sha256"]
+        ):
+            raise ValueError("Private runtime expectation build identity differs")
+        return value["observation"]
+
+    def _wheels(self):
+        numpy = _wheel_archive(*self.numpy_args)
+        core = _wheel_archive(*self.core_args)
+        _require_extraction(self.runtime["numpy_root"], numpy)
+        _require_extraction(self.core["root"], core)
+        self.modules = _core_modules(self.core["modules"], core)
+        for name, pin in self.expected["libraries"].items():
+            if name == "libm":
+                continue
+            member = pin["member"]
+            if (
+                member not in numpy
+                or numpy[member][0].hex() != pin["sha256"]
+                or self.runtime["libraries"][name] != self.runtime["numpy_root"] + "/" + member
+            ):
+                raise ValueError(
+                    "Approved numerical library does not match its verified wheel member"
+                )
+        for member in self.modules.values():
+            if (
+                member.endswith(".py")
+                and self.tagged.get("python/" + member) != core[member][0].hex()
+            ):
+                raise ValueError("Formal wheel source bytes differ from the tagged source")
+        self.numpy_members = numpy
+        self.core_members = core
+
+    def _interpreter(self):
+        expected = self.expected["python"]
+        if (
+            sys.executable != self.runtime["interpreter"]
+            or sys.implementation.name != expected["implementation"]
+            or platform.python_version() != expected["version"]
+            or platform.machine() != "x86_64"
+            or sha256(read_private_file(sys.executable)).hexdigest()
+            != expected["executable_sha256"]
+        ):
+            raise ValueError("The actual interpreter differs from the approved interpreter")
+
+    def observe(self):
+        """Recheck every bound component and compare the actual runtime to the baseline."""
+        import numpy as np
+        from virtualgpu import _core
+
+        self._interpreter()
+        if (
+            tuple(sys.path) != self.paths
+            or _stdlib(self.runtime["standard_library"]) != self.stdlib
+        ):
+            raise ValueError("Producer import paths changed after admission")
+        require_standard_zip(sys.path, self.stdlib[0])
+        self._wheels()
+        self._loaded_modules()
+        expected_build = {
+            key: self.identity["build"][key] for key in ("commit", "dirty", "result_class")
+        }
+        build = _core.build_info()
+        if build != expected_build or build["dirty"] is not False:
+            raise ValueError("Loaded formal build differs from the approved build")
+        mappings = _mapped_files()
+        member = self.modules["virtualgpu._core"]
+        native_path = self.core["root"] + "/" + member
+        native = _only_match(mappings, "formal core", lambda path: str(path) == native_path)
+        if _mapped_private_digest(native) != self.core_members[member][0].hex():
+            raise ValueError("Mapped formal core differs from the verified wheel")
+        if np.__version__ != self.expected["numpy"]["version"] or any(
+            os.environ.get(name) != "1" for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")
+        ):
+            raise ValueError("NumPy version or observed thread settings differ")
+        libraries = self._libraries(mappings)
+        blas = _openblas_receipt(libraries["openblas"]["path"])
+        # The binary's upstream configuration and architecture selection are
+        # verified through the complete observation, not guessed from a wheel name.
+        dispatch = {
+            operation: {"signature": value["signature"], "current": value["current"]}
+            for operation, value in numpy_dispatch().items()
+        }
+        observed = {
+            "python": {
+                "path": sys.executable,
+                "implementation": sys.implementation.name,
+                "version": platform.python_version(),
+                "sha256": self.expected["python"]["executable_sha256"],
+            },
+            "numpy": self.expected["numpy"],
+            "libraries": libraries,
+            "architecture": platform.machine(),
+            "threads": {
+                "openblas": blas["threads"],
+                "omp_num_threads_env": os.environ["OMP_NUM_THREADS"],
+            },
+            "numpy_dispatch": dispatch,
+            "openblas": blas,
+        }
+        if canonical_json(observed) != canonical_json(self.baseline):
+            raise ValueError("Numerical runtime observations differ from the approved baseline")
+        return observed
+
+    def _libraries(self, mappings):
+        paths = self.runtime["libraries"]
+        numerical = {
+            str(path)
+            for path, _, _ in mappings
+            if _inside(str(path), self.runtime["numpy_root"])
+            or re.search(r"blas|lapack|^libm\.so", path.name, re.IGNORECASE)
+        }
+        if len(set(paths.values())) != len(paths) or numerical != set(paths.values()):
+            raise ValueError("Relevant numerical mappings differ from the approved roles")
+        result = {}
+        for role, path in paths.items():
+            mapping = _only_match(
+                mappings, role, lambda candidate, expected=path: str(candidate) == expected
+            )
+            digest = _mapped_private_digest(mapping)
+            pin = self.expected["libraries"][role]
+            if digest != (pin if type(pin) is str else pin["sha256"]):
+                raise ValueError("Mapped numerical library SHA-256 differs")
+            result[role] = {"path": path, "sha256": digest}
+        return result
+
+    def _loaded_modules(self):
+        for name, module in tuple(sys.modules.items()):
+            if module is None:
+                continue
+            origin = getattr(module, "__file__", None)
+            if name == "validation" and origin is None:
+                if list(module.__path__) != [self.checkout + "/validation"]:
+                    raise ValueError("The validation namespace contains another path")
+                continue
+            if origin is None:
+                if getattr(getattr(module, "__spec__", None), "origin", None) not in (
+                    "built-in",
+                    "frozen",
+                ):
+                    raise ValueError("A loaded module lacks an approved file identity")
+                continue
+            if name == "__main__" or name.startswith("validation."):
+                relative = origin.removeprefix(self.checkout + "/") if type(origin) is str else ""
+                expected = self.tagged.get(relative)
+                if (
+                    not expected
+                    or name != "__main__"
+                    and _wheel_module(relative) != name
+                    or name == "__main__"
+                    and relative != "validation/v03_fit_historical.py"
+                    or sha256(read_private_file(self.checkout + "/" + relative)).hexdigest()
+                    != expected
+                ):
+                    raise ValueError("A loaded repository module differs from approved tagged code")
+                continue
+            if name == "virtualgpu" or name.startswith("virtualgpu."):
+                member = self.modules.get(name)
+                if not member or origin != self.core["root"] + "/" + member:
+                    raise ValueError("A loaded formal wheel module has another origin")
+                continue
+            if name == "numpy" or name.startswith("numpy."):
+                prefix = self.runtime["numpy_root"] + "/"
+                if (
+                    type(origin) is not str
+                    or not origin.startswith(prefix)
+                    or origin[len(prefix) :] not in self.numpy_members
+                ):
+                    raise ValueError("A loaded NumPy module has another origin")
+                continue
+            _stdlib_module(origin, self.stdlib)
+
+    def require_build(self, receipt):
+        _shape(
+            receipt,
+            ("identity", "environment_expectation", "python", "private_build_sha256"),
+            "build receipt",
+        )
+        if (
+            canonical_json(receipt["identity"]) != canonical_json(self.identity)
+            or receipt["environment_expectation"] != self.expectation_ref
+            or receipt["python"] != self.expected["python"]
+            or not _digest(receipt["private_build_sha256"])
+        ):
+            raise ValueError("The approved build receipt bindings differ")
+
+    def require_receipt(self, receipt, stage):
+        expected = self._receipt_fields(stage)
+        if (
+            type(receipt) is not dict
+            or receipt.keys() != expected.keys() | {"private_environment_sha256"}
+            or any(receipt[key] != value for key, value in expected.items())
+            or type(receipt["threads"]["openblas"]) is not int
+            or not _digest(receipt["private_environment_sha256"])
+        ):
+            raise ValueError("The upstream producer environment differs")
+
+    def _receipt_fields(self, stage):
+        return {
+            "stage": stage,
+            "expectation": self.expectation_ref,
+            "python": self.expected["python"],
+            "numpy": self.expected["numpy"],
+            "threads": self.expected["threads"],
+            "libraries": {
+                role: pin if type(pin) is str else pin["sha256"]
+                for role, pin in self.expected["libraries"].items()
+            },
+            "openblas_version": self.expected["openblas_version"],
+            "runtime_expectation_sha256": self.runtime["runtime_expectation_sha256"],
+        }
+
+    def receipts(self, stage, before, after):
+        if canonical_json(before) != canonical_json(self.baseline) or canonical_json(
+            after
+        ) != canonical_json(before):
+            raise ValueError("Numerical runtime observations differ from the approved baseline")
+        private = canonical_json(
+            {
+                "stage": stage,
+                "nonce": os.urandom(16).hex(),
+                "before": before,
+                "after": after,
+                "runtime_expectation_sha256": self.runtime["runtime_expectation_sha256"],
+            }
+        )
+        public = {
+            **self._receipt_fields(stage),
+            "private_environment_sha256": sha256(private).hexdigest(),
+        }
+        return private, canonical_json(public)
+
+
+def _mapped_private_digest(mapping):
+    path, device, inode = mapping
+    parent, _, name = str(path).rpartition("/")
+    with Releases(lambda: ReleaseFailed("Mapped library directory could not be closed")) as held:
+        directory = held.acquire(open_directory, parent)
+        raw, identity = read_regular(directory, name)
+    if identity != (device, inode):
+        raise ValueError("A mapped library file was replaced")
+    return sha256(raw).hexdigest()
+
+
+def _stdlib_module(origin, roots):
+    if (
+        not private_path(origin)
+        or not any(_inside(origin, root) for root in roots)
+        or {"site-packages", "dist-packages"} & set(origin.split("/"))
+    ):
+        raise ValueError("A loaded module is outside the approved standard library")
+    parent, _, name = origin.rpartition("/")
+    with Releases(
+        lambda: ReleaseFailed("Standard-library module directory could not be closed")
+    ) as held:
+        directory = held.acquire(open_directory, parent)
+        if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+            raise ValueError("Standard-library module path is not a regular file")
+
+
+_MATRIX_AUTHORIZATION = "validation/v03-approvals/matrix.json"
+_FREEZE_V02 = "validation/v02-freeze-amendment.json"
+_LEGACY_SEALS = (
+    "validation/attention-holdout-seal.json",
+    "validation/v02-gb10-attention-seal.json",
+    "validation/v02-gb10-gemm-seal.json",
+    "validation/v02-rtx4070-gemm-seal.json",
+    "validation/v02-rtx4070-gemm-retry.json",
+)
+_TAG_HISTORICAL_PATHS = (
+    "validation/v03-holdout-history.json",
+    "validation/attention-suite.json",
+    "validation/holdout-seal.json",
+    "validation/phase2-gb10-seal.json",
+    "docs/results/analysis/v0.3-r1-speed-ir-sha256.tsv",
+)
+
+
+class _HistoricalGitEvidence:
+    """Copy only the public historical metadata while the checked reader is open."""
+
+    def __init__(self, history, revision):
+        from validation.v03_approvals import PROFILES
+        from validation.v03_artifacts import strict_json
+
+        self.pin = history.pin
+        self.tag = history.legacy_tag()
+        legacy = self.tag[1]
+        self.addition = history.introduction(_FREEZE_V02)
+        self.freeze_entry = history.entry(self.pin, _FREEZE_V02)
+        self.ancestry = {
+            (commit, legacy): history.reaches(commit, legacy)
+            for commit in (self.pin, self.addition)
+        }
+        release = strict_json(history.blob(revision, "validation/v03-manifest-release.json"))
+        self.history_sha256 = release["inputs"]["history"]
+        if not _digest(self.history_sha256):
+            raise ValueError("Invalid tagged historical inventory digest")
+        self.blobs = {
+            (commit, path): history.blob(commit, path)
+            for commit, paths in (
+                (revision, (*_TAG_HISTORICAL_PATHS, *(pin["path"] for pin in PROFILES.values()))),
+                (
+                    legacy,
+                    (
+                        *_LEGACY_SEALS,
+                        "validation/attention-suite.json",
+                        "validation/v02-gemm-holdout.json",
+                        "validation/v02-attention-holdout.json",
+                        "profiles/gb10.json",
+                        "profiles/rtx4070.json",
+                    ),
+                ),
+                (self.pin, (*_LEGACY_SEALS, _FREEZE_V02, "validation/v02-frozen-fit.json")),
+            )
+            for path in paths
+        }
+
+    def legacy_tag(self):
+        return self.tag
+
+    def blob(self, revision, path):
+        return self.blobs[revision, path]
+
+    def entry(self, revision, path):
+        return {(self.pin, _FREEZE_V02): self.freeze_entry}[revision, path]
+
+    def introduction(self, path):
+        return {_FREEZE_V02: self.addition}[path]
+
+    def reaches(self, descendant, ancestor):
+        return self.ancestry[descendant, ancestor]
+
+
+def _tagged_source_bindings(checkout, history, revision):
+    """Independently derive the producer closure and compare both authorized maps."""
+    from validation.v03_dependencies import APPROVED_SITES, import_closure
+
+    record = read_canonical(history.blob(history.pin, _MATRIX_AUTHORIZATION))
+    fit = record["fit_code_sha256"]
+    comparison = record["comparison_code_sha256"]
+    root = Path(checkout)
+    candidates = set()
+    for path in ("validation", "python/virtualgpu", "microbench"):
+        for member in (root / path).rglob("*.py"):
+            relative = member.relative_to(root).as_posix()
+            entry = history.entry(revision, relative)
+            if entry is not None:
+                candidates.add(relative)
+    roots = [path.removesuffix(".py").replace("/", ".") for path in CODE_ROOTS["fit_code_sha256"]]
+    if import_closure(root, roots, candidates, APPROVED_SITES) != fit.keys():
+        raise ValueError("The approved fitting code map differs from the recursive closure")
+    for path in fit.keys() & comparison.keys():
+        if fit[path] != comparison[path]:
+            raise ValueError("Producer and independent code binding disagrees on a shared path")
+    for path, digest in (fit | comparison).items():
+        if sha256(history.blob(revision, path)).hexdigest() != digest:
+            raise ValueError("An approved source binding differs from the tag")
+    if any(
+        sha256(read_checkout_file(checkout, path)).hexdigest() != digest
+        for path, digest in fit.items()
+    ):
+        raise ValueError("A producer source in the running checkout differs from the tag")
+    wheel_sources = {
+        path: sha256(history.blob(revision, path)).hexdigest()
+        for path in candidates
+        if path.startswith("python/virtualgpu/")
+    }
+    return {"fit": fit, "comparison": comparison, "tagged_sources": fit | wheel_sources}
+
+
+def run_producer(checkout, stage, deployment_path, default_paths):
+    """Run the entry against the fixed main-authorized paths and no substitutes."""
+    if stage not in ("matrix", "fit") or sys.path != [*default_paths, checkout]:
+        raise ValueError("Invalid producer bootstrap stage or import order")
+    roots = _stdlib_roots()
+    require_standard_zip(default_paths, roots[0])
+    for name, module in tuple(sys.modules.items()):
+        origin = getattr(module, "__file__", None)
+        if origin is not None and name != "__main__" and not name.startswith("validation."):
+            _stdlib_module(origin, roots)
+
+    def reader(history, tag_object, revision):
+        verified = _tagged_source_bindings(checkout, history, revision)
+        if stage == "matrix":
+            verified["historical_history"] = _HistoricalGitEvidence(history, revision)
+        return verified
+
+    authority = read_authority(checkout, stage, reader=reader)
+    approval, _ = authority.authorizations["matrix"]
+    if any(authority.extra[key] != approval[key + "_code_sha256"] for key in ("fit", "comparison")):
+        raise ValueError("The source bindings differ from the verified authority")
+    deployment = load_deployment(deployment_path, stage, authority.deployment_sha256, checkout)
+    environment = ProducerRuntime(authority, deployment, default_paths)
+    sys.path[:] = environment.paths
+    from validation.v03_fit_historical import produce_stage
+
+    with Releases(lambda: ReleaseFailed("Producer directory could not be closed")) as held:
+        output = open_root(deployment["output_root"], "public_output")
+        held.hold("public output", output.close)
+        evidence = open_root(deployment["private_evidence_root"], "private_evidence")
+        held.hold("private evidence", evidence.close)
+        return produce_stage(stage, authority, deployment, output, evidence, environment)

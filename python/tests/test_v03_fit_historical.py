@@ -1536,3 +1536,201 @@ def test_frozen_builders_recompute_both_families_with_new_profile(family, monkey
     assert len(result.values) == (13 if family == "gemm" else 14)
     assert result.launch_ns == 4000.0 and old["launch_ns"] == 2000.0
     assert result.wave_floor_ns < old["wave_floor_ns"]
+
+
+@pytest.mark.parametrize("failure", [None, "comparison_fail", "after_changes", "fit_failure"])
+def test_producer_one_attempt_uses_completed_matrix_and_index(tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from validation.v03_approvals import REGISTRATION_PATHS, open_root, provision_root, read_run
+
+    def make_root(name, purpose):
+        path = tmp_path / name
+        path.mkdir()
+        return open_root(
+            {"path": str(path), "root_id_sha256": provision_root(str(path), purpose)}, purpose
+        )
+
+    output = make_root("public", "public_output")
+    matrix_evidence = make_root("matrix-evidence", "private_evidence")
+    fit_evidence = make_root("fit-evidence", "private_evidence")
+    pub = tmp_path / "public"
+    identity = {
+        "revision": "a" * 40,
+        "tag_object": "b" * 40,
+        "build": {
+            "commit": "a" * 40,
+            "dirty": False,
+            "result_class": "formal",
+            "wheel_sha256": "c" * 64,
+        },
+        "profiles": workflow.PROFILES,
+        "registrations": {
+            name: {"commit": "d" * 40, "path": path, "sha256": "e" * 64}
+            for name, path in REGISTRATION_PATHS.items()
+        },
+    }
+    build = workflow.canonical_json({"synthetic": "build"})
+    (pub / "v03-fit-build-receipt.json").write_bytes(build)
+    matrix_record = {
+        "deployment_sha256": "1" * 64,
+        "historical_inputs_sha256": workflow.MANIFEST_SHA256,
+        "fit_code_sha256": {"validation/fixture.py": "2" * 64},
+        "comparison_code_sha256": {"validation/separate.py": "3" * 64},
+        "build_receipt": {
+            "path": "v03-fit-build-receipt.json",
+            "sha256": sha256(build).hexdigest(),
+        },
+    }
+    matrix_ref = {
+        "path": "validation/v03-approvals/matrix.json",
+        "commit": "1" * 40,
+        "sha256": "4" * 64,
+    }
+    auth = SimpleNamespace(
+        identity=identity,
+        authorizations={"matrix": (matrix_record, matrix_ref)},
+        record=matrix_record,
+        authorization=matrix_ref,
+        deployment_sha256="1" * 64,
+        extra={"historical_history": SimpleNamespace(history_sha256="5" * 64)},
+        revision=identity["revision"],
+    )
+    environment = SimpleNamespace()
+    environment.require_build = lambda record: (
+        record == {"synthetic": "build"} or pytest.fail("wrong build")
+    )
+
+    def observe():
+        environment.observations += 1
+        return environment.observations % 2 if failure == "after_changes" else "unchanged"
+
+    def receipts(stage, before, after):
+        if before != after:
+            raise ValueError("synthetic runtime mismatch")
+        return workflow.canonical_json({"private": stage}), workflow.canonical_json(
+            {"stage": stage}
+        )
+
+    environment.observations = 0
+    environment.observe = observe
+    environment.receipts = receipts
+    environment.require_receipt = lambda record, stage: (
+        record == {"stage": stage} or pytest.fail("wrong producer receipt")
+    )
+
+    rows = by_family([], [])
+    for source, (family, device, split, count) in workflow.SOURCES.items():
+        for n in range(count):
+            row = matrix_row(f"example{n:04}", family=family)
+            row.update(source=source, device=device, original_split=split, measured_ns=float(n + 6))
+            row["tile"]["values"] = [float(n + i + 1) for i, _ in enumerate(row["tile"]["values"])]
+            if failure == "fit_failure" and family == "attention":
+                row["tile"]["values"][0] = -0.0
+            rows[family].append(row)
+    row_inventory = inventory(rows)
+    plan = (None, None, None, {"synthetic"}, {})
+    monkeypatch.setattr(workflow, "_planned_sources", lambda *_: plan)
+
+    def bound_copy(*_):
+        assert not (pub / "v03-matrix-run.json").exists()
+        assert (pub / (".v03-matrix-" + "4" * 64 + ".started.json")).exists()
+        return object()
+
+    monkeypatch.setattr(workflow, "_bound_copy", bound_copy)
+
+    def prepare(*_):
+        return rows, row_inventory
+
+    monkeypatch.setattr(workflow, "_prepare_matrix_rows", prepare)
+    inputs = {
+        "input_roots": {
+            "historical_inputs": {"path": "synthetic"},
+            "historical_ir": {"path": "synthetic-ir"},
+        }
+    }
+    try:
+        if failure == "after_changes":
+            with pytest.raises(ValueError, match="runtime mismatch"):
+                workflow.produce_stage("matrix", auth, inputs, output, matrix_evidence, environment)
+            assert not (pub / "v03-matrix-run.json").exists()
+            assert not (pub / "v03-fit-matrix.json").exists()
+            with pytest.raises(FileExistsError):
+                workflow.produce_stage("matrix", auth, inputs, output, matrix_evidence, environment)
+            return
+        matrix_run = workflow.produce_stage(
+            "matrix", auth, inputs, output, matrix_evidence, environment
+        )
+        matrix = read_run(output, "matrix", matrix_run["sha256"])
+        assert matrix.reference == matrix_run
+
+        def reference(name):
+            return {"path": name, "sha256": sha256(matrix.outputs[name]).hexdigest()}
+
+        fit_record = {
+            "matrix_run": matrix_run,
+            "matrix": reference("v03-fit-matrix.json"),
+            "row_inventory": reference("v03-fit-row-inventory.json"),
+        }
+        receipt = {
+            **fit_record,
+            "stage": 1,
+            "status": "PASS",
+            "identity": identity,
+            "timestamp_utc": "2026-01-01T00:00:00.000000+00:00",
+            "authorization": matrix_ref,
+            "deployment_sha256": "1" * 64,
+            "comparison_code_sha256": matrix_record["comparison_code_sha256"],
+            "private_environment_sha256": "6" * 64,
+            "environment_receipt": reference("v03-matrix-environment-receipt.json"),
+            "families": {
+                "gemm": {"pass": True, "checked_rows": 3612, "failures": []},
+                "attention": {"pass": True, "checked_rows": 1128, "failures": []},
+            },
+        }
+        if failure == "comparison_fail":
+            receipt["families"]["attention"]["checked_rows"] = 1127
+        raw = workflow.canonical_json(receipt)
+        (pub / "v03-fit-stage1-receipt.json").write_bytes(raw)
+        fit_record["stage1_receipt"] = {
+            "path": "v03-fit-stage1-receipt.json",
+            "sha256": sha256(raw).hexdigest(),
+        }
+        auth.record = fit_record
+        auth.authorization = {
+            "path": "validation/v03-approvals/fit.json",
+            "commit": "2" * 40,
+            "sha256": "7" * 64,
+        }
+        auth.deployment_sha256 = "8" * 64
+        fit_marker = pub / (".v03-fit-" + "7" * 64 + ".started.json")
+        if failure:
+            expected = (
+                "complete PASS" if failure == "comparison_fail" else "Exact constant feature column"
+            )
+            with pytest.raises(ValueError, match=expected):
+                workflow.produce_stage("fit", auth, inputs, output, fit_evidence, environment)
+            assert fit_marker.exists() is (failure == "fit_failure")
+            assert not (pub / "v03-fit-bundle.json").exists()
+            assert not (pub / "v03-fit-run.json").exists()
+            return
+        fit_run = workflow.produce_stage("fit", auth, inputs, output, fit_evidence, environment)
+        expected = read_run(output, "fit", fit_run["sha256"])
+        bundle = workflow.read_fixed_json(
+            expected.outputs["v03-fit-bundle.json"],
+            sha256(expected.outputs["v03-fit-bundle.json"]).hexdigest(),
+        )
+        assert (
+            bundle["matrix"] == fit_record["matrix"]
+            and bundle["build_receipt"] == matrix_record["build_receipt"]
+        )
+        assert len(bundle["fits"]["gemm"]["target"]) == 3612
+        assert len(bundle["fits"]["attention"]["target"]) == 1128
+        assert bundle["settings"]["normalization"] == "feature_mean_population_std"
+        assert fit_marker.exists()
+        with pytest.raises(FileExistsError):
+            workflow.produce_stage("fit", auth, inputs, output, fit_evidence, environment)
+    finally:
+        fit_evidence.close()
+        matrix_evidence.close()
+        output.close()

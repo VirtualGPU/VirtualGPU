@@ -4,10 +4,12 @@ The transport, authority and environment entry points are separate. This
 module has no CLI. Candidate matrix code is exercised on synthetic data.
 """
 
+import argparse
 import json
 import math
 import os
 import re
+import sys
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
@@ -16,58 +18,68 @@ from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from validation import attention_baseline, neusight
-from validation.score import ARTIFACT_HASH_VERSION
-from validation.v02_score import (
-    check_cache_control,
-    check_receipt,
-    require_digest,
-    require_timestamp,
-    sealed_retry_slots,
-)
-from validation.v03_approvals import PROFILES
-from validation.v03_artifacts import (
-    ReleaseFailed,
-    Releases,
-    open_archive,
-    open_directory,
-    publish_exclusive,
-    read_regular,
-    strict_json,
-    unique_object,
-)
-from validation.v03_artifacts import (
-    canonical_json as matrix_json,
-)
-from validation.v03_fits import SOURCES
-from validation.v03_historical_features import (
-    ATTENTION_FIELDS,
-    LEGACY_PROFILES,
-    historical_attention_tile,
-    historical_gemm_tile,
-    verified_legacy_features,
-)
-from validation.v03_historical_fit import (
-    FEATURE_WIDTHS,
-    ROW_FIELDS,
-    ROW_KEY,
-    _finite_number,
-    checked_tile,
-    fit_historical,
-    historical_median,
-    row_identity,
-)
-from validation.v03_historical_inputs import (
-    MANIFEST_LINE,
-    MANIFEST_SHA256,
-    checked_name,
-    verify_historical_inputs,
-)
+if __name__ != "__main__":
+    from validation import attention_baseline, neusight
+    from validation.score import ARTIFACT_HASH_VERSION
+    from validation.v02_score import (
+        check_cache_control,
+        check_receipt,
+        require_digest,
+        require_timestamp,
+        sealed_retry_slots,
+    )
+    from validation.v03_approvals import (
+        PROFILES,
+        publish_index,
+        read_run,
+        require_bound_run,
+        require_stage_timestamp,
+        reserve_marker,
+        write_private_evidence,
+    )
+    from validation.v03_artifacts import (
+        ReleaseFailed,
+        Releases,
+        open_archive,
+        open_directory,
+        publish_exclusive,
+        read_canonical,
+        read_regular,
+        strict_json,
+        unique_object,
+    )
+    from validation.v03_artifacts import (
+        canonical_json as matrix_json,
+    )
+    from validation.v03_fits import SOURCES
+    from validation.v03_historical_features import (
+        ATTENTION_FIELDS,
+        LEGACY_PROFILES,
+        historical_attention_tile,
+        historical_gemm_tile,
+        verified_legacy_features,
+    )
+    from validation.v03_historical_fit import (
+        FEATURE_WIDTHS,
+        ROW_FIELDS,
+        ROW_KEY,
+        _finite_number,
+        checked_tile,
+        fit_historical,
+        historical_median,
+        row_identity,
+    )
+    from validation.v03_historical_inputs import (
+        MANIFEST_LINE,
+        MANIFEST_SHA256,
+        checked_name,
+        verify_historical_inputs,
+    )
+
+    _INVENTORY_FIELDS = {*ROW_KEY, "report_sha256"}
+
 
 _FAMILIES = ("gemm", "attention")
-
-
-_INVENTORY_FIELDS = {*ROW_KEY, "report_sha256"}
 _AUXILIARY = {
     "build_list.py",
     "copy-log.json",
@@ -1416,3 +1428,218 @@ def _legacy_row_key(row, family):
     ):
         raise ValueError("Invalid historical training index tile")
     return key
+
+
+_MATRIX = "v03-fit-matrix.json"
+_INVENTORY = "v03-fit-row-inventory.json"
+_BUILD = "v03-fit-build-receipt.json"
+_STAGE1 = "v03-fit-stage1-receipt.json"
+_FIT_SETTINGS = {
+    "target": "log(max(((measured_ns - launch_ns) / waves) / wave_floor_ns, 1.0))",
+    "normalization": "feature_mean_population_std",
+    "ridge_penalty": 1.0,
+}
+
+
+def _artifact_ref(name, raw):
+    return {"path": name, "sha256": sha256(raw).hexdigest()}
+
+
+def _read_bound_artifact(root, name, expected):
+    root.recheck()
+    raw, _ = read_regular(root.descriptor, name)
+    if _artifact_ref(name, raw) != expected:
+        raise ValueError("An approved producer artifact differs")
+    return read_canonical(raw)
+
+
+def _fit_prerequisites(root, authority, environment):
+    """Check the approved, completed matrix and independent PASS before fitting."""
+    matrix_approval, matrix_ref = authority.authorizations["matrix"]
+    approval = authority.record
+    run = read_run(root, "matrix", approval["matrix_run"]["sha256"])
+    require_bound_run(run, matrix_ref, matrix_approval["deployment_sha256"], authority.identity)
+    if run.reference != approval["matrix_run"]:
+        raise ValueError("The approved matrix run reference differs")
+    for name, key in ((_MATRIX, "matrix"), (_INVENTORY, "row_inventory")):
+        if _artifact_ref(name, run.outputs[name]) != approval[key]:
+            raise ValueError("An approved matrix input reference differs")
+    matrix = read_canonical(run.outputs[_MATRIX])
+    inventory = read_canonical(run.outputs[_INVENTORY])
+    env_name = "v03-matrix-environment-receipt.json"
+    env_raw = run.outputs[env_name]
+    env_ref = _artifact_ref(env_name, env_raw)
+    environment.require_receipt(read_canonical(env_raw), "matrix")
+    shared = {"identity": authority.identity, "historical_inputs_sha256": MANIFEST_SHA256}
+    matrix_fields = {
+        **shared,
+        "fit_code_sha256": matrix_approval["fit_code_sha256"],
+        "environment_receipt": env_ref,
+    }
+    for document, expected in ((matrix, matrix_fields), (inventory, shared)):
+        if (
+            type(document) is not dict
+            or document.keys() != expected.keys() | {"families"}
+            or any(
+                matrix_json(document[key]) != matrix_json(value) for key, value in expected.items()
+            )
+            or type(document["families"]) is not dict
+            or document["families"].keys() != set(_FAMILIES)
+            or any(type(rows) is not list for rows in document["families"].values())
+        ):
+            raise ValueError("Completed matrix artifact identity or fields differ")
+    rows = order_rows(matrix["families"], inventory["families"])
+    counts = Counter(row["source"] for family in _FAMILIES for row in rows[family])
+    if counts != {source: spec[3] for source, spec in SOURCES.items()}:
+        raise ValueError("Completed matrix source counts differ")
+    for family in _FAMILIES:
+        actual = rows[family]
+        if matrix["families"][family] != actual or [
+            tuple(row[field] for field in ROW_KEY) for row in inventory["families"][family]
+        ] != [row_identity(row) for row in actual]:
+            raise ValueError("Completed matrix and row inventory order differ")
+
+    receipt = _read_bound_artifact(root, _STAGE1, approval["stage1_receipt"])
+    _require_stage1_pass(
+        receipt,
+        {
+            "stage": 1,
+            "status": "PASS",
+            "identity": authority.identity,
+            "authorization": matrix_ref,
+            "deployment_sha256": matrix_approval["deployment_sha256"],
+            "comparison_code_sha256": matrix_approval["comparison_code_sha256"],
+            "matrix_run": run.reference,
+            "matrix": approval["matrix"],
+            "row_inventory": approval["row_inventory"],
+            "environment_receipt": env_ref,
+        },
+        {family: len(rows[family]) for family in _FAMILIES},
+    )
+    return rows
+
+
+def _require_stage1_pass(receipt, bindings, counts):
+    if (
+        type(receipt) is not dict
+        or receipt.keys()
+        != bindings.keys() | {"timestamp_utc", "private_environment_sha256", "families"}
+        or type(receipt["stage"]) is not int
+        or any(matrix_json(receipt[key]) != matrix_json(value) for key, value in bindings.items())
+        or type(receipt["families"]) is not dict
+        or receipt["families"].keys() != counts.keys()
+    ):
+        raise ValueError("The independent stage 1 receipt is not an approved PASS")
+    require_stage_timestamp(receipt["timestamp_utc"], "Stage 1 receipt")
+    require_digest(receipt["private_environment_sha256"], "Stage 1 environment")
+    for family, count in counts.items():
+        result = receipt["families"][family]
+        if (
+            type(result) is not dict
+            or result.keys() != {"pass", "checked_rows", "failures"}
+            or result["pass"] is not True
+            or type(result["checked_rows"]) is not int
+            or result["checked_rows"] != count
+            or result["failures"] != []
+        ):
+            raise ValueError("The independent stage 1 family is not a complete PASS")
+
+
+def _fit_bundle(authority, environment_ref, solved):
+    matrix_approval, _ = authority.authorizations["matrix"]
+    return {
+        "identity": authority.identity,
+        "historical_inputs_sha256": MANIFEST_SHA256,
+        "fit_code_sha256": matrix_approval["fit_code_sha256"],
+        "matrix": authority.record["matrix"],
+        "row_inventory": authority.record["row_inventory"],
+        "environment_receipt": environment_ref,
+        "build_receipt": matrix_approval["build_receipt"],
+        "sources": {
+            source: {"family": family, "device": device, "original_split": split, "rows": count}
+            for source, (family, device, split, count) in SOURCES.items()
+        },
+        "settings": _FIT_SETTINGS,
+        "fits": {
+            family: {
+                "target": target.tolist(),
+                "coefficients": fit.to_json(),
+            }
+            for family, (fit, target) in solved.items()
+        },
+    }
+
+
+def produce_stage(stage, authority, deployment, root, evidence, environment):
+    """Run one matrix or fit attempt with verified stage authority and runtime."""
+    if stage not in ("matrix", "fit"):
+        raise ValueError("Unknown historical producer stage")
+    matrix_approval, _ = authority.authorizations["matrix"]
+    if matrix_approval["historical_inputs_sha256"] != MANIFEST_SHA256:
+        raise ValueError("The published historical manifest binding differs")
+    environment.require_build(_read_bound_artifact(root, _BUILD, matrix_approval["build_receipt"]))
+    training = _fit_prerequisites(root, authority, environment) if stage == "fit" else None
+    before = environment.observe()
+    marker = reserve_marker(
+        root, stage, authority.identity, authority.deployment_sha256, authority.authorization
+    )
+    if stage == "matrix":
+        inputs = deployment["input_roots"]
+        public = authority.extra["historical_history"]
+        plan = _planned_sources(public, authority.revision, public.history_sha256)
+        verified = _bound_copy(inputs["historical_inputs"]["path"], plan[3], plan[4])
+        result = _prepare_matrix_rows(verified, inputs["historical_ir"]["path"], plan)
+    else:
+        result = solve_families(training)
+    after = environment.observe()
+    private_raw, public_raw = environment.receipts(stage, before, after)
+    env_name = f"v03-{stage}-environment-receipt.json"
+    env_reference = _artifact_ref(env_name, public_raw)
+    if stage == "matrix":
+        artifacts = matrix_artifact_bytes(
+            *result,
+            identity=authority.identity,
+            fit_code_sha256=matrix_approval["fit_code_sha256"],
+            environment_receipt=env_reference,
+        )
+    else:
+        bundle = matrix_json(_fit_bundle(authority, env_reference, result))
+    write_private_evidence(evidence, stage, f"v03-{stage}-private-environment.json", private_raw)
+    root.recheck()
+    if stage == "matrix":
+        publish_matrix_artifacts(root.descriptor, artifacts)
+    else:
+        publish_exclusive(root.descriptor, "v03-fit-bundle.json", bundle)
+    root.recheck()
+    publish_exclusive(root.descriptor, env_name, public_raw)
+    return publish_index(root, stage, marker)
+
+
+class _ProducerArguments(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Use the fixed historical producer stage and its deployment path\n")
+
+
+def _main():
+    """File entry under the approved isolated interpreter startup."""
+    parser = _ProducerArguments(description=__doc__)
+    parser.add_argument("stage", choices=("matrix", "fit"))
+    parser.add_argument("deployment")
+    args = parser.parse_args()
+    if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+        parser.exit(1, "Historical producer requires -I -S -B\n")
+    checkout = str(Path(__file__).absolute().parents[1])
+    default_paths = list(sys.path)
+    if checkout in default_paths:
+        parser.exit(1, "Unexpected historical producer import paths\n")
+    sys.path.append(checkout)
+    try:
+        from validation.v03_fit_environment import run_producer
+
+        run_producer(checkout, args.stage, args.deployment, default_paths)
+    except Exception:
+        parser.exit(1, "Historical producer stopped; preserve any existing attempt evidence\n")
+
+
+if __name__ == "__main__":
+    _main()
