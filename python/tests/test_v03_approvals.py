@@ -1895,6 +1895,211 @@ def test_matrix_and_fit_need_the_clean_tagged_checkout(chain, stage, state):
     assert (seen.status == b"") == (state == "main-checked-out")
 
 
+# The tag alone, before any authorization exists.
+
+TAG_FIELDS = (
+    "tag_identity",
+    "pin",
+    "tag_object",
+    "revision",
+    "expectation",
+    "head",
+    "status",
+    "extra",
+)
+NOT_OF_A_TAG = ("identity", "authorizations", "authorization", "record", "deployment_sha256")
+
+
+@pytest.mark.parametrize("published", ("nothing", "matrix", "all", "unreadable"))
+def test_tag_is_read_whether_or_not_anything_was_authorized(chain, monkeypatch, published):
+    """No authorization is read: none, some, all or a broken one make no difference."""
+    last = chain.revision
+    if published == "unreadable":
+        last = chain.repo.commit("Broken", {approvals.APPROVALS["matrix"][0]: b"not JSON"})
+    for name in {"matrix": ("matrix",), "all": ("matrix", "fit", "prediction")}.get(published, ()):
+        chain.publish(name)
+        last = chain.commits[name]
+    checkout, events, real = chain.at_tag(), [], approvals._StrictGit.finish
+
+    def finish(git):
+        events.append("finish")
+        return real(git)
+
+    def reader(history, tag_object, revision):
+        events.append("reader")
+        assert (tag_object, revision) == (chain.tag_object, chain.revision)
+        return history.blob(revision, "release.txt")
+
+    monkeypatch.setattr(approvals._StrictGit, "finish", finish)
+    result = approvals.read_tag(checkout, reader)
+    assert events == ["reader", "finish"]
+    assert sorted(vars(result)) == sorted(TAG_FIELDS)
+    assert result.pin == last and result.head == chain.revision and result.status == b""
+    assert (result.tag_object, result.revision) == (chain.tag_object, chain.revision)
+    # What the tag decides of the identity. There is no build yet, so it is not one.
+    assert result.tag_identity == {
+        "revision": chain.revision,
+        "tag_object": chain.tag_object,
+        "profiles": chain.profiles,
+        "registrations": chain.registrations,
+    }
+    assert result.expectation == EXPECTATION and result.extra == b"release\n"
+    assert approvals.read_tag(checkout).extra is None
+    # The pins of the module are not handed out themselves.
+    result.tag_identity["profiles"]["gb10"]["sha256"] = SHA
+    result.tag_identity["registrations"]["scope"]["sha256"] = SHA
+    assert approvals.PROFILES["gb10"]["sha256"] != SHA
+    assert approvals.REGISTRATIONS["scope"]["sha256"] != SHA
+
+
+def test_tag_result_is_read_only_and_is_not_an_authority(chain):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    checkout = chain.at_tag()
+    tag, authority = approvals.read_tag(checkout), approvals.read_authority(checkout, "matrix")
+    assert type(tag) is approvals.TagAuthority and type(authority) is approvals.Authority
+    # Neither kind passes for the other, by type or by class.
+    assert not isinstance(tag, approvals.Authority)
+    assert not isinstance(authority, approvals.TagAuthority)
+    assert not issubclass(approvals.TagAuthority, approvals.Authority)
+    assert not issubclass(approvals.Authority, approvals.TagAuthority)
+    for name in NOT_OF_A_TAG:
+        with pytest.raises(AttributeError):
+            getattr(tag, name)
+    assert "build" not in tag.tag_identity and "build" in authority.identity
+    with pytest.raises(approvals.AuthorityError, match="Identity"):
+        approvals.checked_identity(tag.tag_identity)
+    with pytest.raises(AttributeError):
+        tag.pin = "0" * 40
+    with pytest.raises(AttributeError):
+        tag.record = authority.record
+    with pytest.raises(approvals.AuthorityError, match="reading the authority"):
+        approvals.TagAuthority(object(), pin=tag.pin)
+    with pytest.raises(TypeError):
+        approvals.TagAuthority(pin=tag.pin)
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "main-not-fetched",
+        "expectation-edited",
+        "expectation-missing",
+        "tag-not-on-main",
+        "registration-pending",
+        "registration-edited",
+        "registration-in-tag",
+        "profile-in-tag",
+        "main-checked-out",
+        "untracked-file",
+        "ignored-file",
+        "edited",
+        "reader-fails",
+        "reader-replaces-checkout",
+    ),
+)
+def test_tag_is_not_returned_when_any_check_fails(tmp_path, monkeypatch, change):
+    """The tag-level cases of the matrix authority, with no authorization published."""
+    chain = Chain(tmp_path, monkeypatch)
+    repo, clone = chain.repo, chain.repo.clone
+    scope = approvals.REGISTRATION_PATHS["scope"]
+    reader, error, message, called = None, approvals.AuthorityError, ".", []
+    if change == "registration-edited":
+        repo.commit("Edit", {scope: b"edited\n"})
+        repo.commit("Restore", {scope: b"registration scope\n"})
+        message = "added exactly once"
+    if change == "tag-not-on-main":
+        repo.git("tag", "-d", "v0.3-final")
+        repo.git("checkout", "--quiet", "-b", "side")
+        repo.commit("Side", {"side.txt": b"side\n"})
+        repo.git("tag", "-a", "v0.3-final", "-m", "tag")
+        repo.git("checkout", "--quiet", "main")
+        message = "absent from pinned main history"
+    if change == "main-checked-out":
+        repo.commit("After the tag", {"after.txt": b"after\n"})
+    checkout = chain.at_tag()
+    assert change in ("registration-edited", "tag-not-on-main") or approvals.read_tag(checkout)
+    if change == "main-not-fetched":
+        repo.commit("Upstream moved", {"moved.txt": b"moved\n"})
+        message = "Fetch origin"
+    if change == "expectation-edited":
+        (clone / approvals.FIT_EXPECTATION).write_bytes(TOOLCHAIN)
+        message = "approved bytes"
+    if change == "expectation-missing":
+        (clone / approvals.FIT_EXPECTATION).unlink()
+        message = "repository file is missing"
+    if change == "registration-pending":
+        monkeypatch.setattr(approvals, "REGISTRATIONS", {**chain.registrations, "execution": None})
+        message = "not the approved one"
+    if change == "registration-in-tag":
+        monkeypatch.setitem(
+            chain.registrations, "scope", {**chain.registrations["scope"], "sha256": SHA}
+        )
+        message = "a tagged registration differs from its pin"
+    if change == "profile-in-tag":
+        monkeypatch.setitem(chain.profiles, "gb10", {**chain.profiles["gb10"], "sha256": SHA})
+        message = "a tagged profile differs"
+    if change == "main-checked-out":
+        repo.git("checkout", "--quiet", "main", cwd=clone)
+    if change == "untracked-file":
+        (clone / "untracked.txt").write_bytes(b"")
+    if change == "ignored-file":
+        (clone / ".git/info").mkdir(exist_ok=True)
+        (clone / ".git/info/exclude").write_bytes(b"ignored.txt\n")
+        (clone / "ignored.txt").write_bytes(b"")
+    if change == "edited":
+        (clone / "README.md").write_bytes(b"edited\n")
+    if change in ("main-checked-out", "untracked-file", "ignored-file", "edited"):
+        reader, message = (lambda *a: called.append(a)), "not the clean tagged revision"
+    if change == "reader-fails":
+        reader, error, message = (lambda *a: 1 // 0), ZeroDivisionError, "division"
+    if change == "reader-replaces-checkout":
+        reader, message = (lambda *a: replace_checkout(repo)), "changed after it was admitted"
+    readers = []
+    real = approvals._StrictGit.__init__
+    monkeypatch.setattr(
+        approvals._StrictGit, "__init__", lambda git, *a: (readers.append(git), real(git, *a))[1]
+    )
+    with pytest.raises(error, match=message):
+        approvals.read_tag(checkout, reader)
+    assert called == [] and len(readers) == (change != "expectation-missing")
+    for git in readers:
+        assert unusable(git)
+
+
+def test_history_given_to_a_tag_reader_answers_nothing_afterwards(chain):
+    kept = []
+    approvals.read_tag(chain.at_tag(), lambda history, *rest: kept.append(history))
+    record = kept.pop()
+    for read in (
+        lambda: record.blob(record.pin, "README.md"),
+        lambda: record.introduction("README.md"),
+        record.tag,
+        record._git.head,
+        record._git.finish,
+    ):
+        with pytest.raises(approvals.AuthorityError, match="finished"):
+            read()
+
+
+@pytest.mark.parametrize("kind", (KeyboardInterrupt, SystemExit))
+def test_tag_read_settles_a_failure_the_one_way(chain, monkeypatch, kind):
+    """The callback fails, then closing its reader is interrupted."""
+    checkout, first, later, seen = chain.at_tag(), ValueError("callback"), kind("fixture"), {}
+    with monkeypatch.context() as patch:
+
+        def reader(history, tag_object, revision):
+            seen["git"] = git = history._git
+            fail_closing(patch, git, git._batch, CLOSE_POSITIONS[0], later)
+            raise first
+
+        with pytest.raises(kind) as caught:
+            approvals.read_tag(checkout, reader)
+    git = seen["git"]
+    assert caught.value is later and later.__cause__ is first and git._failure is first
+    assert git._cleanup_notes == [later] and git._state == "failed" and unusable(git)
+
+
 def test_history_given_to_the_reader_answers_nothing_afterwards(chain):
     for name in ("matrix", "fit", "prediction"):
         chain.publish(name)
@@ -4433,6 +4638,8 @@ def test_registration_added_on_main_after_or_beside_the_tag_is_refused(
     with pytest.raises(approvals.AuthorityError, match=BEFORE_TAG):
         approvals.read_authorizations(record, tag_object, revision, "matrix")
     assert unusable(git, record)
+    with pytest.raises(approvals.AuthorityError, match=BEFORE_TAG):
+        approvals.read_tag(chain.at_tag())
 
 
 def test_registration_added_in_the_tagged_commit_itself_is_bound_before_the_tag(
@@ -4460,6 +4667,7 @@ def test_registration_added_in_the_tagged_commit_itself_is_bound_before_the_tag(
     assert record.introduction(path) == revision
     assert list(approvals.read_authorizations(record, tag_object, revision, "matrix")) == ["matrix"]
     git.finish()
+    assert approvals.read_tag(chain.at_tag()).tag_identity["registrations"] == pins
 
 
 # The interpreter's archive entry on the import path.

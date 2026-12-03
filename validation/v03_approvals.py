@@ -1275,9 +1275,20 @@ def verify_identity(history, identity, tag_object, revision):
     checked_identity(identity)
     if identity["revision"] != revision or identity["tag_object"] != tag_object:
         raise AuthorityError("Identity: differs from the published tag")
+    if identity["registrations"] != REGISTRATIONS:
+        raise AuthorityError("Identity: a registration is not the approved one")
+    verify_tagged_pins(history, revision)
+
+
+@_guarded
+def verify_tagged_pins(history, revision):
+    """Check the pinned registrations and profiles against history and the tagged tree.
+
+    This is all of the identity that the tag alone decides. It reads no authorization.
+    """
     for name, path in REGISTRATION_PATHS.items():
-        record = identity["registrations"][name]
-        if REGISTRATIONS[name] is None or record != REGISTRATIONS[name]:
+        record = REGISTRATIONS[name]
+        if record is None:
             raise AuthorityError("Identity: a registration is not the approved one")
         added = history.introduction(path)
         if added != record["commit"]:
@@ -1460,8 +1471,8 @@ def stage_deployment_sha256(stage, record):
     return record["deployment_sha256"]
 
 
-class Authority:
-    """What one stage may rely on after history was read and its reader ended cleanly."""
+class _Verified:
+    """A read-only result that only this module creates, after its reader ended cleanly."""
 
     def __init__(self, token, **fields):
         if token is not _INTERNAL:
@@ -1470,6 +1481,88 @@ class Authority:
 
     def __setattr__(self, name, value):
         raise AttributeError("An authority result is read-only")
+
+
+class Authority(_Verified):
+    """What one stage may rely on after history was read and its reader ended cleanly."""
+
+
+class TagAuthority(_Verified):
+    """What is known from the published tag alone, before any authorization exists.
+
+    It is not an ``Authority`` and carries no identity, authorization, record or deployment.
+    Whatever needs an authorized stage requires ``type(value) is Authority``.
+    """
+
+
+def _read(checkout, path, verify, clean, reader):
+    """The one way history is read: start, pin, tag, ``verify``, observe, callback, end.
+
+    ``verify(history, tag_object, revision, expectation)`` holds what differs between
+    the callers. Its result is returned beside the fields that every result has.
+    """
+    expectation = read_checkout_file(checkout, path)
+    git = _StrictGit(checkout, expectation)
+    try:
+        pin = git.pin_published_main()
+        history = git.history()
+        tag_object, revision = history.tag()
+        verified = verify(history, tag_object, revision, expectation)
+        head, status = git.head(), git.status()
+        if clean and (head != revision or status != b""):
+            raise AuthorityError("The checkout is not the clean tagged revision")
+        extra = None if reader is None else reader(history, tag_object, revision)
+    except BaseException as first:
+        git.fail(first)
+        raise
+    git.finish()
+    return verified, {
+        "pin": pin,
+        "tag_object": tag_object,
+        "revision": revision,
+        "expectation": expectation,
+        "head": head,
+        "status": status,
+        "extra": extra,
+    }
+
+
+def read_tag(checkout, reader=None):
+    """Verify what the published tag alone decides, before any authorization exists.
+
+    For the two commands that must run on the clean tagged build before the matrix
+    is authorized. The same reader, pin, final check and callback rules as
+    ``read_authority``, and every step it takes for matrix that needs no
+    authorization: published main is pinned, the tag names a commit on it, both
+    registrations were added once at their pins and before the tag, the tagged
+    registrations and profiles have their approved bytes, the fit expectation in the
+    checkout equals the tag blob and pins the installed Git, HEAD is the tagged
+    commit and the status, with untracked and ignored files, is empty.
+
+    No authorization, deployment or later record is read, and whether any exists is
+    not looked at. The expectation is therefore not compared with an approved digest:
+    that is done by ``read_authority`` once the matrix is authorized.
+
+    The result has ``pin``, ``tag_object``, ``revision``, ``tag_identity``,
+    ``expectation`` (bytes), ``head``, ``status`` and ``extra``. Its ``tag_identity``
+    has the revision, the tag object, the profiles and the registrations. It is not
+    an identity: that also has a ``build``, and the wheel does not exist yet.
+    """
+
+    def verify(history, tag_object, revision, expectation):
+        verify_tagged_pins(history, revision)
+        authenticate_expectation(
+            history, revision, FIT_EXPECTATION, expectation, _sha256(expectation)
+        )
+        return {
+            "revision": revision,
+            "tag_object": tag_object,
+            "profiles": {name: dict(profile) for name, profile in PROFILES.items()},
+            "registrations": {name: dict(record) for name, record in REGISTRATIONS.items()},
+        }
+
+    tag_identity, fields = _read(checkout, FIT_EXPECTATION, verify, True, reader)
+    return TagAuthority(_INTERNAL, tag_identity=tag_identity, **fields)
 
 
 def read_authority(checkout, stage, reader=None):
@@ -1500,42 +1593,28 @@ def read_authority(checkout, stage, reader=None):
     if type(stage) is not str or stage not in AUTHORITY_READERS:
         raise AuthorityError("Unknown stage")
     name, path = AUTHORITY_READERS[stage]
-    expectation = read_checkout_file(checkout, path)
-    git = _StrictGit(checkout, expectation)
-    try:
-        pin = git.pin_published_main()
-        history = git.history()
-        tag_object, revision = history.tag()
+
+    def verify(history, tag_object, revision, expectation):
         authorizations = read_authorizations(history, tag_object, revision, name)
-        record, reference = authorizations[name]
+        record = authorizations[name][0]
         if name == "prediction":
             verify_prediction_bindings(history, revision, record)
             bound = record["toolchain_expectation_sha256"]
         else:
             bound = authorizations["matrix"][0]["environment_expectation"]["sha256"]
         authenticate_expectation(history, revision, path, expectation, bound)
-        head, status = git.head(), git.status()
-        if name != "prediction" and (head != revision or status != b""):
-            raise AuthorityError("The checkout is not the clean tagged revision")
-        extra = None if reader is None else reader(history, tag_object, revision)
-    except BaseException as first:
-        git.fail(first)
-        raise
-    git.finish()
+        return authorizations
+
+    authorizations, fields = _read(checkout, path, verify, name != "prediction", reader)
+    record, reference = authorizations[name]
     return Authority(
         _INTERNAL,
-        pin=pin,
-        tag_object=tag_object,
-        revision=revision,
         identity={key: record[key] for key in IDENTITY_KEYS},
         authorizations=authorizations,
         authorization=reference,
         record=record,
         deployment_sha256=None if stage == "freeze" else stage_deployment_sha256(stage, record),
-        expectation=expectation,
-        head=head,
-        status=status,
-        extra=extra,
+        **fields,
     )
 
 

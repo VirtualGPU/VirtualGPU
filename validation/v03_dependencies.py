@@ -34,7 +34,7 @@ def _compiler_site(owner, line, col, expression):
 
 
 _APPROVALS_PATH = "validation/v03_approvals.py"
-_APPROVALS_SHA256 = "f0ac775af4b4cd8e823184eda8328d227fa7147d34d4978b3cc9a2ec81f8272f"
+_APPROVALS_SHA256 = "ad10ca3b81291f7d65b25e09292bfa22990dbec0f7679d48a48a4d8b508ea357"
 _STRICT_GIT = '["/usr/bin/git", "--no-pager", "-C", self._checkout, "-c", "core.commitGraph=false", '
 
 
