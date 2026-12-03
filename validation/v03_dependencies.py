@@ -34,7 +34,7 @@ def _compiler_site(owner, line, col, expression):
 
 
 _APPROVALS_PATH = "validation/v03_approvals.py"
-_APPROVALS_SHA256 = "951722cd83473335314ce7929de60b8d018dbd793943b8764642ba303143e012"
+_APPROVALS_SHA256 = "bc6c672e3120fce4cf350acc35ee8df49a4bae98fd20477cb84fbc324c4f608d"
 _STRICT_GIT = '["/usr/bin/git", "--no-pager", "-C", self._checkout, "-c", "core.commitGraph=false", '
 
 
@@ -42,7 +42,8 @@ def _strict_git_site(owner, line, col, arguments, stdin):
     """One exact launch of the pinned Git program by the strict history reader."""
     call = ast.parse(
         f"subprocess.Popen({_STRICT_GIT}{arguments}], env=self._environment, "
-        f"stdin=subprocess.{stdin}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)",
+        f"stdin=subprocess.{stdin}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, "
+        "start_new_session=True)",
         mode="eval",
     ).body
     return DynamicSite(
@@ -87,8 +88,8 @@ APPROVED_SITES = {
         'subprocess.run([ptxas_path, *flags, ptx_file, "-o", cubin_file], '
         "capture_output=True, text=True, check=False)",
     ): (),
-    _strict_git_site("_run", 505, 18, "*arguments", "DEVNULL"): (),
-    _strict_git_site("object", 610, 26, '"cat-file", "--batch"', "PIPE"): (),
+    _strict_git_site("_run", 715, 12, "*arguments", "DEVNULL"): (),
+    _strict_git_site("object", 809, 16, '"cat-file", "--batch"', "PIPE"): (),
 }
 
 
@@ -178,6 +179,10 @@ class _Calls(ast.NodeVisitor):
         head, dot, tail = ast.unparse(node.func).partition(".")
         # Judge the call against every module or function that its first name may be.
         targets = {origin + dot + tail for origin in self.aliases.get(head, {head})}
+        if not dot and head in _DYNAMIC:
+            # A bare exec, eval or __import__ may always be the builtin, whatever
+            # else the file imports under that name.
+            targets.add(head)
         marked = targets & (_DYNAMIC | _SUBPROCESS_LAUNCHERS | _OTHER_LAUNCHERS)
         # Exempt only when every possible target is a subprocess launcher.
         exempt = targets <= _SUBPROCESS_LAUNCHERS and _literal_git(node)

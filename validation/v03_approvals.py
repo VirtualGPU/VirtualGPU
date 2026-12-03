@@ -26,9 +26,10 @@ or a marker that someone deleted.
 import hashlib
 import os
 import re
+import selectors
+import signal
 import stat
 import subprocess
-import threading
 from datetime import datetime, timezone
 
 from validation.v03_artifacts import (
@@ -62,6 +63,11 @@ GIT_CONFIG = (
 MAIN_REF = "refs/remotes/origin/main"
 TAG_REF = "refs/tags/v0.3-final"
 LEGACY_TAG_REF = "refs/tags/v0.2-final"
+# The published v0.2 tag: its annotated tag object and the commit that it names.
+LEGACY_TAG = {
+    "tag_object": "ea2ced7e13023f528b859e7ad8860f9373d773e8",
+    "revision": "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a",
+}
 STDOUT_LIMIT = 64 * 1024 * 1024
 STDERR_LIMIT = 64 * 1024
 
@@ -320,6 +326,28 @@ def _admit(root, opened):
     return identities, config
 
 
+def _open_admitted(checkout):
+    """Admit a checkout and keep it open: (checkout fd, .git fd, identities, configuration).
+
+    The caller closes the two descriptors. Every other descriptor is closed here, and
+    all of them when the checkout is refused.
+    """
+    try:
+        root = open_directory(checkout)
+    except ValueError:
+        raise AuthorityError("The checkout is not a canonical real directory") from None
+    opened = [root]
+    try:
+        identities, config = _admit(root, opened)
+    except BaseException:
+        for descriptor in opened:
+            os.close(descriptor)
+        raise
+    for descriptor in opened[2:]:
+        os.close(descriptor)
+    return root, opened[1], identities, config
+
+
 def admit_repository(checkout):
     """Check the clone's configuration bytes and reject repository features, before any Git.
 
@@ -331,16 +359,10 @@ def admit_repository(checkout):
     Loose object directories are not inspected. Objects are checked by ID when read.
     Returns the identities of the checkout and .git directories and the configuration bytes.
     """
-    try:
-        root = open_directory(checkout)
-    except ValueError:
-        raise AuthorityError("The checkout is not a canonical real directory") from None
-    opened = [root]
-    try:
-        return _admit(root, opened)
-    finally:
-        for descriptor in opened:
-            os.close(descriptor)
+    root, git, identities, config = _open_admitted(checkout)
+    os.close(root)
+    os.close(git)
+    return identities, config
 
 
 def read_checkout_file(checkout, relative):
@@ -401,7 +423,11 @@ def verify_git_pin(expectation_raw):
 def _guarded(method):
     """Refuse a reader that failed or finished, and fail it for good on any error.
 
-    The first argument is the reader or the history that belongs to it.
+    The first argument is the reader or the history that belongs to it. The first
+    error is kept: the reader is failed and cleaned up after it was caught, and an
+    ordinary error of the cleanup never replaces it. An interruption that arrives
+    during the cleanup is raised once the cleanup is over, with the first error as
+    its cause, unless the first error is an interruption itself.
     """
 
     def guarded(owner, *arguments):
@@ -409,47 +435,205 @@ def _guarded(method):
         reader._require_open()
         try:
             return method(owner, *arguments)
-        except BaseException:
-            reader.abandon()
+        except BaseException as first:
+            interruption = reader.abandon(first)
+            if interruption is not None and isinstance(first, Exception):
+                raise interruption from first
             raise
 
     guarded.__name__, guarded.__doc__ = method.__name__, method.__doc__
     return guarded
 
 
-class _Stream:
-    """Read one pipe on a thread, counting bytes. Stop the process at the limit."""
+class _Process:
+    """One started Git process, served by a single loop on the calling thread.
 
-    def __init__(self, process, stream, limit, keep):
-        self.overflow = False
-        self.data = bytearray()
-        self._process, self._stream, self._limit, self._keep = process, stream, limit, keep
-        self._thread = threading.Thread(target=self._read, daemon=True)
-        self._thread.start()
+    The loop reads output and diagnostics and writes pending input. It does not
+    watch for the exit of the process. Without an error it reads both pipes to their
+    end and then waits for the direct child, however long a healthy Git needs: a
+    descendant that keeps a pipe open, or a Git that closes its pipes and stays, is
+    waited for without limit. After an error nothing is waited for: see ``destroy``.
+    Git runs in a session of its own, so its process group has the ID of the direct child.
+    """
 
-    def _read(self):
-        total = 0
-        while chunk := self._stream.read1(65536):
-            total += len(chunk)
-            if total > self._limit:
-                self.overflow = True
-                self._process.kill()
-                return
-            if self._keep:
-                self.data += chunk
+    def __init__(self, process):
+        self.process = process
+        self.output = bytearray()
+        self.confirmed = True
+        self._received = self._requested = self._diagnostics = 0
+        self._pending = b""
+        self._selector = None
+        self._pipes = {}
 
-    def finish(self):
-        """Wait for the end of the stream. Return whether it stayed within the limit."""
-        self._thread.join()
-        return not self.overflow
+    def _prepare(self):
+        if self._selector is not None:
+            return
+        self._selector = selectors.DefaultSelector()
+        for name, stream in (("output", self.process.stdout), ("diagnostics", self.process.stderr)):
+            os.set_blocking(stream.fileno(), False)
+            self._selector.register(stream.fileno(), selectors.EVENT_READ, name)
+            self._pipes[name] = stream.fileno()
+        if self.process.stdin is not None:
+            os.set_blocking(self.process.stdin.fileno(), False)
+
+    def _read(self, name):
+        try:
+            chunk = os.read(self._pipes[name], 65536)
+        except BlockingIOError:
+            # Nothing to read at this moment. This is not the end of the pipe.
+            return
+        if not chunk:
+            self._selector.unregister(self._pipes.pop(name))
+            return
+        if name == "output":
+            self._received += len(chunk)
+            self.output += chunk
+        else:
+            self._diagnostics += len(chunk)
+        if self._received > STDOUT_LIMIT or self._diagnostics > STDERR_LIMIT:
+            raise AuthorityError("A Git command exceeded its output limit")
+
+    def _write(self):
+        stream = self.process.stdin.fileno()
+        try:
+            self._pending = self._pending[os.write(stream, self._pending) :]
+        except BlockingIOError:
+            return
+        if not self._pending:
+            self._selector.unregister(stream)
+
+    def pump(self, done, source=None):
+        """Serve the pipes until ``done()`` holds or ``source``, or every pipe, is at its end."""
+        try:
+            self._prepare()
+            while not done() and (source in self._pipes if source else self._pipes):
+                if self._pending and self.process.stdin.fileno() not in self._selector.get_map():
+                    self._selector.register(
+                        self.process.stdin.fileno(), selectors.EVENT_WRITE, "input"
+                    )
+                for key, _ in self._selector.select():
+                    if key.data == "input":
+                        self._write()
+                    elif key.data in self._pipes:
+                        self._read(key.data)
+        except OSError:
+            # A failed read, write or wait is a failure. It is never taken for the end.
+            raise AuthorityError("A Git process could not be read") from None
+
+    def send(self, data):
+        self._pending += data
+
+    def take(self, size):
+        """Exactly ``size`` bytes of output."""
+        self._requested += size
+        if self._requested > STDOUT_LIMIT:
+            raise AuthorityError("A Git command exceeded its output limit")
+        self.pump(lambda: not self._pending and len(self.output) >= size, "output")
+        if self._pending or len(self.output) < size:
+            raise AuthorityError("A Git object is missing or truncated")
+        data = bytes(self.output[:size])
+        del self.output[:size]
+        return data
+
+    def line(self, limit):
+        """One line of output of at most ``limit`` bytes, with its newline."""
+        self.pump(
+            lambda: not self._pending and (b"\n" in self.output or len(self.output) > limit),
+            "output",
+        )
+        size = self.output.find(b"\n") + 1
+        if not 0 < size <= limit:
+            raise AuthorityError("A Git object is missing or truncated")
+        return self.take(size)
+
+    def end(self):
+        """Read both pipes to their end, then wait for the direct child. Return its status."""
+        self.pump(lambda: False)
+        try:
+            status = self.process.wait()
+            self._close()
+        except OSError:
+            raise AuthorityError("A Git process could not be closed") from None
+        return status
+
+    def close_input(self):
+        stream = self.process.stdin
+        try:
+            if self._selector is not None and stream.fileno() in self._selector.get_map():
+                self._selector.unregister(stream.fileno())
+            stream.close()
+        except OSError:
+            raise AuthorityError("A Git process could not be closed") from None
+
+    def _close(self):
+        """Release every descriptor of this side. Closing a closed file object does nothing."""
+        self._pipes.clear()
+        selector, self._selector = self._selector, None
+        if selector is not None:
+            selector.close()
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            if stream is not None:
+                stream.close()
+
+    def _owned(self):
+        """Ask once, without reaping, whether the direct child is still ours.
+
+        Return "running" or "ended". Anything else raises: the child is no longer
+        known to be ours, and its ID must not be used for a signal or a wait.
+        """
+        flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+        result = os.waitid(os.P_PID, self.process.pid, flags)
+        if result is None:
+            return "running"
+        if result.si_pid != self.process.pid:
+            raise ChildProcessError("another process answered")
+        return "ended"
+
+    def destroy(self, attempt):
+        """Stop the process group, close this side and reap, each step on its own.
+
+        ``attempt(step)`` runs one step and keeps what it raises. A signal is sent
+        only right after one check that the direct child is still unreaped, so that
+        its ID cannot belong to anything else. When that check fails, nothing is
+        signalled or waited for and the process stays, unconfirmed. The pipes are
+        closed without waiting for anyone who holds them. The child is waited for
+        only after a signal reached it or it had ended. Otherwise it is asked once
+        without blocking.
+        """
+        seen = {"owned": self.process.returncode is None, "ending": False}
+
+        def signal_group():
+            seen["owned"] = False
+            seen["ending"] = self._owned() == "ended"
+            seen["owned"] = True
+            os.killpg(self.process.pid, signal.SIGKILL)
+            seen["ending"] = True
+
+        def signal_child():
+            seen["owned"] = False
+            seen["ending"] = self._owned() == "ended"
+            seen["owned"] = True
+            os.kill(self.process.pid, signal.SIGKILL)
+            seen["ending"] = True
+
+        if seen["owned"]:
+            attempt(signal_group)
+        if seen["owned"] and not seen["ending"]:
+            attempt(signal_child)
+        attempt(self._close)
+        if seen["owned"]:
+            attempt(self.process.wait if seen["ending"] else self.process.poll)
+        self.confirmed = self.process.returncode is not None
 
 
 class _StrictGit:
     """Run the six local history commands and the one remote query in a fixed environment.
 
     Git starts only after the repository is admitted and the installed executable
-    matches the pin in the checkout's expectation. Both are checked again before
-    every start and when the reader finishes. The search path of these Git
+    matches the pin in the checkout's expectation. The reader keeps the descriptors
+    of the admitted checkout and its .git directory until it finishes or fails, and
+    compares them with the fixed path, reopened, before every start and when it
+    finishes. Git itself still reaches the repository by path. The search path of these Git
     processes is a constant. It is separate from the path a stage verifies after
     authorization, and neither stands in for the other.
 
@@ -464,8 +648,16 @@ class _StrictGit:
         if GIT != GIT_PATH.split(":")[0] + "/git":
             raise AuthorityError("The fixed search path does not resolve Git first")
         self._checkout = checkout
-        self._admitted = admit_repository(checkout)
-        self._git_sha256 = verify_git_pin(expectation_raw)
+        self._command = self._batch = None
+        self._unreaped, self._cleanup_notes, self._failure = [], [], None
+        self._held = None
+        root, git, self._identities, self._config = _open_admitted(checkout)
+        self._held = (root, git)
+        try:
+            self._git_sha256 = verify_git_pin(expectation_raw)
+        except BaseException:
+            self._release()
+            raise
         self._environment = {
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -477,9 +669,6 @@ class _StrictGit:
             "LC_ALL": "C",
             "PATH": GIT_PATH,
         }
-        self._batch = None
-        self._batch_errors = None
-        self._batch_bytes = 0
         self._pin = None
         self._pin_attempted = False
         self._state = "open"
@@ -493,41 +682,59 @@ class _StrictGit:
         if self._state != "open":
             raise AuthorityError("This Git reader failed and cannot be used again")
 
+    def _release(self):
+        """Close the two held descriptors, once."""
+        held, self._held = self._held, None
+        for descriptor in held or ():
+            os.close(descriptor)
+
     def _recheck(self):
-        """Reopen the fixed checkout path and require the admitted directories and bytes."""
-        if admit_repository(self._checkout) != self._admitted:
+        """Compare the fixed path, reopened, with the held descriptors and what was admitted.
+
+        Also require the default handling of the child signal: nothing else in this
+        process may reap the Git processes that this reader starts.
+        """
+        if signal.getsignal(signal.SIGCHLD) is not signal.SIG_DFL:
+            raise AuthorityError("Git is started only with the default child signal handling")
+        root, git, identities, config = _open_admitted(self._checkout)
+        os.close(root)
+        os.close(git)
+        try:
+            held = tuple((d.st_dev, d.st_ino) for d in map(os.fstat, self._held))
+            held_config = read_regular(self._held[1], "config")[0]
+        except (OSError, ValueError):
+            raise AuthorityError("The checkout changed after it was admitted") from None
+        if not (identities == held == self._identities and config == held_config == self._config):
             raise AuthorityError("The checkout changed after it was admitted")
         _require_git(self._git_sha256)
 
     @_guarded
     def _run(self, *arguments):
         self._recheck()
-        process = subprocess.Popen(
-            [
-                "/usr/bin/git",
-                "--no-pager",
-                "-C",
-                self._checkout,
-                "-c",
-                "core.commitGraph=false",
-                *arguments,
-            ],
-            env=self._environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        self._command = _Process(
+            subprocess.Popen(
+                [
+                    "/usr/bin/git",
+                    "--no-pager",
+                    "-C",
+                    self._checkout,
+                    "-c",
+                    "core.commitGraph=false",
+                    *arguments,
+                ],
+                env=self._environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
         )
-        errors = _Stream(process, process.stderr, STDERR_LIMIT, keep=False)
-        output = _Stream(process, process.stdout, STDOUT_LIMIT, keep=True)
-        complete = output.finish() & errors.finish()
-        status = process.wait()
-        process.stdout.close()
-        process.stderr.close()
-        if not complete:
-            raise AuthorityError("A Git command exceeded its output limit")
+        status = self._command.end()
+        output = bytes(self._command.output)
+        self._command = None
         if status:
             raise AuthorityError("A Git command failed")
-        return bytes(output.data)
+        return output
 
     @_guarded
     def is_complete(self):
@@ -588,15 +795,6 @@ class _StrictGit:
         """History of the main pin that this reader matched to the remote. No other pin."""
         return _History(self, _INTERNAL)
 
-    def _read(self, size):
-        self._batch_bytes += size
-        if self._batch_bytes > STDOUT_LIMIT:
-            raise AuthorityError("A Git command exceeded its output limit")
-        data = self._batch.stdout.read(size)
-        if len(data) != size:
-            raise AuthorityError("A Git object is missing or truncated")
-        return data
-
     @_guarded
     def object(self, identifier):
         """Read one object through the persistent batch reader and recompute its Git SHA-1.
@@ -607,41 +805,36 @@ class _StrictGit:
             raise AuthorityError("Expected a 40-character lowercase object ID")
         if self._batch is None:
             self._recheck()
-            self._batch = subprocess.Popen(
-                [
-                    "/usr/bin/git",
-                    "--no-pager",
-                    "-C",
-                    self._checkout,
-                    "-c",
-                    "core.commitGraph=false",
-                    "cat-file",
-                    "--batch",
-                ],
-                env=self._environment,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            self._batch = _Process(
+                subprocess.Popen(
+                    [
+                        "/usr/bin/git",
+                        "--no-pager",
+                        "-C",
+                        self._checkout,
+                        "-c",
+                        "core.commitGraph=false",
+                        "cat-file",
+                        "--batch",
+                    ],
+                    env=self._environment,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
             )
-            self._batch_errors = _Stream(self._batch, self._batch.stderr, STDERR_LIMIT, keep=False)
-        try:
-            self._batch.stdin.write(identifier.encode() + b"\n")
-            self._batch.stdin.flush()
-        except OSError:
-            raise AuthorityError("A Git object is missing or truncated") from None
-        header = b""
-        while not header.endswith(b"\n"):
-            if len(header) > 128:
-                raise AuthorityError("A Git object is missing or truncated")
-            header += self._read(1)
+        batch = self._batch
+        batch.send(identifier.encode() + b"\n")
+        header = batch.line(128)
         fields = header[:-1].split(b" ")
         if len(fields) != 3 or fields[0] != identifier.encode() or not fields[2].isdigit():
             raise AuthorityError("A Git object is missing or truncated")
         kind, size = fields[1], int(fields[2])
         if kind not in (b"commit", b"tree", b"blob", b"tag"):
             raise AuthorityError("A Git object has an unexpected type")
-        payload = self._read(size)
-        if self._read(1) != b"\n":
+        payload = batch.take(size)
+        if batch.take(1) != b"\n":
             raise AuthorityError("A Git object is missing or truncated")
         digest = hashlib.sha1(kind + b" " + fields[2] + b"\0" + payload, usedforsecurity=False)
         if digest.hexdigest() != identifier:
@@ -657,46 +850,55 @@ class _StrictGit:
         the repository and the Git program. After this the reader reads nothing more
         and cannot be started again.
         """
-        process, errors = self._batch, self._batch_errors
-        if process is not None:
-            try:
-                process.stdin.close()
-            except OSError:
-                pass
-            extra = process.stdout.read(1)
-            if extra:
-                process.kill()
-            quiet = errors.finish()
-            status = process.wait()
-            process.stdout.close()
-            process.stderr.close()
-            if extra or not quiet:
+        batch = self._batch
+        if batch is not None:
+            batch.close_input()
+            status = batch.end()
+            self._batch = None
+            if batch.output:
                 raise AuthorityError("A Git command exceeded its output limit")
             if status:
                 raise AuthorityError("A Git command failed")
         self._recheck()
-        self._batch = None
+        try:
+            self._release()
+        except OSError:
+            raise AuthorityError("The checkout could not be closed") from None
         self._state = "finished"
 
-    def abandon(self):
-        """Fail the reader for good and stop its batch process. Nothing read is trusted.
+    def abandon(self, first=None):
+        """Fail the reader for good, stop its processes and close what it holds.
 
-        Safe to repeat, and safe after a clean finish, which it leaves finished.
+        The state and the first error are recorded before anything else. Every step
+        of the cleanup runs on its own. What a step raises is kept in
+        ``_cleanup_notes`` and not raised, so the first error stays the one the caller
+        sees. The first interruption that arrives during the cleanup is returned
+        after the remaining steps ran. A process that could not be confirmed as
+        reaped stays in ``_unreaped`` and is never signalled by its old ID. Safe to
+        repeat, and safe after a clean finish, which it leaves finished.
         """
         if self._state == "open":
             self._state = "failed"
-        process, errors = self._batch, self._batch_errors
-        self._batch = None
-        if process is not None:
-            process.kill()
-            for stream in (process.stdin, process.stdout):
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-            errors.finish()
-            process.wait()
-            process.stderr.close()
+            self._failure = first
+        interruptions = []
+
+        def attempt(step):
+            try:
+                step()
+            except Exception as error:
+                self._cleanup_notes.append(error)
+            except BaseException as error:
+                self._cleanup_notes.append(error)
+                interruptions.append(error)
+
+        jobs = [job for job in (self._command, self._batch) if job is not None]
+        self._command = self._batch = None
+        for job in jobs:
+            job.destroy(attempt)
+            if not job.confirmed:
+                self._unreaped.append(job)
+        attempt(self._release)
+        return interruptions[0] if interruptions else None
 
 
 # History.
@@ -722,16 +924,27 @@ def _commit_links(payload):
     return tree, tuple(parents)
 
 
+TREE_MODES = (b"100644", b"100755", b"120000", b"40000", b"160000")
+TREE_NAMES_REFUSED = (b"", b".", b"..", b".git")
+
+
 def _tree_entries(payload):
+    """Entries of a tree object: one of five modes, a plain name, NUL and a 20-byte ID."""
     entries, position = {}, 0
     while position < len(payload):
         space = payload.find(b" ", position)
-        end = payload.find(b"\0", space)
-        if space < 0 or end < 0 or end + 20 > len(payload):
-            raise AuthorityError("A tree object is malformed")
+        if space < 0 or payload[position:space] not in TREE_MODES:
+            raise AuthorityError("A tree object is malformed: mode")
+        end = payload.find(b"\0", space + 1)
+        if end < 0:
+            raise AuthorityError("A tree object is malformed: unterminated name")
         name = payload[space + 1 : end]
+        if name in TREE_NAMES_REFUSED or b"/" in name:
+            raise AuthorityError("A tree object is malformed: name")
+        if end + 21 > len(payload):
+            raise AuthorityError("A tree object is malformed: incomplete object ID")
         if name in entries:
-            raise AuthorityError("A tree object is malformed")
+            raise AuthorityError("A tree object is malformed: repeated name")
         entries[name] = payload[position:space], payload[end + 1 : end + 21].hex()
         position = end + 21
     return entries
@@ -848,6 +1061,34 @@ class _History:
             raise AuthorityError("A published record is absent from main")
         return added
 
+    def _tag_target(self, payload):
+        """The commit that an annotated tag object names."""
+        lines = payload.split(b"\n\n", 1)[0].split(b"\n")
+        target = lines[0].partition(b" ")
+        if target[0] != b"object" or lines[1:2] != [b"type commit"]:
+            raise AuthorityError("The tag does not name a commit")
+        return target[2].decode("ascii", "replace")
+
+    @_guarded
+    def legacy_tag(self):
+        """The fixed v0.2 tag, read with this history's reader: (tag object, commit).
+
+        The reference must resolve to the pinned annotated tag object, that object
+        must name the pinned commit, and main must contain it. Read files of that
+        commit with ``blob``. Like everything read here, the answer may be relied on
+        only after the reader finished cleanly.
+        """
+        tag_object = self._git.reference(LEGACY_TAG_REF)
+        kind, payload = self._git.object(tag_object)
+        if tag_object != LEGACY_TAG["tag_object"] or kind != "tag":
+            raise AuthorityError("The v0.2 tag is not the pinned annotated tag")
+        revision = self._tag_target(payload)
+        if revision != LEGACY_TAG["revision"]:
+            raise AuthorityError("The v0.2 tag does not name the pinned commit")
+        if revision not in self._commits:
+            raise AuthorityError("The v0.2 commit is absent from pinned main history")
+        return tag_object, revision
+
     @_guarded
     def tag(self):
         """Resolve the fixed v0.3 tag to its object and commit, which main must contain."""
@@ -855,11 +1096,7 @@ class _History:
         kind, payload = self._git.object(tag_object)
         revision = tag_object
         if kind == "tag":
-            lines = payload.split(b"\n\n", 1)[0].split(b"\n")
-            target = lines[0].partition(b" ")
-            if target[0] != b"object" or lines[1:2] != [b"type commit"]:
-                raise AuthorityError("The tag does not name a commit")
-            revision = target[2].decode("ascii", "replace")
+            revision = self._tag_target(payload)
         elif kind != "commit":
             raise AuthorityError("The tag does not name a commit")
         if not _is(COMMIT, revision) or revision not in self._commits:
@@ -1366,6 +1603,19 @@ def _checked_marker(raw, stage):
     return marker
 
 
+def _require_same_authority(record, forecast):
+    """Geometry and forecast belong to one prediction authorization and one identity.
+
+    Their deployment digests differ and are not compared. The entry that holds the
+    prediction authorization checks each against its own field.
+    """
+    if (
+        record["authorization"] != forecast.index["authorization"]
+        or record["identity"] != forecast.index["identity"]
+    ):
+        raise AuthorityError("Geometry and forecast differ in authorization or identity")
+
+
 class Run:
     """A complete stage read once: the index, its marker and the exact bytes of each output.
 
@@ -1406,6 +1656,7 @@ def reserve_marker(root, stage, identity, deployment_sha256, authorization, fore
         verified = isinstance(forecast, Run) and forecast.stage == "forecast"
         if not verified or forecast.root is not root:
             raise AuthorityError("Marker: geometry needs the verified forecast run of this root")
+        _require_same_authority(record, forecast)
         record["forecast_run"] = forecast.reference
     try:
         raw = canonical_json(record)
@@ -1457,8 +1708,10 @@ def publish_index(root, stage, marker):
     ):
         raise AuthorityError("Index: the attempt marker belongs to another attempt")
     if stage == "geometry":
-        # The forecast index in this root now must be the one the geometry marker names.
-        read_run(root, "forecast", started["forecast_run"]["sha256"])
+        # The forecast index in this root now must be the one the geometry marker names,
+        # under the same authorization and identity.
+        forecast = read_run(root, "forecast", started["forecast_run"]["sha256"])
+        _require_same_authority(started, forecast)
     record = {
         "status": "complete",
         "stage": stage,
@@ -1521,8 +1774,10 @@ def read_run(root, stage, expected_sha256=None):
     if any(started[key] != index[key] for key in bound):
         raise AuthorityError("Index: the attempt marker differs from the index")
     if stage == "geometry":
-        # The forecast index in this root now must be the one the geometry marker names.
-        read_run(root, "forecast", started["forecast_run"]["sha256"])
+        # The forecast index in this root now must be the one the geometry marker names,
+        # under the same authorization and identity.
+        forecast = read_run(root, "forecast", started["forecast_run"]["sha256"])
+        _require_same_authority(started, forecast)
     return Run(
         _INTERNAL,
         stage=stage,

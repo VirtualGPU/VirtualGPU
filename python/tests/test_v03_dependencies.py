@@ -402,3 +402,41 @@ def test_bindings_outside_import_statements_remain_a_stated_limit(tmp_path):
         "import os\nos.fork()\nos.forkpty()\n",
     ):
         assert not flagged(tmp_path, source)
+
+
+BUILTINS = ("exec", "eval", "__import__")
+SHADOWS = {
+    "relative-name": "from .helper import {name}",
+    "relative-alias": "from . import helper as {name}",
+    "absolute-name": "from pkg.helper import {name}",
+    "absolute-alias": "import pathlib as {name}",
+    "module-level": None,
+}
+
+
+@pytest.mark.parametrize("order", ("call-first", "import-first"))
+@pytest.mark.parametrize("shadow", SHADOWS)
+@pytest.mark.parametrize("name", BUILTINS)
+def test_bare_builtin_execution_is_never_hidden_by_an_import_of_its_name(
+    tmp_path, name, shadow, order
+):
+    binding = (SHADOWS[shadow] or "from .helper import {name}").format(name=name)
+    call = f"def first(source):\n    return {name}(source)\n"
+    other = f"def second():\n    {binding}\n    return {name}\n"
+    if shadow == "module-level":
+        other = binding + "\n"
+    source = call + "\n\n" + other if order == "call-first" else other + "\n\n" + call
+    helper = "exec = eval = __import__ = len\n"
+    package = {"pkg/__init__.py": "", "pkg/helper.py": helper, "pkg/entry.py": source}
+    tracked = write_sources(tmp_path, package)
+    with pytest.raises(ValueError, match=r"Unreviewed dynamic call in pkg/entry.py:\d+ \(first\)"):
+        import_closure(tmp_path, ("pkg.entry",), tracked, {})
+
+
+def test_attribute_calls_keep_the_module_rule_and_other_names_stay_unmarked(tmp_path):
+    assert flagged(tmp_path, "import builtins\nbuiltins.exec(source)\n")
+    assert flagged(tmp_path, "import builtins as base\nbase.__import__(name)\n")
+    assert not flagged(tmp_path, "import pathlib as loader\nloader.exec(source)\n")
+    assert not flagged(tmp_path, "from pathlib import Path as compile\ncompile(source)\n")
+    # Stated limit: a name bound by assignment is not followed.
+    assert not flagged(tmp_path, "run = exec\nrun(source)\n")

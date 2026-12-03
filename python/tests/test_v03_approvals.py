@@ -1,10 +1,13 @@
 """Exercise the shared authority layer with temporary repositories and a local file remote."""
 
+import errno
 import hashlib
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -131,6 +134,119 @@ def history(repository):
 
 def test_ordinary_clone_is_admitted(cloned):
     approvals.admit_repository(str(cloned.clone))
+
+
+def test_fixed_names_and_limits_are_written_out_here_and_not_taken_from_the_code():
+    """Other tests build records from these constants. This is where their values are fixed."""
+    assert approvals.STAGES == ("matrix", "fit", "forecast", "geometry")
+    assert approvals.APPROVALS == {
+        "matrix": ("validation/v03-approvals/matrix.json", "matrix_approved"),
+        "fit": ("validation/v03-approvals/fit.json", "fit_approved"),
+        "prediction": ("validation/v03-approvals/prediction.json", "prediction_approved"),
+    }
+    assert list(approvals.APPROVALS) == ["matrix", "fit", "prediction"]
+    assert approvals.STAGE_APPROVAL == {
+        "matrix": "matrix",
+        "fit": "fit",
+        "forecast": "prediction",
+        "geometry": "prediction",
+    }
+    assert approvals.STAGE_OUTPUTS == {
+        "matrix": (
+            "v03-fit-matrix.json",
+            "v03-fit-row-inventory.json",
+            "v03-matrix-environment-receipt.json",
+        ),
+        "fit": ("v03-fit-bundle.json", "v03-fit-environment-receipt.json"),
+        "forecast": (
+            "v03-ldmatrix-control.json",
+            "v03-prediction-toolchain-receipt.json",
+            "v03-predictions.json",
+            "v03-sensitivity.json",
+        ),
+        "geometry": ("v03-near-l2-geometry.json",),
+    }
+    assert approvals.output_names("geometry") == [
+        "v03-geometry-run.json",
+        "v03-near-l2-geometry.json",
+    ]
+    assert approvals.output_names("fit") == [
+        "v03-fit-bundle.json",
+        "v03-fit-environment-receipt.json",
+        "v03-fit-run.json",
+    ]
+    assert approvals.index_name("matrix") == "v03-matrix-run.json"
+    assert approvals.index_name("forecast") == "v03-forecast-run.json"
+    assert approvals.marker_name("matrix", "a" * 64) == ".v03-matrix-" + "a" * 64 + ".started.json"
+    assert approvals.INPUT_ROLES == {
+        "matrix": {"historical_inputs", "historical_ir", "build"},
+        "fit": {"historical_inputs", "historical_ir", "build"},
+        "forecast": {"aot"},
+        "geometry": set(),
+    }
+    assert approvals.STAGE_PRIVATE_KEY == {
+        "matrix": "runtime",
+        "fit": "runtime",
+        "forecast": "toolchain",
+        "geometry": "environment",
+    }
+    assert approvals.ROOT_ID == ".v03-root-id.json" and approvals.ROOT_SCHEMA == "v03-root-id-v1"
+    assert approvals.ROOT_PURPOSES == ("public_output", "private_evidence")
+    assert approvals.REFERENCE_PATHS == {
+        "environment_expectation": "validation/v03-fit-environment.json",
+        "build_receipt": "v03-fit-build-receipt.json",
+        "matrix_run": "v03-matrix-run.json",
+        "matrix": "v03-fit-matrix.json",
+        "row_inventory": "v03-fit-row-inventory.json",
+        "stage1_receipt": "v03-fit-stage1-receipt.json",
+        "fit_run": "v03-fit-run.json",
+        "fits": "v03-fit-bundle.json",
+        "stage2_receipt": "v03-fit-stage2-receipt.json",
+        "forecast_run": "v03-forecast-run.json",
+    }
+    assert approvals.CODE_ROOTS == {
+        "fit_code_sha256": (
+            "validation/v03_fit_environment.py",
+            "validation/v03_fit_historical.py",
+            "validation/v03_historical_fit.py",
+        ),
+        "comparison_code_sha256": ("validation/v03_check_fit.py", "validation/v03_fit_checker.py"),
+    }
+    fit, tools = "validation/v03-fit-environment.json", "validation/v03-prediction-toolchain.json"
+    assert approvals.AUTHORITY_READERS == {
+        "matrix": ("matrix", fit),
+        "fit": ("fit", fit),
+        "forecast": ("prediction", tools),
+        "geometry": ("prediction", tools),
+        "freeze": ("prediction", tools),
+    }
+    assert (approvals.FIT_EXPECTATION, approvals.TOOLCHAIN_EXPECTATION) == (fit, tools)
+    assert approvals.RELEASE == "validation/v03-manifest-release.json"
+    assert approvals.SCORE_APPROVAL == "validation/v03-score-approval.json"
+    assert approvals.REGISTRATION_PATHS == {
+        "scope": "validation/v03-training-profile-amendment.md",
+        "execution": "validation/v03-training-execution-amendment.md",
+    }
+    assert approvals.MAIN_REF == "refs/remotes/origin/main"
+    assert approvals.TAG_REF == "refs/tags/v0.3-final"
+    assert approvals.LEGACY_TAG_REF == "refs/tags/v0.2-final"
+    assert approvals.LEGACY_TAG == {
+        "tag_object": "ea2ced7e13023f528b859e7ad8860f9373d773e8",
+        "revision": "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a",
+    }
+    assert (approvals.STDOUT_LIMIT, approvals.STDERR_LIMIT) == (67108864, 65536)
+    assert approvals.TREE_MODES == (b"100644", b"100755", b"120000", b"40000", b"160000")
+    assert approvals.TREE_NAMES_REFUSED == (b"", b".", b"..", b".git")
+    assert approvals.REGULAR_MODES == (b"100644", b"100755")
+    # The three patterns, by what they accept and refuse.
+    for pattern, good, bad in (
+        (approvals.COMMIT, "0123456789abcdef" * 2 + "01234567", ("A" * 40, "a" * 39, "a" * 41)),
+        (approvals.DIGEST, "0123456789abcdef" * 4, ("A" * 64, "a" * 63, "a" * 65, "g" * 64)),
+        (approvals.NONCE, "0123456789abcdef" * 2, ("A" * 32, "a" * 31, "a" * 33)),
+    ):
+        assert pattern.fullmatch(good)
+        assert not any(pattern.fullmatch(value) or pattern.fullmatch(value + "\n") for value in bad)
+        assert not pattern.fullmatch(good + "\n")
 
 
 def test_formal_configuration_bytes_are_fixed():
@@ -424,7 +540,7 @@ def test_strict_reader_starts_git_only_from_the_fixed_program_and_search_path(cl
     assert len(launched) == 4
     for program, path, options in launched:
         assert (program, path) == ("/usr/bin/git", "/usr/bin:/bin")
-        assert options == ["env", "stderr", "stdin", "stdout"]
+        assert options == ["env", "start_new_session", "stderr", "stdin", "stdout"]
 
 
 @pytest.mark.parametrize(
@@ -887,6 +1003,146 @@ def test_missing_or_replaced_objects_anywhere_in_history_are_refused(
     git.abandon()
 
 
+def tree_on_main(repository, payload):
+    """Put a commit whose tree object has exactly these bytes on main, in both repositories.
+
+    Git will not transfer a malformed tree, so the two loose objects are written in
+    the upstream and in the clone, and only the references are moved.
+    """
+    made = []
+    for directory in (repository.upstream, repository.clone):
+        made.append(
+            subprocess.run(
+                ["git", "hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+                cwd=directory,
+                env=GIT_ENVIRONMENT,
+                input=payload,
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+    assert made[0] == made[1]
+    parent = repository.git("rev-parse", "refs/heads/main").strip()
+    commit = repository.git("commit-tree", made[0], "-p", parent, "-m", "Tree").strip()
+    source = repository.upstream / ".git/objects" / commit[:2] / commit[2:]
+    target = repository.clone / ".git/objects" / commit[:2] / commit[2:]
+    target.parent.mkdir(exist_ok=True)
+    shutil.copy(source, target)
+    repository.git("update-ref", "refs/heads/main", commit)
+    repository.git("update-ref", approvals.MAIN_REF, commit, cwd=repository.clone)
+    return made[0], commit
+
+
+def listed_by_git(repository, tree):
+    """Mode, name and object ID of every entry as Git itself lists the tree."""
+    listing = subprocess.run(
+        ["git", "ls-tree", "-z", tree],
+        cwd=repository.clone,
+        env=GIT_ENVIRONMENT,
+        capture_output=True,
+    )
+    if listing.returncode:
+        return None
+    rows = [row.split(b"\t", 1) for row in listing.stdout.split(b"\0") if row]
+    return {name: (int(meta.split()[0], 8), meta.split()[2].decode()) for meta, name in rows}
+
+
+IDENTIFIER = bytes(range(1, 21))
+
+
+def entry(mode, name, identifier=IDENTIFIER):
+    return mode + b" " + name + b"\0" + identifier
+
+
+TREES = {
+    # name: (bytes of the tree object, the one error, or None when the tree is accepted)
+    "last-identifier-complete": (entry(b"100644", b"a.txt"), None),
+    "every-mode": (
+        entry(b"100644", b"a.txt")
+        + entry(b"100755", b"b.sh")
+        + entry(b"120000", b"c-link")
+        + entry(b"40000", b"dir", IDENTIFIER[::-1])
+        + entry(b"160000", b"module"),
+        None,
+    ),
+    "names-that-only-resemble-refused-ones": (
+        entry(b"100644", b"a.txt") + entry(b"100644", b"...") + entry(b"100644", b".gitignore"),
+        None,
+    ),
+    "last-identifier-19-bytes": (
+        entry(b"100644", b"a.txt", IDENTIFIER[:19]),
+        "incomplete object ID",
+    ),
+    "last-identifier-missing": (entry(b"100644", b"a.txt", b""), "incomplete object ID"),
+    "second-identifier-19-bytes": (
+        entry(b"100644", b"a.txt") + entry(b"100644", b"b.txt", IDENTIFIER[:19]),
+        "incomplete object ID",
+    ),
+    "earlier-identifier-19-bytes": (
+        # The next entry is then read from its second byte on, as mode 00644.
+        entry(b"100644", b"a.txt", IDENTIFIER[:19]) + entry(b"100644", b"b.txt"),
+        "mode",
+    ),
+    "name-not-terminated": (b"100644 a.txt" + b"x" * 30, "unterminated name"),
+    "name-empty": (entry(b"100644", b""), "name"),
+    "name-dot": (entry(b"40000", b"."), "name"),
+    "name-dot-dot": (entry(b"40000", b".."), "name"),
+    "name-dot-git": (entry(b"40000", b".git"), "name"),
+    "name-with-separator": (entry(b"100644", b"a/b.txt"), "name"),
+    "name-repeated": (entry(b"100644", b"a") + entry(b"100644", b"a"), "repeated name"),
+    "name-repeated-with-another-mode": (
+        entry(b"100644", b"a") + entry(b"40000", b"a"),
+        "repeated name",
+    ),
+    "mode-with-leading-zero": (entry(b"040000", b"dir"), "mode"),
+    "mode-group-writable": (entry(b"100664", b"a.txt"), "mode"),
+    "mode-other-octal": (entry(b"100600", b"a.txt"), "mode"),
+    "mode-not-octal": (entry(b"10x644", b"a.txt"), "mode"),
+    "mode-empty": (entry(b"", b"a.txt"), "mode"),
+    "no-mode-separator": (b"100644", "mode"),
+}
+# The exact entries expected of each accepted tree, written out and not computed from the code.
+ACCEPTED = {
+    "last-identifier-complete": {b"a.txt": (b"100644", IDENTIFIER.hex())},
+    "every-mode": {
+        b"a.txt": (b"100644", IDENTIFIER.hex()),
+        b"b.sh": (b"100755", IDENTIFIER.hex()),
+        b"c-link": (b"120000", IDENTIFIER.hex()),
+        b"dir": (b"40000", IDENTIFIER[::-1].hex()),
+        b"module": (b"160000", IDENTIFIER.hex()),
+    },
+    "names-that-only-resemble-refused-ones": {
+        b"a.txt": (b"100644", IDENTIFIER.hex()),
+        b"...": (b"100644", IDENTIFIER.hex()),
+        b".gitignore": (b"100644", IDENTIFIER.hex()),
+    },
+}
+
+
+@pytest.mark.parametrize("name", TREES)
+def test_tree_entries_have_a_listed_mode_a_plain_name_and_a_whole_object_id(cloned, name):
+    payload, error = TREES[name]
+    tree, commit = tree_on_main(cloned, payload)
+    git, record = history(cloned)
+    assert record.pin == commit and git.object(tree) == ("tree", payload)
+    if error is None:
+        assert approvals._tree_entries(payload) == ACCEPTED[name]
+        assert record.entry(commit, "a.txt") == (b"100644", IDENTIFIER.hex())
+        assert record.entry(commit, "absent.txt") is None
+        # Git lists the same names and object IDs for this object.
+        listed = listed_by_git(cloned, tree)
+        assert {key: value for key, (_, value) in listed.items()} == {
+            key: value for key, (_, value) in ACCEPTED[name].items()
+        }
+        git.finish()
+        return
+    with pytest.raises(approvals.AuthorityError, match=f"A tree object is malformed: {error}$"):
+        record.entry(commit, "a.txt")
+    assert unusable(git, record)
+
+
 def test_first_parent_chain_must_match_the_commit_objects(cloned, monkeypatch):
     git = strict(cloned)
     chain = git.first_parent(git.pin_published_main())
@@ -905,28 +1161,34 @@ def test_first_parent_chain_must_match_the_commit_objects(cloned, monkeypatch):
 # Timestamps.
 
 
-@pytest.mark.parametrize(
-    "written",
-    (
-        "2026-12-01T00:00:00.000000Z",
-        "2026-12-01T00:00:00+00:00",
-        "2026-12-01T00:00:00.000+00:00",
-        "2026-12-01 00:00:00.000000+00:00",
-        "2026-12-01T08:00:00.000000+08:00",
-        "2026-12-01T00:00:00.000000-00:00",
-        "20261201T000000.000000+0000",
-        "20261201X000000Z",
-        "2026-13-01T00:00:00.000000+00:00",
-        "2026-12-01T24:00:00.000000+00:00",
-        "2026-12-31T23:59:60.000000+00:00",
-        "2026-02-30T00:00:00.000000+00:00",
-        " 2026-12-01T00:00:00.000000+00:00",
-        1764547200,
-        None,
-    ),
+FORM = "expected UTC as YYYY-MM-DDTHH:MM:SS.ffffff+00:00"
+DATE = "expected a valid UTC date and time"
+# Each refused time with the one error it must give. Written out, not derived from the code.
+REFUSED_TIMES = (
+    ("2026-12-01T00:00:00.000000Z", FORM),
+    ("2026-12-01T00:00:00+00:00", FORM),
+    ("2026-12-01T00:00:00.000+00:00", FORM),
+    ("2026-12-01 00:00:00.000000+00:00", FORM),
+    ("2026-12-01T08:00:00.000000+08:00", FORM),
+    ("2026-12-01T00:00:00.000000-00:00", FORM),
+    ("20261201T000000.000000+0000", FORM),
+    ("20261201X000000Z", FORM),
+    ("2026-13-01T00:00:00.000000+00:00", DATE),
+    ("2026-12-01T24:00:00.000000+00:00", DATE),
+    ("2026-12-31T23:59:60.000000+00:00", DATE),
+    ("2026-02-30T00:00:00.000000+00:00", DATE),
+    (" 2026-12-01T00:00:00.000000+00:00", FORM),
+    (1764547200, FORM),
+    (None, FORM),
 )
-def test_stage_timestamp_requires_the_exact_utc_form(written):
-    with pytest.raises(approvals.AuthorityError, match="UTC"):
+
+
+TIME_IDS = [str(written) for written, _ in REFUSED_TIMES]
+
+
+@pytest.mark.parametrize(("written", "reason"), REFUSED_TIMES, ids=TIME_IDS)
+def test_stage_timestamp_requires_the_exact_utc_form(written, reason):
+    with pytest.raises(approvals.AuthorityError, match="^fixture: " + re.escape(reason) + "$"):
         approvals.require_stage_timestamp(written, "fixture")
 
 
@@ -1960,26 +2222,11 @@ def test_published_authorization_is_refused_by_the_authority_read(
     assert seen == ([] if parser is None else [parser])
 
 
-@pytest.mark.parametrize(
-    "written",
-    (
-        "2026-12-01T00:00:00.000000Z",
-        "2026-12-01T00:00:00+00:00",
-        "2026-12-01T00:00:00.000+00:00",
-        "2026-12-01 00:00:00.000000+00:00",
-        "2026-12-01T08:00:00.000000+08:00",
-        "2026-12-01T00:00:00.000000-00:00",
-        "20261201T000000.000000+0000",
-        "20261201X000000Z",
-        "2026-13-01T00:00:00.000000+00:00",
-        "2026-12-01T24:00:00.000000+00:00",
-        " 2026-12-01T00:00:00.000000+00:00",
-        1764547200,
-        None,
-    ),
-)
+@pytest.mark.parametrize(("written", "reason"), REFUSED_TIMES, ids=TIME_IDS)
 @pytest.mark.parametrize("name", ("matrix", "fit", "prediction"))
-def test_published_authorization_time_is_checked_by_the_authority_read(chain, name, written):
+def test_published_authorization_time_is_checked_by_the_authority_read(
+    chain, name, written, reason
+):
     names = ["matrix", "fit", "prediction"]
     for earlier in names[: names.index(name)]:
         chain.publish(earlier)
@@ -1987,10 +2234,8 @@ def test_published_authorization_time_is_checked_by_the_authority_read(chain, na
     record["timestamp_utc"] = written
     chain.publish(name, record)
     stage = "forecast" if name == "prediction" else name
-    path = approvals.APPROVALS[name][0]
-    shaped = type(written) is str and approvals.STAGE_TIMESTAMP.fullmatch(written)
-    reason = "expected a valid UTC date and time" if shaped else "expected UTC as YYYY-MM-DDTHH"
-    with pytest.raises(approvals.AuthorityError, match=re.escape(f"{path}: {reason}")):
+    path = f"validation/v03-approvals/{name}.json"
+    with pytest.raises(approvals.AuthorityError, match="^" + re.escape(f"{path}: {reason}") + "$"):
         approvals.read_authority(chain.at_tag(), stage)
 
 
@@ -2023,6 +2268,106 @@ def test_published_authorization_is_accepted_by_the_authority_read(chain, histor
         result = approvals.read_authority(chain.checkout(), stage)
         assert result.record == record and result.record["timestamp_utc"] == written
         assert result.authorization == {"path": path, "commit": added, "sha256": digest(raw)}
+
+
+# The v0.2 tag, read through the same reader and final check.
+
+
+def legacy_chain(tmp_path, monkeypatch, change=None):
+    """The three authorizations and, before them all, a v0.2 release with its annotated tag."""
+    chain = Chain(tmp_path, monkeypatch)
+    repo = chain.repo
+    old = repo.git("rev-list", "--max-parents=0", "HEAD").strip()
+    target = old
+    if change == "unreachable-commit":
+        repo.git("checkout", "--quiet", "--orphan", "elsewhere")
+        target = repo.commit("Another history", {"other.txt": b"other\n"})
+        repo.git("checkout", "--quiet", "main")
+    if change == "lightweight-tag":
+        repo.git("tag", "v0.2-final", target)
+    elif change != "reference-missing":
+        repo.git("tag", "-a", "v0.2-final", "-m", "v0.2", target)
+    pinned = {"tag_object": "0" * 40, "revision": target}
+    if change != "reference-missing":
+        pinned["tag_object"] = repo.git("rev-parse", "refs/tags/v0.2-final").strip()
+    if change == "tree-tag":
+        tree = repo.git("rev-parse", f"{old}^{{tree}}").strip()
+        repo.git("tag", "-f", "-a", "v0.2-final", "-m", "tree", tree)
+        pinned = {"tag_object": repo.git("rev-parse", "refs/tags/v0.2-final").strip()}
+        pinned["revision"] = tree
+    if change == "another-tag-object":
+        repo.git("tag", "-f", "-a", "v0.2-final", "-m", "made again", target)
+    if change == "another-commit":
+        pinned["revision"] = chain.revision
+    if change == "moved-to-another-commit":
+        repo.git("tag", "-f", "-a", "v0.2-final", "-m", "moved", chain.revision)
+        pinned["tag_object"] = repo.git("rev-parse", "refs/tags/v0.2-final").strip()
+    monkeypatch.setattr(approvals, "LEGACY_TAG", pinned)
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    return chain, old
+
+
+def test_legacy_tag_is_read_through_the_same_reader_and_final_check(tmp_path, monkeypatch):
+    chain, old = legacy_chain(tmp_path, monkeypatch)
+    events, started = [], faulty_batch(monkeypatch, "quiet-diagnostics")
+    real = approvals._StrictGit.finish
+    monkeypatch.setattr(
+        approvals._StrictGit, "finish", lambda git: (events.append("finish"), real(git))[1]
+    )
+
+    def reader(history, tag_object, revision):
+        events.append("reader")
+        legacy = history.legacy_tag()
+        assert not hasattr(history, "git") and legacy == history.legacy_tag()
+        return legacy, history.blob(legacy[1], "README.md"), history.reaches(revision, legacy[1])
+
+    result = approvals.read_authority(chain.checkout(), "forecast", reader)
+    assert events == ["reader", "finish"] and started == ["quiet-diagnostics"]
+    tag_object = chain.repo.git("rev-parse", "refs/tags/v0.2-final").strip()
+    assert result.extra == ((tag_object, old), b"start\n", True) and tag_object != old
+    assert chain.repo.git("cat-file", "-t", tag_object).strip() == "tag"
+
+
+LEGACY_REFUSED = {
+    "reference-missing": "A Git command failed",
+    "lightweight-tag": "The v0.2 tag is not the pinned annotated tag",
+    "another-tag-object": "The v0.2 tag is not the pinned annotated tag",
+    "tree-tag": "The tag does not name a commit",
+    "another-commit": "The v0.2 tag does not name the pinned commit",
+    "moved-to-another-commit": "The v0.2 tag does not name the pinned commit",
+    "unreachable-commit": "The v0.2 commit is absent from pinned main history",
+}
+
+
+@pytest.mark.parametrize("change", LEGACY_REFUSED)
+def test_legacy_tag_that_is_not_the_pinned_one_is_refused(tmp_path, monkeypatch, change):
+    chain, old = legacy_chain(tmp_path, monkeypatch, change)
+    kept = []
+
+    def reader(history, tag_object, revision):
+        kept.append(history)
+        return history.legacy_tag()
+
+    message = "^" + re.escape(LEGACY_REFUSED[change]) + "$"
+    with pytest.raises(approvals.AuthorityError, match=message):
+        approvals.read_authority(chain.checkout(), "forecast", reader)
+    assert unusable(kept[0]._git, kept[0])
+    with pytest.raises(approvals.AuthorityError, match=FAILED):
+        kept[0].legacy_tag()
+    # The refusal itself fails the reader, also without the function that wraps it.
+    git, record, _, _ = chain.open()
+    with pytest.raises(approvals.AuthorityError, match=message):
+        record.legacy_tag()
+    assert git._state == "failed" and unusable(git, record)
+
+
+def test_legacy_tag_answers_nothing_after_the_reader_ended(tmp_path, monkeypatch):
+    chain, _ = legacy_chain(tmp_path, monkeypatch)
+    kept = []
+    approvals.read_authority(chain.checkout(), "forecast", lambda history, *a: kept.append(history))
+    with pytest.raises(approvals.AuthorityError, match="finished"):
+        kept[0].legacy_tag()
 
 
 # Freeze reads the authorizations again. It has no stage of its own.
@@ -2173,6 +2518,840 @@ def test_freeze_has_no_marker_index_evidence_or_deployment(deployed, public_root
         with pytest.raises(approvals.AuthorityError, match="Unknown stage"):
             approvals.read_authority(checkout, unknown)
     private.close()
+
+
+# The process loop: one thread, the whole process group, the first error.
+
+
+CHILD = """
+import os, signal, sys
+mode, alive, lifeline = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+out, err = sys.stdout.buffer, sys.stderr.buffer
+answer = b"1" * 40 + b"\\n"
+
+
+def hold():
+    # Stay until killed, or until the test process is gone and its end of this pipe with it.
+    os.read(lifeline, 1)
+    os._exit(0)
+
+
+def descendant(keep_output, leave=False):
+    # Holds the liveness pipe, and the output unless told otherwise, until it is killed.
+    ready, started = os.pipe()
+    if os.fork() == 0:
+        os.close(ready)
+        if leave:
+            # A session of its own: no longer in the process group of the command.
+            os.setsid()
+            os.write(alive, b"%d\\n" % os.getpid())
+        if not keep_output:
+            os.close(1)
+            os.close(2)
+        os.close(started)
+        hold()
+    # Go on only when the descendant has done all of that: its end of this pipe is closed.
+    os.close(started)
+    os.read(ready, 1)
+    os.close(ready)
+
+
+if mode == "descendant-and-diagnostics":
+    descendant(True)
+    err.write(b"x" * (64 * 1024 + 1))
+    err.flush()
+    hold()
+if mode == "descendant-and-output":
+    descendant(True)
+    out.write(b"x" * (2 * 64 * 1024 * 1024 // 2 + 70000))
+    out.flush()
+    hold()
+if mode == "departed-descendant-and-diagnostics":
+    descendant(True, leave=True)
+    err.write(b"x" * (64 * 1024 + 1))
+    err.flush()
+    hold()
+if mode == "descendant-without-output":
+    descendant(False)
+    out.write(answer)
+if mode == "end-of-output-before-exit":
+    out.write(answer)
+    out.flush()
+    os.close(1)
+    os.close(2)
+    sum(range(2_000_000))
+if mode == "exit-with-output-waiting":
+    out.write(answer * 1500)
+    err.write(b"d" * 60000)
+if mode == "both-streams":
+    for _ in range(64):
+        out.write(answer * 400)
+        out.flush()
+        err.write(b"d" * 1000)
+        err.flush()
+if mode == "status":
+    out.write(answer)
+    out.flush()
+    os._exit(7)
+if mode == "killed":
+    out.write(answer)
+    out.flush()
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "silent":
+    pass
+if mode == "batch-exits-unread":
+    os._exit(0)
+if mode == "batch-floods":
+    out.write(b"x" * 300000)
+    out.flush()
+    hold()
+if mode.startswith("batch-answers"):
+    content = b"fixture\\n"
+    while line := sys.stdin.buffer.readline():
+        out.write(line.strip() + b" blob %d\\n" % len(content) + content + b"\\n")
+        out.flush()
+    if mode == "batch-answers-then-descendant":
+        descendant(True)
+    if mode == "batch-answers-then-diagnostics-descendant":
+        descendant(True)
+        err.write(b"x" * (64 * 1024 + 1))
+        err.flush()
+        hold()
+"""
+
+
+class Children:
+    """Replace one Git command with a controlled child and prove what became of its group."""
+
+    def __init__(self, monkeypatch, mode, command=("rev-parse", "HEAD")):
+        self.reader, self.writer = os.pipe()
+        # Only this process holds the other end: every controlled process ends when it goes.
+        self.lifeline, self.keeper = os.pipe()
+        self.started = []
+        real = approvals.subprocess.Popen
+
+        def launch(arguments, **options):
+            if tuple(arguments[-len(command) :]) != command:
+                return real(arguments, **options)
+            numbers = [str(self.writer), str(self.lifeline)]
+            arguments = [sys.executable, "-I", "-S", "-B", "-c", CHILD, mode, *numbers]
+            passed = (self.writer, self.lifeline)
+            self.started.append(real(arguments, pass_fds=passed, **options))
+            return self.started[-1]
+
+        monkeypatch.setattr(approvals.subprocess, "Popen", launch)
+
+    def departed(self):
+        """ID of the descendant that left the group, checked against its command line."""
+        ready, _, _ = select.select([self.reader], [], [], 60)
+        assert ready
+        pid = int(os.read(self.reader, 32))
+        assert b"Holds the liveness pipe" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        return pid
+
+    def group_is_gone(self):
+        """Whether every process that held the liveness pipe has ended. Bounded when not."""
+        if self.writer is not None:
+            os.close(self.writer)
+            self.writer = None
+        ready, _, _ = select.select([self.reader], [], [], 60)
+        return bool(ready) and os.read(self.reader, 1) == b""
+
+    def close(self):
+        for process in self.started:
+            # A process group ID is not given to a new process while the group has members,
+            # so this reaches only what this command started, also after the child was reaped.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if process.returncode is None:
+                process.wait()
+        for descriptor in (self.reader, self.writer, self.lifeline, self.keeper):
+            if descriptor is not None:
+                os.close(descriptor)
+        self.reader = self.writer = self.lifeline = self.keeper = None
+
+
+@pytest.fixture
+def children(monkeypatch):
+    made = []
+
+    def make(mode, command=("rev-parse", "HEAD")):
+        made.append(Children(monkeypatch, mode, command))
+        return made[-1]
+
+    yield make
+    for group in made:
+        group.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    (
+        ("descendant-and-diagnostics", "exceeded its output limit"),
+        ("status", "A Git command failed"),
+        ("killed", "A Git command failed"),
+        ("silent", "unexpected identifier"),
+    ),
+)
+def test_failed_command_stops_its_whole_group_and_never_waits_for_a_pipe(
+    cloned, children, mode, message
+):
+    git = strict(cloned)
+    group = children(mode)
+    before = descriptors()
+    with pytest.raises(approvals.AuthorityError, match=message):
+        git.head()
+    # The direct child is reaped and nothing that held its pipes is left.
+    assert group.started[0].returncode is not None
+    assert group.group_is_gone()
+    assert git._command is None and git._unreaped == [] and git._cleanup_notes == []
+    assert unusable(git)
+    assert descriptors() == before - 2 - 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    (
+        "descendant-without-output",
+        "end-of-output-before-exit",
+        "exit-with-output-waiting",
+        "both-streams",
+    ),
+)
+def test_healthy_command_ends_in_any_order_of_exit_and_end_of_output(cloned, children, mode):
+    git = strict(cloned)
+    before = descriptors()
+    for _ in range(12):
+        group = children(mode)
+        if mode in ("exit-with-output-waiting", "both-streams"):
+            expected = (b"1" * 40 + b"\n") * (1500 if mode == "exit-with-output-waiting" else 25600)
+            assert git._run("rev-parse", "HEAD") == expected
+        else:
+            assert git.head() == "1" * 40
+        assert group.started[0].returncode == 0 and git._command is None
+        if mode == "descendant-without-output":
+            # The descendant gave up the pipes, so it is no part of this command. End it here.
+            assert not select.select([group.reader], [], [], 0)[0]
+            os.killpg(group.started[0].pid, signal.SIGKILL)
+        assert group.group_is_gone()
+        group.close()
+    assert descriptors() == before
+    git.finish()
+
+
+def test_descendant_that_left_the_group_is_not_waited_for_and_is_not_ours_to_stop(cloned, children):
+    git = strict(cloned)
+    group = children("departed-descendant-and-diagnostics")
+    with pytest.raises(approvals.AuthorityError, match="exceeded its output limit"):
+        git.head()
+    # The call came back although the descendant still holds both pipes of the command.
+    assert group.started[0].returncode == -signal.SIGKILL and unusable(git)
+    pid = group.departed()
+    assert not select.select([group.reader], [], [], 0)[0]
+    os.kill(pid, signal.SIGKILL)
+    assert group.group_is_gone()
+
+
+def test_output_over_the_limit_stops_a_command_that_others_keep_open(cloned, children, monkeypatch):
+    git = strict(cloned)
+    monkeypatch.setattr(approvals, "STDOUT_LIMIT", 64 * 1024 * 1024)
+    group = children("descendant-and-output")
+    with pytest.raises(approvals.AuthorityError, match="exceeded its output limit"):
+        git.head()
+    assert group.group_is_gone() and unusable(git)
+
+
+BATCH_COMMAND = ("cat-file", "--batch")
+FIXTURE_BLOB = hashlib.sha1(b"blob 8\0fixture\n", usedforsecurity=False).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("mode", "moment", "message"),
+    (
+        ("batch-exits-unread", "object", "missing or truncated|could not be read"),
+        ("batch-floods", "object", "missing or truncated"),
+        ("batch-answers-then-diagnostics-descendant", "finish", "exceeded its output limit"),
+    ),
+)
+def test_failed_batch_reader_stops_its_whole_group_and_never_waits_for_a_pipe(
+    cloned, children, mode, moment, message
+):
+    git = strict(cloned)
+    group = children(mode, BATCH_COMMAND)
+    if moment == "object":
+        with pytest.raises(approvals.AuthorityError, match=message):
+            git.object(FIXTURE_BLOB)
+    else:
+        for _ in range(3):
+            assert git.object(FIXTURE_BLOB) == ("blob", b"fixture\n")
+        with pytest.raises(approvals.AuthorityError, match=message):
+            git.finish()
+    assert group.started[0].returncode is not None and group.group_is_gone()
+    assert git._batch is None and git._unreaped == [] and git._cleanup_notes == []
+    assert unusable(git)
+
+
+def test_controlled_batch_reader_that_ends_cleanly_is_accepted(cloned, children):
+    for _ in range(12):
+        git = strict(cloned)
+        group = children("batch-answers", BATCH_COMMAND)
+        for _ in range(5):
+            assert git.object(FIXTURE_BLOB) == ("blob", b"fixture\n")
+        git.finish()
+        assert group.started[0].returncode == 0 and group.group_is_gone()
+        group.close()
+
+
+def fast_history(repository, commits, blob_size):
+    """Add many commits and one large file to the upstream quickly, with real Git."""
+    stream = [b"blob\nmark :1\ndata %d\n" % blob_size + b"\x5a" * blob_size + b"\n"]
+    stream.append(b"reset refs/heads/main\n")
+    parent = repository.git("rev-parse", "HEAD").strip().encode()
+    for number in range(commits):
+        stream.append(
+            b"commit refs/heads/main\n"
+            b"committer Fixture <fixture@example.invalid> %d +0000\n"
+            % (1700000000 + number)
+            + b"data 6\nfast\n\n"
+            + (b"from %s\n" % parent if number == 0 else b"")
+            + b"M 100644 :1 large.bin\n"
+            + b"M 100644 inline counter.txt\ndata %d\n%d\n" % (len(str(number)), number)
+        )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", "--force"],
+        cwd=repository.upstream,
+        env=GIT_ENVIRONMENT,
+        input=b"".join(stream),
+        check=True,
+    )
+    repository.git("reset", "--quiet", "--hard", "refs/heads/main")
+
+
+def test_real_git_with_large_output_is_read_completely_every_time(repository, monkeypatch):
+    commits, size = 4000, 6 * 1024 * 1024
+    fast_history(repository, commits, size)
+    monkeypatch.setattr(approvals, "GIT_CONFIG", repository.make_clone())
+    expected = repository.git("rev-list", "--first-parent", "main").encode()
+    assert len(expected) == 41 * (commits + 1) > 2 * 65536
+    before = descriptors()
+    for _ in range(6):
+        git = strict(repository)
+        pin = git.pin_published_main()
+        for _ in range(3):
+            assert "\n".join(git.first_parent(pin)).encode() + b"\n" == expected
+        record = git.history()
+        assert len(record.chain) == len(record._commits) == commits + 1
+        for _ in range(3):
+            assert record.blob(pin, "large.bin") == b"\x5a" * size
+        assert record.blob(pin, "counter.txt") == str(commits - 1).encode()
+        git.finish()
+    assert descriptors() == before
+
+
+LARGE = """
+import hashlib, os, sys
+before = list(sys.path)
+sys.path.append(sys.argv[1])
+from validation import v03_approvals as approvals
+checkout, expectation = sys.argv[2], open(sys.argv[3], "rb").read()
+approvals.GIT_CONFIG = open(checkout + "/.git/config", "rb").read()
+seen = hashlib.sha256()
+for _ in range(4):
+    git = approvals._StrictGit(checkout, expectation)
+    pin = git.pin_published_main()
+    for _ in range(2):
+        seen.update("".join(git.first_parent(pin)).encode())
+    record = git.history()
+    for _ in range(2):
+        seen.update(record.blob(pin, "large.bin"))
+    seen.update(str(len(record.chain)).encode())
+    git.finish()
+print(sys.version_info[:2], hasattr(os, "pidfd_open"), seen.hexdigest())
+"""
+
+
+@pytest.mark.parametrize(
+    "interpreter", (sys.executable, "/usr/bin/python3"), ids=("project", "system")
+)
+def test_real_git_is_read_by_a_standard_library_program_in_each_interpreter(
+    repository, tmp_path, interpreter
+):
+    """The project's interpreter and the system's, which differ in what os offers."""
+    if not Path(interpreter).exists():
+        pytest.skip("This interpreter is not installed")
+    commits, size = 3000, 5 * 1024 * 1024
+    fast_history(repository, commits, size)
+    repository.make_clone()
+    chain = repository.git("rev-list", "--first-parent", "main").replace("\n", "").encode()
+    expected = hashlib.sha256()
+    for _ in range(4):
+        expected.update(chain * 2 + b"\x5a" * size * 2 + str(commits + 1).encode())
+    entry, pins = tmp_path / "large.py", tmp_path / "expectation.json"
+    entry.write_text(LARGE)
+    pins.write_bytes(EXPECTATION)
+    root = str(Path(approvals.__file__).resolve().parents[1])
+    arguments = [interpreter, "-I", "-S", "-B", str(entry), root, str(repository.clone), str(pins)]
+    output = subprocess.check_output(arguments, env={"PATH": "/usr/bin"}).decode().split(") ")
+    assert output[1].split()[1] == expected.hexdigest()
+
+
+def failing_read(monkeypatch, group, stream, after=0):
+    """Make reads of one pipe of the controlled child fail once ``after`` reads succeeded."""
+    real, count = os.read, [0]
+
+    def read(descriptor, size):
+        for process in group.started:
+            target = getattr(process, stream)
+            if not target.closed and descriptor == target.fileno():
+                count[0] += 1
+                if count[0] > after:
+                    raise OSError(errno.EIO, "fixture")
+        return real(descriptor, size)
+
+    monkeypatch.setattr(approvals.os, "read", read)
+    return count
+
+
+@pytest.mark.parametrize("stream", ("stdout", "stderr"))
+def test_read_error_is_a_failure_and_never_the_end_of_output(cloned, children, monkeypatch, stream):
+    git = strict(cloned)
+    group = children("both-streams")
+    with monkeypatch.context() as patch:
+        count = failing_read(patch, group, stream, after=2)
+        with pytest.raises(approvals.AuthorityError, match="A Git process could not be read"):
+            git.head()
+    assert count[0] == 3 and group.started[0].returncode is not None
+    assert group.group_is_gone() and unusable(git)
+
+
+@pytest.mark.parametrize(
+    ("stream", "moment"),
+    # Git writes no diagnostics while it answers, so that pipe is first read at the end.
+    (("stdout", "object"), ("stdout", "finish"), ("stderr", "finish")),
+)
+def test_batch_read_error_is_a_failure_at_any_moment(cloned, monkeypatch, stream, moment):
+    git = strict(cloned)
+    main = git.pin_published_main()
+    assert git.object(main)[0] == "commit"
+    process = git._batch.process
+    real = os.read
+
+    def read(descriptor, size):
+        target = getattr(process, stream)
+        if not target.closed and descriptor == target.fileno():
+            raise OSError(errno.EIO, "fixture")
+        return real(descriptor, size)
+
+    monkeypatch.setattr(approvals.os, "read", read)
+    with pytest.raises(approvals.AuthorityError, match="A Git process could not be read"):
+        git.finish() if moment == "finish" else git.object(main)
+    assert process.returncode is not None and unusable(git)
+
+
+class Signals:
+    """Stand in for the two signal calls: record every call, and send only when told to."""
+
+    def __init__(self, monkeypatch, group=None, child=None):
+        self.calls, self.real = [], (os.killpg, os.kill)
+        self.answers = {"killpg": group, "kill": child}
+        monkeypatch.setattr(approvals.os, "killpg", lambda *a: self.call("killpg", 0, a))
+        monkeypatch.setattr(approvals.os, "kill", lambda *a: self.call("kill", 1, a))
+
+    def call(self, name, position, arguments):
+        self.calls.append((name, *arguments))
+        answer = self.answers[name]
+        if answer is None:
+            return self.real[position](*arguments)
+        raise answer
+
+
+def failing_batch(cloned):
+    """A reader with a live batch process, and a call on it that fails on the object ID."""
+    git = strict(cloned)
+    main = git.pin_published_main()
+    git.object(main)
+    return git, git._batch, lambda: git.object("0" * 40)
+
+
+FIRST = "A Git object is missing or truncated"
+
+
+def stop_for_the_test(job):
+    """End a process that the reader was made unable to end, with its own handle."""
+    if job.process.returncode is None:
+        job.process.kill()
+        job.process.wait()
+    job._close()
+
+
+@pytest.mark.parametrize(
+    "failing",
+    ("group-signal", "both-signals", "ownership-check", "wait", "close", "group-signal-and-close"),
+)
+def test_cleanup_errors_never_replace_the_first_error_or_drop_the_process(
+    cloned, monkeypatch, failing
+):
+    git, job, fail = failing_batch(cloned)
+    pid = job.process.pid
+    refused = PermissionError(errno.EPERM, "fixture")
+    with monkeypatch.context() as patch:
+        signals = Signals(
+            patch,
+            group=refused if failing.startswith(("group-signal", "both")) else None,
+            child=refused if failing == "both-signals" else None,
+        )
+        if failing == "ownership-check":
+            patch.setattr(
+                approvals.os, "waitid", lambda *a: (_ for _ in ()).throw(OSError(22, "x"))
+            )
+        if failing == "wait":
+            patch.setattr(job.process, "wait", lambda: (_ for _ in ()).throw(OSError(5, "x")))
+        if failing.endswith("close"):
+            real = job._close
+            patch.setattr(job, "_close", lambda: (real(), (_ for _ in ()).throw(OSError(5, "x"))))
+        with pytest.raises(approvals.AuthorityError, match=FIRST) as caught:
+            fail()
+    error = caught.value
+    assert error is git._failure and error.__cause__ is None and git._state == "failed"
+    # The traceback of the first error still ends where it was raised.
+    assert caught.traceback[-1].name in ("line", "take", "object")
+    kinds = [type(note) for note in git._cleanup_notes]
+    if failing == "group-signal":
+        # The group could not be signalled. Ownership was checked again before the child was.
+        assert signals.calls == [("killpg", pid, signal.SIGKILL), ("kill", pid, signal.SIGKILL)]
+        assert kinds == [PermissionError] and git._unreaped == []
+        assert job.process.returncode == -signal.SIGKILL
+    if failing == "both-signals":
+        # No signal arrived, so the child is asked once without blocking and is kept.
+        assert [call[0] for call in signals.calls] == ["killpg", "kill"]
+        assert kinds == [PermissionError, PermissionError]
+        assert git._unreaped == [job] and not job.confirmed
+    if failing == "ownership-check":
+        # Not known to be ours any more: no signal and no wait by its old ID.
+        assert signals.calls == [] and kinds == [OSError]
+        assert git._unreaped == [job] and job.process.returncode is None
+    if failing == "wait":
+        assert signals.calls == [("killpg", pid, signal.SIGKILL)] and kinds == [OSError]
+        assert git._unreaped == [job] and not job.confirmed
+    if failing == "close":
+        assert kinds == [OSError] and git._unreaped == [] and job.confirmed
+    if failing == "group-signal-and-close":
+        assert kinds == [PermissionError, OSError] and git._unreaped == [] and job.confirmed
+    assert git._held is None
+    before = list(git._cleanup_notes)
+    with pytest.raises(approvals.AuthorityError, match=FAILED):
+        git.head()
+    git.abandon()
+    assert git._cleanup_notes == before and git._failure is error
+    stop_for_the_test(job)
+
+
+@pytest.mark.parametrize("state", ("running", "ended-unreaped", "reaped-by-other-code"))
+def test_signal_is_sent_only_to_a_child_that_is_known_to_be_unreaped(
+    cloned, children, monkeypatch, state
+):
+    git = strict(cloned)
+    group = children("batch-answers", BATCH_COMMAND)
+    assert git.object(FIXTURE_BLOB) == ("blob", b"fixture\n")
+    job, process = git._batch, group.started[0]
+    pid = process.pid
+    if state != "running":
+        process.stdin.close()
+        # Blocks until the child has ended, and leaves it unreaped.
+        assert os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT).si_pid == pid
+    if state == "reaped-by-other-code":
+        assert os.waitpid(pid, 0)[0] == pid
+    assert process.returncode is None
+    with monkeypatch.context() as patch:
+        signals = Signals(patch)
+        with pytest.raises(approvals.AuthorityError, match="Expected a 40-character"):
+            git.object("HEAD")
+    if state == "reaped-by-other-code":
+        # Its ID may belong to anything now. Nothing was signalled and nothing waited for.
+        assert signals.calls == [] and git._unreaped == [job] and process.returncode is None
+        assert [type(note) for note in git._cleanup_notes] == [ChildProcessError]
+        job._close()
+    else:
+        assert signals.calls == [("killpg", pid, signal.SIGKILL)]
+        assert git._unreaped == [] and git._cleanup_notes == []
+        assert process.returncode == (-signal.SIGKILL if state == "running" else 0)
+    assert unusable(git)
+
+
+def test_reaped_process_is_never_signalled_again(cloned, monkeypatch):
+    git = strict(cloned)
+    main = git.pin_published_main()
+    git.object(main)
+    git.finish()
+    signals = Signals(monkeypatch)
+    for _ in range(3):
+        git.abandon()
+    with pytest.raises(approvals.AuthorityError, match="finished"):
+        git.head()
+    assert signals.calls == [] and git._state == "finished"
+
+
+@pytest.mark.parametrize("kind", (KeyboardInterrupt, SystemExit))
+@pytest.mark.parametrize("step", ("group-signal", "close", "wait"))
+def test_interruption_during_cleanup_is_raised_with_the_first_error_as_its_cause(
+    cloned, monkeypatch, kind, step
+):
+    git, job, fail = failing_batch(cloned)
+    pid, interruption = job.process.pid, kind("fixture")
+    with monkeypatch.context() as patch:
+        signals = Signals(patch, group=interruption if step == "group-signal" else None)
+        if step == "close":
+            real = job._close
+            patch.setattr(job, "_close", lambda: (real(), (_ for _ in ()).throw(interruption)))
+        if step == "wait":
+            real_wait = job.process.wait
+            patch.setattr(
+                job.process, "wait", lambda: (real_wait(), (_ for _ in ()).throw(interruption))
+            )
+        with pytest.raises(kind) as caught:
+            fail()
+    assert caught.value is interruption
+    first = caught.value.__cause__
+    assert isinstance(first, approvals.AuthorityError) and str(first) == FIRST
+    assert first is git._failure and first.__traceback__ is not None
+    assert git._cleanup_notes == [interruption] and git._state == "failed"
+    # The rest of the cleanup still ran: the child is ended and reaped, everything is closed.
+    expected = [("killpg", pid, signal.SIGKILL)]
+    if step == "group-signal":
+        expected.append(("kill", pid, signal.SIGKILL))
+    assert signals.calls == expected
+    assert job.process.returncode == -signal.SIGKILL and git._unreaped == []
+    assert git._held is None and job.process.stdout.closed
+    assert unusable(git)
+
+
+def test_several_interruptions_during_cleanup_raise_the_first_of_them(cloned, monkeypatch):
+    git, job, fail = failing_batch(cloned)
+    one, two = KeyboardInterrupt("one"), SystemExit("two")
+    with monkeypatch.context() as patch:
+        Signals(patch, group=one)
+        real = job._close
+        patch.setattr(job, "_close", lambda: (real(), (_ for _ in ()).throw(two)))
+        with pytest.raises(KeyboardInterrupt) as caught:
+            fail()
+    assert caught.value is one and str(caught.value.__cause__) == FIRST
+    assert git._cleanup_notes == [one, two] and job.process.returncode == -signal.SIGKILL
+    assert unusable(git)
+
+
+@pytest.mark.parametrize("kind", (KeyboardInterrupt, SystemExit))
+@pytest.mark.parametrize("cleanup", ("clean", "ordinary-error", "another-interruption"))
+def test_first_error_that_is_an_interruption_is_raised_as_it_is(
+    cloned, children, monkeypatch, kind, cleanup
+):
+    git = strict(cloned)
+    group = children("descendant-and-diagnostics")
+    first, real = kind("first"), os.read
+
+    def interrupted(descriptor, size):
+        if group.started and descriptor == group.started[0].stderr.fileno():
+            raise first
+        return real(descriptor, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals.os, "read", interrupted)
+        if cleanup != "clean":
+            later = OSError(5, "x") if cleanup == "ordinary-error" else KeyboardInterrupt("later")
+            patch.setattr(approvals.os, "killpg", lambda *a: (_ for _ in ()).throw(later))
+        with pytest.raises(kind) as caught:
+            git.head()
+    assert caught.value is first and first.__cause__ is None and git._failure is first
+    assert group.started[0].returncode == -signal.SIGKILL
+    if cleanup == "clean":
+        assert group.group_is_gone()
+    else:
+        # The group signal was made to fail, so the descendant is left for the test to end.
+        assert not select.select([group.reader], [], [], 0)[0]
+        group.close()
+    assert unusable(git)
+
+
+@pytest.mark.parametrize("kind", (KeyboardInterrupt, SystemExit))
+@pytest.mark.parametrize("started", (False, True))
+def test_interruption_before_the_start_returns_leaves_no_process_reference(
+    cloned, monkeypatch, kind, started
+):
+    """A stated limit: such a child cannot be stopped by the reader. The test ends it."""
+    git, before = strict(cloned), descriptors()
+    real, made, release = approvals.subprocess.Popen, [], os.pipe()
+
+    def interrupted(arguments, **options):
+        if started:
+            # A real child that waits for the end of the test's own pipe.
+            waiting = [sys.executable, "-I", "-S", "-B", "-c", "import os; os.read(0, 1)"]
+            made.append(real(waiting, stdin=release[0], start_new_session=True))
+        made.append(arguments)
+        raise kind("fixture")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals.subprocess, "Popen", interrupted)
+        with pytest.raises(kind, match="fixture") as caught:
+            git.head()
+    assert caught.value.__cause__ is None and git._failure is caught.value
+    # One attempt, no retry. The reader holds nothing of that child and released the rest.
+    assert len(made) == (2 if started else 1)
+    assert git._command is None and git._unreaped == [] and git._held is None
+    assert unusable(git)
+    if started:
+        assert made[0].returncode is None
+        os.close(release[1])
+        assert made[0].wait() == 0
+        os.close(release[0])
+    else:
+        os.close(release[0])
+        os.close(release[1])
+    assert descriptors() == before - 2
+
+
+@pytest.mark.parametrize("handling", ("handler", "ignored"))
+def test_git_starts_only_with_the_default_child_signal_handling(cloned, monkeypatch, handling):
+    git = strict(cloned)
+    launched = []
+    monkeypatch.setattr(approvals.subprocess, "Popen", lambda *a, **k: launched.append(a))
+    installed = signal.SIG_IGN if handling == "ignored" else (lambda number, frame: None)
+    signal.signal(signal.SIGCHLD, installed)
+    try:
+        with pytest.raises(approvals.AuthorityError, match="default child signal handling"):
+            git.head()
+        # Nothing was started, and the handling was neither changed nor restored for the caller.
+        assert launched == [] and signal.getsignal(signal.SIGCHLD) is installed
+    finally:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    assert unusable(git)
+
+
+@pytest.mark.parametrize("call", ("select", "write", "register"))
+def test_selector_and_write_errors_are_failures(cloned, children, monkeypatch, call):
+    git = strict(cloned)
+    group = children("batch-answers", BATCH_COMMAND)
+    assert git.object(FIXTURE_BLOB) == ("blob", b"fixture\n")
+    job = git._batch
+    broken = OSError(errno.EIO, "fixture")
+    with monkeypatch.context() as patch:
+        if call == "select":
+            patch.setattr(job._selector, "select", lambda: (_ for _ in ()).throw(broken))
+        if call == "register":
+            patch.setattr(job._selector, "register", lambda *a: (_ for _ in ()).throw(broken))
+        if call == "write":
+            patch.setattr(approvals.os, "write", lambda *a: (_ for _ in ()).throw(broken))
+        with pytest.raises(approvals.AuthorityError, match="A Git process could not be read"):
+            git.object(FIXTURE_BLOB)
+    assert group.started[0].returncode == -signal.SIGKILL and group.group_is_gone()
+    assert unusable(git)
+
+
+def test_pipe_with_nothing_to_read_yet_is_not_taken_for_its_end(cloned, monkeypatch):
+    git = strict(cloned)
+    main = git.pin_published_main()
+    real, blocked = os.read, []
+
+    def not_yet(descriptor, size):
+        # Every first attempt on a pipe reports that nothing is there at this moment.
+        jobs = [job for job in (git._command, git._batch) if job is not None]
+        pipe = any(descriptor in job._pipes.values() for job in jobs)
+        if pipe and len(blocked) < 6 and descriptor not in blocked[-1:]:
+            blocked.append(descriptor)
+            raise BlockingIOError(errno.EAGAIN, "fixture")
+        return real(descriptor, size)
+
+    monkeypatch.setattr(approvals.os, "read", not_yet)
+    assert git.head() == main and git.object(main)[0] == "commit"
+    git.finish()
+    assert len(blocked) == 6
+
+
+def test_cleanup_that_fails_without_an_earlier_error_fails_the_operation(cloned, monkeypatch):
+    git = strict(cloned)
+    real = approvals._Process._close
+
+    def close(job):
+        real(job)
+        raise OSError(errno.EIO, "fixture")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals._Process, "_close", close)
+        with pytest.raises(approvals.AuthorityError, match="A Git process could not be closed"):
+            git.head()
+    assert unusable(git)
+
+
+def test_reader_holds_the_checkout_and_git_directories_until_it_ends(cloned, monkeypatch):
+    checkout, before = cloned.clone, descriptors()
+
+    def held(git):
+        return [os.path.realpath(f"/proc/self/fd/{descriptor}") for descriptor in git._held]
+
+    git = strict(cloned)
+    assert descriptors() == before + 2 and held(git) == [str(checkout), str(checkout / ".git")]
+    first = tuple(git._held)
+    main = git.pin_published_main()
+    git.history().blob(main, "notes.txt")
+    # The batch reader adds its three pipes and the selector.
+    batch = 4
+    assert tuple(git._held) == first and descriptors() == before + 2 + batch
+    git.finish()
+    assert git._held is None and descriptors() == before
+    git.abandon()
+    assert descriptors() == before
+
+    closed = []
+    real = os.close
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals.os, "close", lambda fd: (closed.append(fd), real(fd))[1])
+        failing = strict(cloned)
+        pair = tuple(failing._held)
+        closed.clear()
+        with pytest.raises(approvals.AuthorityError, match="Only the fixed references"):
+            failing.reference("HEAD")
+        for _ in range(3):
+            failing.abandon()
+    assert failing._held is None and [closed.count(fd) for fd in pair] == [1, 1]
+    assert descriptors() == before
+
+    wrong = canonical_json({"git": {"executable": "/usr/bin/git", "sha256": SHA}})
+    for _ in range(4):
+        with pytest.raises(approvals.AuthorityError, match="differs from the pinned executable"):
+            approvals._StrictGit(str(checkout), wrong)
+    (checkout / ".git/shallow").write_bytes(b"")
+    for _ in range(4):
+        with pytest.raises(approvals.AuthorityError, match="disallowed feature"):
+            strict(cloned)
+    assert descriptors() == before
+
+
+def test_recheck_compares_the_held_directories_and_not_only_recorded_numbers(cloned, monkeypatch):
+    git = strict(cloned)
+    real = os.fstat
+    other = os.stat("/")
+
+    def moved(descriptor):
+        return other if descriptor == git._held[1] else real(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals.os, "fstat", moved)
+        with pytest.raises(approvals.AuthorityError, match="changed after it was admitted"):
+            git.head()
+    assert unusable(git)
+
+    git = strict(cloned)
+    real_read = approvals.read_regular
+
+    def other_config(directory, name):
+        raw, identity = real_read(directory, name)
+        return (raw + b"\n" if directory == git._held[1] else raw), identity
+
+    with monkeypatch.context() as patch:
+        patch.setattr(approvals, "read_regular", other_config)
+        with pytest.raises(approvals.AuthorityError, match="changed after it was admitted"):
+            git.head()
+    assert unusable(git)
 
 
 # Deployments and roots.
@@ -2835,6 +4014,72 @@ def test_geometry_is_bound_to_the_verified_forecast_run_of_its_root(deployed, pu
         approvals.read_run(root, "geometry")
 
 
+@pytest.mark.parametrize("differs", ("commit", "authorization-digest", "identity"))
+@pytest.mark.parametrize("step", ("reserve", "publish", "read"))
+def test_geometry_and_forecast_share_one_authorization_and_identity(public_root, differs, step):
+    root, directory = public_root
+    forecast = approvals.reserve_marker(
+        root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
+    )
+    write_outputs(directory, "forecast")
+    approvals.publish_index(root, "forecast", forecast)
+    run = approvals.read_run(root, "forecast")
+    identity, reference = IDENTITY, authorization("geometry")
+    assert reference == authorization("forecast")
+    if differs == "commit":
+        reference = {**reference, "commit": "8" * 40}
+    if differs == "authorization-digest":
+        reference = authorization("geometry", "9" * 64)
+    if differs == "identity":
+        identity = {**IDENTITY, "build": {**IDENTITY["build"], "wheel_sha256": "9" * 64}}
+    message = "Geometry and forecast differ in authorization or identity"
+    before = sorted(os.listdir(directory))
+    if step == "reserve":
+        with pytest.raises(approvals.AuthorityError, match=message):
+            approvals.reserve_marker(root, "geometry", identity, "5" * 64, reference, forecast=run)
+        assert sorted(os.listdir(directory)) == before
+        # The two deployment digests differ and that is accepted.
+        approvals.reserve_marker(
+            root, "geometry", IDENTITY, "5" * 64, authorization("geometry"), forecast=run
+        )
+        return
+    # Bytes written by hand in the registered form, without the function that creates a marker.
+    started = {
+        "status": "started",
+        "stage": "geometry",
+        "timestamp_utc": STAMP,
+        "identity": identity,
+        "deployment_sha256": "5" * 64,
+        "authorization": reference,
+        "forecast_run": run.reference,
+    }
+    raw = canonical_json(started)
+    name = approvals.marker_name("geometry", reference["sha256"])
+    (directory / name).write_bytes(raw)
+    write_outputs(directory, "geometry")
+    marker = {"path": name, "sha256": digest(raw)}
+    if step == "publish":
+        with pytest.raises(approvals.AuthorityError, match=message):
+            approvals.publish_index(root, "geometry", marker)
+        assert not (directory / "v03-geometry-run.json").exists()
+        return
+    listed = sorted((name, *approvals.STAGE_OUTPUTS["geometry"]))
+    index = {
+        "status": "complete",
+        "stage": "geometry",
+        "timestamp_utc": STAMP,
+        "identity": identity,
+        "authorization": reference,
+        "deployment_sha256": "5" * 64,
+        "artifacts": [
+            {"path": path, "sha256": digest((directory / path).read_bytes())} for path in listed
+        ],
+    }
+    (directory / "v03-geometry-run.json").write_bytes(canonical_json(index))
+    with pytest.raises(approvals.AuthorityError, match=message):
+        approvals.read_run(root, "geometry")
+
+
 def descriptors():
     return len(os.listdir("/proc/self/fd"))
 
@@ -2940,7 +4185,13 @@ print(repr(loaded))
 """
 
 
-def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
+@pytest.mark.parametrize(
+    "interpreter", (sys.executable, "/usr/bin/python3"), ids=("project", "system")
+)
+def test_authorization_is_verified_with_only_the_standard_library_loaded(chain, interpreter):
+    """In a real interpreter of its own: the project's and the system's."""
+    if not Path(interpreter).exists():
+        pytest.skip("This interpreter is not installed")
     for name in ("matrix", "fit", "prediction"):
         chain.publish(name)
     chain.at_tag()
@@ -2949,7 +4200,7 @@ def test_authorization_is_verified_with_only_the_standard_library_loaded(chain):
     entry.write_text(TRACE)
     output = subprocess.check_output(
         [
-            sys.executable,
+            interpreter,
             "-I",
             "-S",
             "-B",
@@ -3031,9 +4282,10 @@ def test_authority_module_source_imports_no_plan_or_third_party_module():
         "hashlib",
         "os",
         "re",
+        "selectors",
+        "signal",
         "stat",
         "subprocess",
-        "threading",
         "datetime",
         "validation.v03_artifacts",
     }
