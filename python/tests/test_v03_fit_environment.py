@@ -1342,3 +1342,120 @@ def test_baseline_checks_bound_file_and_every_identity_field(
     else:
         with pytest.raises(ValueError, match=f"^{reason}$"):
             runtime._baseline()
+
+
+@pytest.fixture
+def separate_wheel_locations():
+    return {
+        "numpy_wheel": "/extract/numpy-archives/numpy.whl",
+        "numpy_root": "/extract/numpy",
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "1",
+            "archive": "/archives/formal.whl",
+            "root": "/extract/formal",
+            "modules": [],
+        },
+        "dependency_wheels": [
+            {"distribution": "alpha", "wheel": "/archives/alpha.whl", "root": "/extract/alpha"},
+            {"distribution": "beta", "wheel": "/archives/beta.whl", "root": "/extract/beta"},
+        ],
+    }
+
+
+def test_wheel_locations_allow_separate_paths_with_a_shared_string_prefix(separate_wheel_locations):
+    environment._require_wheel_locations(separate_wheel_locations)
+
+
+@pytest.mark.parametrize(
+    ("path_fields", "path", "reason"),
+    [
+        (
+            ("formal_wheel", "archive"),
+            "/extract/numpy-archives/numpy.whl",
+            "duplicate wheel archive",
+        ),
+        (("dependency_wheels", 0, "wheel"), "/archives/formal.whl", "duplicate wheel archive"),
+        (("dependency_wheels", 1, "wheel"), "/archives/alpha.whl", "duplicate wheel archive"),
+        (("formal_wheel", "root"), "/extract/numpy", "aliased wheel extraction roots"),
+        (("formal_wheel", "root"), "/extract/numpy/child", "aliased wheel extraction roots"),
+        (("dependency_wheels", 0, "root"), "/extract", "aliased wheel extraction roots"),
+        (
+            ("dependency_wheels", 1, "root"),
+            "/extract/alpha/nested",
+            "aliased wheel extraction roots",
+        ),
+        (("numpy_wheel",), "/extract/numpy", "lies within a wheel extraction root"),
+        (("numpy_wheel",), "/extract/numpy/archive.whl", "lies within a wheel extraction root"),
+        (
+            ("formal_wheel", "archive"),
+            "/extract/alpha/subdir/formal.whl",
+            "lies within a wheel extraction root",
+        ),
+        (
+            ("dependency_wheels", 1, "wheel"),
+            "/extract/formal",
+            "lies within a wheel extraction root",
+        ),
+        (
+            ("dependency_wheels", 0, "wheel"),
+            "/extract/alpha/subdir/../alpha.whl",
+            "Invalid or duplicate wheel",
+        ),
+    ],
+)
+def test_wheel_locations_reject_aliases_and_containment(
+    separate_wheel_locations, path_fields, path, reason
+):
+    owner = separate_wheel_locations
+    for field in path_fields[:-1]:
+        owner = owner[field]
+    owner[path_fields[-1]] = path
+    with pytest.raises(ValueError, match=reason):
+        environment._require_wheel_locations(separate_wheel_locations)
+
+
+def test_bound_runtime_refuses_archive_under_a_dependency_root(
+    separate_wheel_locations, monkeypatch
+):
+    runtime = separate_wheel_locations
+    runtime["formal_wheel"]["archive"] = "/extract/alpha/formal.whl"
+    expected = {
+        "dependency_wheels": [
+            {"distribution": name, "version": "1", "wheel_sha256": "a" * 64, "roles": []}
+            for name in ("alpha", "beta")
+        ],
+    }
+    monkeypatch.setattr(
+        environment,
+        "read_private_file",
+        lambda *_: pytest.fail("A wheel was opened before path validation"),
+    )
+    with pytest.raises(ValueError, match="lies within a wheel extraction root"):
+        environment._RuntimeChecks({}, "/checkout", runtime, expected, {}, [], "fixture")
+
+
+@pytest.mark.parametrize("conflict", ["archive", "root"])
+def test_runtime_provisioning_checks_locations_before_opening_formal_wheel(monkeypatch, conflict):
+    from types import SimpleNamespace
+
+    archive, root = "/archives/formal.whl", "/extract/formal"
+    args = SimpleNamespace(
+        interpreter="/private/python",
+        private_output="/private/evidence",
+        numpy_wheel=archive if conflict == "archive" else "/archives/numpy.whl",
+        numpy_root=root + "/numpy" if conflict == "root" else "/extract/numpy",
+        formal_wheel=archive,
+        formal_root=root,
+        module=[],
+        dependency_wheel=[],
+        library=[],
+    )
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/stdlib"])
+    monkeypatch.setattr(
+        environment,
+        "read_private_file",
+        lambda *_: pytest.fail("The formal wheel was opened before path validation"),
+    )
+    with pytest.raises(ValueError, match="duplicate wheel archive|aliased wheel extraction roots"):
+        environment._observe_provisioning(None, "/checkout", ["/stdlib"], args)

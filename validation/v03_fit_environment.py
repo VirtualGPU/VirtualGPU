@@ -490,8 +490,7 @@ def _stdlib(declared):
     return roots
 
 
-def _import_paths(paths, default_paths, numpy_root, core_root, checkout, dependency_roots=()):
-    roots = (numpy_root, core_root, *dependency_roots)
+def _require_disjoint_wheel_roots(roots):
     if not all(private_path(root) for root in roots) or any(
         _inside(left, right)
         for i, left in enumerate(roots)
@@ -499,6 +498,26 @@ def _import_paths(paths, default_paths, numpy_root, core_root, checkout, depende
         if i != j
     ):
         raise ValueError("Invalid or aliased wheel extraction roots")
+
+
+def _require_wheel_locations(runtime):
+    """Check relationships between canonical wheel paths without resolving them."""
+    core = runtime["formal_wheel"]
+    dependencies = runtime["dependency_wheels"]
+    roots = (runtime["numpy_root"], core["root"], *(row["root"] for row in dependencies))
+    archives = (runtime["numpy_wheel"], core["archive"], *(row["wheel"] for row in dependencies))
+    _require_disjoint_wheel_roots(roots)
+    if not all(private_path(archive) for archive in archives) or len(archives) != len(
+        set(archives)
+    ):
+        raise ValueError("Invalid or duplicate wheel archive paths")
+    if any(_inside(archive, root) for archive in archives for root in roots):
+        raise ValueError("A wheel archive path lies within a wheel extraction root")
+
+
+def _import_paths(paths, default_paths, numpy_root, core_root, checkout, dependency_roots=()):
+    roots = (numpy_root, core_root, *dependency_roots)
+    _require_disjoint_wheel_roots(roots)
     if (
         type(paths) is not list
         or not all(private_path(path) for path in paths)
@@ -574,6 +593,7 @@ class _RuntimeChecks:
         self.dependencies = _dependency_paths(
             runtime["dependency_wheels"], _dependency_pins(self.expected["dependency_wheels"])
         )
+        _require_wheel_locations(runtime)
         self.paths = tuple(
             _import_paths(
                 runtime["import_paths"],
@@ -1291,11 +1311,8 @@ def _observe_provisioning(tag, checkout, default_paths, args):
         raise ValueError("The runtime observation output must be outside the checkout")
     if len(dict(args.library)) != len(args.library):
         raise ValueError("The runtime observation has duplicate library roles")
-    wheel_raw = read_private_file(args.formal_wheel)
-    wheel_sha = sha256(wheel_raw).hexdigest()
     formal = {
         "distribution": "virtualgpu",
-        "version": _archive_version(wheel_raw, "virtualgpu"),
         "archive": args.formal_wheel,
         "root": args.formal_root,
         "modules": args.module,
@@ -1320,6 +1337,10 @@ def _observe_provisioning(tag, checkout, default_paths, args):
             checkout,
         ],
     }
+    _require_wheel_locations(runtime)
+    wheel_raw = read_private_file(args.formal_wheel)
+    wheel_sha = sha256(wheel_raw).hexdigest()
+    formal["version"] = _archive_version(wheel_raw, "virtualgpu")
     tag_identity = tag.tag_identity
     identity = {
         **tag_identity,
