@@ -1128,19 +1128,33 @@ def verify_standard_library(declared: Any) -> list[str]:
     return roots
 
 
+def _expected_stdlib_zip_path(actual_stdlib_roots: list[str]) -> str:
+    """Return the single interpreter-defined stdlib zip path per DECISIONS-23 A1.
+
+    Must equal ``dirname(<actual stdlib path>) + "/python{major}{minor}.zip"`` where
+    version comes from the running interpreter and the path satisfies private path grammar.
+    """
+    parent = os.path.dirname(actual_stdlib_roots[0])
+    zip_path = f"{parent}/python{sys.version_info.major}{sys.version_info.minor}.zip"
+    validate_private_abs_path(zip_path, label="import_paths.stdlib_zip")
+    return zip_path
+
+
 def verify_default_sys_path(
     default_sys_path: Any,
     *,
     expected_stdlib_roots: list[str] | None = None,
     expected_checkout: str | None = None,
 ) -> list[str]:
-    """Validate interpreter default_sys_path against observed stdlib roots per DECISIONS-20 §4.
+    """Validate interpreter default_sys_path against observed stdlib roots per DECISIONS-20 §4 & 23 A1.
 
     Every entry in ``default_sys_path`` must be canonical, unique, and free of
-    ``site-packages``/``dist-packages``. Aside from absent standard ``pythonXY.zip``
-    entries, the remaining entries must match the ordered interpreter standard-library
-    roots (and ``expected_stdlib_roots`` when provided) in exact order. If
-    ``expected_checkout`` is given, current ``list(sys.path)`` must already equal
+    ``site-packages``/``dist-packages``. At most one zip entry is permitted: if present,
+    it must be the FIRST entry and equal ``dirname(<actual stdlib>) + "/python{major}{minor}.zip"``
+    for the running interpreter, and must not exist on disk (regular file or symlink).
+    All remaining entries must match the ordered interpreter standard-library roots
+    (and ``expected_stdlib_roots`` when provided) in exact order. If ``expected_checkout``
+    is given, current ``list(sys.path)`` must already equal
     ``[*default_sys_path, expected_checkout]`` without reassigning or reordering.
 
     Trust-boundary limitation (DECISIONS-20 §4): already-running code in the process can
@@ -1160,9 +1174,11 @@ def verify_default_sys_path(
         if declared_stdlib != actual_stdlib:
             raise CheckError("import_paths.default_sys_path: stdlib roots disagree with observed interpreter")
 
+    expected_zip = _expected_stdlib_zip_path(actual_stdlib)
+
     seen_def: set[str] = set()
     non_zip_entries: list[str] = []
-    for item in default_sys_path:
+    for idx, item in enumerate(default_sys_path):
         parts = validate_private_abs_path(item, label="import_paths.default_sys_path")
         if item in seen_def:
             raise CheckError("import_paths.default_sys_path: duplicate entry rejected")
@@ -1170,7 +1186,9 @@ def verify_default_sys_path(
         if _has_site_or_dist_packages(parts):
             raise CheckError("import_paths.default_sys_path: site-packages/dist-packages rejected")
         leaf = parts[-1]
-        if PYTHON_ZIP_RE.fullmatch(leaf) is not None:
+        if item == expected_zip:
+            if idx != 0:
+                raise CheckError("import_paths: standard pythonXY.zip entry must appear first")
             parent_fd, _ = _open_dir_nofollow_parts(parts[:-1])
             try:
                 try:
@@ -1184,6 +1202,8 @@ def verify_default_sys_path(
                     os.close(parent_fd)
                 except OSError:
                     pass
+        elif PYTHON_ZIP_RE.fullmatch(leaf) is not None:
+            raise CheckError("import_paths: non-standard or misplaced pythonXY.zip entry rejected")
         else:
             dir_fd, _ = _open_dir_nofollow_parts(parts)
             try:
@@ -1274,12 +1294,19 @@ def verify_checker_import_paths(
         item for item in declared_import_paths if item not in (numpy_root, formal_wheel_root)
     ]
 
-    for item in expected_checker_paths:
+    actual_stdlib = _validate_real_stdlib_roots_list(
+        derive_actual_stdlib_roots(), label="standard_library.observed"
+    )
+    expected_zip = _expected_stdlib_zip_path(actual_stdlib)
+
+    for idx, item in enumerate(expected_checker_paths):
         parts = validate_private_abs_path(item, label="import_paths.checker")
         if _has_site_or_dist_packages(parts):
             raise CheckError("import_paths: site-packages/dist-packages rejected")
         leaf = parts[-1]
-        if PYTHON_ZIP_RE.fullmatch(leaf) is not None:
+        if item == expected_zip:
+            if idx != 0:
+                raise CheckError("import_paths: standard pythonXY.zip entry must appear first")
             parent_fd, _ = _open_dir_nofollow_parts(parts[:-1])
             try:
                 try:
@@ -1293,6 +1320,8 @@ def verify_checker_import_paths(
                     os.close(parent_fd)
                 except OSError:
                     pass
+        elif PYTHON_ZIP_RE.fullmatch(leaf) is not None:
+            raise CheckError("import_paths: non-standard or misplaced pythonXY.zip entry rejected")
         else:
             dir_fd, _ = _open_dir_nofollow_parts(parts)
             try:
@@ -1861,11 +1890,14 @@ _NON_EXCEPTION_INTERRUPTS = (KeyboardInterrupt, SystemExit, GeneratorExit)
 def _run_cleanup_steps_preserving_interrupts(
     first_err: BaseException | None,
     steps: list[Callable[[], None]],
+    notes: list[str] | None = None,
 ) -> None:
     """Run independent cleanup steps; never mask first_err with ordinary cleanup errors.
 
-    Per DECISIONS-20 §2:
-      - Ordinary cleanup errors are absorbed inside each step into private notes.
+    Per DECISIONS-20 §2 & DECISIONS-23 A4:
+      - Any ordinary Exception raised by a cleanup step is intercepted here, recorded
+        into private ``notes``, and remaining steps continue executing without masking
+        ``first_err``.
       - If first_err is already a non-Exception interrupt (KeyboardInterrupt/SystemExit),
         finish remaining cleanup steps and let caller re-raise first_err unchanged.
       - If first_err is an ordinary Exception and a non-Exception interrupt arrives
@@ -1879,6 +1911,9 @@ def _run_cleanup_steps_preserving_interrupts(
         except _NON_EXCEPTION_INTERRUPTS as exc:
             if interrupt is None:
                 interrupt = exc
+        except Exception as exc:
+            if notes is not None:
+                notes.append(f"cleanup_error:{type(exc).__name__}")
     if interrupt is not None:
         if first_err is not None and isinstance(first_err, Exception):
             raise interrupt from first_err
@@ -2005,6 +2040,7 @@ def _run_capped_git(checkout: str, git_args: list[str]) -> bytes:
                 lambda: _safe_close_pipe(proc.stdout, notes),
                 lambda: _safe_close_pipe(proc.stderr, notes),
             ],
+            notes=notes,
         )
 
     if rc != 0:
@@ -2173,7 +2209,7 @@ class _CatFileBatch:
                         sel.close()
                     except OSError as exc:
                         self._cleanup_notes.append(f"sel_close:{type(exc).__name__}")
-                _run_cleanup_steps_preserving_interrupts(first_err, [_close_sel])
+                _run_cleanup_steps_preserving_interrupts(first_err, [_close_sel], notes=self._cleanup_notes)
 
     def _read_header_line(self, *, pending_write: bytes = b"") -> bytes:
         def _has_nl() -> bool:
@@ -2272,6 +2308,7 @@ class _CatFileBatch:
                 lambda: _safe_close_pipe(self._proc.stdout, self._cleanup_notes),
                 lambda: _safe_close_pipe(self._proc.stderr, self._cleanup_notes),
             ],
+            notes=self._cleanup_notes,
         )
 
     def close(self) -> None:
@@ -2365,6 +2402,7 @@ class _CatFileBatch:
                     lambda: _safe_close_pipe(self._proc.stdout, self._cleanup_notes),
                     lambda: _safe_close_pipe(self._proc.stderr, self._cleanup_notes),
                 ],
+                notes=self._cleanup_notes,
             )
 
     def __enter__(self) -> _CatFileBatch:
@@ -2444,9 +2482,13 @@ def _parse_tag_object(payload: bytes) -> tuple[str, str, str]:
 ALLOWED_GIT_TREE_MODES = frozenset({"100644", "100755", "120000", "40000", "160000"})
 
 
-def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
-    """Parse raw Git tree payload into {name: (mode_str, oid_hex)} per DECISIONS-20 §3."""
-    entries: dict[str, tuple[str, str]] = {}
+def _parse_tree_entries(payload: bytes) -> dict[bytes, tuple[str, str]]:
+    """Parse raw Git tree payload into {name_bytes: (mode_str, oid_hex)} per DECISIONS-20 §3 & 23 A3.
+
+    Tree entry names are kept as raw bytes (non-UTF-8 names are not rejected); exact byte
+    comparison is used when looking up fixed repo-relative paths.
+    """
+    entries: dict[bytes, tuple[str, str]] = {}
     i = 0
     n = len(payload)
     while i < n:
@@ -2462,11 +2504,8 @@ def _parse_tree_entries(payload: bytes) -> dict[str, tuple[str, str]]:
         nul = payload.find(b"\0", sp + 1)
         if nul < 0 or nul + 21 > n:
             raise CheckError("Malformed Git tree entry (truncated)")
-        try:
-            name = payload[sp + 1:nul].decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            raise CheckError("Invalid UTF-8 entry name in Git tree") from exc
-        if not name or "/" in name or "\x00" in name or name in (".", "..", ".git"):
+        name = payload[sp + 1:nul]
+        if not name or b"/" in name or b"\x00" in name or name in (b".", b"..", b".git"):
             raise CheckError("Invalid Git tree entry name")
         oid = payload[nul + 1:nul + 21].hex()
         if name in entries:
@@ -2499,7 +2538,7 @@ class StrictOfflineGitReader:
         self._closed = False
         self._failed = False
         self._cleanup_notes: list[str] = []
-        self._tree_cache: dict[str, dict[str, tuple[str, str]]] = {}
+        self._tree_cache: dict[str, dict[bytes, tuple[str, str]]] = {}
         self._commits: dict[str, tuple[str, tuple[str, ...]]] = {}
         self._first_parent_chain: tuple[str, ...] = ()
         self._first_parent_index: dict[str, int] = {}
@@ -2754,7 +2793,7 @@ class StrictOfflineGitReader:
             raise CheckError("Commit is not on the first-parent main chain")
         return self._first_parent_index[commit_oid]
 
-    def _get_tree(self, tree_oid: str) -> dict[str, tuple[str, str]]:
+    def _get_tree(self, tree_oid: str) -> dict[bytes, tuple[str, str]]:
         cached = self._tree_cache.get(tree_oid)
         if cached is not None:
             return cached
@@ -2773,7 +2812,7 @@ class StrictOfflineGitReader:
         cur_tree = tree_oid
         for idx, comp in enumerate(parts):
             entries = self._get_tree(cur_tree)
-            item = entries.get(comp)
+            item = entries.get(comp.encode("utf-8"))
             if item is None:
                 return None
             mode, oid = item
@@ -2885,6 +2924,7 @@ class StrictOfflineGitReader:
                 _abort_batch,
                 self._release_dir_fds,
             ],
+            notes=self._cleanup_notes,
         )
 
     def close(self) -> None:
@@ -3199,6 +3239,8 @@ def load_verified_authorizations(
                 )
                 if r_intro != reg["commit"] or r_sha != reg["sha256"]:
                     raise CheckError(f"registrations.{reg_key}: commit or sha256 mismatch on main")
+                if not git_reader.is_ancestor(r_intro, tag_commit_oid, strict=False):
+                    raise CheckError(f"registrations.{reg_key}: introduction commit is not an ancestor of v0.3 tag")
                 tag_bytes, tag_sha = git_reader.read_blob_at_commit(tag_commit_oid, reg["path"])
                 if tag_sha != reg["sha256"] or tag_bytes != r_bytes:
                     raise CheckError(f"registrations.{reg_key}: tag blob disagrees with main addition")

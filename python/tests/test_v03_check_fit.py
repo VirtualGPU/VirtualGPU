@@ -241,7 +241,16 @@ def test_static_isolation_and_no_bypass_hooks():
         elif isinstance(node, ast.ExceptHandler):
             assert node.type is not None
             exc_text = ast.unparse(node.type)
-            assert "Exception" not in exc_text and "BaseException" not in exc_text
+            assert "BaseException" not in exc_text
+            if "Exception" in exc_text:
+                # DECISIONS-23 A4: only _run_cleanup_steps_preserving_interrupts may catch Exception
+                fn_nodes = [
+                    n for n in ast.walk(tree)
+                    if isinstance(n, ast.FunctionDef)
+                    and n.name == "_run_cleanup_steps_preserving_interrupts"
+                    and n.lineno <= node.lineno <= (n.end_lineno or n.lineno)
+                ]
+                assert len(fn_nodes) == 1, f"Unexpected broad Exception handler at line {node.lineno}"
 
     assert not hasattr(entry, "evaluate_and_publish_stage1")
     assert not hasattr(entry, "evaluate_and_publish_stage2")
@@ -2323,10 +2332,15 @@ def test_rb3_literal_git_tree_object_validation(tmp_path: Path):
         )
         return p.stdout.decode("ascii").strip()
 
-    # Valid 20-byte last entry accepted
+    # Valid 20-byte last entry AND valid non-UTF-8 entry name accepted (DECISIONS-23 A3)
     ok_oid = _hash_tree(b"100644 ok.txt\x00" + blob_raw)
+    non_utf8_oid = _hash_tree(b"100644 raw\xffname.bin\x00" + blob_raw + b"100644 ok.txt\x00" + blob_raw)
     with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as rl:
-        assert rl._get_tree(ok_oid) == {"ok.txt": ("100644", blob_raw.hex())}
+        assert rl._get_tree(ok_oid) == {b"ok.txt": ("100644", blob_raw.hex())}
+        assert rl._get_tree(non_utf8_oid) == {
+            b"raw\xffname.bin": ("100644", blob_raw.hex()),
+            b"ok.txt": ("100644", blob_raw.hex()),
+        }
 
     for raw_tree, pat in (
         (b"100644 ok.txt\x00" + blob_raw[:19], "truncated"),
@@ -2706,3 +2720,456 @@ def test_rn1_rn3_rn4_maps_spaces_symlink_path_dir_oversized_header_and_diff_rela
             {"official": "1.0", "reference": "1.0", "absolute": "0", "relative": None, "normalized": "0"},
             label="diff_bad_nonzero",
         )
+
+
+# ---------------------------------------------------------------------------
+# 10. DECISIONS-23 A1-A4 & B1 (20 mutation gaps from review 14)
+# ---------------------------------------------------------------------------
+
+def test_decisions23_a1_standard_zip_exact_location_and_l01(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """DECISIONS-23 A1 & L01: only dirname(stdlib)/python{major}{minor}.zip at index 0 allowed."""
+    d_std = tmp_path / "lib" / "python3.12"
+    d_dyn = d_std / "lib-dynload"
+    d_other = tmp_path / "writable"
+    d_repo = tmp_path / "repo"
+    d_np = tmp_path / "np"
+    d_fw = tmp_path / "fw"
+    for d in (d_std, d_dyn, d_other, d_repo, d_np, d_fw):
+        d.mkdir(parents=True)
+
+    ver_zip = f"python{sys.version_info.major}{sys.version_info.minor}.zip"
+    good_zip = tmp_path / "lib" / ver_zip
+    monkeypatch.setattr(entry, "derive_actual_stdlib_roots", lambda: [str(d_std), str(d_dyn)])
+
+    # Positive: exact standard zip at index 0 (absent) passes
+    assert entry.verify_default_sys_path([str(good_zip), str(d_std), str(d_dyn)]) == [
+        str(good_zip),
+        str(d_std),
+        str(d_dyn),
+    ]
+
+    # L01: existing standard zip directly rejected by verify_default_sys_path (before Git)
+    good_zip.write_bytes(b"zip")
+    with pytest.raises(entry.CheckError, match="pythonXY.zip entry must not exist"):
+        entry.verify_default_sys_path([str(good_zip), str(d_std), str(d_dyn)])
+    good_zip.unlink()
+
+    # Wrong directory (e.g. writable dir python999.zip or same version in wrong dir) rejected
+    for bad_def, pat in (
+        ([str(d_other / "python999.zip"), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
+        ([str(d_other / ver_zip), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
+        ([str(tmp_path / "lib" / "python399.zip"), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
+        ([str(d_std), str(good_zip), str(d_dyn)], "standard pythonXY.zip entry must appear first"),
+        ([str(good_zip), str(d_other / "python999.zip"), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
+    ):
+        with pytest.raises(entry.CheckError, match=pat):
+            entry.verify_default_sys_path(bad_def)
+
+    # K20: checkout must be the final element of declared_import_paths
+    other_last = tmp_path / "not_checkout"
+    other_last.mkdir()
+    def_sp = [str(good_zip), str(d_std), str(d_dyn)]
+    monkeypatch.setattr(sys, "path", [*def_sp, str(other_last)])
+    with pytest.raises(entry.CheckError, match="checkout must appear once as the final element"):
+        entry.verify_checker_import_paths(
+            [*def_sp, str(d_np), str(d_fw), str(other_last)],
+            checkout=str(d_repo),
+            default_sys_path=def_sp,
+            numpy_root=str(d_np),
+            formal_wheel_root=str(d_fw),
+        )
+
+
+def test_decisions23_a2_registration_must_be_ancestor_of_tag(tmp_path: Path):
+    """DECISIONS-23 A2: registration introduced after tag OR on non-ancestor branch of side tag rejected."""
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    # Case 1: execution registration merged into main AFTER tag commit (same bytes in side tag)
+    ctx1 = _build_end_to_end_temp_repo(tmp_path / "a2_after")
+    r1: Path = ctx1["repo"]  # type: ignore[assignment]
+    _git(r1, "checkout", "main")
+    # Build a history where tag is created on a side branch carrying identical execution reg bytes,
+    # then main adds execution reg AFTER tag (so main's intro commit is NOT an ancestor of tag)
+    parent_of_tag = _git(r1, "rev-parse", f"{ctx1['tag_commit']}~3")
+    _git(r1, "reset", "--hard", parent_of_tag)
+    _git(r1, "checkout", "-b", "side_tag_branch")
+    exec_bytes = b"# Synthetic execution registration\n"
+    _commit_file(r1, SPEC_EXECUTION_REGISTRATION_PATH, exec_bytes, "side exec reg")
+    # Copy env + validation files from original tag commit
+    _git(r1, "checkout", str(ctx1["tag_commit"]), "--", "validation/v03-fit-environment.json", "validation/v03_check_fit.py", "validation/v03_fit_checker.py", *SPEC_FIT_REQUIRED_CODE_PATHS)
+    _git(r1, "commit", "-m", "side tag tree")
+    side_tag_c = _git(r1, "rev-parse", "HEAD")
+    _git(r1, "tag", "-f", "-a", "v0.3-final", "-m", "side tag", side_tag_c)
+    side_tag_obj = _git(r1, "rev-parse", "--verify", SPEC_V03_TAG_REF)
+
+    _git(r1, "checkout", "main")
+    main_exec_c = _commit_file(r1, SPEC_EXECUTION_REGISTRATION_PATH, exec_bytes, "main exec reg after side")
+    _git(r1, "merge", "--no-ff", "side_tag_branch", "-m", "merge side tag")
+    bad_mat = copy.deepcopy(ctx1["matrix_auth"])
+    bad_mat["revision"] = side_tag_c
+    bad_mat["tag_object"] = side_tag_obj
+    bad_mat["build"]["commit"] = side_tag_c
+    bad_mat["registrations"]["execution"]["commit"] = main_exec_c
+    _commit_file(r1, SPEC_AUTH_PATHS["matrix"], _canon_json(bad_mat), "matrix auth")
+    _pin_local_main(r1)
+    _git(r1, "checkout", "--detach", side_tag_c)
+
+    with entry.StrictOfflineGitReader(str(r1), git_pin=git_pin) as rd:
+        with pytest.raises(entry.CheckError, match="not an ancestor of v0.3 tag"):
+            entry.load_verified_authorizations(rd, up_to_stage="matrix")
+
+
+def test_decisions23_a4_cleanup_intercepts_ordinary_exception():
+    """DECISIONS-23 A4: ordinary Exception (e.g. RuntimeError) in a cleanup step never masks first_err."""
+    ran: list[str] = []
+    notes: list[str] = []
+    first_err = entry.CheckError("FIRST_ERROR")
+
+    def boom_step() -> None:
+        ran.append("boom")
+        raise RuntimeError("unexpected_cleanup_boom")
+
+    def next_step() -> None:
+        ran.append("next")
+
+    entry._run_cleanup_steps_preserving_interrupts(first_err, [boom_step, next_step], notes=notes)
+    assert ran == ["boom", "next"]
+    assert "cleanup_error:RuntimeError" in notes
+
+
+def test_b1_k02_k04_k05_git_history_and_tag_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Kills K02 (_verify_first_parent_chain), K04 (HEAD == tag), K05 (tag reachable from main)."""
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    # K02: tampered rev-list --first-parent output disagreeing with commit objects rejected
+    r_k02 = tmp_path / "k02_repo"
+    _init_formal_temp_repo(r_k02)
+    c1 = _commit_file(r_k02, "a.txt", b"1\n", "c1")
+    c2 = _commit_file(r_k02, "b.txt", b"2\n", "c2")
+    _pin_local_main(r_k02, c2)
+    orig_run = entry._run_capped_git
+
+    def spoof_rev_list(co: str, args: list[str]) -> bytes:
+        if args[:2] == ["rev-list", "--first-parent"]:
+            return f"{c2}\n".encode("ascii")  # omits parent c1!
+        return orig_run(co, args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "_run_capped_git", spoof_rev_list)
+        with pytest.raises(entry.CheckError, match="First-parent chain terminated before root commit"):
+            entry.StrictOfflineGitReader(str(r_k02), git_pin=git_pin)
+
+    # K04: HEAD != v0.3 tag commit rejected
+    r_k04 = tmp_path / "k04_repo"
+    _init_formal_temp_repo(r_k04)
+    tc1 = _commit_file(r_k04, "a.txt", b"1\n", "c1")
+    _git(r_k04, "tag", "-a", "v0.3-final", "-m", "v0.3-final", tc1)
+    tc2 = _commit_file(r_k04, "b.txt", b"2\n", "c2")
+    _pin_local_main(r_k04, tc2)
+    # HEAD is at tc2 != tc1
+    r4 = entry.StrictOfflineGitReader(str(r_k04), git_pin=git_pin)
+    with pytest.raises(entry.CheckError, match="HEAD must equal the v0.3 tag commit"):
+        r4.resolve_v03_tag()
+    r4._abort()
+
+    # K05: v0.3 tag commit NOT reachable from pinned main rejected
+    r_k05 = tmp_path / "k05_repo"
+    _init_formal_temp_repo(r_k05)
+    m1 = _commit_file(r_k05, "a.txt", b"1\n", "m1")
+    _pin_local_main(r_k05, m1)
+    _git(r_k05, "checkout", "-b", "unmerged")
+    u1 = _commit_file(r_k05, "u.txt", b"u\n", "u1")
+    _git(r_k05, "tag", "-a", "v0.3-final", "-m", "unmerged tag", u1)
+    _git(r_k05, "checkout", "--detach", u1)
+    r5 = entry.StrictOfflineGitReader(str(r_k05), git_pin=git_pin)
+    with pytest.raises(entry.CheckError, match="not reachable from pinned main"):
+        r5.resolve_v03_tag()
+    r5._abort()
+
+
+def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_path: Path):
+    """Kills K07 (auth strictly after tag), K09 (reg tag bytes), K10 (reg commit/sha), K36 (profile tag sha)."""
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    # K07: authorization introduced BEFORE tag (not a strict descendant of tag; tag on side branch)
+    ctx7 = _build_end_to_end_temp_repo(tmp_path / "k07")
+    r7: Path = ctx7["repo"]  # type: ignore[assignment]
+    _git(r7, "checkout", "main")
+    _git(r7, "reset", "--hard", str(ctx7["tag_commit"]))
+    # Create a side branch from tag_commit for the new tag, while matrix.json is committed on main BEFORE merging side
+    _git(r7, "checkout", "-b", "tag_side")
+    _commit_file(r7, "side_only.txt", b"s\n", "side commit")
+    new_tag_c = _git(r7, "rev-parse", "HEAD")
+    _git(r7, "tag", "-f", "-a", "v0.3-final", "-m", "side tag", new_tag_c)
+    new_tag_obj = _git(r7, "rev-parse", "--verify", SPEC_V03_TAG_REF)
+    _git(r7, "checkout", "main")
+    m_auth7 = copy.deepcopy(ctx7["matrix_auth"])
+    m_auth7["revision"] = new_tag_c
+    m_auth7["tag_object"] = new_tag_obj
+    m_auth7["build"]["commit"] = new_tag_c
+    _commit_file(r7, SPEC_AUTH_PATHS["matrix"], _canon_json(m_auth7), "auth before side merge")
+    _git(r7, "merge", "--no-ff", "tag_side", "-m", "merge tag_side")
+    _pin_local_main(r7)
+    _git(r7, "checkout", "--detach", new_tag_c)
+    with entry.StrictOfflineGitReader(str(r7), git_pin=git_pin) as rd7:
+        with pytest.raises(entry.CheckError, match="not strictly after tag"):
+            entry.load_verified_authorizations(rd7, up_to_stage="matrix")
+
+    # K09: registration bytes in tag differ from main addition (r_intro IS ancestor of side tag)
+    ctx9 = _build_end_to_end_temp_repo(tmp_path / "k09")
+    r9: Path = ctx9["repo"]  # type: ignore[assignment]
+    _git(r9, "checkout", "main")
+    _git(r9, "reset", "--hard", str(ctx9["tag_commit"]))
+    _git(r9, "checkout", "-b", "tamper_reg_tag")
+    _commit_file(r9, SPEC_EXECUTION_REGISTRATION_PATH, b"# DIFFERENT BYTES IN TAG\n", "tamper exec reg in tag")
+    tag9_c = _git(r9, "rev-parse", "HEAD")
+    _git(r9, "tag", "-f", "-a", "v0.3-final", "-m", "tag9", tag9_c)
+    tag9_obj = _git(r9, "rev-parse", "--verify", SPEC_V03_TAG_REF)
+    _git(r9, "checkout", "main")
+    _git(r9, "merge", "--no-ff", "-s", "ours", "tamper_reg_tag", "-m", "merge keeping main exec reg")
+    m_auth9 = copy.deepcopy(ctx9["matrix_auth"])
+    m_auth9["revision"] = tag9_c
+    m_auth9["tag_object"] = tag9_obj
+    m_auth9["build"]["commit"] = tag9_c
+    _commit_file(r9, SPEC_AUTH_PATHS["matrix"], _canon_json(m_auth9), "auth9")
+    _pin_local_main(r9)
+    _git(r9, "checkout", "--detach", tag9_c)
+    with entry.StrictOfflineGitReader(str(r9), git_pin=git_pin) as rd9:
+        with pytest.raises(entry.CheckError, match="tag blob disagrees with main addition"):
+            entry.load_verified_authorizations(rd9, up_to_stage="matrix")
+
+    # K10: Identity execution registration commit disagrees with main introduction commit
+    ctx10 = _build_end_to_end_temp_repo(tmp_path / "k10")
+    r10: Path = ctx10["repo"]  # type: ignore[assignment]
+    _git(r10, "checkout", "main")
+    _git(r10, "reset", "--hard", str(ctx10["tag_commit"]))
+    m_auth10 = copy.deepcopy(ctx10["matrix_auth"])
+    m_auth10["registrations"]["execution"]["commit"] = "0" * 40
+    _commit_file(r10, SPEC_AUTH_PATHS["matrix"], _canon_json(m_auth10), "auth10 bad reg commit")
+    _pin_local_main(r10)
+    _git(r10, "checkout", "--detach", str(ctx10["tag_commit"]))
+    with entry.StrictOfflineGitReader(str(r10), git_pin=git_pin) as rd10:
+        with pytest.raises(entry.CheckError, match="commit or sha256 mismatch on main"):
+            entry.load_verified_authorizations(rd10, up_to_stage="matrix")
+
+    # K36: tagged profile blob SHA-256 mismatch rejected
+    ctx36 = _build_end_to_end_temp_repo(tmp_path / "k36")
+    r36: Path = ctx36["repo"]  # type: ignore[assignment]
+    _git(r36, "checkout", "main")
+    _git(r36, "reset", "--hard", str(ctx36["tag_commit"]))
+    _commit_file(r36, SPEC_APPROVED_PROFILES["gb10"][0], b'{"tampered":true}\n', "tamper profile")
+    tag36_c = _git(r36, "rev-parse", "HEAD")
+    _git(r36, "tag", "-f", "-a", "v0.3-final", "-m", "tag36", tag36_c)
+    tag36_obj = _git(r36, "rev-parse", "--verify", SPEC_V03_TAG_REF)
+    m_auth36 = copy.deepcopy(ctx36["matrix_auth"])
+    m_auth36["revision"] = tag36_c
+    m_auth36["tag_object"] = tag36_obj
+    m_auth36["build"]["commit"] = tag36_c
+    _commit_file(r36, SPEC_AUTH_PATHS["matrix"], _canon_json(m_auth36), "auth36")
+    _pin_local_main(r36)
+    _git(r36, "checkout", "--detach", tag36_c)
+    with entry.StrictOfflineGitReader(str(r36), git_pin=git_pin) as rd36:
+        with pytest.raises(entry.CheckError, match="profiles.gb10: tagged blob SHA-256 mismatch"):
+            entry.load_verified_authorizations(rd36, up_to_stage="matrix")
+
+
+def test_b1_k30_k31_k34_l03_bootstrap_module_and_deployment_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Kills K30 (checkout env != tag blob), K31 (loaded module != tag blob), K34 (dep checkout), L03 (-I -S -B)."""
+    # L03: verify_isolated_startup_flags rejects when any of -I, -S, -B is missing
+    for bad_flags in (
+        SimpleNamespace(isolated=0, no_site=1, dont_write_bytecode=1),
+        SimpleNamespace(isolated=1, no_site=0, dont_write_bytecode=1),
+        SimpleNamespace(isolated=1, no_site=1, dont_write_bytecode=0),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "flags", bad_flags)
+            with pytest.raises(entry.CheckError, match="Interpreter must be started with -I -S -B"):
+                entry.verify_isolated_startup_flags()
+
+    # K31: loaded checkout module bytes differing from tag_blobs_by_path rejected
+    code_k31 = textwrap.dedent(
+        """
+        import hashlib, sys
+        from pathlib import Path
+        repo = sys.argv[1]
+        sys.path.append(repo)
+        from validation import v03_check_fit as e
+        stdlib = e.derive_actual_stdlib_roots()
+        sys.modules["__main__"].__file__ = f"{repo}/validation/v03_check_fit.py"
+        cmp_map = {
+            p: hashlib.sha256((Path(repo) / p).read_bytes()).hexdigest()
+            for p in ("validation/v03_check_fit.py", "validation/v03_fit_checker.py")
+        }
+        wrong_blobs = {
+            "validation/v03_check_fit.py": b"# WRONG BYTES\\n",
+            "validation/v03_fit_checker.py": (Path(repo) / "validation/v03_fit_checker.py").read_bytes(),
+        }
+        try:
+            e.verify_loaded_checker_modules(
+                checkout=repo,
+                comparison_code_sha256=cmp_map,
+                tag_blobs_by_path=wrong_blobs,
+                stdlib_roots=stdlib,
+            )
+            raise AssertionError("K31 should have failed")
+        except e.CheckError as exc:
+            assert "bytes differ from tagged Git blob" in str(exc), str(exc)
+            print("K31_OK")
+        """
+    )
+    p_k31 = subprocess.run(
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", code_k31, str(REPO_ROOT)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    assert "K31_OK" in p_k31.stdout
+
+    # K34: deployment checkout != expected_checkout rejected
+    ctx = _build_end_to_end_temp_repo(tmp_path)
+    repo: Path = ctx["repo"]  # type: ignore[assignment]
+    dep_wrong_co = copy.deepcopy(ctx["mat_dep_obj"])
+    dep_wrong_co["checkout"] = str(tmp_path / "other_checkout")
+    p_wco = tmp_path / "k34" / "v03-matrix-deployment.json"
+    sha_wco = _write_canonical(p_wco, dep_wrong_co)
+    with pytest.raises(entry.CheckError, match="disagrees with running checkout"):
+        entry.load_verified_checker_deployment(
+            str(p_wco),
+            expected_stage="matrix",
+            expected_deployment_sha256=sha_wco,
+            expected_checkout=str(repo),
+        )
+
+    # K30: checkout environment file bytes differing from tagged blob rejected in bootstrap
+    code_k30 = textwrap.dedent(
+        """
+        import sys
+        from pathlib import Path
+        repo = Path(sys.argv[1])
+        dep_path = sys.argv[2]
+        default_sp = list(sys.path)
+        sys.path.append(str(repo))
+        from validation import v03_check_fit as e
+        sys.modules["__main__"].__file__ = str(repo / "validation" / "v03_check_fit.py")
+        orig_read_blob = e.StrictOfflineGitReader.read_blob_at_commit
+        def tampered_env_blob(self, commit_oid, rel_path):
+            data, sha = orig_read_blob(self, commit_oid, rel_path)
+            if rel_path == "validation/v03-fit-environment.json":
+                return b"{\\"tampered\\":true}\\n", sha
+            return data, sha
+        e.StrictOfflineGitReader.read_blob_at_commit = tampered_env_blob
+        try:
+            e.bootstrap_checker_context(stage="matrix", deployment_path=dep_path, default_sys_path=default_sp)
+            raise AssertionError("K30 should have failed")
+        except e.CheckError as exc:
+            assert "checkout bytes differ from tagged blob" in str(exc), str(exc)
+            print("K30_OK")
+        """
+    )
+    p_k30 = subprocess.run(
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", code_k30, str(repo), str(ctx["mat_dep_path"])],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert "K30_OK" in p_k30.stdout
+
+
+def test_b1_k15_k16_k28_batch_protocol_and_dir_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Kills K15 (missing trailing LF), K16 (buffered extra_buf on close), K28 (VerifiedDirectory replaced)."""
+    tiny = tmp_path / "k15_k16"
+    _init_formal_temp_repo(tiny)
+    _commit_file(tiny, "a.txt", b"hello\n", "c1")
+    hello_oid = hashlib.sha1(b"blob 6\0hello\n").hexdigest()
+
+    # K15: trailer after payload is 'X' instead of '\n'
+    fake_bad_lf = _make_fake_git(
+        tmp_path,
+        "fake_bad_lf.py",
+        textwrap.dedent(
+            """
+            import sys
+            req = sys.stdin.buffer.readline().strip().decode("ascii")
+            sys.stdout.buffer.write(f"{req} blob 6\\nhello\\nX".encode("ascii"))
+            sys.stdout.buffer.flush()
+            """
+        ),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "FORMAL_GIT_EXECUTABLE", str(fake_bad_lf))
+        b15 = entry._CatFileBatch(str(tiny))
+        with pytest.raises(entry.CheckError, match="Missing trailing LF after Git object payload"):
+            b15.read_object(hello_oid, expected_type="blob")
+
+    # K16: extra bytes already buffered in self._buf before close()
+    fake_buffered = _make_fake_git(
+        tmp_path,
+        "fake_buffered.py",
+        textwrap.dedent(
+            """
+            import sys
+            req = sys.stdin.buffer.readline().strip().decode("ascii")
+            sys.stdout.buffer.write(f"{req} blob 6\\nhello\\n\\nEXTRA_BUFFERED\\n".encode("ascii"))
+            sys.stdout.buffer.flush()
+            sys.stdin.buffer.read()
+            """
+        ),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "FORMAL_GIT_EXECUTABLE", str(fake_buffered))
+        b16 = entry._CatFileBatch(str(tiny))
+        assert b16.read_object(hello_oid, expected_type="blob") == ("blob", b"hello\n")
+        assert bytes(b16._buf).startswith(b"EXTRA_BUFFERED")
+        with pytest.raises(entry.CheckError, match="Unexpected trailing stdout"):
+            b16.close()
+
+    # K28: VerifiedDirectory.recheck detects directory replacement even with identical root-id file
+    d_orig = tmp_path / "vd_orig"
+    d_old = tmp_path / "vd_old"
+    rid = _make_root_dir(d_orig, "public_output", nonce="9" * 32)
+    with entry.VerifiedDirectory(
+        rid["path"], expected_purpose="public_output", expected_root_id_sha256=rid["root_id_sha256"]
+    ) as vd:
+        os.rename(d_orig, d_old)
+        _make_root_dir(d_orig, "public_output", nonce="9" * 32)
+        with pytest.raises(entry.CheckError, match="directory was replaced"):
+            vd.recheck()
+
+
+def test_b1_k24_l08_k26_l06_receipt_invariants():
+    """Kills K24 (a-d maxima iff failure), L08 (null e requires arithmetic), K26 (Class A pass iff empty), L06 (Stage 2 status)."""
+    # K24: maxima.a > epsilon without B_a failure rejected
+    r24 = _base_stage2_receipt()
+    r24["families"]["gemm"]["class_b"]["maxima"]["a"] = "0.5"
+    with pytest.raises(entry.CheckError, match="B_a failures must match"):
+        entry.validate_stage2_receipt(r24)
+
+    # L08: maxima.e is None without any arithmetic failure rejected
+    r_l08 = _base_stage2_receipt()
+    r_l08["families"]["gemm"]["class_b"]["maxima"]["e"] = None
+    with pytest.raises(entry.CheckError, match="null maxima.e requires at least one arithmetic failure"):
+        entry.validate_stage2_receipt(r_l08)
+
+    # K26: Class A pass=False with empty failures rejected
+    r26 = _base_stage1_receipt()
+    r26["status"] = "FAIL"
+    r26["families"]["gemm"]["pass"] = False
+    r26["families"]["gemm"]["failures"] = []
+    with pytest.raises(entry.CheckError, match="must equal \\(len\\(failures\\) == 0\\)"):
+        entry.validate_stage1_receipt(r26)
+
+    # L06: Stage 2 receipt status disagrees with all-pass families
+    r_l06 = _base_stage2_receipt()
+    r_l06["status"] = "FAIL"
+    with pytest.raises(entry.CheckError, match="stage2_receipt.status: disagrees with family pass flags"):
+        entry.validate_stage2_receipt(r_l06)
