@@ -103,15 +103,28 @@ def test_absent_thread_environment_rejected_before_opening_mappings(monkeypatch)
         environment.observe_runtime()
 
 
-def test_runtime_prototype_rejects_ambiguous_blas_library_mapping(monkeypatch):
-    from numpy import _core, linalg
+def test_runtime_prototype_rejects_ambiguous_blas_library_mapping(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    core = tmp_path / "_multiarray_umath.so"
+    linalg = tmp_path / "_umath_linalg.so"
+    core.touch()
+    linalg.touch()
+    monkeypatch.setitem(
+        environment.sys.modules,
+        "numpy",
+        SimpleNamespace(
+            _core=SimpleNamespace(_multiarray_umath=SimpleNamespace(__file__=str(core))),
+            linalg=SimpleNamespace(_umath_linalg=SimpleNamespace(__file__=str(linalg))),
+        ),
+    )
 
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     paths = {
         Path(environment.sys.executable).resolve(),
-        Path(_core._multiarray_umath.__file__).resolve(),
-        Path(linalg._umath_linalg.__file__).resolve(),
+        core.resolve(),
+        linalg.resolve(),
         Path("libm.so.6"),
         Path("numpy.libs/libscipy_openblas64_fixture.so"),
         Path("numpy/linalg/lapack_lite.fixture.so"),
@@ -979,6 +992,9 @@ def test_isolated_build_receipt_publishes_without_importing_any_wheel(tmp_path):
 
     from validation.v03_approvals import provision_root
 
+    # The real bootstrap rejects symlinked standard-library ancestors. A uv
+    # venv launcher can select a symlinked installation prefix even under -I.
+    interpreter = str(Path(sys.executable).resolve(strict=True))
     checkout = Path(__file__).resolve().parents[2]
     entry = checkout / "validation/v03_fit_environment.py"
     wheel, _, tagged = _real_formal_fixture(tmp_path)
@@ -1007,7 +1023,7 @@ def test_isolated_build_receipt_publishes_without_importing_any_wheel(tmp_path):
                 "output_root": root,
                 "wheel": wheel,
                 "expectation_sha256": sha256(expectation_raw).hexdigest(),
-                "interpreter": sys.executable,
+                "interpreter": interpreter,
             }
         )
     )
@@ -1056,7 +1072,7 @@ print('static build receipt; no wheel imports')
 """
     process = subprocess.run(
         [
-            sys.executable,
+            interpreter,
             "-I",
             "-S",
             "-B",
