@@ -3,6 +3,7 @@
 import errno
 import json
 import os
+import re
 
 import pytest
 
@@ -539,3 +540,267 @@ def test_failed_directory_and_file_opens_leave_no_open_descriptor(tmp_path):
     assert artifacts.read_regular(descriptor, "file.json")[0] == b"{}\n"
     os.close(descriptor)
     assert len(os.listdir("/proc/self/fd")) == before
+
+
+# The one keeper of releases.
+
+
+def raising(error):
+    def release():
+        raise error
+
+    return release
+
+
+def keeper_with(log, *failures):
+    """A keeper that holds a, b and c. Releasing the named ones fails with the given error."""
+    keeper = artifacts.Releases(lambda: ValueError("fixed"))
+    failing = dict(failures)
+    for label in "abc":
+
+        def release(label=label):
+            log.append(label)
+            if label in failing:
+                raise failing[label]
+
+        keeper.hold(label, release)
+    return keeper
+
+
+def test_keeper_releases_everything_once_latest_first_and_reports_only_a_failure():
+    log = []
+    with keeper_with(log) as keeper:
+        assert keeper.holds("a") and not keeper.holds("z")
+        assert keeper.release("b") and not keeper.holds("b")
+        assert keeper.release("b") and log == ["b"]
+    assert log == ["b", "c", "a"]
+    assert (keeper.error, keeper.interruption, keeper.notes, keeper.unconfirmed) == (
+        None,
+        None,
+        [],
+        [],
+    )
+    keeper.release_all()
+    assert log == ["b", "c", "a"]
+
+
+def test_keeper_fails_a_clean_operation_when_a_release_fails_and_still_releases_the_rest():
+    log, one, two = [], OSError(5, "one"), RuntimeError("two")
+    with pytest.raises(ValueError, match="^fixed$") as caught:
+        with keeper_with(log, ("c", one), ("a", two)) as keeper:
+            pass
+    assert log == ["c", "b", "a"] and caught.value.__cause__ is None
+    assert keeper.error is one and keeper.notes == [one, two] and keeper.unconfirmed == ["c", "a"]
+    # A failed release is not tried again.
+    keeper.release_all()
+    assert keeper.release("c") and log == ["c", "b", "a"]
+
+
+def test_keeper_keeps_the_error_of_the_operation_over_those_of_its_releases():
+    log, first, later = [], LookupError("first"), OSError(5, "later")
+    with pytest.raises(LookupError) as caught:
+        with keeper_with(log, ("b", later)) as keeper:
+            raise first
+    assert caught.value is first and first.__cause__ is None and log == ["c", "b", "a"]
+    assert keeper.notes == [later] and keeper.unconfirmed == ["b"]
+
+
+@pytest.mark.parametrize("kind", (KeyboardInterrupt, SystemExit))
+def test_keeper_raises_an_interruption_of_a_release_with_the_earlier_error_as_its_cause(kind):
+    interruption = kind("fixture")
+    # After an error of the operation.
+    log, first = [], LookupError("first")
+    with pytest.raises(kind) as caught:
+        with keeper_with(log, ("c", OSError(5, "x")), ("b", interruption)) as keeper:
+            raise first
+    assert caught.value is interruption and interruption.__cause__ is first
+    assert log == ["c", "b", "a"] and keeper.unconfirmed == ["c", "b"]
+    # Without one, after an ordinary error of an earlier release.
+    log, earlier = [], OSError(5, "earlier")
+    interruption = kind("fixture")
+    with pytest.raises(kind) as caught:
+        with keeper_with(log, ("c", earlier), ("a", interruption)) as keeper:
+            pass
+    assert caught.value is interruption and interruption.__cause__ is earlier
+    assert log == ["c", "b", "a"] and keeper.error is earlier
+    # An ordinary error that came only after the interruption is no cause of it.
+    log, interruption = [], kind("fixture")
+    with pytest.raises(kind) as caught:
+        with keeper_with(log, ("c", interruption), ("a", OSError(5, "after"))) as keeper:
+            pass
+    assert caught.value is interruption and interruption.__cause__ is None
+    assert log == ["c", "b", "a"] and len(keeper.notes) == 2
+
+
+@pytest.mark.parametrize("kind", (KeyboardInterrupt, SystemExit))
+def test_keeper_passes_an_interruption_of_the_operation_as_it_is(kind):
+    log, first, later = [], kind("first"), KeyboardInterrupt("later")
+    with pytest.raises(kind) as caught:
+        with keeper_with(log, ("b", later), ("a", OSError(5, "x"))) as keeper:
+            raise first
+    assert caught.value is first and first.__cause__ is None and log == ["c", "b", "a"]
+    assert keeper.interruption is later and len(keeper.notes) == 2
+
+
+def test_keeper_hands_a_resource_back_only_while_nothing_has_gone_wrong():
+    log = []
+    with keeper_with(log) as keeper:
+        assert keeper.give("b") == "b" and not keeper.holds("b")
+    assert log == ["c", "a"]
+    log = []
+    with pytest.raises(ValueError, match="^fixed$"):
+        with keeper_with(log, ("c", OSError(5, "x"))) as keeper:
+            keeper.release("c")
+            # Too late to hand it back: the keeper releases it with the rest.
+            assert keeper.give("b") == "b" and keeper.holds("b")
+    assert log == ["c", "b", "a"]
+
+
+def test_keeper_step_names_what_it_could_not_confirm_and_an_attempt_does_not():
+    keeper = artifacts.Releases(lambda: ValueError("fixed"))
+    error = OSError(5, "x")
+    assert keeper.attempt(lambda: None) and keeper.step("wait", lambda: None)
+    assert not keeper.attempt(raising(error)) and keeper.unconfirmed == []
+    assert not keeper.step("wait", raising(OSError(5, "y"))) and keeper.unconfirmed == ["wait"]
+    assert keeper.error is error and len(keeper.notes) == 2
+    with pytest.raises(ValueError, match="^fixed$"):
+        keeper.settle()
+    with pytest.raises(LookupError, match="^other$"):
+        keeper.settle(failure=lambda: LookupError("other"))
+    keeper.settle(LookupError("first"))
+
+
+# Descriptors are handed to the keeper as they are opened, in every function of this module.
+
+
+def open_descriptors():
+    return sorted(os.listdir("/proc/self/fd"))
+
+
+def failing_release(monkeypatch, position, error):
+    """Make the given descriptor release close its descriptor and then fail."""
+    real, closed = artifacts.Releases.step, []
+
+    def step(keeper, label, action):
+        if isinstance(label, int):
+            os.fstat(label)
+            closed.append(label)
+            if len(closed) == position:
+                return real(keeper, label, lambda: (action(), raising(error)()))
+        return real(keeper, label, action)
+
+    monkeypatch.setattr(artifacts.Releases, "step", step)
+    return closed
+
+
+def release_calls(tmp_path):
+    real = tmp_path / "real"
+    (real / "inner").mkdir(parents=True, exist_ok=True)
+    (real / "inner" / "file.json").write_bytes(b"{}\n")
+    return {
+        # name: (the call, what it returns or None, the error of a failed release alone)
+        "open_directory": (
+            lambda: os.close(artifacts.open_directory(str(real / "inner"))),
+            "A private directory could not be closed",
+        ),
+        "read_private_file": (
+            lambda: artifacts.read_private_file(str(real / "inner" / "file.json")),
+            "A (private directory|required file) could not be closed",
+        ),
+        "open_directory-refused": (
+            lambda: artifacts.open_directory(str(real / "inner" / "absent" / "deeper")),
+            None,
+        ),
+        "read_private_file-refused": (
+            lambda: artifacts.read_private_file(str(real / "inner" / "absent.json")),
+            None,
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "name",
+    ("open_directory", "read_private_file", "open_directory-refused", "read_private_file-refused"),
+)
+@pytest.mark.parametrize("error", (OSError(errno.EIO, "fixture"), KeyboardInterrupt("fixture")))
+def test_no_descriptor_is_left_open_whichever_release_fails(tmp_path, monkeypatch, name, error):
+    call, closing = release_calls(tmp_path)[name]
+    before = open_descriptors()
+    with monkeypatch.context() as patch:
+        closed = failing_release(patch, 0, None)
+        if closing is None:
+            with pytest.raises(ValueError) as refusal:
+                call()
+            own = str(refusal.value)
+        else:
+            call()
+    total = len(closed)
+    assert total >= 3 and open_descriptors() == before
+    for position in range(1, total + 1):
+        with monkeypatch.context() as patch:
+            closed = failing_release(patch, position, error)
+            with pytest.raises((ValueError, KeyboardInterrupt)) as caught:
+                call()
+        # Whatever failed, every descriptor that was opened is closed again.
+        assert open_descriptors() == before
+        if isinstance(error, KeyboardInterrupt):
+            assert caught.value is error
+        elif closing is None and position == total:
+            # Its own refusal stays when only the release after it fails.
+            assert str(caught.value) == own and not isinstance(
+                caught.value, artifacts.ReleaseFailed
+            )
+        else:
+            assert closing is None or re.search(f"^{closing}$", str(caught.value))
+            assert isinstance(caught.value, ValueError)
+
+
+def test_child_directory_is_not_left_open_when_closing_its_parent_fails(tmp_path, monkeypatch):
+    """The parent is released after its child was opened and handed to the keeper."""
+    real = tmp_path / "real" / "inner"
+    real.mkdir(parents=True)
+    before, opened, real_open = open_descriptors(), [], os.open
+
+    def record(path, flags, mode=0o777, *, dir_fd=None):
+        opened.append(real_open(path, flags, mode, dir_fd=dir_fd))
+        return opened[-1]
+
+    walk = len(str(real).split("/")) - 1
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.os, "open", record)
+        closed = failing_release(patch, walk, OSError(errno.EIO, "fixture"))
+        with pytest.raises(
+            artifacts.ReleaseFailed, match="^A private directory could not be closed$"
+        ):
+            artifacts.open_directory(str(real))
+    # The last parent failed to close. The directory itself had been opened by then.
+    assert len(opened) == walk + 1 and closed[-1] == opened[-1] and len(closed) == walk + 1
+    assert open_descriptors() == before
+
+
+def test_read_error_stays_the_error_when_the_file_then_fails_to_close(tmp_path, monkeypatch):
+    (tmp_path / "file.json").write_bytes(b"{}\n")
+    directory = artifacts.open_directory(str(tmp_path))
+    before, real = open_descriptors(), os.read
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.os, "read", lambda *a: raising(OSError(errno.EIO, "read"))())
+        closed = failing_release(patch, 1, OSError(errno.EBADF, "close"))
+        with pytest.raises(ValueError, match="^A required file could not be read$") as caught:
+            artifacts.read_regular(directory, "file.json")
+    assert not isinstance(caught.value, artifacts.ReleaseFailed) and len(closed) == 1
+    assert open_descriptors() == before and real is os.read
+    os.close(directory)
+
+
+@pytest.mark.parametrize("write", (artifacts.create_exclusive, artifacts.publish_exclusive))
+def test_new_file_is_closed_and_reported_as_interrupted_when_its_close_fails(
+    tmp_path, monkeypatch, write
+):
+    directory = artifacts.open_directory(str(tmp_path))
+    before = open_descriptors()
+    with monkeypatch.context() as patch:
+        closed = failing_release(patch, 1, OSError(errno.EIO, "fixture"))
+        with pytest.raises(artifacts.PublicationInterrupted):
+            write(directory, "result.json", b"complete\n")
+    assert len(closed) == 1 and open_descriptors() == before
+    os.close(directory)

@@ -175,6 +175,138 @@ class PublicationInterrupted(RuntimeError):
         )
 
 
+class Releases:
+    """The one keeper of everything that must be released, and of what releasing meets.
+
+    A resource is handed over the moment it is obtained, before anything else can
+    fail. Each resource is released once and on its own: a release that fails never
+    stops the ones after it, and it is never tried again, because after a failed
+    close the same number may already name something else. Such a resource is kept
+    in ``unconfirmed``.
+
+    The keeper records the first ordinary error, the first interruption and every
+    private note. ``settle`` turns that into the one exception to raise. Use it as a
+    context manager for the resources of one call, or keep it for a longer life.
+    """
+
+    def __init__(self, failure=None):
+        self.error = self.interruption = None
+        self.notes, self.unconfirmed = [], []
+        self._held, self._failure, self._order = [], failure, []
+
+    def note(self, error):
+        """Record what an operation or a release raised. The first of each kind is kept."""
+        self.notes.append(error)
+        self._order.append(error)
+        if isinstance(error, Exception):
+            self.error = self.error or error
+        else:
+            self.interruption = self.interruption or error
+
+    def operation(self, first):
+        """Place the error of the operation among what releasing met. Return the earliest."""
+        if first is not None and not any(first is known for known in self._order):
+            self._order.append(first)
+        return self._order[0] if self._order else None
+
+    def attempt(self, action):
+        """Run one cleanup step and keep what it raises. Return whether it succeeded."""
+        try:
+            action()
+        except BaseException as error:
+            self.note(error)
+            return False
+        return True
+
+    def step(self, label, action):
+        """Release one resource. When that fails, it is named as unconfirmed."""
+        if self.attempt(action):
+            return True
+        self.unconfirmed.append(label)
+        return False
+
+    def hold(self, label, release):
+        """Take over one resource, to be released by ``release()``. Return the label."""
+        self._held.append((label, release))
+        return label
+
+    def descriptor(self, descriptor):
+        """Take over a descriptor that was just opened."""
+        return self.hold(descriptor, lambda: os.close(descriptor))
+
+    def holds(self, label):
+        return any(held == label for held, _ in self._held)
+
+    def release(self, label):
+        """Release one held resource now, once. Return whether that was confirmed."""
+        for position, (held, release) in enumerate(self._held):
+            if held == label:
+                del self._held[position]
+                return self.step(label, release)
+        return True
+
+    def release_all(self):
+        """Release everything still held, the latest first."""
+        while self._held:
+            label, release = self._held.pop()
+            self.step(label, release)
+
+    def give(self, label):
+        """Hand a resource back to the caller, unless something has gone wrong meanwhile.
+
+        After a failure the keeper holds on to it and releases it with the rest.
+        """
+        if self.error is None and self.interruption is None:
+            self._held = [entry for entry in self._held if entry[0] != label]
+        return label
+
+    def settle(self, first=None, failure=None):
+        """Raise what the rules require once everything is released, or return.
+
+        ``first`` is the error of the operation itself, which the caller raises again
+        when this returns. When it is an interruption, it passes as it is. An
+        interruption met while releasing is raised instead, with the ordinary error
+        that came before it as its cause: the operation's, or else the first of a
+        release. Without an error of the operation, an ordinary error of a release
+        fails the operation with a fixed error, ``failure()`` or the keeper's own.
+        """
+        self.operation(first)
+        if first is not None and not isinstance(first, Exception):
+            return
+        later = self.interruption
+        if later is not None:
+            # Its cause is the first ordinary error that came before it, if there is one.
+            before = self._order[: [known is later for known in self._order].index(True)]
+            ordinary = [known for known in before if isinstance(known, Exception)]
+            raise later from (ordinary[0] if ordinary else None)
+        if first is None and self.error is not None:
+            raise (failure or self._failure)() from None
+
+    def abort(self, first):
+        """The operation failed with ``first``: release everything, then settle."""
+        self.operation(first)
+        self.release_all()
+        self.settle(first)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, first, traceback):
+        self.operation(first)
+        self.release_all()
+        self.settle(first)
+        return False
+
+
+class ReleaseFailed(ValueError):
+    """Nothing was wrong with what was asked, but something could not be released."""
+
+
+def _closing(message):
+    """Releases for one call of this module. A failed release alone gives this fixed error."""
+    return Releases(lambda: ReleaseFailed(message))
+
+
 def canonical_json(value):
     """Serialize a new v0.3 record: sorted keys, compact separators, ASCII, one final LF."""
     text = json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
@@ -208,24 +340,24 @@ def private_path(value):
 
 
 def open_directory(path):
-    """Open a private directory by walking each component without following a link."""
+    """Open a private directory by walking each component without following a link.
+
+    Each directory is handed to the keeper before the next one is opened and before
+    its parent is closed, so that no failure on the way leaves one open.
+    """
     if not private_path(path):
         raise ValueError("A private path is not written canonically")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        descriptor = os.open("/", flags)
-    except OSError:
-        raise ValueError("A private directory is missing or reached through a link") from None
-    for part in path.split("/")[1:]:
+    with _closing("A private directory could not be closed") as held:
         try:
-            child = os.open(part, flags, dir_fd=descriptor)
+            descriptor = held.descriptor(os.open("/", flags))
+            for part in path.split("/")[1:]:
+                child = held.descriptor(os.open(part, flags, dir_fd=descriptor))
+                held.release(descriptor)
+                descriptor = child
         except OSError:
             raise ValueError("A private directory is missing or reached through a link") from None
-        finally:
-            # The parent is closed whether or not the next component opened.
-            os.close(descriptor)
-        descriptor = child
-    return descriptor
+        return held.give(descriptor)
 
 
 def open_child(directory, name):
@@ -242,20 +374,22 @@ def read_regular(directory, name):
     """Read a regular file by name inside an open directory. Return bytes and file identity."""
     if type(name) is not str or not NAME.fullmatch(name) or name in (".", ".."):
         raise ValueError("A file name is not written canonically")
-    try:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    except OSError:
-        raise ValueError("A required file is missing or is a link") from None
-    try:
-        details = os.fstat(descriptor)
-        if not stat.S_ISREG(details.st_mode):
-            raise ValueError("A required file is not a regular file")
-        with os.fdopen(os.dup(descriptor), "rb") as stream:
-            return stream.read(), (details.st_dev, details.st_ino)
-    except OSError:
-        raise ValueError("A required file could not be read") from None
-    finally:
-        os.close(descriptor)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with _closing("A required file could not be closed") as held:
+        try:
+            descriptor = held.descriptor(os.open(name, flags, dir_fd=directory))
+        except OSError:
+            raise ValueError("A required file is missing or is a link") from None
+        try:
+            details = os.fstat(descriptor)
+            if not stat.S_ISREG(details.st_mode):
+                raise ValueError("A required file is not a regular file")
+            chunks = []
+            while chunk := os.read(descriptor, 1 << 20):
+                chunks.append(chunk)
+        except OSError:
+            raise ValueError("A required file could not be read") from None
+        return b"".join(chunks), (details.st_dev, details.st_ino)
 
 
 def read_private_file(path):
@@ -265,21 +399,19 @@ def read_private_file(path):
     parent, _, name = path.rpartition("/")
     if not parent:
         raise ValueError("A private file must be inside a directory")
-    directory = open_directory(parent)
-    try:
+    with _closing("A private directory could not be closed") as held:
+        directory = held.descriptor(open_directory(parent))
         return read_regular(directory, name)[0]
-    finally:
-        os.close(directory)
 
 
 def _write_new(directory, name, raw):
-    descriptor = os.open(
-        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444, dir_fd=directory
-    )
-    with os.fdopen(descriptor, "wb") as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with Releases(PublicationInterrupted) as held:
+        descriptor = held.descriptor(os.open(name, flags, 0o444, dir_fd=directory))
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(descriptor, view) :]
+        os.fsync(descriptor)
 
 
 def _require_absent(directory, name):
