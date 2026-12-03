@@ -1933,7 +1933,7 @@ def test_tag_is_read_whether_or_not_anything_was_authorized(chain, monkeypatch, 
     monkeypatch.setattr(approvals._StrictGit, "finish", finish)
     result = approvals.read_tag(checkout, reader)
     assert events == ["reader", "finish"]
-    assert sorted(vars(result)) == sorted(TAG_FIELDS)
+    assert sorted(result._fields) == sorted(TAG_FIELDS)
     assert result.pin == last and result.head == chain.revision and result.status == b""
     assert (result.tag_object, result.revision) == (chain.tag_object, chain.revision)
     # What the tag decides of the identity. There is no build yet, so it is not one.
@@ -1946,8 +1946,8 @@ def test_tag_is_read_whether_or_not_anything_was_authorized(chain, monkeypatch, 
     assert result.expectation == EXPECTATION and result.extra == b"release\n"
     assert approvals.read_tag(checkout).extra is None
     # The pins of the module are not handed out themselves.
-    result.tag_identity["profiles"]["gb10"]["sha256"] = SHA
-    result.tag_identity["registrations"]["scope"]["sha256"] = SHA
+    handed = result.tag_identity
+    handed["profiles"]["gb10"]["sha256"] = handed["registrations"]["scope"]["sha256"] = SHA
     assert approvals.PROFILES["gb10"]["sha256"] != SHA
     assert approvals.REGISTRATIONS["scope"]["sha256"] != SHA
 
@@ -2065,6 +2065,66 @@ def test_tag_is_not_returned_when_any_check_fails(tmp_path, monkeypatch, change)
     assert called == [] and len(readers) == (change != "expectation-missing")
     for git in readers:
         assert unusable(git)
+
+
+def nested(value):
+    """Every dict and list inside a value, itself included."""
+    if type(value) in (dict, list, tuple):
+        inner = value.values() if type(value) is dict else value
+        return [value] * (type(value) is not tuple) + [x for item in inner for x in nested(item)]
+    return []
+
+
+@pytest.mark.parametrize("kind", ("tag", "matrix", "geometry", "freeze"))
+def test_verified_result_cannot_be_changed_in_any_way(chain, kind):
+    """Not by assignment, deletion, its instance dictionary, its class or what it handed out."""
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    checkout = chain.at_tag()
+    extra = {"kept": ["by the caller"]}
+
+    def read():
+        if kind == "tag":
+            return approvals.read_tag(checkout, lambda *a: extra)
+        return approvals.read_authority(checkout, kind, lambda *a: extra)
+
+    result, again = read(), read()
+    names = sorted(result._fields)
+    assert names == sorted(again._fields) and "pin" in names and "extra" in names
+    before = {name: json.dumps(repr(getattr(result, name))) for name in names}
+    for name in names:
+        with pytest.raises(AttributeError, match="read-only"):
+            setattr(result, name, None)
+        with pytest.raises(AttributeError, match="read-only"):
+            delattr(result, name)
+    with pytest.raises(AttributeError, match="read-only"):
+        result.other = 1
+    with pytest.raises(AttributeError, match="read-only"):
+        del result.other
+    # There is no instance dictionary to write into, and the class cannot be exchanged.
+    with pytest.raises(TypeError):
+        vars(result)
+    assert not hasattr(result, "__dict__")
+    for name, value in (("__dict__", {}), ("__class__", approvals.Authority), ("_fields", {})):
+        with pytest.raises(AttributeError, match="read-only"):
+            setattr(result, name, value)
+    with pytest.raises(AttributeError, match="read-only"):
+        del result._fields
+    # Whatever a field hands out is a copy of its own, all the way down.
+    changed = 0
+    for name in names:
+        if name == "extra":
+            continue
+        handed = getattr(result, name)
+        for part in nested(handed):
+            part.clear()
+            changed += 1
+        assert json.dumps(repr(getattr(result, name))) == before[name]
+        assert getattr(result, name) == getattr(again, name)
+    assert changed >= (5 if kind == "tag" else 20)
+    assert (result.revision, result.pin) == (chain.revision, chain.commits["prediction"])
+    # What the caller's own reader returned is handed back as it is.
+    assert result.extra is extra
 
 
 def test_history_given_to_a_tag_reader_answers_nothing_afterwards(chain):

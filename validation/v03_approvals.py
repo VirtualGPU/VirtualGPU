@@ -1471,20 +1471,48 @@ def stage_deployment_sha256(stage, record):
     return record["deployment_sha256"]
 
 
+def _own(value):
+    """A separate copy of a verified value: its dicts, lists and tuples, all the way down."""
+    if type(value) is dict:
+        return {key: _own(item) for key, item in value.items()}
+    if type(value) in (list, tuple):
+        return type(value)(_own(item) for item in value)
+    return value
+
+
 class _Verified:
-    """A read-only result that only this module creates, after its reader ended cleanly."""
+    """A read-only result that only this module creates, after its reader ended cleanly.
+
+    It has no instance dictionary. No field can be set, replaced or deleted, and each
+    reading of a field hands out a copy of its own, so that changing what was handed
+    out changes neither the result nor a later reading. ``extra`` is the exception:
+    it is whatever the caller's reader returned, handed back as it is.
+    """
+
+    __slots__ = ("_fields",)
 
     def __init__(self, token, **fields):
         if token is not _INTERNAL:
             raise AuthorityError("An authority result is created by reading the authority")
-        self.__dict__.update(fields)
+        object.__setattr__(self, "_fields", fields)
+
+    def __getattr__(self, name):
+        fields = object.__getattribute__(self, "_fields")
+        if name not in fields:
+            raise AttributeError(name)
+        return fields[name] if name == "extra" else _own(fields[name])
 
     def __setattr__(self, name, value):
+        raise AttributeError("An authority result is read-only")
+
+    def __delattr__(self, name):
         raise AttributeError("An authority result is read-only")
 
 
 class Authority(_Verified):
     """What one stage may rely on after history was read and its reader ended cleanly."""
+
+    __slots__ = ()
 
 
 class TagAuthority(_Verified):
@@ -1493,6 +1521,8 @@ class TagAuthority(_Verified):
     It is not an ``Authority`` and carries no identity, authorization, record or deployment.
     Whatever needs an authorized stage requires ``type(value) is Authority``.
     """
+
+    __slots__ = ()
 
 
 def _read(checkout, path, verify, clean, reader):
