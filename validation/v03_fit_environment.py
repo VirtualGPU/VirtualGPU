@@ -236,6 +236,7 @@ def _dependency_pins(rows):
     if type(rows) is not list:
         raise ValueError("The tagged dependency wheel list is invalid")
     pins = {}
+    normalized_names = set()
     for row in rows:
         _shape(row, ("distribution", "version", "wheel_sha256", "roles"), "dependency wheel pin")
         distribution = row["distribution"]
@@ -243,13 +244,16 @@ def _dependency_pins(rows):
             type(distribution) is not str
             or not distribution
             or distribution in pins
-            or distribution in ("numpy", "virtualgpu")
             or type(row["version"]) is not str
             or not row["version"]
             or not _digest(row["wheel_sha256"])
             or type(row["roles"]) is not list
         ):
             raise ValueError("The tagged dependency wheel pin is invalid")
+        normalized_name = re.sub(r"[-_.]+", "-", distribution).lower()
+        if normalized_name in normalized_names or normalized_name in ("numpy", "virtualgpu"):
+            raise ValueError("The tagged dependency wheel pin is invalid")
+        normalized_names.add(normalized_name)
         members = set()
         for role in row["roles"]:
             _shape(role, ("distribution", "member", "sha256"), "dependency native role")

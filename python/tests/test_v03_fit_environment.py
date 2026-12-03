@@ -683,6 +683,81 @@ def test_dependency_path_order_requires_every_wheel_root_once(monkeypatch):
         environment._import_paths(good, default, wheel, formal, checkout, ("/formal/child",))
 
 
+def _dependency_pin(distribution, roles=()):
+    return {
+        "distribution": distribution,
+        "version": "1",
+        "wheel_sha256": "a" * 64,
+        "roles": list(roles),
+    }
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("Sample", "sample"),
+        ("sample-pkg", "sample_pkg"),
+        ("sample-pkg", "sample.__--pkg"),
+        ("Example.__--Package", "example_package"),
+    ],
+)
+def test_dependency_pin_rejects_pep503_aliases(names):
+    with pytest.raises(ValueError, match="dependency wheel pin is invalid"):
+        environment._dependency_pins([_dependency_pin(name) for name in sorted(names)])
+
+
+@pytest.mark.parametrize("name", ["numpy", "NumPy", "virtualgpu", "VirtualGPU"])
+def test_dependency_pin_rejects_reserved_names_after_normalization(name):
+    with pytest.raises(ValueError, match="dependency wheel pin is invalid"):
+        environment._dependency_pins([_dependency_pin(name)])
+
+
+def test_dependency_paths_still_match_exact_declared_names():
+    names = ["Example__Package", "example-other"]
+    pins = environment._dependency_pins([_dependency_pin(name) for name in names])
+    rows = [
+        {"distribution": name, "wheel": f"/wheels/wheel-{i}.whl", "root": f"/extract/root-{i}"}
+        for i, name in enumerate(names)
+    ]
+    assert list(pins) == names
+    assert environment._dependency_paths(rows, pins) == tuple(
+        (row, pins[name]) for row, name in zip(rows, names)
+    )
+    with pytest.raises(ValueError, match="differ from the tagged pins"):
+        environment._dependency_paths(
+            [{**rows[0], "distribution": "example-package"}, rows[1]], pins
+        )
+
+
+def test_private_dependency_paths_reject_duplicate_distributions():
+    pins = environment._dependency_pins([_dependency_pin("example")])
+    rows = [
+        {"distribution": "example", "wheel": f"/wheels/wheel-{i}.whl", "root": f"/extract/root-{i}"}
+        for i in range(2)
+    ]
+    with pytest.raises(ValueError, match="differ from the tagged pins"):
+        environment._dependency_paths(rows, pins)
+
+
+@pytest.mark.parametrize("fault", [None, "role-alias", "role-repeat", "member-repeat"])
+def test_tagged_dependency_roles_match_distribution_and_unique_members(fault):
+    distribution = "Sample__Package"
+    first = {"distribution": distribution, "member": "sample/one.so", "sha256": "b" * 64}
+    second = {"distribution": distribution, "member": "sample/two.so", "sha256": "c" * 64}
+    choices = {
+        None: (first, second),
+        "role-alias": ({**first, "distribution": "sample-package"}, second),
+        "role-repeat": (first, first.copy()),
+        "member-repeat": (first, {**first, "sha256": "c" * 64}),
+    }
+    pin = _dependency_pin(distribution, choices[fault])
+    if fault is None:
+        assert environment._dependency_pins([pin]) == {distribution: pin}
+    else:
+        with pytest.raises(ValueError, match="dependency native role is invalid"):
+            environment._dependency_pins([pin])
+
+
 def test_dependency_cannot_shadow_standard_library():
     with pytest.raises(ValueError, match="shadowing importable"):
         environment._require_disjoint_wheel_modules({"/dependency": {"argparse.py": ()}})
