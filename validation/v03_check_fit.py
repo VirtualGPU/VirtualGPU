@@ -31,36 +31,44 @@ DECISIONS-11/11A, and DECISIONS-16):
   - Strict v10 Stage 1 and Stage 2 receipt schema validators (shape/semantic
     checks only; does not replace full comparison or v9 cross-checks)
 
-Formal Stage 1/2 comparison entry points and historical source R/K & R04/R05
-checks are intentionally NOT exposed in Part 1.
+Formal Stage 1/2 comparison entry points follow SCHEMAS-v10, DECISIONS-17A/19B/28/29/33:
+  - Exit codes: 0 = PASS receipt published; 1 = FAIL receipt published (only indicates
+    comparison failure when the comparison receipt has been published); 2 = CLI, bootstrap,
+    input-gate, environment, or implementation-conflict error (no receipt published);
+    130 = KeyboardInterrupt.
+  - Limitation: SIGINT arriving during CPython interpreter startup before this module
+    begins executing cannot be intercepted by Python code.
 """
 
 from __future__ import annotations
 
-import _imp
-import ast
-from collections import deque
-import copy
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, Overflow as DecOverflow, ROUND_HALF_EVEN, localcontext
-import hashlib
-import importlib.machinery
-import json
-import math
-import os
-import platform
-import re
-import secrets
-import selectors
-import signal
-import stat
-import statistics
-import struct
-import subprocess
-import sys
-import sysconfig
-import traceback
-from typing import Any, Callable
+try:
+    import _imp
+    import ast
+    from collections import deque
+    import copy
+    from datetime import datetime, timezone
+    from decimal import Decimal, InvalidOperation, Overflow as DecOverflow, ROUND_HALF_EVEN, localcontext
+    import hashlib
+    import importlib.machinery
+    import json
+    import math
+    import os
+    import platform
+    import re
+    import secrets
+    import selectors
+    import signal
+    import stat
+    import statistics
+    import struct
+    import subprocess
+    import sys
+    import sysconfig
+    import traceback
+    from typing import Any, Callable
+except KeyboardInterrupt:
+    raise SystemExit(130) from None
 
 
 def _get_fit_checker() -> Any:
@@ -3741,6 +3749,7 @@ def bootstrap_checker_context(
     validate_private_abs_path(running_checkout, label="bootstrap.running_checkout")
 
     verify_default_sys_path(default_sys_path, expected_checkout=running_checkout)
+    _verify_no_validation_shadowing(running_checkout)
     _get_fit_checker()
     verify_preauth_loaded_modules(running_checkout)
 
@@ -4359,8 +4368,61 @@ def _resolve_running_checkout() -> str:
     return module_file[:-len(suffix)]
 
 
+def _verify_no_validation_shadowing(checkout: str) -> None:
+    """Refuse validation.* / validation/__init__.* shadowing or non-directory validation/ (DECISIONS-33)."""
+    co_parts = validate_private_abs_path(checkout, label="bootstrap.checkout")
+    suffixes = importlib.machinery.all_suffixes()
+    co_fd, _ = _open_dir_nofollow_parts(co_parts)
+    val_fd: int | None = None
+    try:
+        for suf in suffixes:
+            cand = f"validation{suf}"
+            try:
+                os.lstat(cand, dir_fd=co_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: lstat failed for {cand}") from exc
+            else:
+                raise CheckError(f"bootstrap.validation: shadowing entry at checkout root rejected: {cand}")
+
+        try:
+            st = os.lstat("validation", dir_fd=co_fd)
+        except OSError as exc:
+            raise CheckError("bootstrap.validation: checkout/validation directory missing") from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise CheckError("bootstrap.validation: checkout/validation must be a real directory")
+        try:
+            val_fd = os.open("validation", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=co_fd)
+        except OSError as exc:
+            raise CheckError("bootstrap.validation: checkout/validation failed no-follow open") from exc
+
+        for suf in suffixes:
+            cand_init = f"__init__{suf}"
+            try:
+                os.lstat(cand_init, dir_fd=val_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: lstat failed for validation/{cand_init}") from exc
+            else:
+                raise CheckError(
+                    f"bootstrap.validation: shadowing validation/__init__ rejected: {cand_init}"
+                )
+    finally:
+        if val_fd is not None:
+            try:
+                os.close(val_fd)
+            except OSError:
+                pass
+        try:
+            os.close(co_fd)
+        except OSError:
+            pass
+
+
 def prepare_entry_sys_path() -> tuple[str, list[str]]:
-    """Record -I -S -B default sys.path, append checkout last, then load pre-authorized checker module."""
+    """Record -I -S -B default sys.path, verify no validation shadowing, append checkout last, then load checker."""
     verify_isolated_startup_flags()
     verify_no_forbidden_preauth_modules()
     running_checkout = _resolve_running_checkout()
@@ -4368,6 +4430,7 @@ def prepare_entry_sys_path() -> tuple[str, list[str]]:
     verify_default_sys_path(default_sys_path)
     if running_checkout in default_sys_path:
         raise CheckError("import_paths.default_sys_path: must not contain checkout")
+    _verify_no_validation_shadowing(running_checkout)
     sys.path.append(running_checkout)
     _get_fit_checker()
     return running_checkout, default_sys_path
@@ -6231,7 +6294,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_run_capped_git",),
-        "lineno": 2054,
+        "lineno": 2062,
         "col_offset": 15,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -6243,7 +6306,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_CatFileBatch", "__init__"),
-        "lineno": 2183,
+        "lineno": 2191,
         "col_offset": 25,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -6472,13 +6535,34 @@ def _write_private_failure_once(
         return
 
 
+def _write_public_error(message: str) -> None:
+    """Write a single fixed public error line to stderr, ignoring closed or broken stderr."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    line = f"{message}\n"
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            stream.write(line)
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+        return
+    try:
+        os.write(fd, line.encode("utf-8"))
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     """Formal CLI entry point for ``python -I -S -B <checkout>/validation/v03_check_fit.py``."""
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     try:
         subcommand, stage, deployment_path = parse_cli_args(raw_argv)
     except CheckError:
-        sys.stderr.write(f"{PUBLIC_ERR_INVALID_ARGS}\n")
+        _write_public_error(PUBLIC_ERR_INVALID_ARGS)
         return EXIT_ERROR
 
     ctx: dict[str, Any] | None = None
@@ -6490,9 +6574,9 @@ def main(argv: list[str] | None = None) -> int:
             default_sys_path=default_sys_path,
         )
         return _run_stage_comparison(subcommand, ctx)
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         raise
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         if ctx is not None:
             priv_dir = ctx.get("private_dir")
             if isinstance(priv_dir, VerifiedDirectory):
@@ -6502,7 +6586,7 @@ def main(argv: list[str] | None = None) -> int:
                     public_reason=PUBLIC_ERR_CHECK_FAILED,
                     exc=exc,
                 )
-        sys.stderr.write(f"{PUBLIC_ERR_CHECK_FAILED}\n")
+        _write_public_error(PUBLIC_ERR_CHECK_FAILED)
         return EXIT_ERROR
     finally:
         if ctx is not None:

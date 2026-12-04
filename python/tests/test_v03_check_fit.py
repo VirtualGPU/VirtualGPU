@@ -7526,6 +7526,7 @@ def test_p2_c1_prepare_entry_sys_path_and_main_lifecycle(
     monkeypatch.setattr(entry, "verify_isolated_startup_flags", lambda: None)
     monkeypatch.setattr(entry, "verify_no_forbidden_preauth_modules", lambda: None)
     monkeypatch.setattr(entry, "verify_default_sys_path", lambda p, **_kw: list(p))
+    monkeypatch.setattr(entry, "_verify_no_validation_shadowing", lambda _co: None)
     monkeypatch.setattr(entry, "_get_fit_checker", lambda: object())
 
     monkeypatch.setattr(sys, "path", ["/usr/lib/python3.12", fake_checkout])
@@ -7591,12 +7592,14 @@ def test_p2_c1_prepare_entry_sys_path_and_main_lifecycle(
     assert pub.closed and priv.closed
 
     def _sysexit(_sub, _ctx):
-        raise SystemExit(7)
+        raise SystemExit(0)
 
     pub, priv = _run_main_with(_sysexit)
-    with pytest.raises(SystemExit) as exc_info:
-        entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
-    assert exc_info.value.code == 7
+    rc_se = entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    cap_se = capsys.readouterr()
+    assert rc_se == entry.EXIT_ERROR
+    assert cap_se.out == ""
+    assert cap_se.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
     assert pub.closed and priv.closed
 
 
@@ -8887,3 +8890,135 @@ def test_p2_c5_checker_closure_scanner_and_launch_registry(tmp_path: Path):
             roots=["python/tests/test_v03_check_fit.py"],
             approved_sites=[],
         )
+
+
+def test_p2_b1_b2_b3_b4_review_fixes(tmp_path: Path):
+    entry_file = Path(entry.__file__).resolve()
+    checker_file = entry_file.parent / "v03_fit_checker.py"
+
+    # B1 (DECISIONS-33): untracked validation.py (sys.exit(0)), validation.pyc, validation/__init__.py,
+    # and symlinked validation/ must all be refused with exit code 2, fixed stderr, and no partial output.
+    for case_name, setup_fn in (
+        (
+            "shadow_py",
+            lambda co: (co / "validation.py").write_text(
+                "import sys\nsys.exit(0)\n", encoding="utf-8"
+            ),
+        ),
+        (
+            "shadow_pyc",
+            lambda co: (co / "validation.pyc").write_bytes(b"fake"),
+        ),
+        (
+            "shadow_init_py",
+            lambda co: (co / "validation" / "__init__.py").write_text(
+                "import sys\nsys.exit(0)\n", encoding="utf-8"
+            ),
+        ),
+    ):
+        co = tmp_path / case_name
+        (co / "validation").mkdir(parents=True)
+        shutil.copy2(entry_file, co / "validation" / "v03_check_fit.py")
+        shutil.copy2(checker_file, co / "validation" / "v03_fit_checker.py")
+        setup_fn(co)
+        proc = subprocess.run(
+            [
+                NO_SYMLINK_PYTHON,
+                "-I",
+                "-S",
+                "-B",
+                str(co / "validation" / "v03_check_fit.py"),
+                "stage1",
+                "--deployment",
+                str(tmp_path / "v03-matrix-deployment.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (case_name, proc.returncode, proc.stderr)
+        assert proc.stdout == ""
+        assert proc.stderr == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+
+    # B1: symlinked validation/ directory rejected by _verify_no_validation_shadowing
+    sym_co = tmp_path / "sym_val"
+    real_val = tmp_path / "real_val_target"
+    real_val.mkdir()
+    sym_co.mkdir()
+    (sym_co / "validation").symlink_to(real_val)
+    with pytest.raises(entry.CheckError, match="must be a real directory"):
+        entry._verify_no_validation_shadowing(str(sym_co))
+
+    # B3: closed stderr must still exit 2 (not 1) for both invalid args and runtime failure
+    for cli_args in (
+        ["stage1"],
+        ["stage1", "--deployment", str(tmp_path / "v03-matrix-deployment.json")],
+    ):
+        proc_closed = subprocess.run(
+            [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(entry_file), *cli_args],
+            capture_output=True,
+            preexec_fn=lambda: os.close(2),
+            check=False,
+        )
+        assert proc_closed.returncode == 2, (cli_args, proc_closed.returncode)
+        assert proc_closed.stdout == b""
+
+    # B2 & B4: real -I -S -B file entry receiving SIGINT / KeyboardInterrupt exits literal 130 with empty stderr
+    # B2: top-level import KeyboardInterrupt exits literal 130 without traceback or checkout path
+    src_text = entry_file.read_text(encoding="utf-8")
+    b2_co = tmp_path / "b2_interrupt"
+    (b2_co / "validation").mkdir(parents=True)
+    b2_entry = b2_co / "validation" / "v03_check_fit.py"
+    b2_entry.write_text(
+        src_text.replace("    import traceback\n", "    raise KeyboardInterrupt()\n", 1),
+        encoding="utf-8",
+    )
+    proc_b2 = subprocess.run(
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            str(b2_entry),
+            "stage1",
+            "--deployment",
+            str(tmp_path / "v03-matrix-deployment.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_b2.returncode == 130
+    assert proc_b2.stdout == ""
+    assert proc_b2.stderr == ""
+
+    # B4: real file entry __main__ KeyboardInterrupt during execution exits literal 130 with empty stderr
+    b4_co = tmp_path / "b4_interrupt"
+    (b4_co / "validation").mkdir(parents=True)
+    b4_entry = b4_co / "validation" / "v03_check_fit.py"
+    b4_entry.write_text(
+        src_text.replace(
+            "        _, default_sys_path = prepare_entry_sys_path()\n",
+            "        raise KeyboardInterrupt()\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    proc_b4 = subprocess.run(
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            str(b4_entry),
+            "stage1",
+            "--deployment",
+            str(tmp_path / "v03-matrix-deployment.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_b4.returncode == 130
+    assert proc_b4.stdout == ""
+    assert proc_b4.stderr == ""
