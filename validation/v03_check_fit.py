@@ -41,7 +41,7 @@ import _imp
 from collections import deque
 import copy
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow as DecOverflow, ROUND_HALF_EVEN, localcontext
 import hashlib
 import importlib.machinery
 import json
@@ -4370,7 +4370,9 @@ def _run_stage_comparison(subcommand: str, ctx: dict[str, Any]) -> int:
     """Dispatch verified stage context to comparison logic."""
     if subcommand == "stage1":
         return evaluate_and_publish_stage1(ctx)
-    raise CheckError(f"entry: {subcommand} comparison not yet enabled")
+    if subcommand == "stage2":
+        return evaluate_and_publish_stage2(ctx)
+    raise CheckError(f"entry: unknown subcommand {subcommand!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -5553,6 +5555,609 @@ def evaluate_and_publish_stage1(
         STAGE1_RECEIPT_FILENAME,
         receipt,
         role="stage1_receipt",
+    )
+    return EXIT_PASS if overall_pass else EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
+# §6 & §7 Stage 2 fit bundle gate, Class A + Class B comparison & publication
+# ---------------------------------------------------------------------------
+
+BUNDLE_TARGET_FORMULA = "log(max(((measured_ns - launch_ns) / waves) / wave_floor_ns, 1.0))"
+BUNDLE_NORMALIZATION = "feature_mean_population_std"
+BUNDLE_RIDGE_PENALTY = 1.0
+FIT_BUNDLE_FILENAME = "v03-fit-bundle.json"
+FIT_ENV_RECEIPT_FILENAME = "v03-fit-environment-receipt.json"
+
+
+def load_and_verify_stage1_pass_receipt(
+    public_dir: VerifiedDirectory,
+    *,
+    matrix_auth: dict[str, Any],
+    fit_auth: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Load and verify v03-fit-stage1-receipt.json bound by fit authorization (must be PASS)."""
+    s1_ref = validate_ref(
+        fit_auth["stage1_receipt"],
+        expected_path=STAGE1_RECEIPT_FILENAME,
+        label="fit_auth.stage1_receipt",
+    )
+    s1_obj, s1_sha, _ = _read_verified_public_json(
+        public_dir,
+        STAGE1_RECEIPT_FILENAME,
+        expected_sha256=s1_ref["sha256"],
+        role="stage1_receipt",
+    )
+    validate_stage1_receipt(s1_obj)
+    if s1_obj["status"] != "PASS":
+        raise CheckError("stage1_receipt: Stage 2 requires Stage 1 status == 'PASS'")
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if s1_obj["identity"] != expected_identity:
+        raise CheckError("stage1_receipt.identity: disagrees with authorization")
+    if s1_obj["comparison_code_sha256"] != matrix_auth["comparison_code_sha256"]:
+        raise CheckError("stage1_receipt.comparison_code_sha256: disagrees with matrix authorization")
+    if s1_obj["matrix_run"] != fit_auth["matrix_run"]:
+        raise CheckError("stage1_receipt.matrix_run: disagrees with fit authorization")
+    if s1_obj["matrix"] != fit_auth["matrix"]:
+        raise CheckError("stage1_receipt.matrix: disagrees with fit authorization")
+    if s1_obj["row_inventory"] != fit_auth["row_inventory"]:
+        raise CheckError("stage1_receipt.row_inventory: disagrees with fit authorization")
+    return s1_obj, s1_sha
+
+
+def validate_fit_bundle(
+    obj: Any,
+    *,
+    matrix_auth: dict[str, Any],
+    fit_auth: dict[str, Any],
+    fit_env_receipt_ref: dict[str, str],
+) -> dict[str, Any]:
+    """Validate v03-fit-bundle.json exact schema, bindings, settings, targets, and positive scales (§7)."""
+    rec = _require_exact_keys(
+        obj,
+        frozenset(
+            {
+                "identity",
+                "historical_inputs_sha256",
+                "fit_code_sha256",
+                "matrix",
+                "row_inventory",
+                "environment_receipt",
+                "build_receipt",
+                "sources",
+                "settings",
+                "fits",
+            }
+        ),
+        label="fit_bundle",
+    )
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if validate_identity(rec["identity"], label="fit_bundle.identity") != expected_identity:
+        raise CheckError("fit_bundle.identity: disagrees with authorization")
+    if rec["historical_inputs_sha256"] != HISTORICAL_INPUTS_SHA256:
+        raise CheckError("fit_bundle.historical_inputs_sha256: mismatch")
+    if rec["fit_code_sha256"] != matrix_auth["fit_code_sha256"]:
+        raise CheckError("fit_bundle.fit_code_sha256: disagrees with matrix authorization")
+    if validate_ref(rec["matrix"], label="fit_bundle.matrix") != fit_auth["matrix"]:
+        raise CheckError("fit_bundle.matrix: disagrees with fit authorization")
+    if validate_ref(rec["row_inventory"], label="fit_bundle.row_inventory") != fit_auth["row_inventory"]:
+        raise CheckError("fit_bundle.row_inventory: disagrees with fit authorization")
+    if validate_ref(rec["environment_receipt"], label="fit_bundle.environment_receipt") != fit_env_receipt_ref:
+        raise CheckError("fit_bundle.environment_receipt: disagrees with fit environment receipt")
+    if validate_ref(rec["build_receipt"], label="fit_bundle.build_receipt") != matrix_auth["build_receipt"]:
+        raise CheckError("fit_bundle.build_receipt: must byte-bind the exact matrix build_receipt ref")
+
+    sources = _require_exact_keys(
+        rec["sources"], frozenset(SOURCE_EXPECTED_META.keys()), label="fit_bundle.sources"
+    )
+    for src, (exp_fam, exp_dev, exp_spl) in SOURCE_EXPECTED_META.items():
+        s_obj = _require_exact_keys(
+            sources[src],
+            frozenset({"family", "device", "original_split", "rows"}),
+            label=f"fit_bundle.sources.{src}",
+        )
+        if (
+            s_obj["family"] != exp_fam
+            or s_obj["device"] != exp_dev
+            or s_obj["original_split"] != exp_spl
+            or not is_exact_int(s_obj["rows"])
+            or s_obj["rows"] != SOURCE_EXPECTED_COUNTS[src]
+        ):
+            raise CheckError(f"fit_bundle.sources.{src}: metadata or row count mismatch")
+
+    settings = _require_exact_keys(
+        rec["settings"],
+        frozenset({"target", "normalization", "ridge_penalty"}),
+        label="fit_bundle.settings",
+    )
+    if settings["target"] != BUNDLE_TARGET_FORMULA:
+        raise CheckError("fit_bundle.settings.target: mismatch")
+    if settings["normalization"] != BUNDLE_NORMALIZATION:
+        raise CheckError("fit_bundle.settings.normalization: mismatch")
+    if type(settings["ridge_penalty"]) is not float or settings["ridge_penalty"] != BUNDLE_RIDGE_PENALTY:
+        raise CheckError("fit_bundle.settings.ridge_penalty: expected float 1.0")
+
+    fits = _require_exact_keys(rec["fits"], frozenset(EXPECTED_FAMILIES), label="fit_bundle.fits")
+    for fam in EXPECTED_FAMILIES:
+        fe = _require_exact_keys(
+            fits[fam], frozenset({"target", "coefficients"}), label=f"fit_bundle.fits.{fam}"
+        )
+        targets = fe["target"]
+        if type(targets) is not list or len(targets) != FAMILY_ROW_COUNTS[fam]:
+            raise CheckError(f"fit_bundle.fits.{fam}.target: wrong length")
+        for idx, tv in enumerate(targets):
+            if not is_finite_float(tv) or tv < 0.0:
+                raise CheckError(f"fit_bundle.fits.{fam}.target[{idx}]: expected finite nonnegative float")
+        coeffs = _require_exact_keys(
+            fe["coefficients"],
+            frozenset({"center", "scale", "weights", "intercept"}),
+            label=f"fit_bundle.fits.{fam}.coefficients",
+        )
+        width = FAMILY_FEATURE_WIDTH[fam]
+        for vec_name in ("center", "scale", "weights"):
+            vec = coeffs[vec_name]
+            if type(vec) is not list or len(vec) != width:
+                raise CheckError(f"fit_bundle.fits.{fam}.coefficients.{vec_name}: wrong length")
+            for idx, v in enumerate(vec):
+                if not is_finite_float(v):
+                    raise CheckError(
+                        f"fit_bundle.fits.{fam}.coefficients.{vec_name}[{idx}]: expected finite float"
+                    )
+                if vec_name == "scale" and v <= 0.0:
+                    raise CheckError(
+                        f"fit_bundle.fits.{fam}.coefficients.scale[{idx}]: scale must be strictly positive"
+                    )
+        if not is_finite_float(coeffs["intercept"]):
+            raise CheckError(f"fit_bundle.fits.{fam}.coefficients.intercept: expected finite float")
+    return rec
+
+
+def _make_difference(
+    off_d: Decimal,
+    ref_d: Decimal,
+    *,
+    norm_denom: Decimal | None,
+    dec_str_fn: Callable[[Decimal], str],
+) -> tuple[dict[str, str | None], Decimal]:
+    abs_d = abs(off_d - ref_d)
+    rel_d = None if ref_d == 0 else dec_str_fn(abs_d / abs(ref_d))
+    norm_d = abs_d if norm_denom is None else abs_d / norm_denom
+    return (
+        {
+            "official": dec_str_fn(off_d),
+            "reference": dec_str_fn(ref_d),
+            "absolute": dec_str_fn(abs_d),
+            "relative": rel_d,
+            "normalized": dec_str_fn(norm_d),
+        },
+        norm_d,
+    )
+
+
+def compare_stage2_family(
+    official_rows: list[dict[str, Any]],
+    official_inventory: list[dict[str, Any]],
+    ref_rows: list[dict[str, Any]],
+    ref_inventory_map: dict[tuple[str, str, str, str], list[str]],
+    cand_entry: dict[str, Any],
+    *,
+    family: str,
+) -> dict[str, Any]:
+    """Execute full Stage 2 Class A + Class B comparison with v9 cross-checks for one family (§6)."""
+    if family not in EXPECTED_FAMILIES:
+        raise CheckError("stage2.compare: invalid family")
+    expected_n = FAMILY_ROW_COUNTS[family]
+    width = FAMILY_FEATURE_WIDTH[family]
+    if len(official_rows) != expected_n or len(official_inventory) != expected_n or len(ref_rows) != expected_n:
+        raise CheckError(f"stage2.compare.{family}: row count must equal {expected_n}")
+
+    # Stage 2 input gate: keys must agree identically (no coverage FAIL receipt in Stage 2)
+    off_keys = [_row_key_tuple(r) for r in official_rows]
+    ref_keys = [_row_key_tuple(r) for r in ref_rows]
+    if off_keys != ref_keys:
+        raise CheckError(f"stage2.compare.{family}: official and reference keys disagree at input gate")
+    for inv_row in official_inventory:
+        key = _row_key_tuple(inv_row)
+        if key not in ref_inventory_map or inv_row["report_sha256"] != ref_inventory_map[key]:
+            raise CheckError(f"stage2.compare.{family}: row_inventory report_sha256 mismatch")
+
+    fc = _get_fit_checker()
+    official_with_targets = attach_stage2_targets(official_rows, cand_entry["target"])
+
+    # Independently recompute reference targets (uncomputable target fails input gate)
+    ref_with_targets = copy.deepcopy(ref_rows)
+    for idx, r in enumerate(ref_with_targets):
+        try:
+            tval = fc.compute_target(r["measured_ns"], r["tile"])
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError) as exc:
+            raise CheckError(f"stage2.compare.{family}: unable to compute reference target[{idx}]") from exc
+        if not is_finite_float(tval) or tval < 0.0:
+            raise CheckError(f"stage2.compare.{family}: invalid computed reference target[{idx}]")
+        r["target"] = tval
+
+    # Class A (including target) + v9 cross-check
+    a_failures: list[dict[str, Any]] = []
+    for idx, (o_row, r_row) in enumerate(zip(official_with_targets, ref_with_targets)):
+        a_failures.extend(
+            _compare_class_a_pair(o_row, r_row, row_index=idx, width=width, compare_target=True)
+        )
+    a_dedup = {(f["rule"], f["row_index"], f["field"]): f for f in a_failures}
+    a_ordered = sorted(a_dedup.values(), key=_failure_sort_key)
+
+    v9_a = fc.compare_feature_matrices(
+        official_with_targets, ref_with_targets, family=family, require_target=True
+    )
+    if v9_a.get("checked_rows") != expected_n or bool(v9_a.get("pass")) != (len(a_ordered) == 0):
+        raise CheckError(f"stage2.compare.{family}: Class A v9 cross-check conflict")
+    class_a = {
+        "pass": len(a_ordered) == 0,
+        "checked_rows": expected_n,
+        "failures": a_ordered,
+    }
+
+    # Class B: solve 50-digit reference and cross-check every projection against v9
+    try:
+        ref_fit = fc.solve_reference_decimal(ref_with_targets)
+    except (ValueError, ZeroDivisionError, OverflowError, InvalidOperation, DecOverflow) as exc:
+        raise CheckError(f"stage2.compare.{family}: reference Decimal solver failed") from exc
+
+    cand_coeffs = cand_entry["coefficients"]
+    v9_eval = fc.evaluate_candidate_fit(cand_coeffs, ref_fit)
+    v9_metrics = v9_eval.get("metrics_a_to_e")
+    if type(v9_metrics) is not dict:
+        raise CheckError(f"stage2.compare.{family}: v9 evaluate_candidate_fit returned invalid metrics")
+
+    dec_str_fn = fc._dec_str
+    bound_rows = ref_fit["_dec"]["rows"]
+    if len(bound_rows) != expected_n:
+        raise CheckError(f"stage2.compare.{family}: reference snapshot row count mismatch")
+
+    b_failures: list[dict[str, Any]] = []
+    indep_failed_checks: set[str] = set()
+
+    with localcontext() as dctx:
+        dctx.prec = fc.DECIMAL_PREC
+        dctx.rounding = ROUND_HALF_EVEN
+
+        dref = ref_fit["_dec"]
+        c_ref, s_ref, i_ref, w_ref = dref["center"], dref["scale"], dref["intercept"], dref["weights"]
+        c_off = [Decimal.from_float(x) for x in cand_coeffs["center"]]
+        s_off = [Decimal.from_float(x) for x in cand_coeffs["scale"]]
+        i_off = Decimal.from_float(cand_coeffs["intercept"])
+        w_off = [Decimal.from_float(x) for x in cand_coeffs["weights"]]
+
+        center_diffs: list[dict[str, str | None]] = []
+        a_norms: list[Decimal] = []
+        for j in range(width):
+            diff_obj, norm_v = _make_difference(c_off[j], c_ref[j], norm_denom=s_ref[j], dec_str_fn=dec_str_fn)
+            center_diffs.append(diff_obj)
+            a_norms.append(norm_v)
+            if norm_v > FORMAL_EPSILON_DEC:
+                b_failures.append({"rule": "B_a", "row_index": None, "field": f"coefficients.center[{j}]"})
+                indep_failed_checks.add("B_a_center")
+        a_max = max(a_norms)
+
+        scale_diffs: list[dict[str, str | None]] = []
+        b_norms: list[Decimal] = []
+        for j in range(width):
+            diff_obj, norm_v = _make_difference(s_off[j], s_ref[j], norm_denom=s_ref[j], dec_str_fn=dec_str_fn)
+            scale_diffs.append(diff_obj)
+            b_norms.append(norm_v)
+            if norm_v > FORMAL_EPSILON_DEC:
+                b_failures.append({"rule": "B_b", "row_index": None, "field": f"coefficients.scale[{j}]"})
+                indep_failed_checks.add("B_b_scale")
+        b_max = max(b_norms)
+
+        intercept_diff, c_val = _make_difference(i_off, i_ref, norm_denom=None, dec_str_fn=dec_str_fn)
+        if c_val > FORMAL_EPSILON_DEC:
+            b_failures.append({"rule": "B_c", "row_index": None, "field": "coefficients.intercept"})
+            indep_failed_checks.add("B_c_intercept")
+
+        weight_diffs: list[dict[str, str | None]] = []
+        d_norms: list[Decimal] = []
+        for j in range(width):
+            diff_obj, norm_v = _make_difference(w_off[j], w_ref[j], norm_denom=None, dec_str_fn=dec_str_fn)
+            weight_diffs.append(diff_obj)
+            d_norms.append(norm_v)
+            if norm_v > FORMAL_EPSILON_DEC:
+                b_failures.append({"rule": "B_d", "row_index": None, "field": f"coefficients.weights[{j}]"})
+                indep_failed_checks.add("B_d_weights")
+        d_max = max(d_norms)
+
+        # Cross-check independent a..d maxima against v9
+        if (
+            dec_str_fn(a_max) != v9_metrics.get("a_center_max_over_scale")
+            or dec_str_fn(b_max) != v9_metrics.get("b_scale_max_rel")
+            or dec_str_fn(c_val) != v9_metrics.get("c_intercept_abs")
+            or dec_str_fn(d_max) != v9_metrics.get("d_weights_max_abs")
+        ):
+            raise CheckError(f"stage2.compare.{family}: v9 a..d maxima cross-check conflict")
+
+        # Per-row prediction comparison (reuse v9 predict_ns_f64 & predict_ns_dec)
+        e_max = Decimal(0)
+        any_invalid_row = False
+        worst_idx: int | None = None
+        worst_row_key: dict[str, str] | None = None
+
+        for idx, snap_row in enumerate(bound_rows):
+            if _row_key_tuple(snap_row) != off_keys[idx]:
+                raise CheckError(f"stage2.compare.{family}: solver snapshot key mismatch at row {idx}")
+            row_valid = True
+            try:
+                p_f64 = fc.predict_ns_f64(snap_row["tile"], cand_coeffs)
+            except (OverflowError, ZeroDivisionError, ValueError):
+                p_f64 = float("inf")
+            if not (math.isfinite(p_f64) and p_f64 > 0.0):
+                row_valid = False
+
+            po_d: Decimal | None = None
+            pr_d: Decimal | None = None
+            if row_valid:
+                try:
+                    po_d = fc.predict_ns_dec(snap_row["tile"], c_off, s_off, i_off, w_off)
+                    pr_d = fc.predict_ns_dec(snap_row["tile"], c_ref, s_ref, i_ref, w_ref)
+                except (DecOverflow, InvalidOperation, ZeroDivisionError):
+                    row_valid = False
+                else:
+                    if not (po_d.is_finite() and po_d > 0 and pr_d.is_finite() and pr_d > 0):
+                        row_valid = False
+
+            if not row_valid:
+                any_invalid_row = True
+                indep_failed_checks.add("B_e_predict_ns")
+                b_failures.append({"rule": "arithmetic", "row_index": idx, "field": None})
+                continue
+
+            assert po_d is not None and pr_d is not None
+            rel = abs(po_d - pr_d) / pr_d
+            if rel > e_max:
+                e_max = rel
+                worst_idx = idx
+                worst_row_key = {
+                    "source": snap_row["source"],
+                    "case_id": snap_row["case_id"],
+                    "config_id": snap_row["config_id"],
+                    "cache": snap_row["cache"],
+                }
+            if rel > FORMAL_EPSILON_DEC:
+                indep_failed_checks.add("B_e_predict_ns")
+                b_failures.append({"rule": "B_e", "row_index": idx, "field": None})
+
+        # Cross-check structured v9 results (never parse error text)
+        if v9_metrics.get("e_rows_checked") != expected_n:
+            raise CheckError(f"stage2.compare.{family}: v9 e_rows_checked conflict")
+        if set(v9_eval.get("failed_checks", [])) != indep_failed_checks:
+            raise CheckError(f"stage2.compare.{family}: v9 failed_checks conflict")
+        if bool(v9_eval.get("pass")) != (len(b_failures) == 0):
+            raise CheckError(f"stage2.compare.{family}: v9 Class B pass/fail conflict")
+
+        if any_invalid_row:
+            maxima_e_out: str | None = None
+            e_worst_out: dict[str, str] | None = None
+        else:
+            maxima_e_out = dec_str_fn(e_max)
+            e_worst_out = worst_row_key
+            if v9_metrics.get("e_predict_max_rel") != maxima_e_out:
+                raise CheckError(f"stage2.compare.{family}: v9 e_predict_max_rel conflict")
+            v9_worst = v9_metrics.get("e_worst_row")
+            if e_worst_out is None:
+                if v9_worst is not None:
+                    raise CheckError(f"stage2.compare.{family}: v9 e_worst_row conflict (expected null)")
+            else:
+                if (
+                    type(v9_worst) is not dict
+                    or v9_worst.get("row_idx") != worst_idx
+                    or v9_worst.get("rel_diff") != maxima_e_out
+                    or {k: v9_worst.get(k) for k in ("source", "case_id", "config_id", "cache")} != e_worst_out
+                ):
+                    raise CheckError(f"stage2.compare.{family}: v9 e_worst_row conflict")
+
+        b_dedup = {(f["rule"], f["row_index"], f["field"]): f for f in b_failures}
+        b_ordered = sorted(b_dedup.values(), key=_failure_sort_key)
+
+        kappa_inf = v9_eval.get("descriptive_parameters", {}).get("kappa_inf_ref")
+        if not is_valid_decimal_str(kappa_inf):
+            raise CheckError(f"stage2.compare.{family}: missing or invalid kappa_inf_ref")
+        eq_res = v9_eval.get("exact_official_equation_residual")
+        resid_approx = eq_res.get("l2_residual_80digit_approx") if type(eq_res) is dict else None
+        if resid_approx is not None and not is_valid_decimal_str(resid_approx):
+            resid_approx = None
+
+        class_b = {
+            "pass": len(b_ordered) == 0,
+            "checked_rows": expected_n,
+            "failures": b_ordered,
+            "maxima": {
+                "a": dec_str_fn(a_max),
+                "b": dec_str_fn(b_max),
+                "c": dec_str_fn(c_val),
+                "d": dec_str_fn(d_max),
+                "e": maxima_e_out,
+            },
+            "e_worst_row": e_worst_out,
+            "diagnostics": {
+                "center": center_diffs,
+                "scale": scale_diffs,
+                "intercept": intercept_diff,
+                "weights": weight_diffs,
+                "kappa_inf": kappa_inf,
+                "residual_l2_approx": resid_approx,
+            },
+        }
+
+    return {"class_a": class_a, "class_b": class_b}
+
+
+def evaluate_and_publish_stage2(
+    ctx: dict[str, Any],
+    *,
+    reference_data: dict[str, Any] | None = None,
+) -> int:
+    """Execute full Stage 2 comparison, verify after-boundary, and publish private + public receipts."""
+    public_dir: VerifiedDirectory = ctx["public_dir"]
+    private_dir: VerifiedDirectory = ctx["private_dir"]
+    deployment = ctx["deployment"]
+    env_expectation = ctx["env_expectation"]
+    matrix_auth, matrix_auth_ref = ctx["authorizations"]["matrix"]
+    fit_auth, fit_auth_ref = ctx["authorizations"]["fit"]
+
+    # 1. Verify build receipt and formal wheel archive SHA
+    verify_build_receipt(
+        public_dir,
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+
+    # 2. Verify Stage 1 PASS receipt bound by fit authorization
+    s1_obj, s1_sha = load_and_verify_stage1_pass_receipt(
+        public_dir,
+        matrix_auth=matrix_auth,
+        fit_auth=fit_auth,
+    )
+
+    # 3. Verify matrix run, matrix environment receipt, matrix, and row inventory
+    _, matrix_run_sha, matrix_artifacts = load_and_verify_producer_run(
+        public_dir,
+        expected_stage="matrix",
+        expected_auth=matrix_auth,
+        expected_auth_ref=matrix_auth_ref,
+        expected_deployment_sha256=matrix_auth["deployment_sha256"],
+        expected_run_sha256=fit_auth["matrix_run"]["sha256"],
+    )
+    mat_env_sha_exp = matrix_artifacts["v03-matrix-environment-receipt.json"]
+    if s1_obj["environment_receipt"] != {
+        "path": "v03-matrix-environment-receipt.json",
+        "sha256": mat_env_sha_exp,
+    }:
+        raise CheckError("stage2: stage1_receipt environment_receipt disagrees with matrix_run")
+    mat_env_obj, mat_env_sha, _ = _read_verified_public_json(
+        public_dir,
+        "v03-matrix-environment-receipt.json",
+        expected_sha256=mat_env_sha_exp,
+        role="matrix_environment_receipt",
+    )
+    validate_producer_environment_receipt(
+        mat_env_obj,
+        expected_stage="matrix",
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+    mat_obj, mat_sha, inv_obj, inv_sha = load_and_verify_official_matrix_and_inventory(
+        public_dir,
+        matrix_auth=matrix_auth,
+        matrix_run_artifacts=matrix_artifacts,
+        expected_env_receipt_ref={"path": "v03-matrix-environment-receipt.json", "sha256": mat_env_sha},
+        expected_matrix_ref=fit_auth["matrix"],
+        expected_inventory_ref=fit_auth["row_inventory"],
+    )
+
+    # 4. Verify fit run, fit environment receipt (same runtime_expectation_sha256), and fit bundle
+    _, fit_run_sha, fit_artifacts = load_and_verify_producer_run(
+        public_dir,
+        expected_stage="fit",
+        expected_auth=fit_auth,
+        expected_auth_ref=fit_auth_ref,
+        expected_deployment_sha256=fit_auth["deployment_sha256"],
+    )
+    fit_env_obj, fit_env_sha, _ = _read_verified_public_json(
+        public_dir,
+        FIT_ENV_RECEIPT_FILENAME,
+        expected_sha256=fit_artifacts[FIT_ENV_RECEIPT_FILENAME],
+        role="fit_environment_receipt",
+    )
+    validate_producer_environment_receipt(
+        fit_env_obj,
+        expected_stage="fit",
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+    if fit_env_obj["runtime_expectation_sha256"] != mat_env_obj["runtime_expectation_sha256"]:
+        raise CheckError("stage2: fit and matrix environment receipts disagree on runtime_expectation_sha256")
+    fit_env_ref = {"path": FIT_ENV_RECEIPT_FILENAME, "sha256": fit_env_sha}
+
+    bundle_obj, bundle_sha, _ = _read_verified_public_json(
+        public_dir,
+        FIT_BUNDLE_FILENAME,
+        expected_sha256=fit_artifacts[FIT_BUNDLE_FILENAME],
+        role="fit_bundle",
+    )
+    validate_fit_bundle(
+        bundle_obj,
+        matrix_auth=matrix_auth,
+        fit_auth=fit_auth,
+        fit_env_receipt_ref=fit_env_ref,
+    )
+
+    # 5. Obtain independent reference rows & report SHA map
+    ref = build_independent_historical_reference(ctx) if reference_data is None else reference_data
+    ref_families = _require_exact_keys(ref.get("families"), frozenset(EXPECTED_FAMILIES), label="reference.families")
+    ref_inv_maps = _require_exact_keys(
+        ref.get("inventory_sha256"), frozenset(EXPECTED_FAMILIES), label="reference.inventory_sha256"
+    )
+
+    # 6. Complete Stage 2 Class A + Class B comparisons across both families
+    family_results: dict[str, dict[str, Any]] = {}
+    for fam in EXPECTED_FAMILIES:
+        family_results[fam] = compare_stage2_family(
+            mat_obj["families"][fam],
+            inv_obj["families"][fam],
+            ref_families[fam],
+            ref_inv_maps[fam],
+            bundle_obj["fits"][fam],
+            family=fam,
+        )
+
+    # 7. After-boundary environment observation & loaded-module re-check
+    after_env = _recheck_checker_runtime_after(ctx)
+
+    # 8. Publish independent Stage 2 private environment record first (write-once, fsync)
+    private_env_payload = {
+        "stage": "stage2",
+        "nonce": secrets.token_hex(16),
+        "before": ctx["checker_environment"],
+        "after": after_env,
+    }
+    private_env_sha, _ = publish_canonical_json_once(
+        private_dir,
+        STAGE2_PRIVATE_ENV_FILENAME,
+        private_env_payload,
+        role="stage2_private_environment",
+    )
+
+    # 9. Assemble, self-validate, and publish public Stage 2 receipt once without overwrite
+    overall_pass = all(
+        family_results[fam]["class_a"]["pass"] and family_results[fam]["class_b"]["pass"]
+        for fam in EXPECTED_FAMILIES
+    )
+    receipt: dict[str, Any] = {
+        "identity": extract_identity_from_auth(matrix_auth),
+        "timestamp_utc": _utc_now_str(),
+        "status": "PASS" if overall_pass else "FAIL",
+        "authorization": fit_auth_ref,
+        "deployment_sha256": fit_auth["deployment_sha256"],
+        "comparison_code_sha256": matrix_auth["comparison_code_sha256"],
+        "private_environment_sha256": private_env_sha,
+        "stage": 2,
+        "matrix_run": {"path": STAGE_RUN_FILENAMES["matrix"], "sha256": matrix_run_sha},
+        "fit_run": {"path": STAGE_RUN_FILENAMES["fit"], "sha256": fit_run_sha},
+        "matrix": {"path": "v03-fit-matrix.json", "sha256": mat_sha},
+        "row_inventory": {"path": "v03-fit-row-inventory.json", "sha256": inv_sha},
+        "fits": {"path": FIT_BUNDLE_FILENAME, "sha256": bundle_sha},
+        "stage1_receipt": {"path": STAGE1_RECEIPT_FILENAME, "sha256": s1_sha},
+        "environment_receipt": fit_env_ref,
+        "epsilon": FORMAL_EPSILON_STR,
+        "penalty": FORMAL_PENALTY_STR,
+        "families": family_results,
+    }
+    validate_stage2_receipt(receipt)
+    publish_canonical_json_once(
+        public_dir,
+        STAGE2_RECEIPT_FILENAME,
+        receipt,
+        role="stage2_receipt",
     )
     return EXIT_PASS if overall_pass else EXIT_FAIL
 

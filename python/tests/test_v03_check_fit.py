@@ -327,7 +327,7 @@ def test_static_isolation_and_no_bypass_hooks():
                 )
 
     assert hasattr(entry, "evaluate_and_publish_stage1")
-    assert not hasattr(entry, "evaluate_and_publish_stage2")
+    assert hasattr(entry, "evaluate_and_publish_stage2")
     sig = inspect.signature(entry.bootstrap_checker_context)
     assert set(sig.parameters.keys()) == {"stage", "deployment_path", "default_sys_path"}
 
@@ -8366,3 +8366,289 @@ def test_p2_c2_input_gates_and_historical_primitives(tmp_path: Path):
         "tile.launch_ns",
         "tile.values[0]",
     }
+
+
+def _make_stage2_synthetic_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mutate_bundle=None,
+) -> dict[str, object]:
+    """Build Stage 1 PASS + Stage 2 producer artifacts (fit run, env receipt, fit bundle)."""
+    s1 = _build_stage1_synthetic_env(tmp_path)
+    ctx1 = s1["ctx"]  # type: ignore[assignment]
+    pub_root: Path = s1["pub_root"]  # type: ignore[assignment]
+    ref_data = s1["reference_data"]  # type: ignore[assignment]
+
+    # Create a full-rank, well-conditioned synthetic feature set for both families so Decimal Cholesky solves cleanly
+    for fam in ("gemm", "attention"):
+        width = entry.FAMILY_FEATURE_WIDTH[fam]
+        for idx, row in enumerate(s1["matrix_obj"]["families"][fam]):
+            vals = [
+                float(((idx + 1) * (c + 3) + (idx // (c + 2)) * 7) % 19) + 0.1 * c
+                for c in range(width)
+            ]
+            row["tile"]["values"] = vals
+            ref_data["families"][fam][idx]["tile"]["values"] = list(vals)
+    # Re-write matrix & matrix_run after updating features so SHA bindings match
+    mat_sha = _write_canonical(pub_root / "v03-fit-matrix.json", s1["matrix_obj"])
+    inv_sha = hashlib.sha256((pub_root / "v03-fit-row-inventory.json").read_bytes()).hexdigest()
+    mat_env_sha = hashlib.sha256(
+        (pub_root / "v03-matrix-environment-receipt.json").read_bytes()
+    ).hexdigest()
+    mat_auth_sha = s1["matrix_auth_ref"]["sha256"]
+    marker_name = f".v03-matrix-{mat_auth_sha}.started.json"
+    marker_sha = hashlib.sha256((pub_root / marker_name).read_bytes()).hexdigest()
+    run_obj = {
+        "status": "complete",
+        "stage": "matrix",
+        "timestamp_utc": "2026-12-04T00:02:00.000000+00:00",
+        "identity": entry.extract_identity_from_auth(s1["matrix_auth"]),
+        "authorization": s1["matrix_auth_ref"],
+        "deployment_sha256": s1["matrix_auth"]["deployment_sha256"],
+        "artifacts": sorted(
+            [
+                {"path": marker_name, "sha256": marker_sha},
+                {"path": "v03-fit-matrix.json", "sha256": mat_sha},
+                {"path": "v03-fit-row-inventory.json", "sha256": inv_sha},
+                {"path": "v03-matrix-environment-receipt.json", "sha256": mat_env_sha},
+            ],
+            key=lambda x: x["path"],
+        ),
+    }
+    matrix_run_sha = _write_canonical(pub_root / "v03-matrix-run.json", run_obj)
+
+    # Publish Stage 1 PASS receipt
+    monkeypatch.setattr(entry, "_recheck_checker_runtime_after", lambda c: c["checker_environment"])
+    rc1 = entry.evaluate_and_publish_stage1(ctx1, reference_data=ref_data)
+    assert rc1 == entry.EXIT_PASS
+    s1_sha = hashlib.sha256((pub_root / entry.STAGE1_RECEIPT_FILENAME).read_bytes()).hexdigest()
+
+    # Build exact reference targets & coefficients for both families
+    fits_section: dict[str, object] = {}
+    for fam in ("gemm", "attention"):
+        ref_rows_t = copy.deepcopy(ref_data["families"][fam])
+        targets = []
+        for r in ref_rows_t:
+            t = checker.compute_target(r["measured_ns"], r["tile"])
+            r["target"] = t
+            targets.append(t)
+        rf = checker.solve_reference_decimal(ref_rows_t)
+        dref = rf["_dec"]
+        fits_section[fam] = {
+            "target": targets,
+            "coefficients": {
+                "center": [float(x) for x in dref["center"]],
+                "scale": [float(x) for x in dref["scale"]],
+                "weights": [float(x) for x in dref["weights"]],
+                "intercept": float(dref["intercept"]),
+            },
+        }
+
+    fit_priv_root = tmp_path / "fit_private_ev"
+    fit_priv_root.mkdir(parents=True)
+    fit_priv_id = {"schema": "v03-root-id-v1", "purpose": "private_evidence", "nonce": "c" * 32}
+    fit_priv_id_sha = _write_canonical(fit_priv_root / ".v03-root-id.json", fit_priv_id)
+    fit_dep_sha = "b" * 64
+    fit_dep = copy.deepcopy(s1["deployment"])
+    fit_dep["stage"] = "fit"
+    fit_dep["private_evidence_root"] = {
+        "path": str(fit_priv_root),
+        "root_id_sha256": fit_priv_id_sha,
+    }
+
+    identity = entry.extract_identity_from_auth(s1["matrix_auth"])
+    fit_auth = {
+        **identity,
+        "status": "fit_approved",
+        "timestamp_utc": "2026-12-04T01:00:00.000000+00:00",
+        "output_names": entry.STAGE_OUTPUT_NAMES["fit"],
+        "matrix_run": {"path": "v03-matrix-run.json", "sha256": matrix_run_sha},
+        "matrix": {"path": "v03-fit-matrix.json", "sha256": mat_sha},
+        "row_inventory": {"path": "v03-fit-row-inventory.json", "sha256": inv_sha},
+        "stage1_receipt": {"path": entry.STAGE1_RECEIPT_FILENAME, "sha256": s1_sha},
+        "deployment_sha256": fit_dep_sha,
+    }
+    fit_auth_sha = hashlib.sha256(_canon_json(fit_auth)).hexdigest()
+    fit_auth_ref = {
+        "path": entry.AUTH_PATHS["fit"],
+        "commit": "e" * 40,
+        "sha256": fit_auth_sha,
+    }
+
+    fit_env_rec = copy.deepcopy(s1["env_rec"])
+    fit_env_rec["stage"] = "fit"
+    fit_env_sha = _write_canonical(pub_root / entry.FIT_ENV_RECEIPT_FILENAME, fit_env_rec)
+
+    sources_summary = {
+        src: {
+            "family": meta[0],
+            "device": meta[1],
+            "original_split": meta[2],
+            "rows": entry.SOURCE_EXPECTED_COUNTS[src],
+        }
+        for src, meta in entry.SOURCE_EXPECTED_META.items()
+    }
+    bundle_obj = {
+        "identity": identity,
+        "historical_inputs_sha256": entry.HISTORICAL_INPUTS_SHA256,
+        "fit_code_sha256": s1["matrix_auth"]["fit_code_sha256"],
+        "matrix": fit_auth["matrix"],
+        "row_inventory": fit_auth["row_inventory"],
+        "environment_receipt": {"path": entry.FIT_ENV_RECEIPT_FILENAME, "sha256": fit_env_sha},
+        "build_receipt": s1["matrix_auth"]["build_receipt"],
+        "sources": sources_summary,
+        "settings": {
+            "target": entry.BUNDLE_TARGET_FORMULA,
+            "normalization": entry.BUNDLE_NORMALIZATION,
+            "ridge_penalty": entry.BUNDLE_RIDGE_PENALTY,
+        },
+        "fits": fits_section,
+    }
+    if mutate_bundle is not None:
+        mutate_bundle(bundle_obj)
+    bundle_sha = _write_canonical(pub_root / entry.FIT_BUNDLE_FILENAME, bundle_obj)
+
+    fit_marker_name = f".v03-fit-{fit_auth_sha}.started.json"
+    fit_marker_obj = {
+        "status": "started",
+        "stage": "fit",
+        "timestamp_utc": "2026-12-04T01:01:00.000000+00:00",
+        "identity": identity,
+        "authorization": fit_auth_ref,
+        "deployment_sha256": fit_dep_sha,
+    }
+    fit_marker_sha = _write_canonical(pub_root / fit_marker_name, fit_marker_obj)
+
+    fit_run_obj = {
+        "status": "complete",
+        "stage": "fit",
+        "timestamp_utc": "2026-12-04T01:02:00.000000+00:00",
+        "identity": identity,
+        "authorization": fit_auth_ref,
+        "deployment_sha256": fit_dep_sha,
+        "artifacts": sorted(
+            [
+                {"path": fit_marker_name, "sha256": fit_marker_sha},
+                {"path": entry.FIT_BUNDLE_FILENAME, "sha256": bundle_sha},
+                {"path": entry.FIT_ENV_RECEIPT_FILENAME, "sha256": fit_env_sha},
+            ],
+            key=lambda x: x["path"],
+        ),
+    }
+    _write_canonical(pub_root / "v03-fit-run.json", fit_run_obj)
+
+    ctx1["private_dir"].close()
+    fit_priv_dir = entry.VerifiedDirectory(
+        str(fit_priv_root),
+        expected_purpose="private_evidence",
+        expected_root_id_sha256=fit_priv_id_sha,
+    )
+    ctx2 = dict(ctx1)
+    ctx2["authorizations"] = {
+        "matrix": (s1["matrix_auth"], s1["matrix_auth_ref"]),
+        "fit": (fit_auth, fit_auth_ref),
+    }
+    ctx2["deployment"] = fit_dep
+    ctx2["private_dir"] = fit_priv_dir
+    return {
+        "ctx": ctx2,
+        "pub_root": pub_root,
+        "fit_priv_root": fit_priv_root,
+        "reference_data": ref_data,
+        "bundle_obj": bundle_obj,
+        "fit_auth": fit_auth,
+        "matrix_auth": s1["matrix_auth"],
+        "fit_env_ref": {"path": entry.FIT_ENV_RECEIPT_FILENAME, "sha256": fit_env_sha},
+    }
+
+
+def test_p2_c3_stage2_pass_fail_arithmetic_and_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. Stage 2 PASS + write-once
+    env_pass = _make_stage2_synthetic_env(tmp_path / "s2_pass", monkeypatch)
+    ctx = env_pass["ctx"]  # type: ignore[assignment]
+    try:
+        rc = entry.evaluate_and_publish_stage2(ctx, reference_data=env_pass["reference_data"])  # type: ignore[arg-type]
+        assert rc == entry.EXIT_PASS
+        priv_f = env_pass["fit_priv_root"] / entry.STAGE2_PRIVATE_ENV_FILENAME  # type: ignore[operator]
+        pub_f = env_pass["pub_root"] / entry.STAGE2_RECEIPT_FILENAME  # type: ignore[operator]
+        assert priv_f.is_file() and pub_f.is_file()
+        pub_obj = json.loads(pub_f.read_text(encoding="utf-8"))
+        assert pub_obj["status"] == "PASS"
+        assert pub_obj["stage"] == 2
+        assert (
+            pub_obj["private_environment_sha256"] == hashlib.sha256(priv_f.read_bytes()).hexdigest()
+        )
+        assert entry.validate_stage2_receipt(pub_obj) == pub_obj
+
+        # Write-once non-overwrite
+        with pytest.raises(entry.CheckError, match="already exists"):
+            entry.evaluate_and_publish_stage2(ctx, reference_data=env_pass["reference_data"])  # type: ignore[arg-type]
+    finally:
+        ctx["private_dir"].close()
+        ctx["public_dir"].close()
+
+    # 2. Stage 2 FAIL: target diff + B_a/B_b/B_c/B_d/B_e + arithmetic overflow -> maxima.e=None, e_worst_row=None
+    def _mutate_fail(b: dict[str, object]) -> None:
+        gemm = b["fits"]["gemm"]  # type: ignore[index]
+        gemm["target"][0] = gemm["target"][0] + 0.5
+        gemm["coefficients"]["center"][0] += 1.0
+        gemm["coefficients"]["scale"][0] *= 2.0
+        gemm["coefficients"]["intercept"] += 0.5
+        gemm["coefficients"]["weights"][0] += 0.5
+        # Overflow attention predict_ns_f64 -> triggers arithmetic failure with maxima.e = None
+        attn = b["fits"]["attention"]  # type: ignore[index]
+        attn["coefficients"]["intercept"] = 1000.0
+
+    env_fail = _make_stage2_synthetic_env(
+        tmp_path / "s2_fail", monkeypatch, mutate_bundle=_mutate_fail
+    )
+    ctx_f = env_fail["ctx"]  # type: ignore[assignment]
+    try:
+        rc_f = entry.evaluate_and_publish_stage2(ctx_f, reference_data=env_fail["reference_data"])  # type: ignore[arg-type]
+        assert rc_f == entry.EXIT_FAIL
+        pub_f = json.loads(
+            (env_fail["pub_root"] / entry.STAGE2_RECEIPT_FILENAME).read_text(encoding="utf-8")  # type: ignore[operator]
+        )
+        assert pub_f["status"] == "FAIL"
+        g_res = pub_f["families"]["gemm"]
+        assert g_res["class_a"]["pass"] is False
+        assert any(
+            f["rule"] == "target" and f["row_index"] == 0 for f in g_res["class_a"]["failures"]
+        )
+        g_b_rules = {f["rule"] for f in g_res["class_b"]["failures"]}
+        assert {"B_a", "B_b", "B_c", "B_d", "B_e"}.issubset(g_b_rules)
+        a_res = pub_f["families"]["attention"]
+        assert a_res["class_b"]["maxima"]["e"] is None
+        assert a_res["class_b"]["e_worst_row"] is None
+        assert any(f["rule"] == "arithmetic" for f in a_res["class_b"]["failures"])
+        assert entry.validate_stage2_receipt(pub_f) == pub_f
+    finally:
+        ctx_f["private_dir"].close()
+        ctx_f["public_dir"].close()
+
+    # 3. Stage 2 input gates: key mismatch, nonpositive scale, non-PASS stage1 receipt -> no receipt
+    env_gate = _make_stage2_synthetic_env(tmp_path / "s2_gate", monkeypatch)
+    ctx_g = env_gate["ctx"]  # type: ignore[assignment]
+    try:
+        bad_bundle = copy.deepcopy(env_gate["bundle_obj"])
+        bad_bundle["fits"]["gemm"]["coefficients"]["scale"][0] = 0.0
+        with pytest.raises(entry.CheckError, match="strictly positive"):
+            entry.validate_fit_bundle(
+                bad_bundle,
+                matrix_auth=env_gate["matrix_auth"],
+                fit_auth=env_gate["fit_auth"],
+                fit_env_receipt_ref=env_gate["fit_env_ref"],
+            )
+
+        bad_ref = copy.deepcopy(env_gate["reference_data"])
+        bad_ref["families"]["gemm"][0]["case_id"] = "mismatch-key"
+        with pytest.raises(entry.CheckError, match="keys disagree at input gate"):
+            entry.evaluate_and_publish_stage2(ctx_g, reference_data=bad_ref)
+        assert not (env_gate["fit_priv_root"] / entry.STAGE2_PRIVATE_ENV_FILENAME).exists()  # type: ignore[operator]
+        assert not (env_gate["pub_root"] / entry.STAGE2_RECEIPT_FILENAME).exists()  # type: ignore[operator]
+    finally:
+        ctx_g["private_dir"].close()
+        ctx_g["public_dir"].close()
