@@ -1,20 +1,30 @@
 """Formal v0.3 forecast entry: verified inputs in, write-once outputs out."""
 
-import argparse
-import hashlib
-import importlib.machinery
 import os
-import platform
-import re
-import stat
-import sys
-import sysconfig
-import traceback
-import typing as _STDLIB_TYPING
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-from pathlib import Path
-from types import SimpleNamespace
+import signal
+
+
+def _early_sigint_handler(_signum, _frame):
+    os._exit(130)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, _early_sigint_handler)
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import importlib.machinery  # noqa: E402
+import platform  # noqa: E402
+import re  # noqa: E402
+import stat  # noqa: E402
+import sys  # noqa: E402
+import sysconfig  # noqa: E402
+import traceback  # noqa: E402
+import typing as _STDLIB_TYPING  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
+from pathlib import Path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 
 _STDLIB_TYPING_REFS = (
     _STDLIB_TYPING,
@@ -197,8 +207,17 @@ def _derive_checkout(entry_file):
     return str(path.parent.parent)
 
 
+_PRE_AUTH_REPO_MODULE_NAMES = (
+    "holdout",
+    "v03_approvals",
+    "v03_artifacts",
+    "v03_forecast",
+    "v03_score_code",
+)
+
+
 def reject_validation_shadowing(checkout):
-    """DECISIONS-33: refuse validation package shadowing via lstat before sys.path append."""
+    """DECISIONS-33 & DECISIONS-33A: refuse validation and pre-auth repo module shadowing via lstat."""
     checkout_stat = os.lstat(checkout)
     if not stat.S_ISDIR(checkout_stat.st_mode):
         raise ValueError("Checkout root must be a real directory")
@@ -206,7 +225,8 @@ def reject_validation_shadowing(checkout):
     validation_stat = os.lstat(validation_dir)
     if not stat.S_ISDIR(validation_stat.st_mode):
         raise ValueError("Checkout validation directory must be a real directory")
-    for suffix in importlib.machinery.all_suffixes():
+    suffixes = tuple(importlib.machinery.all_suffixes())
+    for suffix in suffixes:
         for candidate in (
             os.path.join(checkout, f"validation{suffix}"),
             os.path.join(validation_dir, f"__init__{suffix}"),
@@ -216,6 +236,26 @@ def reject_validation_shadowing(checkout):
             except FileNotFoundError:
                 continue
             raise ValueError("Checkout contains a validation package shadowing entry")
+    # DECISIONS-33A item 1: every pre-authorization repository module must exist solely as a
+    # regular <name>.py file with no same-name directory/entry or other import suffix.
+    for mod_name in _PRE_AUTH_REPO_MODULE_NAMES:
+        py_path = os.path.join(validation_dir, f"{mod_name}.py")
+        py_stat = os.lstat(py_path)
+        if not stat.S_ISREG(py_stat.st_mode):
+            raise ValueError("Pre-authorization repository module is not a regular file")
+        for forbidden in (
+            os.path.join(validation_dir, mod_name),
+            *(
+                os.path.join(validation_dir, f"{mod_name}{suffix}")
+                for suffix in suffixes
+                if suffix != ".py"
+            ),
+        ):
+            try:
+                os.lstat(forbidden)
+            except FileNotFoundError:
+                continue
+            raise ValueError("Checkout contains a pre-authorization module shadowing entry")
 
 
 def _verify_real_directory(path):
@@ -1458,7 +1498,8 @@ class _SilentArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    """CLI entry point: redirects fd 1/2 to /dev/null and emits only fixed text to saved stderr."""
+    """CLI entry point: restores default SIGINT, redirects fd 1/2 to /dev/null, writes fixed stderr."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     _install_output_boundary()
     parser = _SilentArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--deployment", required=True, action=_OnceStoreAction, default=None)
