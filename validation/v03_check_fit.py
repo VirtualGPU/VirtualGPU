@@ -58,6 +58,7 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import traceback
 from typing import Any, Callable
 
 
@@ -4325,6 +4326,11 @@ SUBCOMMAND_SPECS: dict[str, tuple[str, str]] = {
     "stage2": ("fit", "v03-fit-deployment.json"),
 }
 
+FAILURE_EVIDENCE_FILENAMES: dict[str, str] = {
+    "stage1": "v03-fit-stage1-failure.json",
+    "stage2": "v03-fit-stage2-failure.json",
+}
+
 
 def parse_cli_args(argv: list[str]) -> tuple[str, str, str]:
     """Parse strict CLI arguments: ``<stage1|stage2> --deployment <fixed-deployment-path>``."""
@@ -6162,6 +6168,34 @@ def evaluate_and_publish_stage2(
     return EXIT_PASS if overall_pass else EXIT_FAIL
 
 
+def _write_private_failure_once(
+    private_dir: VerifiedDirectory,
+    *,
+    stage_label: str,
+    public_reason: str,
+    exc: BaseException,
+) -> None:
+    """Publish private failure evidence once without overwrite (DECISIONS-19B §3 & 29 §2)."""
+    filename = FAILURE_EVIDENCE_FILENAMES.get(stage_label)
+    if filename is None:
+        return
+    payload = {
+        "stage": stage_label,
+        "public_reason": public_reason,
+        "exception": traceback.format_exception(type(exc), exc, exc.__traceback__),
+    }
+    try:
+        publish_canonical_json_once(
+            private_dir,
+            filename,
+            payload,
+            role=f"{stage_label}_private_failure",
+        )
+    except (CheckError, OSError):
+        # Never replace original failure or leak internal error to terminal
+        return
+
+
 def main(argv: list[str] | None = None) -> int:
     """Formal CLI entry point for ``python -I -S -B <checkout>/validation/v03_check_fit.py``."""
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
@@ -6182,7 +6216,16 @@ def main(argv: list[str] | None = None) -> int:
         return _run_stage_comparison(subcommand, ctx)
     except (KeyboardInterrupt, SystemExit):
         raise
-    except Exception:
+    except Exception as exc:
+        if ctx is not None:
+            priv_dir = ctx.get("private_dir")
+            if isinstance(priv_dir, VerifiedDirectory):
+                _write_private_failure_once(
+                    priv_dir,
+                    stage_label=subcommand,
+                    public_reason=PUBLIC_ERR_CHECK_FAILED,
+                    exc=exc,
+                )
         sys.stderr.write(f"{PUBLIC_ERR_CHECK_FAILED}\n")
         return EXIT_ERROR
     finally:

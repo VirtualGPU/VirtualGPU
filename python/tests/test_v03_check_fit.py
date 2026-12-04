@@ -8652,3 +8652,109 @@ def test_p2_c3_stage2_pass_fail_arithmetic_and_gates(
     finally:
         ctx_g["private_dir"].close()
         ctx_g["public_dir"].close()
+
+
+def test_p2_c4_private_failure_evidence_and_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    pub_root = tmp_path / "pub"
+    priv_root = tmp_path / "priv"
+    pub_root.mkdir()
+    priv_root.mkdir()
+    pub_id_sha = _write_canonical(
+        pub_root / ".v03-root-id.json",
+        {"schema": "v03-root-id-v1", "purpose": "public_output", "nonce": "a" * 32},
+    )
+    priv_id_sha = _write_canonical(
+        priv_root / ".v03-root-id.json",
+        {"schema": "v03-root-id-v1", "purpose": "private_evidence", "nonce": "b" * 32},
+    )
+
+    # 1. Failure BEFORE verified deployment: nothing written anywhere, fixed terminal error only
+    monkeypatch.setattr(
+        entry, "prepare_entry_sys_path", lambda: ("/tmp/co", ["/usr/lib/python3.12"])
+    )
+    monkeypatch.setattr(
+        entry,
+        "bootstrap_checker_context",
+        lambda **_kw: (_ for _ in ()).throw(entry.CheckError("secret /preauth/path failure")),
+    )
+    rc_pre = entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    cap_pre = capsys.readouterr()
+    assert rc_pre == entry.EXIT_ERROR
+    assert cap_pre.out == ""
+    assert cap_pre.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    assert "/preauth/path" not in cap_pre.err
+    assert not (priv_root / "v03-fit-stage1-failure.json").exists()
+    assert not (pub_root / "v03-fit-stage1-failure.json").exists()
+
+    # 2. Failure AFTER verified deployment: writes canonical failure JSON once in private_dir only
+    def _open_dirs():
+        return {
+            "public_dir": entry.VerifiedDirectory(
+                str(pub_root), expected_purpose="public_output", expected_root_id_sha256=pub_id_sha
+            ),
+            "private_dir": entry.VerifiedDirectory(
+                str(priv_root),
+                expected_purpose="private_evidence",
+                expected_root_id_sha256=priv_id_sha,
+            ),
+        }
+
+    def _chained_boom(_sub, _ctx):
+        try:
+            raise ValueError("root-cause /secret/private/detail")
+        except ValueError as inner:
+            raise entry.CheckError("outer-wrapper failure") from inner
+
+    monkeypatch.setattr(entry, "bootstrap_checker_context", lambda **_kw: _open_dirs())
+    monkeypatch.setattr(entry, "_run_stage_comparison", _chained_boom)
+
+    rc_s1 = entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    cap_s1 = capsys.readouterr()
+    assert rc_s1 == entry.EXIT_ERROR
+    assert cap_s1.out == ""
+    assert cap_s1.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    assert "/secret/private/detail" not in cap_s1.err
+
+    f1 = priv_root / "v03-fit-stage1-failure.json"
+    assert f1.is_file()
+    assert not (pub_root / "v03-fit-stage1-failure.json").exists()
+    raw1 = f1.read_bytes()
+    obj1, _ = entry.parse_strict_json_bytes(raw1, role="s1_fail", require_canonical=True)
+    assert set(obj1.keys()) == {"stage", "public_reason", "exception"}
+    assert obj1["stage"] == "stage1"
+    assert obj1["public_reason"] == entry.PUBLIC_ERR_CHECK_FAILED
+    exc_text = "".join(obj1["exception"])
+    assert "root-cause /secret/private/detail" in exc_text
+    assert "outer-wrapper failure" in exc_text
+
+    # 3. Write-once: second failure does NOT overwrite existing failure file or change terminal output
+    monkeypatch.setattr(
+        entry,
+        "_run_stage_comparison",
+        lambda _sub, _ctx: (_ for _ in ()).throw(RuntimeError("second-different-error")),
+    )
+    rc_s1_again = entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    cap_s1_again = capsys.readouterr()
+    assert rc_s1_again == entry.EXIT_ERROR
+    assert cap_s1_again.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    assert f1.read_bytes() == raw1
+
+    # 4. Stage 2 failure filename & KeyboardInterrupt writes nothing and propagates
+    monkeypatch.setattr(
+        entry,
+        "_run_stage_comparison",
+        lambda _sub, _ctx: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        entry.main(["stage2", "--deployment", "/opt/v03/v03-fit-deployment.json"])
+    assert not (priv_root / "v03-fit-stage2-failure.json").exists()
+
+    monkeypatch.setattr(entry, "_run_stage_comparison", _chained_boom)
+    rc_s2 = entry.main(["stage2", "--deployment", "/opt/v03/v03-fit-deployment.json"])
+    assert rc_s2 == entry.EXIT_ERROR
+    f2 = priv_root / "v03-fit-stage2-failure.json"
+    assert f2.is_file()
+    obj2 = json.loads(f2.read_text(encoding="utf-8"))
+    assert obj2["stage"] == "stage2"
