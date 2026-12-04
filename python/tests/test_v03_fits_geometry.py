@@ -327,6 +327,9 @@ def test_forecast_bundle_bytes_require_exact_sha_and_identity(authorized_fit, ch
         ("wrong_build_receipt", "metadata differs"),
         ("wrong_build_identity", "Build receipt differs"),
         ("wrong_stage1_identity", "Stage 1 receipt is not PASS"),
+        ("stage1_family_pass", "Stage 1 receipt family is not a complete PASS"),
+        ("stage1_family_checked_rows", "Stage 1 receipt family is not a complete PASS"),
+        ("stage1_family_failures", "Stage 1 receipt family is not a complete PASS"),
         ("wrong_registration", "metadata differs"),
         ("wrong_inventory", "metadata differs"),
         ("wrong_matrix", "metadata differs"),
@@ -357,10 +360,18 @@ def test_forecast_rejects_unbound_fit_evidence(authorized_fit, change, message):
         fi.authority.authorizations["matrix"][0]["build_receipt"] = ref
         fi.bundle["build_receipt"] = ref
         fi.refresh_bundle()
-    elif change == "wrong_stage1_identity":
+    elif change == "wrong_stage1_identity" or change.startswith("stage1_family_"):
         name = "v03-fit-stage1-receipt.json"
         receipt = json.loads((fi.path / name).read_bytes())
-        receipt["identity"]["build"]["wheel_sha256"] = "0" * 64
+        if change == "wrong_stage1_identity":
+            receipt["identity"]["build"]["wheel_sha256"] = "0" * 64
+        else:
+            field = change.removeprefix("stage1_family_")
+            receipt["families"]["attention"][field] = {
+                "pass": False,
+                "checked_rows": STAGE2_FAMILY_ROWS["attention"] - 1,
+                "failures": [{"rule": "A04", "row_index": 0, "field": "measured_ns"}],
+            }[field]
         ref = fi.publish(name, receipt)
         fi.authority.authorizations["fit"][0]["stage1_receipt"] = ref
         fi.stage2["stage1_receipt"] = ref
@@ -451,6 +462,7 @@ def test_fit_loader_rejects_bad_bytes_and_numeric_values(authorized_fit, mutatio
         "fit_check",
         "authorization",
         "toolchain_wheel",
+        "toolchain_dirty_zero",
         "index",
         "stage_authority",
         "wrong_freeze_addition",
@@ -474,7 +486,9 @@ def test_verified_freeze_checks_fit_in_separate_scoring_directory(
             "status": "prediction_toolchain_observed",
             "revision": REVISION,
             "tag_object": TAG,
-            "build": freeze["build"],
+            "build": {**freeze["build"], "dirty": 0}
+            if change == "toolchain_dirty_zero"
+            else freeze["build"],
             "authorization_sha256": fi.authority.authorization["sha256"],
             "expectation_sha256": DIGEST,
             "core_wheel_sha256": "9" * 64 if change == "toolchain_wheel" else DIGEST,
@@ -542,6 +556,7 @@ def test_verified_freeze_checks_fit_in_separate_scoring_directory(
             "fit_check": "freeze differs",
             "authorization": "freeze differs",
             "toolchain_wheel": "frozen forecast wheel",
+            "toolchain_dirty_zero": "frozen forecast wheel",
             "index": "Index: missing",
             "stage_authority": "requires its verified scoring authority",
             "wrong_freeze_addition": "freeze commit differs from its published addition",

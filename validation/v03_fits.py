@@ -410,7 +410,12 @@ def verify_scored_fit_wheel(directory, authority, freeze):
         "expectation_sha256": authority.record["toolchain_expectation_sha256"],
         "core_wheel_sha256": authority.identity["build"]["wheel_sha256"],
     }
-    if any(receipt.get(key) != value for key, value in expected.items()):
+    build = receipt.get("build")
+    if (
+        type(build) is not dict
+        or build.get("dirty") is not False
+        or any(receipt.get(key) != value for key, value in expected.items())
+    ):
         raise AuthorityError("The frozen forecast wheel differs from the fit authorization")
 
 
