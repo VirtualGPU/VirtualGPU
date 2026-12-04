@@ -5318,6 +5318,8 @@ def parse_old_training_index(raw_bytes: bytes, *, family: str) -> dict[str, Any]
     for dev, sha in prof.items():
         if not is_sha256_hex(sha):
             raise CheckError(f"old_index.{family}.profile_sha256.{dev}: invalid SHA-256")
+        if sha != HISTORICAL_OLD_PROFILE_SHAS[f"profiles/{dev}.json"]:
+            raise CheckError(f"old_index.{family}.profile_sha256.{dev}: disagrees with pinned old profile")
     if type(top["historical_file_sha256"]) is not dict or not top["historical_file_sha256"]:
         raise CheckError(f"old_index.{family}.historical_file_sha256: expected non-empty dict")
     for k, v in top["historical_file_sha256"].items():
@@ -5359,7 +5361,7 @@ def reconcile_attention_launch_failed(
     session_configs: list[dict[str, dict[str, Any]]],
     *,
     expected_configs: set[str] | frozenset[str],
-    expected_excluded: int = 40,
+    expected_excluded: int | None = 40,
 ) -> tuple[set[str], set[str]]:
     """Reconcile attention eligible vs launch_failed configs across 3 sessions per DECISIONS-21 §1."""
     if len(session_configs) != 3:
@@ -5382,7 +5384,7 @@ def reconcile_attention_launch_failed(
             eligible.add(cfg_id)
         else:
             excluded.add(cfg_id)
-    if len(excluded) != expected_excluded:
+    if expected_excluded is not None and len(excluded) != expected_excluded:
         raise CheckError(
             f"attention.reconcile: expected {expected_excluded} launch_failed configs, got {len(excluded)}"
         )
@@ -5516,6 +5518,11 @@ def _verify_k09_k10_v02_seals_and_retry(
         "gb10-attention": ("v02-gb10-attention-seal", "v02-attention-holdout", False),
         "rtx4070-attention": ("attention-holdout-seal", "attention-suite", True),
     }
+    if not is_valid_utc(freeze_obj.get("recorded_utc")):
+        raise CheckError("k15.freeze: invalid recorded_utc")
+    for f_key in ("aot_index_sha256", "binary_sha256", "fit_sha256", "prediction_archive_sha256"):
+        if not is_sha256_hex(freeze_obj.get(f_key)):
+            raise CheckError(f"k15.freeze: invalid {f_key}")
     cohorts = freeze_obj.get("cohort_inputs")
     if type(cohorts) is not dict or set(cohorts.keys()) != set(cohort_map.keys()):
         raise CheckError("k15.freeze: cohort_inputs keys mismatch")
@@ -5524,7 +5531,11 @@ def _verify_k09_k10_v02_seals_and_retry(
         c_meta = cohorts[cohort_name]
         if type(c_meta) is not dict:
             raise CheckError(f"k15.freeze.{cohort_name}: expected dict")
+        if not is_sha256_hex(c_meta.get("profile_sha256")):
+            raise CheckError(f"k15.freeze.{cohort_name}: invalid profile_sha256")
         seal = seals[seal_key]
+        if not is_legacy_ra and seal.get("profile_sha256") != c_meta.get("profile_sha256"):
+            raise CheckError(f"k15.freeze.{cohort_name}: seal profile_sha256 disagrees with freeze")
         if c_meta.get("seal_sha256") != seal_shas[seal_key]:
             raise CheckError(f"k09.{cohort_name}: seal SHA disagrees with freeze amendment")
         if seal.get("manifest_sha256") != c_meta.get("manifest_sha256"):
@@ -5567,12 +5578,32 @@ def _verify_k09_k10_v02_seals_and_retry(
         raise CheckError("k10.rg: retry profile_sha256 disagrees with seal")
     if retry_obj.get("aot_sha256") != rg_seal.get("aot_sha256_by_case", {}).get("v02-rtx4070-prefill-1536"):
         raise CheckError("k10.rg: retry aot_sha256 disagrees with seal")
+    if not is_sha256_hex(retry_obj.get("original_seal_sha256")):
+        raise CheckError("k10.rg: invalid retry original_seal_sha256")
+    if (
+        not is_sha256_hex(retry_obj.get("wave_boundary_sha256"))
+        or retry_obj.get("wave_boundary_sha256") != rg_seal.get("wave_boundary_sha256")
+    ):
+        raise CheckError("k10.rg: retry wave_boundary_sha256 disagrees with seal")
+    if type(retry_obj.get("capture_revision")) is not str or not retry_obj["capture_revision"]:
+        raise CheckError("k10.rg: invalid retry capture_revision")
     orig_rec = retry_obj.get("original_receipt")
     eff_rec = retry_obj.get("retry_receipt")
     if type(orig_rec) is not dict or type(eff_rec) is not dict:
         raise CheckError("k10.rg: missing original_receipt or retry_receipt")
     if orig_rec.get("status") != "protocol_failed" or orig_rec.get("sha256") != retry_obj.get("retry_of_sha256"):
         raise CheckError("k10.rg: original_receipt must record protocol_failed matching retry_of_sha256")
+    failed_entries = failed_reports.get(orig_report)
+    if (
+        type(failed_entries) is not list
+        or not failed_entries
+        or type(failed_entries[0]) is not dict
+        or type(failed_entries[0].get("receipt")) is not dict
+        or failed_entries[0]["receipt"].get("status") != "protocol_failed"
+        or failed_entries[0]["receipt"].get("sha256") != orig_rec.get("sha256")
+        or failed_entries[0]["receipt"].get("timestamp_utc") != orig_rec.get("timestamp_utc")
+    ):
+        raise CheckError("k09.rg: seal failed_reports disagrees with retry original_receipt")
     if (
         eff_rec.get("status") != "complete"
         or not is_exact_int(eff_rec.get("complete_blocks"))
@@ -5700,6 +5731,7 @@ def load_historical_git_evidence(
         "history": history_obj,
         "ir_tsv_bytes": tsv_bytes,
         "seals": seals,
+        "seal_shas": seal_shas,
         "retry": retry_obj,
         "plans": plans,
         "plan_shas": plan_shas,
@@ -5737,6 +5769,21 @@ def build_expected_historical_report_plan(git_ev: dict[str, Any]) -> dict[str, A
             rdir = spec["report_dir"]
             seal_key = spec["seal"]
             seal_prefix = spec.get("seal_prefix", "")
+            if spec["ir_cohort"] is not None and seal_key is not None:
+                aot_map = seals[seal_key].get("aot_sha256_by_case")
+                if (
+                    type(aot_map) is not dict
+                    or set(aot_map.keys()) != set(cases_dict.keys())
+                    or not all(is_sha256_hex(v) for v in aot_map.values())
+                ):
+                    raise CheckError(f"k09.{src}: seal aot_sha256_by_case keys/SHAs disagree with cases")
+                expected_seal_report_keys = {
+                    f"{seal_prefix}{cid}-session-{n}.json"
+                    for cid in cases_dict
+                    for n in (1, 2, 3)
+                }
+                if set(seals[seal_key].get("reports", {}).keys()) != expected_seal_report_keys:
+                    raise CheckError(f"k09.{src}: seal reports keys disagree with expected case sessions")
             for cid in sorted(cases_dict.keys()):
                 slots: list[str] = []
                 for n in (1, 2, 3):
@@ -5869,7 +5916,7 @@ def _extract_session_samples(
         blk = item.get("block")
         if not is_exact_int(blk) or blk < 0 or blk >= 10:
             raise CheckError(f"{label}: sample block must be int in 0..9")
-        val = item.get("latency_ns", item.get("measured_ns"))
+        val = item.get("latency_ns")
         if not (is_finite_float(val) or is_exact_int(val)) or float(val) <= 0.0:
             raise CheckError(f"{label}: sample latency must be positive finite number")
         key = (cfg, cache)
@@ -5956,10 +6003,30 @@ def reconstruct_reference_from_verified_inputs(
             suite_cases_by_id[cobj["case_id"]] = cobj
 
     v02_attn_plan = plans["v02-attention-holdout"]
+    rtx_attn_dev = v02_attn_plan.get("devices", {}).get("rtx4070")
+    if (
+        type(rtx_attn_dev) is not dict
+        or rtx_attn_dev.get("manifest_sha256") != git_ev["plan_shas"]["attention-suite"]
+        or rtx_attn_dev.get("seal_sha256") != git_ev["seal_shas"]["attention-holdout-seal"]
+        or set(rtx_attn_dev.get("case_ids", [])) != set(plan["source_cases"]["rtx4070-attention-holdout"].keys())
+    ):
+        raise CheckError("r07.v02_attn_manifest: rtx4070 suite/seal/case_ids reference mismatch")
+    v02_attn_cfgs: set[str] = {
+        cobj["config_id"]
+        for cobj in v02_attn_plan.get("configs", [])
+        if type(cobj) is dict and type(cobj.get("config_id")) is str
+    }
     gb10_attn_cases_by_id: dict[str, dict[str, Any]] = {}
     for cobj in v02_attn_plan.get("devices", {}).get("gb10", {}).get("cases", []):
         if type(cobj) is dict and type(cobj.get("case_id")) is str:
             gb10_attn_cases_by_id[cobj["case_id"]] = cobj
+
+    # R04: verify any historical_file_sha256 entries present in loaded contents match actual SHA-256
+    for fam_name in ("gemm", "attention"):
+        for h_rel, h_sha in old_indexes[fam_name]["historical_file_sha256"].items():
+            norm_rel = h_rel[len("validation/") :] if h_rel.startswith("validation/") else h_rel
+            if norm_rel in contents and hashlib.sha256(contents[norm_rel]).hexdigest() != h_sha:
+                raise CheckError(f"r04.{fam_name}.historical_file_sha256: SHA mismatch for {h_rel}")
 
     v02_gemm_plan = plans["v02-gemm-holdout"]
     v02_gemm_cfgs: dict[str, dict[str, Any]] = {}
@@ -5990,6 +6057,8 @@ def reconstruct_reference_from_verified_inputs(
 
         # Per-source attention launch_failed counter (DECISIONS-21 §1: 40 excluded configs per attention cohort)
         attn_excluded_total = 0
+        src_start_count = len(target_rows)
+        m2_regime_counts: dict[str, int] = {"warm": 0, "cold": 0}
 
         for cid in sorted(cases_dict.keys()):
             # M2 has separate warm & clean-cold directories; all other sources share one 3-session trio per case
@@ -6211,25 +6280,17 @@ def reconstruct_reference_from_verified_inputs(
                     raise CheckError(f"historical.{src}.{cid}: missing configs mapping")
                 all_cfg_ids = set().union(*(rc.keys() for rc in rep_cfgs))
                 if fam == "attention":
-                    # Per-case reconciliation; cohort total excluded checked after case loop
-                    case_elig: set[str] = set()
-                    case_excl: set[str] = set()
-                    for cfg_id in sorted(all_cfg_ids):
-                        sts = []
-                        for rc in rep_cfgs:
-                            cobj = rc.get(cfg_id, {"status": "missing"})
-                            if type(cobj) is not dict or cobj.get("status") not in ("ok", "launch_failed"):
-                                raise CheckError(f"historical.{src}.{cid}.{cfg_id}: disallowed status")
-                            sts.append(cobj["status"])
-                        if len(set(sts)) != 1:
-                            raise CheckError(f"historical.{src}.{cid}.{cfg_id}: inconsistent status across sessions")
-                        if sts[0] == "ok":
-                            case_elig.add(cfg_id)
-                        else:
-                            case_excl.add(cfg_id)
+                    # Per-case reconciliation via reconcile_attention_launch_failed (N4); cohort total checked below
+                    case_elig, case_excl = reconcile_attention_launch_failed(
+                        rep_cfgs,
+                        expected_configs=all_cfg_ids,
+                        expected_excluded=None,
+                    )
                     attn_excluded_total += len(case_excl)
                     if is_ir:
                         for ex_cfg in case_excl:
+                            if ex_cfg not in v02_attn_cfgs:
+                                raise CheckError(f"k14.{src}.{cid}.{ex_cfg}: excluded config not in attention manifest")
                             if (spec["ir_cohort"], cid, ex_cfg) not in ir_entries:
                                 raise CheckError(f"r05.{src}.{cid}.{ex_cfg}: excluded config absent from IR index")
                     eligible_cfgs = case_elig
@@ -6271,15 +6332,16 @@ def reconstruct_reference_from_verified_inputs(
                             mma_shapes, regs, smem = check_r05_artifact_match(jits[0], ir_obj)
                             for jit_s in jits[1:]:
                                 check_r05_artifact_match(jit_s, ir_obj)
-                            if cfg_id in v02_gemm_cfgs:
-                                mcfg = v02_gemm_cfgs[cfg_id]
-                                if (
-                                    mcfg.get("tile") != tile_dims
-                                    or mcfg.get("num_warps") != nw
-                                    or mcfg.get("num_stages") != ns
-                                    or mcfg.get("group_m") != gm
-                                ):
-                                    raise CheckError(f"r05.{src}.{cid}.{cfg_id}: manifest config mismatch")
+                            if cfg_id not in v02_gemm_cfgs:
+                                raise CheckError(f"k14.{src}.{cid}.{cfg_id}: config not in v02-gemm-holdout manifest")
+                            mcfg = v02_gemm_cfgs[cfg_id]
+                            if (
+                                mcfg.get("tile") != tile_dims
+                                or mcfg.get("num_warps") != nw
+                                or mcfg.get("num_stages") != ns
+                                or mcfg.get("group_m") != gm
+                            ):
+                                raise CheckError(f"r05.{src}.{cid}.{cfg_id}: manifest config mismatch")
                         else:
                             mma_shapes = jits[0].get("mma_shapes")
                             regs = jits[0].get("registers_per_thread")
@@ -6332,6 +6394,8 @@ def reconstruct_reference_from_verified_inputs(
                                 }
                             )
                             target_inv[row_key] = list(rep_shas)
+                            if src == "rtx4070-m2-development":
+                                m2_regime_counts[reg] += 1
                     else:
                         bm, bn, nw, ns = _decode_attn_cfg_id(cfg_id)
                         case_obj = (
@@ -6340,6 +6404,8 @@ def reconstruct_reference_from_verified_inputs(
                             else suite_cases_by_id[cid]
                         )
                         if is_ir:
+                            if cfg_id not in v02_attn_cfgs:
+                                raise CheckError(f"k14.{src}.{cid}.{cfg_id}: config not in v02-attention-holdout manifest")
                             ir_key = (spec["ir_cohort"], cid, cfg_id)
                             if ir_key not in ir_entries:
                                 raise CheckError(f"r05.{src}.{cid}.{cfg_id}: missing IR entry")
@@ -6397,10 +6463,34 @@ def reconstruct_reference_from_verified_inputs(
                                 }
                             )
                             target_inv[row_key] = list(rep_shas)
+                            if src == "rtx4070-m2-development":
+                                m2_regime_counts[reg] += 1
 
         if fam == "attention" and attn_excluded_total != 40:
             raise CheckError(
                 f"attention.reconcile.{src}: expected 40 launch_failed configs, got {attn_excluded_total}"
+            )
+        src_row_count = len(target_rows) - src_start_count
+        expected_src_rows = {
+            "rtx4070-m2-development": 510,
+            "rtx4070-phase1-workload": 648,
+            "gb10-phase2-primary": 510,
+            "gb10-phase2-secondary": 648,
+            "rtx4070-v02-gemm": 648,
+            "gb10-v02-gemm": 648,
+            "rtx4070-attention-development": 376,
+            "rtx4070-attention-holdout": 376,
+            "gb10-v02-attention": 376,
+        }[src]
+        if src_row_count != expected_src_rows:
+            raise CheckError(
+                f"r01.{src}: reconstructed {src_row_count} rows, expected {expected_src_rows}"
+            )
+        if src == "rtx4070-m2-development" and (
+            m2_regime_counts["warm"] != 255 or m2_regime_counts["cold"] != 255
+        ):
+            raise CheckError(
+                f"r02.m2: expected 255 warm and 255 cold rows, got {m2_regime_counts}"
             )
 
     # R04 reverse check: old indexes must not contain any extra rows beyond reconstructed old-source rows
