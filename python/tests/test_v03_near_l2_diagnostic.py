@@ -4022,14 +4022,26 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
         assert missing_arg.stdout == ""
         assert missing_arg.stderr == "Formal geometry failed: usage\n"
 
-    for exc_name, exc_arg, expected_code, secret in (
-        ("KeyboardInterrupt", "'secret-interrupt-payload'", 130, "secret-interrupt-payload"),
-        ("SystemExit", "'secret-exit-payload'", 1, "secret-exit-payload"),
-        ("SystemExit", "0", 1, None),
-        ("SystemExit", "256", 1, None),
-        ("SystemExit", "-1", 1, None),
-        ("SystemExit", "23", 23, None),
-        ("SystemExit", "255", 255, None),
+    for exc_name, exc_arg, expected_code, expected_stderr, secret in (
+        (
+            "KeyboardInterrupt",
+            "'secret-interrupt-payload'",
+            130,
+            "Formal geometry failed: interrupted\n",
+            "secret-interrupt-payload",
+        ),
+        (
+            "SystemExit",
+            "'secret-exit-payload'",
+            1,
+            "Formal geometry failed: unexpected\n",
+            "secret-exit-payload",
+        ),
+        ("SystemExit", "0", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "256", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "-1", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "23", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "255", 1, "Formal geometry failed: unexpected\n", None),
     ):
         program = (
             "from validation import v03_near_l2_diagnostic as entry\n"
@@ -4046,12 +4058,12 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
         )
         assert proc.returncode == expected_code, (exc_name, exc_arg, proc.returncode)
         assert proc.stdout == ""
-        assert proc.stderr == "Formal geometry failed: interrupted\n"
+        assert proc.stderr == expected_stderr
         if secret is not None:
             assert secret not in proc.stderr
         assert "Traceback" not in proc.stderr
 
-    # Callable execution layer (_step) still propagates KeyboardInterrupt/SystemExit with cause intact.
+    # DECISIONS-33 item 3: _step converts SystemExit to fixed failure while preserving KeyboardInterrupt.
     cause = ValueError("internal cause")
     with pytest.raises(KeyboardInterrupt) as ki_info:
 
@@ -4060,6 +4072,9 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
 
         diag._step("authority", _raise_ki)
     assert ki_info.value.__cause__ is cause
+
+    with pytest.raises(diag.GeometryRuleError, match="Formal geometry failed: authority"):
+        diag._step("authority", lambda: (_ for _ in ()).throw(SystemExit(0)))
 
 
 def test_read_canonical_ir_file_releases_fds_and_preserves_first_error_on_close_eio():
@@ -5940,3 +5955,120 @@ def test_decisions_34_fit_libraries_role_names_and_member_parity():
             assert proc.stderr == "Formal geometry failed: environment_before\n"
             assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
             assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+def test_decisions_33_validation_shadowing_and_system_exit_refusal():
+    """DECISIONS-33: refuse validation shadowing before sys.path append in real -I -S -B entry."""
+    import importlib.machinery
+    import subprocess
+    import tempfile
+
+    ext_suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d33-") as temp:
+        base = Path(temp)
+
+        # Unit check: real validation/ directory passes; symlinked validation/ or any shadowing
+        # entry (including validation/__init__<suffix>) is refused directly by lstat check.
+        clean_dir = base / "unit_clean"
+        (clean_dir / "validation").mkdir(parents=True)
+        diag._reject_validation_shadowing(str(clean_dir))
+        for unit_shadow in (
+            "validation.py",
+            "validation/__init__.py",
+            "validation/__init__.pyc",
+            f"validation/__init__{ext_suffix}",
+        ):
+            shadow_path = clean_dir / unit_shadow
+            shadow_path.write_bytes(b"")
+            with pytest.raises(ValueError, match="validation package shadowing entry"):
+                diag._reject_validation_shadowing(str(clean_dir))
+            shadow_path.unlink()
+
+        sym_dir = base / "unit_sym_val"
+        real_val = base / "real_val_target"
+        sym_dir.mkdir()
+        real_val.mkdir()
+        (sym_dir / "validation").symlink_to(real_val)
+        with pytest.raises(ValueError, match="validation directory must be a real directory"):
+            diag._reject_validation_shadowing(str(sym_dir))
+
+        # Positive e2e -I -S -B control succeeds when no shadowing entry exists.
+        fx_clean = _build_formal_geometry_env(base / "clean_e2e")
+        proc_clean = _run_formal_cli(fx_clean)
+        assert proc_clean.returncode == 0, proc_clean.stderr
+        assert (fx_clean["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+        # DECISIONS-33 item 4: real -I -S -B runs with untracked validation shadowing entries
+        # (including validation.py containing sys.exit(0), validation/__init__.py, .pyc, ext .so,
+        # and dangling symlink) must be refused with exit code 1, fixed bootstrap error, zero
+        # partial outputs, and without ever opening or executing the shadowing file.
+        shadow_cases = (
+            ("validation_py_exit0", "validation.py", b"import sys\nsys.exit(0)\n", False),
+            (
+                "validation_init_py_exit0",
+                "validation/__init__.py",
+                b"import sys\nsys.exit(0)\n",
+                False,
+            ),
+            ("validation_pyc", "validation.pyc", b"\x00" * 16, False),
+            ("validation_init_pyc", "validation/__init__.pyc", b"\x00" * 16, False),
+            ("validation_ext_so", f"validation{ext_suffix}", b"\x7fELF", False),
+            ("validation_init_ext_so", f"validation/__init__{ext_suffix}", b"\x7fELF", False),
+            ("validation_py_dangling_link", "validation.py", None, True),
+        )
+        for label, rel_path, payload, is_dangling_link in shadow_cases:
+            fx = _build_formal_geometry_env(base / label)
+            target = fx["checkout"] / rel_path
+            if is_dangling_link:
+                target.symlink_to(base / f"nonexistent-{label}")
+            else:
+                target.write_bytes(payload)
+
+            # Direct -I -S -B invocation of the formal entry script.
+            proc = _run_formal_cli(fx)
+            assert proc.returncode == 1, (label, proc.returncode, proc.stdout, proc.stderr)
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: bootstrap\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+            # For validation.py and validation/__init__.py, also prove via audit hook zero opens.
+            if label in ("validation_py_exit0", "validation_init_py_exit0"):
+                driver = (
+                    "import os, sys\n"
+                    "entry, dep_path, forbidden = sys.argv[1:4]\n"
+                    "opened = []\n"
+                    "def hook(event, args):\n"
+                    "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                    "        if os.fsdecode(args[0]) == forbidden:\n"
+                    "            opened.append(os.fsdecode(args[0]))\n"
+                    "sys.addaudithook(hook)\n"
+                    "sys.argv = [entry, '--deployment', dep_path]\n"
+                    "__file__ = entry\n"
+                    "rc = None\n"
+                    "try:\n"
+                    "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                    "except SystemExit as exc:\n"
+                    "    rc = exc.code\n"
+                    "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                    "assert not opened, f'shadowing file was opened: {opened}'\n"
+                )
+                hook_proc = subprocess.run(
+                    [
+                        fx["interpreter"],
+                        "-I",
+                        "-S",
+                        "-B",
+                        "-c",
+                        driver,
+                        str(fx["entry"]),
+                        str(fx["deployment_path"]),
+                        str(target),
+                    ],
+                    env=fx["env"],
+                    capture_output=True,
+                    text=True,
+                )
+                assert hook_proc.returncode == 0, hook_proc.stdout + hook_proc.stderr
+                assert hook_proc.stdout == ""
+                assert hook_proc.stderr == "Formal geometry failed: bootstrap\n"

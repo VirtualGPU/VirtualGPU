@@ -3,10 +3,12 @@
 import argparse
 import base64
 import hashlib
+import importlib.machinery
 import io
 import os
 import platform
 import re
+import stat
 import sys
 import sysconfig
 import typing as _STDLIB_TYPING
@@ -183,7 +185,7 @@ def _step(rule, fn):
         return fn()
     except GeometryRuleError:
         raise
-    except Exception:
+    except (Exception, SystemExit):
         raise GeometryRuleError(rule) from None
 
 
@@ -1790,6 +1792,27 @@ def _parse_tagged_plan_and_profile(authority):
     return release, parsed_inputs, score_code_commit, profile_raw.decode("utf-8"), profile_sha
 
 
+def _reject_validation_shadowing(checkout):
+    """DECISIONS-33: refuse validation package shadowing before appending checkout to sys.path."""
+    checkout_stat = os.lstat(checkout)
+    if not stat.S_ISDIR(checkout_stat.st_mode):
+        raise ValueError("Checkout root must be a real directory")
+    validation_dir = os.path.join(checkout, "validation")
+    validation_stat = os.lstat(validation_dir)
+    if not stat.S_ISDIR(validation_stat.st_mode):
+        raise ValueError("Checkout validation directory must be a real directory")
+    for suffix in importlib.machinery.all_suffixes():
+        for candidate in (
+            os.path.join(checkout, f"validation{suffix}"),
+            os.path.join(validation_dir, f"__init__{suffix}"),
+        ):
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            raise ValueError("Checkout contains a validation package shadowing entry")
+
+
 def run_formal_geometry(deployment_path, *, entry_file=__file__):
     """Execute the full formal geometry workflow with strict pre-/post-marker ordering."""
 
@@ -1805,6 +1828,7 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
         default_sys_path = list(sys.path)
         if checkout in default_sys_path:
             raise ValueError("Checkout root must not appear in default sys.path before bootstrap")
+        _reject_validation_shadowing(checkout)
         sys.path.append(checkout)
         from validation import v03_approvals, v03_artifacts
 
@@ -2116,10 +2140,6 @@ class _SilentArgumentParser(argparse.ArgumentParser):
         pass
 
 
-def _normalize_interrupt_exit_code(code):
-    return code if type(code) is int and 1 <= code <= 255 else 1
-
-
 def main(argv=None):
     """CLI entry point: emits only fixed public failure text to stderr, never tracebacks or payloads."""
     parser = _SilentArgumentParser(add_help=False)
@@ -2138,15 +2158,12 @@ def main(argv=None):
     except GeometryRuleError as error:
         sys.stderr.write(f"{error}\n")
         return 1
-    except Exception:
+    except (Exception, SystemExit):
         sys.stderr.write("Formal geometry failed: unexpected\n")
         return 1
     except KeyboardInterrupt:
         sys.stderr.write("Formal geometry failed: interrupted\n")
         return 130
-    except SystemExit as exc:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
-        return _normalize_interrupt_exit_code(exc.code)
     except BaseException:
         sys.stderr.write("Formal geometry failed: interrupted\n")
         return 1
@@ -2159,9 +2176,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.stderr.write("Formal geometry failed: interrupted\n")
         _exit_code = 130
-    except SystemExit as _exc:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
-        _exit_code = _normalize_interrupt_exit_code(_exc.code)
+    except SystemExit:
+        sys.stderr.write("Formal geometry failed: unexpected\n")
+        _exit_code = 1
     except BaseException:
         sys.stderr.write("Formal geometry failed: interrupted\n")
         _exit_code = 1
