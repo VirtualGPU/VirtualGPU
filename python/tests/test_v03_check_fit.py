@@ -15,7 +15,6 @@ import hashlib
 import inspect
 import json
 import os
-from pathlib import Path
 import platform
 import selectors
 import shutil
@@ -25,13 +24,13 @@ import sys
 import textwrap
 import time
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from validation import v03_check_fit as entry
 from validation import v03_fit_checker as checker
-
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_GIT = "/usr/bin/git"
@@ -46,10 +45,10 @@ SPEC_GIT_CONFIG_BYTES = (
     "\tfilemode = true\n"
     "\tbare = false\n"
     "\tlogallrefupdates = true\n"
-    "[remote \"origin\"]\n"
+    '[remote "origin"]\n'
     "\turl = https://github.com/VirtualGPU/VirtualGPU.git\n"
     "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
-    "[branch \"main\"]\n"
+    '[branch "main"]\n'
     "\tremote = origin\n"
     "\tmerge = refs/heads/main\n"
 ).encode("ascii")
@@ -105,7 +104,9 @@ SPEC_FAMILY_FEATURE_WIDTH = {"gemm": 13, "attention": 14}
 
 def _canon_json(obj: object) -> bytes:
     return (
-        json.dumps(obj, allow_nan=False, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        json.dumps(
+            obj, allow_nan=False, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
         + b"\n"
     )
 
@@ -210,6 +211,7 @@ def _make_fake_git(root: Path, name: str, body: str) -> Path:
 # 1. Static isolation & absence of bypass hooks or fake formal entries
 # ---------------------------------------------------------------------------
 
+
 def test_static_isolation_and_no_bypass_hooks():
     src = Path(entry.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -249,12 +251,15 @@ def test_static_isolation_and_no_bypass_hooks():
             if "Exception" in exc_text:
                 # DECISIONS-23 A4: only _run_cleanup_steps_preserving_interrupts may catch Exception
                 fn_nodes = [
-                    n for n in ast.walk(tree)
+                    n
+                    for n in ast.walk(tree)
                     if isinstance(n, ast.FunctionDef)
                     and n.name == "_run_cleanup_steps_preserving_interrupts"
                     and n.lineno <= node.lineno <= (n.end_lineno or n.lineno)
                 ]
-                assert len(fn_nodes) == 1, f"Unexpected broad Exception handler at line {node.lineno}"
+                assert len(fn_nodes) == 1, (
+                    f"Unexpected broad Exception handler at line {node.lineno}"
+                )
 
     assert not hasattr(entry, "evaluate_and_publish_stage1")
     assert not hasattr(entry, "evaluate_and_publish_stage2")
@@ -266,11 +271,12 @@ def test_static_isolation_and_no_bypass_hooks():
 # 2. §1 & §12 Strict UTF-8 / JSON / canonical bytes & raw str path rule (N-4)
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("require_canonical", [True, False])
 @pytest.mark.parametrize(
     ("case_id", "payload", "pattern"),
     [
-        ("utf8_bom", b"\xef\xbb\xbf{\"a\":1}\n", "UTF-8 BOM rejected"),
+        ("utf8_bom", b'\xef\xbb\xbf{"a":1}\n', "UTF-8 BOM rejected"),
         ("utf16le_bom", '{"a":1}\n'.encode("utf-16"), "invalid UTF-8"),
         ("utf16be_bom", b"\xfe\xff" + '{"a":1}\n'.encode("utf-16-be"), "invalid UTF-8"),
         ("utf16le_nobom", b'{\x00"\x00a\x00"\x00:\x001\x00}\x00', "invalid JSON syntax"),
@@ -290,7 +296,11 @@ def test_static_isolation_and_no_bypass_hooks():
         ("neg_overflow", b'{"secret_k":-1e999}\n', "Non-finite JSON float rejected"),
         ("huge_int", b'{"secret_k":' + (b"9" * 5000) + b"}\n", "invalid JSON numeric value"),
         ("deep_list", b"[" * 10000 + b"0" + b"]" * 10000 + b"\n", "JSON nesting depth exceeded"),
-        ("deep_obj", b'{"secret_k":' * 10000 + b"0" + b"}" * 10000 + b"\n", "JSON nesting depth exceeded"),
+        (
+            "deep_obj",
+            b'{"secret_k":' * 10000 + b"0" + b"}" * 10000 + b"\n",
+            "JSON nesting depth exceeded",
+        ),
     ],
 )
 def test_strict_json_counterexamples(
@@ -351,7 +361,9 @@ def test_strict_json_valid_and_raw_str_path_only(tmp_path: Path):
         entry.read_strict_json_file(str(p_ok), role="matrix", require_canonical=1)  # type: ignore[arg-type]
 
     # N-5 (DECISIONS-16): valid JSON escaped lone surrogate NOT rejected; raw UTF-8 surrogate IS rejected
-    obj_s, _ = entry.parse_strict_json_bytes(b'{"a":"\\ud800"}\n', role="surr", require_canonical=True)
+    obj_s, _ = entry.parse_strict_json_bytes(
+        b'{"a":"\\ud800"}\n', role="surr", require_canonical=True
+    )
     assert obj_s == {"a": "\ud800"}
 
 
@@ -374,12 +386,15 @@ def test_utc_decimal_and_ref_path_validators():
     with pytest.raises(entry.CheckError, match="must not start or end with '/'"):
         entry.validate_ref({"path": "/etc/passwd", "sha256": "a" * 64})
     with pytest.raises(entry.CheckError, match="invalid path component"):
-        entry.validate_authorization_ref({"path": "../../secret", "commit": "b" * 40, "sha256": "a" * 64})
+        entry.validate_authorization_ref(
+            {"path": "../../secret", "commit": "b" * 40, "sha256": "a" * 64}
+        )
 
 
 # ---------------------------------------------------------------------------
 # 3. §1 & §5 & A2 Path grammar, StandardLibrary, checker sys.path
 # ---------------------------------------------------------------------------
+
 
 def test_private_path_valid_dot_and_internal_plus_minus():
     assert entry.validate_private_abs_path("/tmp/.v03-root-id.json") == ("tmp", ".v03-root-id.json")
@@ -531,7 +546,9 @@ def test_checker_import_paths_a2_rule_and_counterexamples(
     # DECISIONS-20 §4 (RB-4): spoofed default_sys_path not matching observed stdlib MUST be rejected
     d_fake = tmp_path / "fake_def"
     d_fake.mkdir()
-    with pytest.raises(entry.CheckError, match="non-zip entries do not match observed interpreter stdlib roots"):
+    with pytest.raises(
+        entry.CheckError, match="non-zip entries do not match observed interpreter stdlib roots"
+    ):
         entry.verify_checker_import_paths(
             [str(d_fake), str(d_np), str(d_fw), str(d_repo)],
             checkout=str(d_repo),
@@ -543,12 +560,16 @@ def test_checker_import_paths_a2_rule_and_counterexamples(
     # DECISIONS-20 §4: pre-Git sys.path check rejects wrong sys.path before Git launch
     with monkeypatch.context() as mp:
         mp.setattr(sys, "path", [str(d_repo), *default_sp])
-        with pytest.raises(entry.CheckError, match="actual sys.path disagrees with default_sys_path \\+ checkout"):
+        with pytest.raises(
+            entry.CheckError, match="actual sys.path disagrees with default_sys_path \\+ checkout"
+        ):
             entry.verify_default_sys_path(default_sp, expected_checkout=str(d_repo))
 
     # DECISIONS-17B-1 counterexample 1: wheel root inserted BETWEEN default items
     bad_between_defaults = [str(absent_zip), str(d_np), str(d_std), str(d_fw), str(d_repo)]
-    with pytest.raises(entry.CheckError, match="default interpreter sys.path items must appear contiguously first"):
+    with pytest.raises(
+        entry.CheckError, match="default interpreter sys.path items must appear contiguously first"
+    ):
         entry.verify_checker_import_paths(
             bad_between_defaults,
             checkout=str(d_repo),
@@ -559,7 +580,9 @@ def test_checker_import_paths_a2_rule_and_counterexamples(
 
     # DECISIONS-17B-1 counterexample 2: checkout placed BEFORE wheel roots
     bad_checkout_before_wheels = [*default_sp, str(d_repo), str(d_np), str(d_fw)]
-    with pytest.raises(entry.CheckError, match="must appear immediately after default sys.path and before checkout"):
+    with pytest.raises(
+        entry.CheckError, match="must appear immediately after default sys.path and before checkout"
+    ):
         entry.verify_checker_import_paths(
             bad_checkout_before_wheels,
             checkout=str(d_repo),
@@ -640,11 +663,14 @@ def test_checker_import_paths_a2_rule_and_counterexamples(
 # 4. §5 & §12 VerifiedDirectory, RootId, publish residues, FIFO & FD leaks
 # ---------------------------------------------------------------------------
 
+
 def test_verified_directory_root_id_validation(tmp_path: Path):
     pub_path = tmp_path / "pub_root_check"
     pub_id = _make_root_dir(pub_path, "public_output", nonce="0" * 32)
     with entry.VerifiedDirectory(
-        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
     ) as vdir:
         sha, raw = entry.publish_canonical_json_once(vdir, "ok.json", {"a": 1})
         assert (pub_path / "ok.json").read_bytes() == raw and sha == hashlib.sha256(raw).hexdigest()
@@ -657,7 +683,9 @@ def test_verified_directory_root_id_validation(tmp_path: Path):
 
     with pytest.raises(entry.CheckError, match="purpose mismatch"):
         entry.VerifiedDirectory(
-            pub_id["path"], expected_purpose="private_evidence", expected_root_id_sha256=pub_id["root_id_sha256"]
+            pub_id["path"],
+            expected_purpose="private_evidence",
+            expected_root_id_sha256=pub_id["root_id_sha256"],
         )
     with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
         entry.VerifiedDirectory(
@@ -671,11 +699,15 @@ def test_publish_prelink_failure_cleans_temp_without_target(
     pub_path = tmp_path / "pub_prelink"
     pub_id = _make_root_dir(pub_path, "public_output", nonce="1" * 32)
     with entry.VerifiedDirectory(
-        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
     ) as vdir:
         # Restored old #10: os.link failure cleans temp without creating target and leaks no private path
         with monkeypatch.context() as mp:
-            mp.setattr(os, "link", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("prelink_link_err")))
+            mp.setattr(
+                os, "link", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("prelink_link_err"))
+            )
             with pytest.raises(entry.CheckError, match="publication failed during link") as ei:
                 entry.publish_canonical_json_once(vdir, "prelink_link.json", {"x": 1})
             assert str(tmp_path) not in str(ei.value)
@@ -684,7 +716,9 @@ def test_publish_prelink_failure_cleans_temp_without_target(
 
         with monkeypatch.context() as mp:
             mp.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("prelink_fsync_err")))
-            with pytest.raises(entry.CheckError, match="publication failed during temporary file sync") as ei2:
+            with pytest.raises(
+                entry.CheckError, match="publication failed during temporary file sync"
+            ) as ei2:
                 entry.publish_canonical_json_once(vdir, "prelink.json", {"x": 2})
             assert str(tmp_path) not in str(ei2.value)
     assert not (pub_path / "prelink.json").exists()
@@ -697,9 +731,13 @@ def test_publish_postlink_unlink_failure_preserves_target_and_temp(
     pub_path = tmp_path / "pub_post_unlink"
     pub_id = _make_root_dir(pub_path, "public_output", nonce="2" * 32)
     with entry.VerifiedDirectory(
-        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
     ) as vdir:
-        monkeypatch.setattr(os, "unlink", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("unlink_err")))
+        monkeypatch.setattr(
+            os, "unlink", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("unlink_err"))
+        )
         with pytest.raises(entry.CheckError, match="temporary file cleanup; target may exist"):
             entry.publish_canonical_json_once(vdir, "post-unlink.json", {"x": 2})
     assert (pub_path / "post-unlink.json").exists()
@@ -721,7 +759,9 @@ def test_publish_postlink_dir_fsync_failure_preserves_target(
         orig_fsync(fd)
 
     with entry.VerifiedDirectory(
-        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
     ) as vdir:
         monkeypatch.setattr(os, "fsync", fail_on_second)
         with pytest.raises(entry.CheckError, match="directory fsync; target may exist"):
@@ -746,7 +786,9 @@ def test_publish_dir_swap_leaves_target_in_former_dir(
             os.mkdir(swap_path)
 
     with entry.VerifiedDirectory(
-        swap_id["path"], expected_purpose="public_output", expected_root_id_sha256=swap_id["root_id_sha256"]
+        swap_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=swap_id["root_id_sha256"],
     ) as sdir:
         with monkeypatch.context() as mp:
             mp.setattr(os, "fsync", swap_on_second)
@@ -766,7 +808,9 @@ def test_fifo_root_id_tamper_and_no_fd_leak(tmp_path: Path):
     pub_path = tmp_path / "pub_tamper"
     pub_id = _make_root_dir(pub_path, "public_output", nonce="5" * 32)
     with entry.VerifiedDirectory(
-        pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
     ) as vdir:
         (pub_path / entry.ROOT_ID_FILENAME).write_bytes(b'{"tampered":true}\n')
         with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
@@ -778,7 +822,9 @@ def test_fifo_root_id_tamper_and_no_fd_leak(tmp_path: Path):
     for _ in range(30):
         with pytest.raises(entry.CheckError, match="not a regular file"):
             entry.read_regular_bytes(str(fifo), role="fifo")
-        with pytest.raises(entry.CheckError, match="cannot open regular file without following symlinks"):
+        with pytest.raises(
+            entry.CheckError, match="cannot open regular file without following symlinks"
+        ):
             entry.read_strict_json_file(str(tmp_path / "missing.json"), role="m")
         with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
             entry.VerifiedDirectory(
@@ -790,6 +836,7 @@ def test_fifo_root_id_tamper_and_no_fd_leak(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 5. §8 & B-6 Environment expectation schema, /proc/self/maps '(deleted)', /proc/self/exe
 # ---------------------------------------------------------------------------
+
 
 def test_checker_environment_verification_positive_and_counterexamples(
     monkeypatch: pytest.MonkeyPatch,
@@ -888,8 +935,11 @@ def test_checker_environment_verification_positive_and_counterexamples(
 # 6. §10, A1, B-1..B-4, N-1..N-2 GitPin, admission, _CatFileBatch, reader
 # ---------------------------------------------------------------------------
 
+
 def test_git_pin_and_shadow_symlink_rejection(tmp_path: Path):
-    assert entry.verify_git_pin({"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}) == REAL_GIT_SHA256
+    assert (
+        entry.verify_git_pin({"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}) == REAL_GIT_SHA256
+    )
     with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
         entry.verify_git_pin({"executable": REAL_GIT, "sha256": "0" * 64})
     with pytest.raises(entry.CheckError, match="executable must be /usr/bin/git"):
@@ -963,7 +1013,9 @@ def test_repository_admission_a1_counterexamples(tmp_path: Path, case_id: str, p
     elif case_id == "alternates":
         (repo / ".git" / "objects" / "info" / "alternates").write_bytes(b"/tmp/other\n")
     elif case_id == "http_alternates":
-        (repo / ".git" / "objects" / "info" / "http-alternates").write_bytes(b"https://example.com\n")
+        (repo / ".git" / "objects" / "info" / "http-alternates").write_bytes(
+            b"https://example.com\n"
+        )
     elif case_id == "promisor":
         (repo / ".git" / "objects" / "pack" / "pack-test.promisor").write_bytes(b"")
     elif case_id == "loose_replace":
@@ -971,7 +1023,9 @@ def test_repository_admission_a1_counterexamples(tmp_path: Path, case_id: str, p
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"b" * 40 + b"\n")
     elif case_id == "packed_replace":
-        (repo / ".git" / "packed-refs").write_bytes(f"{'a' * 40} refs/replace/{'b' * 40}\n".encode("ascii"))
+        (repo / ".git" / "packed-refs").write_bytes(
+            f"{'a' * 40} refs/replace/{'b' * 40}\n".encode("ascii")
+        )
     elif case_id == "head_symlink":
         target = tmp_path / "fake_head"
         target.write_text("ref: refs/heads/main\n", encoding="utf-8")
@@ -1056,7 +1110,18 @@ def test_catfile_batch_multiplex_trailing_stdout_deadlocks_and_exception_masking
         """
     )
     p_g2 = subprocess.run(
-        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", g2_code, str(REPO_ROOT), str(fake_dl_close), str(tiny), hello_oid],
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            g2_code,
+            str(REPO_ROOT),
+            str(fake_dl_close),
+            str(tiny),
+            hello_oid,
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -1103,7 +1168,18 @@ def test_catfile_batch_multiplex_trailing_stdout_deadlocks_and_exception_masking
         """
     )
     p_g3 = subprocess.run(
-        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", g3_code, str(REPO_ROOT), str(fake_dl_stderr), str(tiny), hello_oid],
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            g3_code,
+            str(REPO_ROOT),
+            str(fake_dl_stderr),
+            str(tiny),
+            hello_oid,
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -1160,7 +1236,9 @@ def test_catfile_batch_multiplex_trailing_stdout_deadlocks_and_exception_masking
         reader._batch.read_object(c2)
 
     # G7c: duplicate tag header rejected
-    dup_tag = f"object {'1'*40}\nobject {'2'*40}\ntype commit\ntag v0.3-final\n\nmsg\n".encode("ascii")
+    dup_tag = f"object {'1' * 40}\nobject {'2' * 40}\ntype commit\ntag v0.3-final\n\nmsg\n".encode(
+        "ascii"
+    )
     with pytest.raises(entry.CheckError, match="Duplicate object header"):
         entry._parse_tag_object(dup_tag)
 
@@ -1213,7 +1291,12 @@ def test_offline_git_reader_ancestry_immutability_missing_parent_and_caps(
             reader.first_parent_position(c_t)
         assert reader.verify_immutable_first_parent_addition("side.txt")[0] == c_m
         assert reader.verify_immutable_first_parent_addition("auth/ok.json")[0] == c_f
-        assert reader.verify_immutable_first_parent_addition("base.txt", allow_root_introduction=True)[0] == c_a
+        assert (
+            reader.verify_immutable_first_parent_addition("base.txt", allow_root_introduction=True)[
+                0
+            ]
+            == c_a
+        )
         with pytest.raises(entry.CheckError, match="cannot be introduced in root commit"):
             reader.verify_immutable_first_parent_addition("base.txt", allow_root_introduction=False)
         for bad_path in ("bad/mode.txt", "bad/revert.txt", "bad/readd.txt", "bad/oldname.txt"):
@@ -1305,9 +1388,16 @@ def test_decisions_11a_rename_into_path_modes_and_symlink_rejection(tmp_path: Pa
     _pin_local_main(repo)
 
     with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as reader:
-        assert reader.verify_immutable_first_parent_addition("auth/renamed_in.json")[0] == c_renamed_in
+        assert (
+            reader.verify_immutable_first_parent_addition("auth/renamed_in.json")[0] == c_renamed_in
+        )
         assert reader.verify_immutable_first_parent_addition("auth/exec_ok.json")[0] == c_exec_ok
-        assert reader.verify_immutable_first_parent_addition("root.txt", allow_root_introduction=True)[0] == c_root
+        assert (
+            reader.verify_immutable_first_parent_addition("root.txt", allow_root_introduction=True)[
+                0
+            ]
+            == c_root
+        )
         with pytest.raises(entry.CheckError, match="cannot be introduced in root commit"):
             reader.verify_immutable_first_parent_addition("root.txt", allow_root_introduction=False)
         with pytest.raises(entry.CheckError, match="modified, mode-changed, or deleted"):
@@ -1322,6 +1412,7 @@ def test_decisions_11a_rename_into_path_modes_and_symlink_rejection(tmp_path: Pa
 # 7. End-to-end offline authorization chain, K15, deployment (B-7, B-8),
 #    and real `-I -S -B` file-entry bootstrap (B-5, B-6, A2)
 # ---------------------------------------------------------------------------
+
 
 def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
     repo = tmp_path / "e2e_checkout"
@@ -1374,7 +1465,8 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
         """
     )
     (repo / "validation" / "v03_check_fit.py").write_text(
-        orig_entry_src.replace("from validation import v03_fit_checker as checker", hook_import, 1) + driver_tail,
+        orig_entry_src.replace("from validation import v03_fit_checker as checker", hook_import, 1)
+        + driver_tail,
         encoding="utf-8",
     )
     shutil.copy2(Path(checker.__file__), repo / "validation" / "v03_fit_checker.py")
@@ -1384,11 +1476,15 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
         fp = repo / fit_root
         if not fp.exists():
             fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_text("# Synthetic fitting root placeholder for Part 1 test\n", encoding="utf-8")
+            fp.write_text(
+                "# Synthetic fitting root placeholder for Part 1 test\n", encoding="utf-8"
+            )
 
     exec_bytes = b"# Synthetic execution registration\n"
     exec_sha = hashlib.sha256(exec_bytes).hexdigest()
-    exec_commit = _commit_file(repo, SPEC_EXECUTION_REGISTRATION_PATH, exec_bytes, "add execution reg")
+    exec_commit = _commit_file(
+        repo, SPEC_EXECUTION_REGISTRATION_PATH, exec_bytes, "add execution reg"
+    )
 
     env_obj = {
         "git": {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
@@ -1420,8 +1516,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
         for p in ("validation/v03_check_fit.py", "validation/v03_fit_checker.py")
     }
     fit_map = {
-        p: hashlib.sha256((repo / p).read_bytes()).hexdigest()
-        for p in SPEC_FIT_REQUIRED_CODE_PATHS
+        p: hashlib.sha256((repo / p).read_bytes()).hexdigest() for p in SPEC_FIT_REQUIRED_CODE_PATHS
     }
 
     pub_id = _make_root_dir(tmp_path / "public_root", "public_output", nonce="a" * 32)
@@ -1622,7 +1717,9 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
     # 3b. DECISIONS-17A: real file entry with shadowing json.py in checkout loads stdlib json
     shadow_dir = tmp_path / "shadow_checkout"
     shadow_dir.mkdir()
-    (shadow_dir / "json.py").write_text("raise RuntimeError('SHADOW_JSON_LOADED')\n", encoding="utf-8")
+    (shadow_dir / "json.py").write_text(
+        "raise RuntimeError('SHADOW_JSON_LOADED')\n", encoding="utf-8"
+    )
     shadow_entry = shadow_dir / "entry_append.py"
     shadow_entry.write_text(
         "import os, sys; sys.path.append(os.path.dirname(os.path.abspath(__file__))); import json; print(json.__file__)\n",
@@ -1651,12 +1748,23 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
 
     # 3c. DECISIONS-20 §4: pre-Git sys.path check catches prepended checkout immediately
     proc_prep = subprocess.run(
-        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(ctx["boot_entry"]), str(ctx["mat_dep_path"]), "--prepend-checkout"],
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            str(ctx["boot_entry"]),
+            str(ctx["mat_dep_path"]),
+            "--prepend-checkout",
+        ],
         capture_output=True,
         text=True,
         timeout=10.0,
     )
-    assert proc_prep.returncode != 0 and "actual sys.path disagrees with default_sys_path + checkout" in proc_prep.stderr
+    assert (
+        proc_prep.returncode != 0
+        and "actual sys.path disagrees with default_sys_path + checkout" in proc_prep.stderr
+    )
 
     # 4. B-5 (B1) / DECISIONS-20 §4: non-entry runner rejected as __main__
     evil_mod = tmp_path / "evil_helper.py"
@@ -1679,12 +1787,24 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
         encoding="utf-8",
     )
     proc_evil = subprocess.run(
-        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(evil_runner), str(repo), str(ctx["mat_dep_path"]), str(evil_mod)],
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            str(evil_runner),
+            str(repo),
+            str(ctx["mat_dep_path"]),
+            str(evil_mod),
+        ],
         capture_output=True,
         text=True,
         timeout=10.0,
     )
-    assert proc_evil.returncode != 0 and "__main__ must be the exact checker entry file" in proc_evil.stderr
+    assert (
+        proc_evil.returncode != 0
+        and "__main__ must be the exact checker entry file" in proc_evil.stderr
+    )
 
     # 5. B-5 (B3): producer module validation.v03_historical_fit rejected pre-auth
     fake_prod = type(sys)("validation.v03_historical_fit")
@@ -1713,7 +1833,10 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
         text=True,
         timeout=10.0,
     )
-    assert proc_ns.returncode != 0 and "Namespace package __path__ outside allowed directories" in proc_ns.stderr
+    assert (
+        proc_ns.returncode != 0
+        and "Namespace package __path__ outside allowed directories" in proc_ns.stderr
+    )
 
     # 5c. B-7 (G8): fit_code_sha256 missing required root rejected in schema
     bad_mat_missing_fit = copy.deepcopy(ctx["matrix_auth"])
@@ -1774,11 +1897,17 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
 # 8. §6 & B-9 Strict v10 Stage 1 & Stage 2 receipt validation
 # ---------------------------------------------------------------------------
 
+
 def _sample_identity() -> dict:
     return {
         "revision": "1" * 40,
         "tag_object": "2" * 40,
-        "build": {"commit": "1" * 40, "dirty": False, "result_class": "formal", "wheel_sha256": "3" * 64},
+        "build": {
+            "commit": "1" * 40,
+            "dirty": False,
+            "result_class": "formal",
+            "wheel_sha256": "3" * 64,
+        },
         "profiles": {
             dev: {"path": p_path, "sha256": p_sha}
             for dev, (p_path, p_sha) in SPEC_APPROVED_PROFILES.items()
@@ -1799,7 +1928,13 @@ def _sample_identity() -> dict:
 
 
 def _sample_diff() -> dict:
-    return {"official": "1.0", "reference": "1.0", "absolute": "0", "relative": "0", "normalized": "0"}
+    return {
+        "official": "1.0",
+        "reference": "1.0",
+        "absolute": "0",
+        "relative": "0",
+        "normalized": "0",
+    }
 
 
 def _sample_b_result(family: str) -> dict:
@@ -1826,7 +1961,11 @@ def _base_stage1_receipt() -> dict:
         "identity": _sample_identity(),
         "timestamp_utc": "2026-11-30T12:00:00.000000+00:00",
         "status": "PASS",
-        "authorization": {"path": SPEC_AUTH_PATHS["matrix"], "commit": "a" * 40, "sha256": "b" * 64},
+        "authorization": {
+            "path": SPEC_AUTH_PATHS["matrix"],
+            "commit": "a" * 40,
+            "sha256": "b" * 64,
+        },
         "deployment_sha256": "c" * 64,
         "comparison_code_sha256": {
             "validation/v03_check_fit.py": "d" * 64,
@@ -1868,8 +2007,14 @@ def _base_stage2_receipt() -> dict:
         "epsilon": "0.000001",
         "penalty": "1.0",
         "families": {
-            "gemm": {"class_a": {"pass": True, "checked_rows": 3612, "failures": []}, "class_b": _sample_b_result("gemm")},
-            "attention": {"class_a": {"pass": True, "checked_rows": 1128, "failures": []}, "class_b": _sample_b_result("attention")},
+            "gemm": {
+                "class_a": {"pass": True, "checked_rows": 3612, "failures": []},
+                "class_b": _sample_b_result("gemm"),
+            },
+            "attention": {
+                "class_a": {"pass": True, "checked_rows": 1128, "failures": []},
+                "class_b": _sample_b_result("attention"),
+            },
         },
     }
 
@@ -1942,7 +2087,9 @@ def test_v10_receipt_b9_counterexamples(case_id: str, pattern: str):
         elif case_id == "s1_leading_zero_index":
             rec["status"] = "FAIL"
             rec["families"]["gemm"]["pass"] = False
-            rec["families"]["gemm"]["failures"] = [{"rule": "value", "row_index": 0, "field": "tile.values[01]"}]
+            rec["families"]["gemm"]["failures"] = [
+                {"rule": "value", "row_index": 0, "field": "tile.values[01]"}
+            ]
         elif case_id == "s1_owner_approved":
             rec["owner_approved"] = False
         elif case_id == "s1_wrong_checked_rows":
@@ -1984,7 +2131,9 @@ def test_v10_receipt_b9_counterexamples(case_id: str, pattern: str):
         elif case_id == "s2_arith_nonnull_e":
             rec["status"] = "FAIL"
             rec["families"]["gemm"]["class_b"]["pass"] = False
-            rec["families"]["gemm"]["class_b"]["failures"] = [{"rule": "arithmetic", "row_index": 5, "field": None}]
+            rec["families"]["gemm"]["class_b"]["failures"] = [
+                {"rule": "arithmetic", "row_index": 5, "field": None}
+            ]
         elif case_id == "s2_zero_e_with_worst_row":
             rec["families"]["gemm"]["class_b"]["e_worst_row"] = {
                 "source": "gb10-v02-gemm",
@@ -1995,7 +2144,9 @@ def test_v10_receipt_b9_counterexamples(case_id: str, pattern: str):
         elif case_id == "s2_disallowed_rule":
             rec["status"] = "FAIL"
             rec["families"]["gemm"]["class_b"]["pass"] = False
-            rec["families"]["gemm"]["class_b"]["failures"] = [{"rule": "parameters", "row_index": None, "field": None}]
+            rec["families"]["gemm"]["class_b"]["failures"] = [
+                {"rule": "parameters", "row_index": None, "field": None}
+            ]
         elif case_id == "s2_unsorted_failures":
             rec["status"] = "FAIL"
             rec["families"]["gemm"]["class_b"]["pass"] = False
@@ -2017,6 +2168,7 @@ def test_attach_stage2_targets_rejects_negative_target():
 # ---------------------------------------------------------------------------
 # 9. DECISIONS-20 RB-1..RB-5, §5 FD holding, IM01-IM12, and RN-1..RN-4
 # ---------------------------------------------------------------------------
+
 
 def test_rb1_wheel_root_site_packages_and_wheel_member_name_rules(tmp_path: Path):
     """DECISIONS-20 §1 (RB-1): site-packages allowed in wheel roots; wheel member uses _member_name."""
@@ -2090,7 +2242,9 @@ def test_rb2_sigchld_non_default_rejected(tmp_path: Path, monkeypatch: pytest.Mo
     tiny = tmp_path / "tiny_sig"
     _init_formal_temp_repo(tiny)
     _commit_file(tiny, "a.txt", b"a\n", "c1")
-    monkeypatch.setattr(signal, "getsignal", lambda sig: signal.SIG_IGN if sig == signal.SIGCHLD else signal.SIG_DFL)
+    monkeypatch.setattr(
+        signal, "getsignal", lambda sig: signal.SIG_IGN if sig == signal.SIGCHLD else signal.SIG_DFL
+    )
     with pytest.raises(entry.CheckError, match="SIGCHLD to be SIG_DFL"):
         entry._run_capped_git(str(tiny), ["rev-parse", "HEAD"])
     with pytest.raises(entry.CheckError, match="SIGCHLD to be SIG_DFL"):
@@ -2155,7 +2309,17 @@ def test_rb2_error_stops_waiting_eof_and_kills_descendant_group(tmp_path: Path):
     )
     try:
         proc = subprocess.run(
-            [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", driver, str(REPO_ROOT), str(fake_git), str(tiny)],
+            [
+                NO_SYMLINK_PYTHON,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                driver,
+                str(REPO_ROOT),
+                str(fake_git),
+                str(tiny),
+            ],
             check=True,
             capture_output=True,
             text=True,
@@ -2227,6 +2391,7 @@ def test_rb2_selector_and_read_oserror_cleanup_and_invalidation(
     # A2_5: selector OSError in _CatFileBatch.close() marks _failed=True so 2nd close fails
     b2 = entry._CatFileBatch(str(tiny))
     try:
+
         class BadSel2(orig_sel):  # type: ignore[misc]
             def select(self, timeout=None):
                 raise OSError("close_sel_err")
@@ -2244,13 +2409,16 @@ def test_rb2_selector_and_read_oserror_cleanup_and_invalidation(
     # A2_6: selector OSError in _run_capped_git invalidates StrictOfflineGitReader
     r = entry.StrictOfflineGitReader(str(tiny), git_pin=git_pin)
     try:
+
         class BadSel3(orig_sel):  # type: ignore[misc]
             def select(self, timeout=None):
                 raise OSError("run_git_sel_boom")
 
         with monkeypatch.context() as mp:
             mp.setattr(selectors, "DefaultSelector", BadSel3)
-            with pytest.raises(entry.CheckError, match="Selector error reading from Git subprocess"):
+            with pytest.raises(
+                entry.CheckError, match="Selector error reading from Git subprocess"
+            ):
                 r._run_git(["rev-parse", "HEAD"])
         with pytest.raises(entry.CheckError, match="closed or failed"):
             _ = r.main_pin
@@ -2261,7 +2429,9 @@ def test_rb2_selector_and_read_oserror_cleanup_and_invalidation(
     b3 = entry._CatFileBatch(str(tiny))
     try:
         with monkeypatch.context() as mp:
-            mp.setattr(os, "waitid", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("waitid_boom")))
+            mp.setattr(
+                os, "waitid", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("waitid_boom"))
+            )
             with pytest.raises(RuntimeError, match="PRIMARY_ERR_ABORT"):
                 with b3:
                     raise RuntimeError("PRIMARY_ERR_ABORT")
@@ -2279,7 +2449,9 @@ def test_rb2_waitid_echild_never_signals_unrelated_pid(monkeypatch: pytest.Monke
     dummy_proc = SimpleNamespace(pid=999999, wait=lambda: 0, poll=lambda: None)
 
     # Case 1: waitid raises ECHILD
-    monkeypatch.setattr(os, "waitid", lambda *_a, **_kw: (_ for _ in ()).throw(ChildProcessError("ECHILD")))
+    monkeypatch.setattr(
+        os, "waitid", lambda *_a, **_kw: (_ for _ in ()).throw(ChildProcessError("ECHILD"))
+    )
     notes: list[str] = []
     assert entry._terminate_and_reap_process_group(dummy_proc, notes) is False  # type: ignore[arg-type]
     assert not signaled and any("cleanup_unconfirmed" in n for n in notes)
@@ -2353,7 +2525,17 @@ def test_rb3_literal_git_tree_object_validation(tmp_path: Path):
 
     def _hash_tree(raw: bytes) -> str:
         p = subprocess.run(
-            [REAL_GIT, "-C", str(repo), "hash-object", "-w", "--literally", "-t", "tree", "--stdin"],
+            [
+                REAL_GIT,
+                "-C",
+                str(repo),
+                "hash-object",
+                "-w",
+                "--literally",
+                "-t",
+                "tree",
+                "--stdin",
+            ],
             input=raw,
             check=True,
             capture_output=True,
@@ -2364,7 +2546,9 @@ def test_rb3_literal_git_tree_object_validation(tmp_path: Path):
 
     # Valid 20-byte last entry AND valid non-UTF-8 entry name accepted (DECISIONS-23 A3)
     ok_oid = _hash_tree(b"100644 ok.txt\x00" + blob_raw)
-    non_utf8_oid = _hash_tree(b"100644 raw\xffname.bin\x00" + blob_raw + b"100644 ok.txt\x00" + blob_raw)
+    non_utf8_oid = _hash_tree(
+        b"100644 raw\xffname.bin\x00" + blob_raw + b"100644 ok.txt\x00" + blob_raw
+    )
     with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as rl:
         assert rl._get_tree(ok_oid) == {b"ok.txt": ("100644", blob_raw.hex())}
         assert rl._get_tree(non_utf8_oid) == {
@@ -2536,7 +2720,9 @@ def test_im02_auth_paths_present_in_tag_rejected(tmp_path: Path, auth_stage: str
     _init_formal_temp_repo(repo)
     _commit_file(repo, "base.txt", b"base\n", "base")
     _git(repo, "checkout", "-b", "side")
-    t_commit = _commit_file(repo, SPEC_AUTH_PATHS[auth_stage], b'{"in_tag":true}\n', f"add {auth_stage}")
+    t_commit = _commit_file(
+        repo, SPEC_AUTH_PATHS[auth_stage], b'{"in_tag":true}\n', f"add {auth_stage}"
+    )
     _git(repo, "tag", "-a", "v0.3-final", "-m", "side tag", t_commit)
     _git(repo, "checkout", "main")
     _git(repo, "merge", "--no-ff", "side", "-m", "merge side")
@@ -2580,12 +2766,20 @@ def test_im04_and_im05_proc_self_exe_and_maps_dev_ino_mismatch_rejected(
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
-    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
+    cur_dep = {
+        "runtime": {
+            "interpreter": cur_exe,
+            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "dependency_wheels": [],
+        }
+    }
     monkeypatch.setattr(sys, "executable", cur_exe)
 
     # IM04: /proc/self/exe readlink disagrees with opened interpreter
     with monkeypatch.context() as mp:
-        mp.setattr(os, "readlink", lambda p: "/usr/bin/other_python" if p == "/proc/self/exe" else cur_exe)
+        mp.setattr(
+            os, "readlink", lambda p: "/usr/bin/other_python" if p == "/proc/self/exe" else cur_exe
+        )
         with pytest.raises(entry.CheckError, match="/proc/self/exe disagrees"):
             entry.observe_and_verify_checker_environment(cur_env, cur_dep)
 
@@ -2646,7 +2840,9 @@ def test_im08_and_im09_auth_stage_order_and_identity_mismatch_rejected(tmp_path:
     _pin_local_main(r2)
     _git(r2, "checkout", "--detach", str(ctx2["tag_commit"]))
     with entry.StrictOfflineGitReader(str(r2), git_pin=git_pin) as rd2:
-        with pytest.raises(entry.CheckError, match="identity disagrees with upstream matrix authorization"):
+        with pytest.raises(
+            entry.CheckError, match="identity disagrees with upstream matrix authorization"
+        ):
             entry.load_verified_authorizations(rd2, up_to_stage="fit")
 
 
@@ -2743,12 +2939,24 @@ def test_rn1_rn3_rn4_maps_spaces_symlink_path_dir_oversized_header_and_diff_rela
     )
     with pytest.raises(entry.CheckError, match="must be null when reference is zero"):
         entry._validate_difference(
-            {"official": "1.0", "reference": "0", "absolute": "1.0", "relative": "0.5", "normalized": "1.0"},
+            {
+                "official": "1.0",
+                "reference": "0",
+                "absolute": "1.0",
+                "relative": "0.5",
+                "normalized": "1.0",
+            },
             label="diff_bad_zero",
         )
     with pytest.raises(entry.CheckError, match="must not be null when reference is non-zero"):
         entry._validate_difference(
-            {"official": "1.0", "reference": "1.0", "absolute": "0", "relative": None, "normalized": "0"},
+            {
+                "official": "1.0",
+                "reference": "1.0",
+                "absolute": "0",
+                "relative": None,
+                "normalized": "0",
+            },
             label="diff_bad_nonzero",
         )
 
@@ -2756,6 +2964,7 @@ def test_rn1_rn3_rn4_maps_spaces_symlink_path_dir_oversized_header_and_diff_rela
 # ---------------------------------------------------------------------------
 # 10. DECISIONS-23 A1-A4 & B1 (20 mutation gaps from review 14)
 # ---------------------------------------------------------------------------
+
 
 def test_decisions23_a1_standard_zip_exact_location_and_l01(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2789,11 +2998,23 @@ def test_decisions23_a1_standard_zip_exact_location_and_l01(
 
     # Wrong directory (e.g. writable dir python999.zip or same version in wrong dir) rejected
     for bad_def, pat in (
-        ([str(d_other / "python999.zip"), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
-        ([str(d_other / ver_zip), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
-        ([str(tmp_path / "lib" / "python399.zip"), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
+        (
+            [str(d_other / "python999.zip"), str(d_std), str(d_dyn)],
+            "non-standard or misplaced pythonXY.zip",
+        ),
+        (
+            [str(d_other / ver_zip), str(d_std), str(d_dyn)],
+            "non-standard or misplaced pythonXY.zip",
+        ),
+        (
+            [str(tmp_path / "lib" / "python399.zip"), str(d_std), str(d_dyn)],
+            "non-standard or misplaced pythonXY.zip",
+        ),
         ([str(d_std), str(good_zip), str(d_dyn)], "standard pythonXY.zip entry must appear first"),
-        ([str(good_zip), str(d_other / "python999.zip"), str(d_std), str(d_dyn)], "non-standard or misplaced pythonXY.zip"),
+        (
+            [str(good_zip), str(d_other / "python999.zip"), str(d_std), str(d_dyn)],
+            "non-standard or misplaced pythonXY.zip",
+        ),
     ):
         with pytest.raises(entry.CheckError, match=pat):
             entry.verify_default_sys_path(bad_def)
@@ -2829,14 +3050,25 @@ def test_decisions23_a2_registration_must_be_ancestor_of_tag(tmp_path: Path):
     exec_bytes = b"# Synthetic execution registration\n"
     _commit_file(r1, SPEC_EXECUTION_REGISTRATION_PATH, exec_bytes, "side exec reg")
     # Copy env + validation files from original tag commit
-    _git(r1, "checkout", str(ctx1["tag_commit"]), "--", "validation/v03-fit-environment.json", "validation/v03_check_fit.py", "validation/v03_fit_checker.py", *SPEC_FIT_REQUIRED_CODE_PATHS)
+    _git(
+        r1,
+        "checkout",
+        str(ctx1["tag_commit"]),
+        "--",
+        "validation/v03-fit-environment.json",
+        "validation/v03_check_fit.py",
+        "validation/v03_fit_checker.py",
+        *SPEC_FIT_REQUIRED_CODE_PATHS,
+    )
     _git(r1, "commit", "-m", "side tag tree")
     side_tag_c = _git(r1, "rev-parse", "HEAD")
     _git(r1, "tag", "-f", "-a", "v0.3-final", "-m", "side tag", side_tag_c)
     side_tag_obj = _git(r1, "rev-parse", "--verify", SPEC_V03_TAG_REF)
 
     _git(r1, "checkout", "main")
-    main_exec_c = _commit_file(r1, SPEC_EXECUTION_REGISTRATION_PATH, exec_bytes, "main exec reg after side")
+    main_exec_c = _commit_file(
+        r1, SPEC_EXECUTION_REGISTRATION_PATH, exec_bytes, "main exec reg after side"
+    )
     _git(r1, "merge", "--no-ff", "side_tag_branch", "-m", "merge side tag")
     bad_mat = copy.deepcopy(ctx1["matrix_auth"])
     bad_mat["revision"] = side_tag_c
@@ -2870,16 +3102,14 @@ def test_decisions23_a4_cleanup_intercepts_ordinary_exception():
     assert "cleanup_error:RuntimeError" in notes
 
 
-def test_b1_k02_k04_k05_git_history_and_tag_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_b1_k02_k04_k05_git_history_and_tag_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Kills K02 (_verify_first_parent_chain), K04 (HEAD == tag), K05 (tag reachable from main)."""
     git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
 
     # K02: tampered rev-list --first-parent output disagreeing with commit objects rejected
     r_k02 = tmp_path / "k02_repo"
     _init_formal_temp_repo(r_k02)
-    c1 = _commit_file(r_k02, "a.txt", b"1\n", "c1")
+    _commit_file(r_k02, "a.txt", b"1\n", "c1")
     c2 = _commit_file(r_k02, "b.txt", b"2\n", "c2")
     _pin_local_main(r_k02, c2)
     orig_run = entry._run_capped_git
@@ -2891,7 +3121,9 @@ def test_b1_k02_k04_k05_git_history_and_tag_guards(
 
     with monkeypatch.context() as mp:
         mp.setattr(entry, "_run_capped_git", spoof_rev_list)
-        with pytest.raises(entry.CheckError, match="First-parent chain terminated before root commit"):
+        with pytest.raises(
+            entry.CheckError, match="First-parent chain terminated before root commit"
+        ):
             entry.StrictOfflineGitReader(str(r_k02), git_pin=git_pin)
 
     # K04: HEAD != v0.3 tag commit rejected
@@ -2956,12 +3188,19 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
     _git(r9, "checkout", "main")
     _git(r9, "reset", "--hard", str(ctx9["tag_commit"]))
     _git(r9, "checkout", "-b", "tamper_reg_tag")
-    _commit_file(r9, SPEC_EXECUTION_REGISTRATION_PATH, b"# DIFFERENT BYTES IN TAG\n", "tamper exec reg in tag")
+    _commit_file(
+        r9,
+        SPEC_EXECUTION_REGISTRATION_PATH,
+        b"# DIFFERENT BYTES IN TAG\n",
+        "tamper exec reg in tag",
+    )
     tag9_c = _git(r9, "rev-parse", "HEAD")
     _git(r9, "tag", "-f", "-a", "v0.3-final", "-m", "tag9", tag9_c)
     tag9_obj = _git(r9, "rev-parse", "--verify", SPEC_V03_TAG_REF)
     _git(r9, "checkout", "main")
-    _git(r9, "merge", "--no-ff", "-s", "ours", "tamper_reg_tag", "-m", "merge keeping main exec reg")
+    _git(
+        r9, "merge", "--no-ff", "-s", "ours", "tamper_reg_tag", "-m", "merge keeping main exec reg"
+    )
     m_auth9 = copy.deepcopy(ctx9["matrix_auth"])
     m_auth9["revision"] = tag9_c
     m_auth9["tag_object"] = tag9_obj
@@ -3188,7 +3427,9 @@ def test_b1_k24_l08_k26_l06_receipt_invariants():
     # L08: maxima.e is None without any arithmetic failure rejected
     r_l08 = _base_stage2_receipt()
     r_l08["families"]["gemm"]["class_b"]["maxima"]["e"] = None
-    with pytest.raises(entry.CheckError, match="null maxima.e requires at least one arithmetic failure"):
+    with pytest.raises(
+        entry.CheckError, match="null maxima.e requires at least one arithmetic failure"
+    ):
         entry.validate_stage2_receipt(r_l08)
 
     # K26: Class A pass=False with empty failures rejected
@@ -3202,7 +3443,9 @@ def test_b1_k24_l08_k26_l06_receipt_invariants():
     # L06: Stage 2 receipt status disagrees with all-pass families
     r_l06 = _base_stage2_receipt()
     r_l06["status"] = "FAIL"
-    with pytest.raises(entry.CheckError, match="stage2_receipt.status: disagrees with family pass flags"):
+    with pytest.raises(
+        entry.CheckError, match="stage2_receipt.status: disagrees with family pass flags"
+    ):
         entry.validate_stage2_receipt(r_l06)
 
 
@@ -3210,6 +3453,7 @@ def test_b1_k24_l08_k26_l06_receipt_invariants():
 # 11. Review 14 round-2 20 gaps (N02, N09-N15, N20-N21, N27-N28, N30, N32,
 #     N34-N35, C01, C03, C05, K06) + exhaustive mutation coverage
 # ---------------------------------------------------------------------------
+
 
 def test_r2_n12_n13_n14_n15_n32_n34_n35_auth_and_identity_guards(tmp_path: Path):
     """Kills N12 (build.dirty), N13 (scope commit pin), N14 (historical_inputs), N15 (output_names), N32 (ident vs tag), N34 (status), N35 (shared code sha)."""
@@ -3250,7 +3494,9 @@ def test_r2_n12_n13_n14_n15_n32_n34_n35_auth_and_identity_guards(tmp_path: Path)
     # N35: shared path across fit_code_sha256 and comparison_code_sha256 must have identical sha256
     mat_n35 = copy.deepcopy(ctx["matrix_auth"])
     mat_n35["fit_code_sha256"]["validation/v03_check_fit.py"] = "0" * 64
-    with pytest.raises(entry.CheckError, match="shared code path has differing SHA-256 across maps"):
+    with pytest.raises(
+        entry.CheckError, match="shared code path has differing SHA-256 across maps"
+    ):
         entry._validate_auth_schema("matrix", mat_n35)
 
     # N32: auth identity revision/tag_object must match resolved v0.3 tag
@@ -3263,7 +3509,9 @@ def test_r2_n12_n13_n14_n15_n32_n34_n35_auth_and_identity_guards(tmp_path: Path)
     _pin_local_main(repo)
     _git(repo, "checkout", "--detach", str(ctx["tag_commit"]))
     with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as rd:
-        with pytest.raises(entry.CheckError, match="identity revision/tag_object disagrees with v0.3 tag"):
+        with pytest.raises(
+            entry.CheckError, match="identity revision/tag_object disagrees with v0.3 tag"
+        ):
             entry.load_verified_authorizations(rd, up_to_stage="matrix")
 
 
@@ -3279,7 +3527,10 @@ def test_r2_n09_n10_n11_deployment_guards(tmp_path: Path):
     sha_n09 = _write_canonical(p_n09, dep_n09)
     with pytest.raises(entry.CheckError, match="deployment.matrix.stage: mismatch"):
         entry.load_verified_checker_deployment(
-            str(p_n09), expected_stage="matrix", expected_deployment_sha256=sha_n09, expected_checkout=str(repo)
+            str(p_n09),
+            expected_stage="matrix",
+            expected_deployment_sha256=sha_n09,
+            expected_checkout=str(repo),
         )
 
     # N10: deployment basename mismatch
@@ -3287,7 +3538,10 @@ def test_r2_n09_n10_n11_deployment_guards(tmp_path: Path):
     sha_n10 = _write_canonical(p_n10, ctx["mat_dep_obj"])
     with pytest.raises(entry.CheckError, match="basename must be v03-matrix-deployment.json"):
         entry.load_verified_checker_deployment(
-            str(p_n10), expected_stage="matrix", expected_deployment_sha256=sha_n10, expected_checkout=str(repo)
+            str(p_n10),
+            expected_stage="matrix",
+            expected_deployment_sha256=sha_n10,
+            expected_checkout=str(repo),
         )
 
     # N11: private_evidence_root overlaps output_root
@@ -3295,9 +3549,14 @@ def test_r2_n09_n10_n11_deployment_guards(tmp_path: Path):
     dep_n11["private_evidence_root"]["path"] = dep_n11["output_root"]["path"] + "/nested_priv"
     p_n11 = tmp_path / "n11" / "v03-matrix-deployment.json"
     sha_n11 = _write_canonical(p_n11, dep_n11)
-    with pytest.raises(entry.CheckError, match="private_evidence_root and output_root must be disjoint"):
+    with pytest.raises(
+        entry.CheckError, match="private_evidence_root and output_root must be disjoint"
+    ):
         entry.load_verified_checker_deployment(
-            str(p_n11), expected_stage="matrix", expected_deployment_sha256=sha_n11, expected_checkout=str(repo)
+            str(p_n11),
+            expected_stage="matrix",
+            expected_deployment_sha256=sha_n11,
+            expected_checkout=str(repo),
         )
 
 
@@ -3383,9 +3642,7 @@ def test_r2_n27_n30_c01_c03_bootstrap_and_module_callsites(
     assert "C03_N27_OK" in p_c03.stdout
 
 
-def test_r2_n02_n28_c05_k06_git_and_k15_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_r2_n02_n28_c05_k06_git_and_k15_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Kills N02 (chain starts at pin), N28 (_run_capped_git stdout cap), C05 (mid-chain parent mismatch), K06 (K15 tag object pin)."""
     git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
     repo = tmp_path / "git_r2"
@@ -3411,7 +3668,9 @@ def test_r2_n02_n28_c05_k06_git_and_k15_guards(
 
     with monkeypatch.context() as mp:
         mp.setattr(entry, "_run_capped_git", spoof_n02)
-        with pytest.raises(entry.CheckError, match="First-parent history does not start at pinned main"):
+        with pytest.raises(
+            entry.CheckError, match="First-parent history does not start at pinned main"
+        ):
             entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
 
     # C05: rev-list --first-parent skips c2 (claims c3 -> c1 directly) rejected in _verify_first_parent_chain
@@ -3422,7 +3681,9 @@ def test_r2_n02_n28_c05_k06_git_and_k15_guards(
 
     with monkeypatch.context() as mp:
         mp.setattr(entry, "_run_capped_git", spoof_c05)
-        with pytest.raises(entry.CheckError, match="First-parent chain disagrees with verified commit objects"):
+        with pytest.raises(
+            entry.CheckError, match="First-parent chain disagrees with verified commit objects"
+        ):
             entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
 
     # K06: refs/tags/v0.2-final resolves to a valid annotated tag pointing to pinned commit,
@@ -3431,7 +3692,9 @@ def test_r2_n02_n28_c05_k06_git_and_k15_guards(
     with monkeypatch.context() as mp:
         mp.setattr(entry, "K15_V02_TAG_COMMIT", c1)
         r_k06 = entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
-        with pytest.raises(entry.CheckError, match="does not resolve to pinned annotated tag object"):
+        with pytest.raises(
+            entry.CheckError, match="does not resolve to pinned annotated tag object"
+        ):
             r_k06.verify_k15_v02_tag_ref()
         with pytest.raises(entry.CheckError, match="previously failed"):
             r_k06.close()
@@ -3453,6 +3716,7 @@ def test_r2_n20_n21_stage2_epsilon_and_penalty_guards():
 # ---------------------------------------------------------------------------
 # 12. Exhaustive mutation inventory coverage (closing all non-redundant gaps)
 # ---------------------------------------------------------------------------
+
 
 def test_ex_core_json_path_root_and_publish_guards(tmp_path: Path):
     """Covers core JSON/path/RootId/VerifiedDirectory/publish/GitPin input validation guards."""
@@ -3481,19 +3745,34 @@ def test_ex_core_json_path_root_and_publish_guards(tmp_path: Path):
 
     # validate_root_id_object & VerifiedDirectory guards
     with pytest.raises(entry.CheckError, match="Invalid expected root purpose"):
-        entry.validate_root_id_object({"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "a" * 32}, expected_purpose="bogus")
+        entry.validate_root_id_object(
+            {"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "a" * 32},
+            expected_purpose="bogus",
+        )
     with pytest.raises(entry.CheckError, match="unexpected schema"):
-        entry.validate_root_id_object({"schema": "wrong", "purpose": "public_output", "nonce": "a" * 32}, expected_purpose="public_output")
+        entry.validate_root_id_object(
+            {"schema": "wrong", "purpose": "public_output", "nonce": "a" * 32},
+            expected_purpose="public_output",
+        )
     with pytest.raises(entry.CheckError, match="invalid nonce"):
-        entry.validate_root_id_object({"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "bad"}, expected_purpose="public_output")
+        entry.validate_root_id_object(
+            {"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "bad"},
+            expected_purpose="public_output",
+        )
 
     pub_path = tmp_path / "vd_args"
     pub_id = _make_root_dir(pub_path, "public_output", nonce="1" * 32)
     with pytest.raises(entry.CheckError, match="must be provided together"):
         entry.VerifiedDirectory(pub_id["path"], expected_purpose="public_output")
     with pytest.raises(entry.CheckError, match="invalid expected root_id_sha256"):
-        entry.VerifiedDirectory(pub_id["path"], expected_purpose="public_output", expected_root_id_sha256="bad")
-    vd = entry.VerifiedDirectory(pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"])
+        entry.VerifiedDirectory(
+            pub_id["path"], expected_purpose="public_output", expected_root_id_sha256="bad"
+        )
+    vd = entry.VerifiedDirectory(
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
+    )
     vd.close()
     with pytest.raises(entry.CheckError, match="directory handle is closed"):
         _ = vd.dir_fd
@@ -3501,7 +3780,11 @@ def test_ex_core_json_path_root_and_publish_guards(tmp_path: Path):
     # publish_canonical_json_once argument & float roundtrip guards
     with pytest.raises(entry.CheckError, match="must be a VerifiedDirectory"):
         entry.publish_canonical_json_once("not_vd", "a.json", {"a": 1})  # type: ignore[arg-type]
-    with entry.VerifiedDirectory(pub_id["path"], expected_purpose="public_output", expected_root_id_sha256=pub_id["root_id_sha256"]) as vd2:
+    with entry.VerifiedDirectory(
+        pub_id["path"],
+        expected_purpose="public_output",
+        expected_root_id_sha256=pub_id["root_id_sha256"],
+    ) as vd2:
         with pytest.raises(entry.CheckError, match="must not start with"):
             entry.publish_canonical_json_once(vd2, "-bad.json", {"a": 1})
         with pytest.raises(entry.CheckError, match="must be a JSON object"):
@@ -3528,7 +3811,11 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
         "libraries": {
             "libm": NO_SYMLINK_PROBE["libm_sha256"],
-            "openblas": {"distribution": "numpy", "member": "numpy.libs/lib.so", "sha256": "3" * 64},
+            "openblas": {
+                "distribution": "numpy",
+                "member": "numpy.libs/lib.so",
+                "sha256": "3" * 64,
+            },
         },
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
@@ -3543,8 +3830,16 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
         (lambda e: e["numpy"].__setitem__("wheel_sha256", "bad"), "invalid sha256"),
         (lambda e: e.__setitem__("libraries", {}), "must be object containing 'libm'"),
         (lambda e: e["libraries"].__setitem__("libm", "bad"), "invalid sha256"),
-        (lambda e: e["libraries"].__setitem__("", {"distribution": "n", "member": "a", "sha256": "3" * 64}), "invalid role key"),
-        (lambda e: e["libraries"]["openblas"].__setitem__("distribution", ""), "distribution: invalid"),
+        (
+            lambda e: e["libraries"].__setitem__(
+                "", {"distribution": "n", "member": "a", "sha256": "3" * 64}
+            ),
+            "invalid role key",
+        ),
+        (
+            lambda e: e["libraries"]["openblas"].__setitem__("distribution", ""),
+            "distribution: invalid",
+        ),
         (lambda e: e["libraries"]["openblas"].__setitem__("sha256", "bad"), "sha256: invalid"),
         (lambda e: e.__setitem__("openblas_version", ""), "expected non-empty str"),
         (lambda e: e["threads"].__setitem__("openblas", 2), "must be exact int 1"),
@@ -3566,7 +3861,13 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
     cur_env["python"]["version"] = platform.python_version()
     cur_env["python"]["executable_sha256"] = hashlib.sha256(Path(cur_exe).read_bytes()).hexdigest()
     cur_env["libraries"] = {"libm": NO_SYMLINK_PROBE["libm_sha256"]}
-    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
+    cur_dep = {
+        "runtime": {
+            "interpreter": cur_exe,
+            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "dependency_wheels": [],
+        }
+    }
     monkeypatch.setattr(sys, "executable", cur_exe)
     with monkeypatch.context() as mp:
         mp.setattr(sys, "implementation", SimpleNamespace(name="pypy"))
@@ -3731,7 +4032,17 @@ def test_ex_import_paths_and_module_whitelist_guards(
     sp_file = sp_dir / "sp_mod.py"
     sp_file.write_text("Y = 1\n", encoding="utf-8")
     proc = subprocess.run(
-        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", "-c", code, str(REPO_ROOT), str(ext_file), str(sp_file)],
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            code,
+            str(REPO_ROOT),
+            str(ext_file),
+            str(sp_file),
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -3775,7 +4086,7 @@ def test_ex_repo_admission_catfile_and_object_parsers(
     # _CatFileBatch guards
     tiny = tmp_path / "batch_ex"
     _init_formal_temp_repo(tiny)
-    c1 = _commit_file(tiny, "a.txt", b"hello\n", "c1")
+    _commit_file(tiny, "a.txt", b"hello\n", "c1")
     hello_oid = hashlib.sha1(b"blob 6\0hello\n").hexdigest()
 
     b_ok = entry._CatFileBatch(str(tiny))
@@ -3795,14 +4106,41 @@ def test_ex_repo_admission_catfile_and_object_parsers(
 
     # Fake git: mismatched resp_oid, invalid size token, oversized header without LF, close() rc != 0, close() stderr cap, early EOF
     for fk_name, body, call_mode, pat in (
-        ("bad_resp", 'sys.stdin.buffer.readline(); sys.stdout.buffer.write(b"' + "0" * 40 + ' blob 1\\n")', "read", "Mismatched OID or unknown object type"),
-        ("bad_size", 'r=sys.stdin.buffer.readline().strip().decode(); sys.stdout.buffer.write(f"{r} blob -5\\n".encode())', "read", "Invalid object size token"),
-        ("no_lf_hdr", 'sys.stdin.buffer.readline(); sys.stdout.buffer.write(b"A"*5000)', "read", "Malformed oversized header"),
-        ("early_eof", 'sys.stdin.buffer.readline(); sys.exit(0)', "read", "Invalid or truncated header"),
-        ("close_rc", 'sys.stdin.buffer.read(); sys.exit(2)', "close", "exited with status 2"),
-        ("close_err", 'sys.stdin.buffer.read(); sys.stderr.buffer.write(b"E"*(70*1024)); sys.stderr.buffer.flush()', "close", "stderr exceeded 64 KiB limit"),
+        (
+            "bad_resp",
+            'sys.stdin.buffer.readline(); sys.stdout.buffer.write(b"' + "0" * 40 + ' blob 1\\n")',
+            "read",
+            "Mismatched OID or unknown object type",
+        ),
+        (
+            "bad_size",
+            'r=sys.stdin.buffer.readline().strip().decode(); sys.stdout.buffer.write(f"{r} blob -5\\n".encode())',
+            "read",
+            "Invalid object size token",
+        ),
+        (
+            "no_lf_hdr",
+            'sys.stdin.buffer.readline(); sys.stdout.buffer.write(b"A"*5000)',
+            "read",
+            "Malformed oversized header",
+        ),
+        (
+            "early_eof",
+            "sys.stdin.buffer.readline(); sys.exit(0)",
+            "read",
+            "Invalid or truncated header",
+        ),
+        ("close_rc", "sys.stdin.buffer.read(); sys.exit(2)", "close", "exited with status 2"),
+        (
+            "close_err",
+            'sys.stdin.buffer.read(); sys.stderr.buffer.write(b"E"*(70*1024)); sys.stderr.buffer.flush()',
+            "close",
+            "stderr exceeded 64 KiB limit",
+        ),
     ):
-        fk = _make_fake_git(tmp_path, f"fk_{fk_name}.py", f"import sys\n{body}\nsys.stdout.buffer.flush()\n")
+        fk = _make_fake_git(
+            tmp_path, f"fk_{fk_name}.py", f"import sys\n{body}\nsys.stdout.buffer.flush()\n"
+        )
         with monkeypatch.context() as mp:
             mp.setattr(entry, "FORMAL_GIT_EXECUTABLE", str(fk))
             bb = entry._CatFileBatch(str(tiny))
@@ -3844,15 +4182,29 @@ def test_ex_git_reader_and_ref_guards(tmp_path: Path, monkeypatch: pytest.Monkey
     with pytest.raises(entry.CheckError, match="non-canonical absolute path"):
         entry.StrictOfflineGitReader("relative/path", git_pin=git_pin)
     with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
-        entry.StrictOfflineGitReader(str(repo), git_pin={"executable": REAL_GIT, "sha256": "0" * 64})
+        entry.StrictOfflineGitReader(
+            str(repo), git_pin={"executable": REAL_GIT, "sha256": "0" * 64}
+        )
 
     orig_run = entry._run_capped_git
     with monkeypatch.context() as mp:
-        mp.setattr(entry, "_run_capped_git", lambda co, a: b"NOTHEX\n" if a == ["rev-parse", "HEAD"] else orig_run(co, a))
+        mp.setattr(
+            entry,
+            "_run_capped_git",
+            lambda co, a: b"NOTHEX\n" if a == ["rev-parse", "HEAD"] else orig_run(co, a),
+        )
         with pytest.raises(entry.CheckError, match="Invalid HEAD revision"):
             entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
     with monkeypatch.context() as mp:
-        mp.setattr(entry, "_run_capped_git", lambda co, a: f"{c1}\nBADHEX\n".encode() if a[:2] == ["rev-list", "--first-parent"] else orig_run(co, a))
+        mp.setattr(
+            entry,
+            "_run_capped_git",
+            lambda co, a: (
+                f"{c1}\nBADHEX\n".encode()
+                if a[:2] == ["rev-list", "--first-parent"]
+                else orig_run(co, a)
+            ),
+        )
         with pytest.raises(entry.CheckError, match="Invalid commit ID"):
             entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
 
@@ -3920,7 +4272,9 @@ def test_ex_identity_auth_and_deployment_guards(tmp_path: Path):
     with pytest.raises(entry.CheckError, match="invalid sha256"):
         entry.validate_ref({"path": "a.txt", "sha256": "bad"})
     with pytest.raises(entry.CheckError, match="expected a.txt"):
-        entry.validate_authorization_ref({"path": "b.txt", "commit": "a" * 40, "sha256": "b" * 64}, expected_path="a.txt")
+        entry.validate_authorization_ref(
+            {"path": "b.txt", "commit": "a" * 40, "sha256": "b" * 64}, expected_path="a.txt"
+        )
     with pytest.raises(entry.CheckError, match="invalid commit"):
         entry.validate_authorization_ref({"path": "a.txt", "commit": "bad", "sha256": "b" * 64})
     with pytest.raises(entry.CheckError, match="invalid sha256"):
@@ -3938,7 +4292,10 @@ def test_ex_identity_auth_and_deployment_guards(tmp_path: Path):
         (lambda x: x["build"].__setitem__("commit", "9" * 40), "must equal revision"),
         (lambda x: x["build"].__setitem__("result_class", "debug"), "must be 'formal'"),
         (lambda x: x["build"].__setitem__("wheel_sha256", "bad"), "wheel_sha256: invalid"),
-        (lambda x: x["profiles"]["gb10"].__setitem__("sha256", "0" * 64), "does not match approved profile"),
+        (
+            lambda x: x["profiles"]["gb10"].__setitem__("sha256", "0" * 64),
+            "does not match approved profile",
+        ),
         (lambda x: x["registrations"]["execution"].__setitem__("commit", "bad"), "execution"),
     ):
         bad = copy.deepcopy(base_id)
@@ -3989,13 +4346,30 @@ def test_ex_identity_auth_and_deployment_guards(tmp_path: Path):
         (lambda rt: rt.__setitem__("libraries", {}), "expected object containing 'libm'"),
         (lambda rt: rt["libraries"].__setitem__("", "/tmp/x"), "invalid key"),
         (lambda rt: rt["standard_library"].__setitem__("roots", []), "expected non-empty list"),
-        (lambda rt: rt["standard_library"].__setitem__("roots", ["/tmp/a", "/tmp/a"]), "duplicate entry rejected"),
-        (lambda rt: rt["standard_library"].__setitem__("roots", ["/tmp/site-packages/x"]), "site-packages/dist-packages rejected"),
+        (
+            lambda rt: rt["standard_library"].__setitem__("roots", ["/tmp/a", "/tmp/a"]),
+            "duplicate entry rejected",
+        ),
+        (
+            lambda rt: rt["standard_library"].__setitem__("roots", ["/tmp/site-packages/x"]),
+            "site-packages/dist-packages rejected",
+        ),
         (lambda rt: rt.__setitem__("import_paths", []), "expected non-empty list"),
-        (lambda rt: rt.__setitem__("import_paths", [rt["numpy_root"], rt["numpy_root"], rt["formal_wheel"]["root"]]), "duplicate entry rejected"),
-        (lambda rt: rt["import_paths"].append("/tmp/site-packages/bad"), "site-packages/dist-packages rejected"),
+        (
+            lambda rt: rt.__setitem__(
+                "import_paths", [rt["numpy_root"], rt["numpy_root"], rt["formal_wheel"]["root"]]
+            ),
+            "duplicate entry rejected",
+        ),
+        (
+            lambda rt: rt["import_paths"].append("/tmp/site-packages/bad"),
+            "site-packages/dist-packages rejected",
+        ),
         (lambda rt: rt.__setitem__("numpy_root", rt["formal_wheel"]["root"]), "must be distinct"),
-        (lambda rt: rt.__setitem__("import_paths", [rt["numpy_root"]]), "must contain every wheel root once each"),
+        (
+            lambda rt: rt.__setitem__("import_paths", [rt["numpy_root"]]),
+            "must contain every wheel root once each",
+        ),
     ):
         bad = copy.deepcopy(base_rt)
         fn(bad)
@@ -4006,19 +4380,76 @@ def test_ex_identity_auth_and_deployment_guards(tmp_path: Path):
     with pytest.raises(entry.CheckError, match="root_id_sha256: invalid sha256"):
         entry._validate_directory_identity({"path": "/tmp/x", "root_id_sha256": "bad"}, label="d")
     with pytest.raises(entry.CheckError, match="must be 'matrix' or 'fit'"):
-        entry.load_verified_checker_deployment("/tmp/v03-matrix-deployment.json", expected_stage="prediction", expected_deployment_sha256="a" * 64, expected_checkout=str(repo))
+        entry.load_verified_checker_deployment(
+            "/tmp/v03-matrix-deployment.json",
+            expected_stage="prediction",
+            expected_deployment_sha256="a" * 64,
+            expected_checkout=str(repo),
+        )
     with pytest.raises(entry.CheckError, match="64 lowercase hex"):
-        entry.load_verified_checker_deployment("/tmp/v03-matrix-deployment.json", expected_stage="matrix", expected_deployment_sha256="bad", expected_checkout=str(repo))
+        entry.load_verified_checker_deployment(
+            "/tmp/v03-matrix-deployment.json",
+            expected_stage="matrix",
+            expected_deployment_sha256="bad",
+            expected_checkout=str(repo),
+        )
 
     for idx, (mut_fn, pat) in enumerate(
         [
-            (lambda d: d["output_root"].__setitem__("path", str(repo / "out_in_co")), "output_root must be outside checkout"),
-            (lambda d: d["private_evidence_root"].__setitem__("path", str(repo / "priv_in_co")), "private_evidence_root must be outside checkout"),
-            (lambda d: d["input_roots"]["historical_inputs"].__setitem__("path", d["output_root"]["path"] + "/h"), "must not overlap output_root"),
-            (lambda d: d["input_roots"]["historical_inputs"].__setitem__("path", d["private_evidence_root"]["path"] + "/h"), "must not overlap private_evidence_root"),
-            (lambda d: (d["runtime"].__setitem__("import_paths", [str(repo / "np_in_co") if x == d["runtime"]["numpy_root"] else x for x in d["runtime"]["import_paths"]]), d["runtime"].__setitem__("numpy_root", str(repo / "np_in_co"))), "must be outside checkout"),
-            (lambda d: (d["runtime"].__setitem__("import_paths", [d["output_root"]["path"] + "/np" if x == d["runtime"]["numpy_root"] else x for x in d["runtime"]["import_paths"]]), d["runtime"].__setitem__("numpy_root", d["output_root"]["path"] + "/np")), "must be outside output_root"),
-            (lambda d: d["runtime"].__setitem__("expectation", str(repo / SPEC_PRIVATE_RUNTIME_FILENAME)), "must be outside checkout, output_root, and private_evidence_root"),
+            (
+                lambda d: d["output_root"].__setitem__("path", str(repo / "out_in_co")),
+                "output_root must be outside checkout",
+            ),
+            (
+                lambda d: d["private_evidence_root"].__setitem__("path", str(repo / "priv_in_co")),
+                "private_evidence_root must be outside checkout",
+            ),
+            (
+                lambda d: d["input_roots"]["historical_inputs"].__setitem__(
+                    "path", d["output_root"]["path"] + "/h"
+                ),
+                "must not overlap output_root",
+            ),
+            (
+                lambda d: d["input_roots"]["historical_inputs"].__setitem__(
+                    "path", d["private_evidence_root"]["path"] + "/h"
+                ),
+                "must not overlap private_evidence_root",
+            ),
+            (
+                lambda d: (
+                    d["runtime"].__setitem__(
+                        "import_paths",
+                        [
+                            str(repo / "np_in_co") if x == d["runtime"]["numpy_root"] else x
+                            for x in d["runtime"]["import_paths"]
+                        ],
+                    ),
+                    d["runtime"].__setitem__("numpy_root", str(repo / "np_in_co")),
+                ),
+                "must be outside checkout",
+            ),
+            (
+                lambda d: (
+                    d["runtime"].__setitem__(
+                        "import_paths",
+                        [
+                            d["output_root"]["path"] + "/np"
+                            if x == d["runtime"]["numpy_root"]
+                            else x
+                            for x in d["runtime"]["import_paths"]
+                        ],
+                    ),
+                    d["runtime"].__setitem__("numpy_root", d["output_root"]["path"] + "/np"),
+                ),
+                "must be outside output_root",
+            ),
+            (
+                lambda d: d["runtime"].__setitem__(
+                    "expectation", str(repo / SPEC_PRIVATE_RUNTIME_FILENAME)
+                ),
+                "must be outside checkout, output_root, and private_evidence_root",
+            ),
         ]
     ):
         bad = copy.deepcopy(ctx["mat_dep_obj"])
@@ -4026,49 +4457,113 @@ def test_ex_identity_auth_and_deployment_guards(tmp_path: Path):
         p_b = tmp_path / f"dep_ov_{idx}" / "v03-matrix-deployment.json"
         s_b = _write_canonical(p_b, bad)
         with pytest.raises(entry.CheckError, match=pat):
-            entry.load_verified_checker_deployment(str(p_b), expected_stage="matrix", expected_deployment_sha256=s_b, expected_checkout=str(repo))
+            entry.load_verified_checker_deployment(
+                str(p_b),
+                expected_stage="matrix",
+                expected_deployment_sha256=s_b,
+                expected_checkout=str(repo),
+            )
 
     # deployment file inside output_root rejected
     p_in_out = Path(ctx["mat_dep_obj"]["output_root"]["path"]) / "v03-matrix-deployment.json"
     s_in_out = _write_canonical(p_in_out, ctx["mat_dep_obj"])
     with pytest.raises(entry.CheckError, match="must live outside checkout and output_root"):
-        entry.load_verified_checker_deployment(str(p_in_out), expected_stage="matrix", expected_deployment_sha256=s_in_out, expected_checkout=str(repo))
+        entry.load_verified_checker_deployment(
+            str(p_in_out),
+            expected_stage="matrix",
+            expected_deployment_sha256=s_in_out,
+            expected_checkout=str(repo),
+        )
 
 
 def test_ex_bootstrap_receipt_and_targets_guards(monkeypatch: pytest.MonkeyPatch):
     """Covers bootstrap arg guards, all failure_list/receipt field guards, and attach_stage2_targets."""
     with pytest.raises(entry.CheckError, match="stage must be 'matrix' or 'fit'"):
-        entry.bootstrap_checker_context(stage="prediction", deployment_path="/tmp/x", default_sys_path=[])
+        entry.bootstrap_checker_context(
+            stage="prediction", deployment_path="/tmp/x", default_sys_path=[]
+        )
     with monkeypatch.context() as mp:
         mp.setattr(entry, "verify_isolated_startup_flags", lambda: None)
         mp.setattr(entry, "verify_no_forbidden_preauth_modules", lambda: None)
         mp.setattr(entry, "__file__", "/tmp/wrong_place/other.py")
-        with pytest.raises(entry.CheckError, match="must reside at <checkout>/validation/v03_check_fit.py"):
-            entry.bootstrap_checker_context(stage="matrix", deployment_path="/tmp/x", default_sys_path=[])
+        with pytest.raises(
+            entry.CheckError, match="must reside at <checkout>/validation/v03_check_fit.py"
+        ):
+            entry.bootstrap_checker_context(
+                stage="matrix", deployment_path="/tmp/x", default_sys_path=[]
+            )
 
     # _require_nonnegative_decimal & _validate_difference & _validate_row_key
     with pytest.raises(entry.CheckError, match="invalid decimal string"):
         entry._require_nonnegative_decimal("not_a_dec", label="x")
     with pytest.raises(entry.CheckError, match="official: invalid decimal string"):
-        entry._validate_difference({"official": "bad", "reference": "1", "absolute": "0", "relative": "0", "normalized": "0"}, label="d")
+        entry._validate_difference(
+            {
+                "official": "bad",
+                "reference": "1",
+                "absolute": "0",
+                "relative": "0",
+                "normalized": "0",
+            },
+            label="d",
+        )
     with pytest.raises(entry.CheckError, match="reference: invalid decimal string"):
-        entry._validate_difference({"official": "1", "reference": "bad", "absolute": "0", "relative": "0", "normalized": "0"}, label="d")
+        entry._validate_difference(
+            {
+                "official": "1",
+                "reference": "bad",
+                "absolute": "0",
+                "relative": "0",
+                "normalized": "0",
+            },
+            label="d",
+        )
     with pytest.raises(entry.CheckError, match="expected non-empty str"):
-        entry._validate_row_key({"source": "gb10-v02-gemm", "case_id": "", "config_id": "c", "cache": "warm"}, family="gemm", label="rk")
+        entry._validate_row_key(
+            {"source": "gb10-v02-gemm", "case_id": "", "config_id": "c", "cache": "warm"},
+            family="gemm",
+            label="rk",
+        )
     with pytest.raises(entry.CheckError, match="must be 'warm' or 'cold'"):
-        entry._validate_row_key({"source": "gb10-v02-gemm", "case_id": "a", "config_id": "c", "cache": "hot"}, family="gemm", label="rk")
+        entry._validate_row_key(
+            {"source": "gb10-v02-gemm", "case_id": "a", "config_id": "c", "cache": "hot"},
+            family="gemm",
+            label="rk",
+        )
 
     # _validate_failure_list guards
     with pytest.raises(entry.CheckError, match="failures must be a list"):
-        entry._validate_failure_list("bad", family="gemm", allowed_rules=frozenset({"coverage"}), label="fl")
+        entry._validate_failure_list(
+            "bad", family="gemm", allowed_rules=frozenset({"coverage"}), label="fl"
+        )
     for bad_f, allowed, pat in (
-        ([{"rule": "coverage", "row_index": 0, "field": None}], frozenset({"coverage"}), "null row_index and field"),
-        ([{"rule": "value", "row_index": 99999, "field": "measured_ns"}], frozenset({"value"}), "row_index in"),
+        (
+            [{"rule": "coverage", "row_index": 0, "field": None}],
+            frozenset({"coverage"}),
+            "null row_index and field",
+        ),
+        (
+            [{"rule": "value", "row_index": 99999, "field": "measured_ns"}],
+            frozenset({"value"}),
+            "row_index in",
+        ),
         ([{"rule": "target", "row_index": 0, "field": "wrong"}], frozenset({"target"}), "target"),
-        ([{"rule": "B_a", "row_index": 0, "field": "coefficients.center[0]"}], frozenset({"B_a"}), "B_a"),
-        ([{"rule": "B_b", "row_index": None, "field": "coefficients.scale[99]"}], frozenset({"B_b"}), "B_b"),
+        (
+            [{"rule": "B_a", "row_index": 0, "field": "coefficients.center[0]"}],
+            frozenset({"B_a"}),
+            "B_a",
+        ),
+        (
+            [{"rule": "B_b", "row_index": None, "field": "coefficients.scale[99]"}],
+            frozenset({"B_b"}),
+            "B_b",
+        ),
         ([{"rule": "B_c", "row_index": None, "field": "wrong"}], frozenset({"B_c"}), "B_c"),
-        ([{"rule": "B_d", "row_index": None, "field": "coefficients.weights[99]"}], frozenset({"B_d"}), "B_d"),
+        (
+            [{"rule": "B_d", "row_index": None, "field": "coefficients.weights[99]"}],
+            frozenset({"B_d"}),
+            "B_d",
+        ),
         ([{"rule": "B_e", "row_index": 0, "field": "nonnull"}], frozenset({"B_e"}), "B_e"),
     ):
         with pytest.raises(entry.CheckError, match=pat):
@@ -4094,9 +4589,21 @@ def test_ex_bootstrap_receipt_and_targets_guards(monkeypatch: pytest.MonkeyPatch
 
     for fn, pat in (
         (lambda r: r["families"]["gemm"]["class_b"].__setitem__("pass", 1), "must be bool"),
-        (lambda r: r["families"]["gemm"]["class_b"].__setitem__("checked_rows", 10), "must equal 3612"),
-        (lambda r: (r.__setitem__("status", "FAIL"), r["families"]["gemm"]["class_b"].__setitem__("pass", False)), "must equal \\(len\\(failures\\) == 0\\)"),
-        (lambda r: r["families"]["gemm"]["class_b"]["diagnostics"]["center"].pop(), "expected list of length 13"),
+        (
+            lambda r: r["families"]["gemm"]["class_b"].__setitem__("checked_rows", 10),
+            "must equal 3612",
+        ),
+        (
+            lambda r: (
+                r.__setitem__("status", "FAIL"),
+                r["families"]["gemm"]["class_b"].__setitem__("pass", False),
+            ),
+            "must equal \\(len\\(failures\\) == 0\\)",
+        ),
+        (
+            lambda r: r["families"]["gemm"]["class_b"]["diagnostics"]["center"].pop(),
+            "expected list of length 13",
+        ),
         (lambda r: r.__setitem__("timestamp_utc", "bad"), "invalid UTC"),
         (lambda r: r.__setitem__("status", "UNKNOWN"), "must be PASS or FAIL"),
         (lambda r: r.__setitem__("deployment_sha256", "bad"), "invalid sha256"),
@@ -4121,9 +4628,7 @@ def test_ex_bootstrap_receipt_and_targets_guards(monkeypatch: pytest.MonkeyPatch
         entry.attach_stage2_targets([{"target": 1.0}], [1.0])
 
 
-def test_ex_remaining_nonredundant_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_ex_remaining_nonredundant_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Closes remaining non-redundant guards (R084, R112, R115, R122, R171, R274, R332, R359, R381, C326, non-ASCII)."""
     # R084: verify_git_pin rejects when _resolve_git_in_path returns non-/usr/bin/git
     with monkeypatch.context() as mp:
@@ -4146,15 +4651,26 @@ def test_ex_remaining_nonredundant_guards(
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
-    cur_dep = {"runtime": {"interpreter": cur_exe, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
+    cur_dep = {
+        "runtime": {
+            "interpreter": cur_exe,
+            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "dependency_wheels": [],
+        }
+    }
     with monkeypatch.context() as mp:
         mp.setattr(sys, "executable", cur_exe)
-        mp.setattr(entry, "_parse_proc_maps_libm", lambda _t: [(NO_SYMLINK_PROBE["libm"] + " (deleted)", 0, 0, 1)])
+        mp.setattr(
+            entry,
+            "_parse_proc_maps_libm",
+            lambda _t: [(NO_SYMLINK_PROBE["libm"] + " (deleted)", 0, 0, 1)],
+        )
         with pytest.raises(entry.CheckError, match="marked deleted"):
             entry.observe_and_verify_checker_environment(cur_env, cur_dep)
 
     # R115: derive_actual_stdlib_roots rejects non-str sysconfig return
     import sysconfig
+
     with monkeypatch.context() as mp:
         mp.setattr(sysconfig, "get_path", lambda _k: None)
         with pytest.raises(entry.CheckError, match="failed to report stdlib/platstdlib"):
@@ -4191,7 +4707,11 @@ def test_ex_remaining_nonredundant_guards(
         (["rev-list", "--first-parent", c1], b"\xff\n", "Non-ASCII commit ID"),
     ):
         with monkeypatch.context() as mp:
-            mp.setattr(entry, "_run_capped_git", lambda co, a, ba=bad_args, bo=bad_out: bo if a == ba else orig_run(co, a))
+            mp.setattr(
+                entry,
+                "_run_capped_git",
+                lambda co, a, ba=bad_args, bo=bad_out: bo if a == ba else orig_run(co, a),
+            )
             with pytest.raises(entry.CheckError, match=pat):
                 entry.StrictOfflineGitReader(str(r_na), git_pin=git_pin)
 
@@ -4212,24 +4732,35 @@ def test_ex_remaining_nonredundant_guards(
     p_bn = tmp_path / "bn" / "v03-matrix-deployment.json"
     s_bn = _write_canonical(p_bn, dep_bad_nonce)
     with pytest.raises(entry.CheckError, match="invalid nonce"):
-        entry.load_verified_checker_deployment(str(p_bn), expected_stage="matrix", expected_deployment_sha256=s_bn, expected_checkout=str(repo))
+        entry.load_verified_checker_deployment(
+            str(p_bn),
+            expected_stage="matrix",
+            expected_deployment_sha256=s_bn,
+            expected_checkout=str(repo),
+        )
 
     _git(repo, "checkout", "main")
     _git(repo, "reset", "--hard", str(ctx["tag_commit"]))
     m_env_bad = copy.deepcopy(ctx["matrix_auth"])
     m_env_bad["environment_expectation"]["sha256"] = "0" * 64
-    _commit_file(repo, SPEC_AUTH_PATHS["matrix"], _canon_json(m_env_bad), "bad env sha in matrix auth")
+    _commit_file(
+        repo, SPEC_AUTH_PATHS["matrix"], _canon_json(m_env_bad), "bad env sha in matrix auth"
+    )
     _pin_local_main(repo)
     _git(repo, "checkout", "--detach", str(ctx["tag_commit"]))
     with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as rd_e:
-        with pytest.raises(entry.CheckError, match="environment_expectation: tagged blob SHA-256 mismatch"):
+        with pytest.raises(
+            entry.CheckError, match="environment_expectation: tagged blob SHA-256 mismatch"
+        ):
             entry.load_verified_authorizations(rd_e, up_to_stage="matrix")
 
     _git(repo, "checkout", "main")
     _git(repo, "reset", "--hard", str(ctx["tag_commit"]))
     m_schema_bad = copy.deepcopy(ctx["matrix_auth"])
     m_schema_bad["status"] = "wrong_status"
-    _commit_file(repo, SPEC_AUTH_PATHS["matrix"], _canon_json(m_schema_bad), "bad schema in matrix auth")
+    _commit_file(
+        repo, SPEC_AUTH_PATHS["matrix"], _canon_json(m_schema_bad), "bad schema in matrix auth"
+    )
     _pin_local_main(repo)
     _git(repo, "checkout", "--detach", str(ctx["tag_commit"]))
     with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as rd_s:
@@ -4247,7 +4778,11 @@ def test_ex_remaining_nonredundant_guards(
         mp.setattr(entry, "verify_default_sys_path", lambda _d, expected_checkout=None: [])
         mp.setattr(entry, "__file__", str(env_co / "validation" / "v03_check_fit.py"))
         with pytest.raises(entry.CheckError, match="missing git pin"):
-            entry.bootstrap_checker_context(stage="matrix", deployment_path="/tmp/v03-matrix-deployment.json", default_sys_path=[])
+            entry.bootstrap_checker_context(
+                stage="matrix",
+                deployment_path="/tmp/v03-matrix-deployment.json",
+                default_sys_path=[],
+            )
 
 
 def test_ex_final_survivors_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4349,7 +4884,9 @@ def test_ex_final_survivors_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         mp.setattr(
             entry,
             "_run_capped_git",
-            lambda gp, args, **kw: b"true\n" if "--is-shallow-repository" in args else real_run_capped(gp, args, **kw),
+            lambda gp, args, **kw: (
+                b"true\n" if "--is-shallow-repository" in args else real_run_capped(gp, args, **kw)
+            ),
         )
         with pytest.raises(entry.CheckError, match="Shallow repository rejected"):
             entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
@@ -4369,7 +4906,9 @@ def test_ex_final_survivors_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 pass
 
     # R355 & C356: load_verified_checker_deployment arg validation
-    with pytest.raises(entry.CheckError, match="expected_deployment_sha256 must be 64 lowercase hex"):
+    with pytest.raises(
+        entry.CheckError, match="expected_deployment_sha256 must be 64 lowercase hex"
+    ):
         entry.load_verified_checker_deployment(
             str(tmp_path / "v03-matrix-deployment.json"),
             expected_stage="matrix",
@@ -4411,7 +4950,14 @@ def test_decisions29_dependency_wheels_and_import_paths(
         mp.setattr(entry, "derive_actual_stdlib_roots", lambda: list(stdlib))
         mp.setattr(sys, "path", [*stdlib, str(co)])
         derived = entry.verify_checker_import_paths(
-            declared_import_paths=[*stdlib, str(dep_b), str(np_root), str(dep_a), str(fw_root), str(co)],
+            declared_import_paths=[
+                *stdlib,
+                str(dep_b),
+                str(np_root),
+                str(dep_a),
+                str(fw_root),
+                str(co),
+            ],
             checkout=str(co),
             default_sys_path=list(stdlib),
             numpy_root=str(np_root),
@@ -4463,7 +5009,7 @@ def test_decisions29_dependency_wheels_and_import_paths(
                 stdlib_roots=list(stdlib),
             )
 
-        # 14号's two counterexamples applied to a dependency wheel root:
+        # Review 14's two counterexamples applied to a dependency wheel root:
         # (a) dependency wheel root placed before default_sys_path
         with pytest.raises(entry.CheckError, match="must appear contiguously first"):
             entry.verify_checker_import_paths(
@@ -4476,7 +5022,9 @@ def test_decisions29_dependency_wheels_and_import_paths(
                 stdlib_roots=list(stdlib),
             )
         # (b) dependency wheel root placed after checkout
-        with pytest.raises(entry.CheckError, match="must appear immediately after default sys.path"):
+        with pytest.raises(
+            entry.CheckError, match="must appear immediately after default sys.path"
+        ):
             entry.verify_checker_import_paths(
                 [*stdlib, str(np_root), str(fw_root), str(dep_b), str(co), str(dep_a)],
                 checkout=str(co),
@@ -4497,7 +5045,9 @@ def test_decisions29_dependency_wheels_and_import_paths(
                 dependency_wheel_roots=[str(dep_a), str(dep_b)],
                 stdlib_roots=list(stdlib),
             )
-        with pytest.raises(entry.CheckError, match="must appear immediately after default sys.path"):
+        with pytest.raises(
+            entry.CheckError, match="must appear immediately after default sys.path"
+        ):
             entry.verify_checker_import_paths(
                 [*stdlib, str(np_root), str(fw_root), str(dep_a), str(extra_root), str(co)],
                 checkout=str(co),
@@ -4533,12 +5083,27 @@ def test_decisions29_dependency_wheels_and_import_paths(
             "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
         },
         "dependency_wheels": [
-            {"distribution": "attrs", "wheel": str(tmp_path / "wheels" / "attrs.whl"), "root": str(dep_a)},
-            {"distribution": "jsonschema", "wheel": str(tmp_path / "wheels" / "jsonschema.whl"), "root": str(dep_b)},
+            {
+                "distribution": "attrs",
+                "wheel": str(tmp_path / "wheels" / "attrs.whl"),
+                "root": str(dep_a),
+            },
+            {
+                "distribution": "jsonschema",
+                "wheel": str(tmp_path / "wheels" / "jsonschema.whl"),
+                "root": str(dep_b),
+            },
         ],
         "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
-        "import_paths": [*NO_SYMLINK_PROBE["sys_path"], str(dep_b), str(np_root), str(fw_root), str(dep_a), str(co)],
+        "import_paths": [
+            *NO_SYMLINK_PROBE["sys_path"],
+            str(dep_b),
+            str(np_root),
+            str(fw_root),
+            str(dep_a),
+            str(co),
+        ],
         "expectation": str(tmp_path / SPEC_PRIVATE_RUNTIME_FILENAME),
         "runtime_expectation_sha256": "4" * 64,
     }
@@ -4547,29 +5112,122 @@ def test_decisions29_dependency_wheels_and_import_paths(
     for mut, msg in (
         (lambda r: r.__setitem__("dependency_wheels", "bad"), "expected list"),
         # Missing distribution (old 2-key format), missing wheel, wrong key, extra key
-        (lambda r: r.__setitem__("dependency_wheels", [{"wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}]), "object keys do not match exact schema"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl")}]), "object keys do not match exact schema"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"dist": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}]), "object keys do not match exact schema"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a), "extra": 1}]), "object keys do not match exact schema"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}]), "expected non-empty str"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": "rel/a.whl", "root": str(dep_a)}]), "non-canonical absolute path"),
-        (lambda r: r.__setitem__("dependency_wheels", [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": "rel/root"}]), "non-canonical absolute path"),
-        (lambda r: r.__setitem__("dependency_wheels", [
-            {"distribution": "jsonschema", "wheel": str(tmp_path / "b.whl"), "root": str(dep_b)},
-            {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
-        ]), "strictly sorted by unique root"),
-        (lambda r: r.__setitem__("dependency_wheels", [
-            {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
-            {"distribution": "attrs", "wheel": str(tmp_path / "b.whl"), "root": str(dep_b)},
-        ]), "duplicate distribution"),
-        (lambda r: r.__setitem__("dependency_wheels", [
-            {"distribution": "attrs", "wheel": str(tmp_path / "same.whl"), "root": str(dep_a)},
-            {"distribution": "jsonschema", "wheel": str(tmp_path / "same.whl"), "root": str(dep_b)},
-        ]), "wheel archive paths must be pairwise distinct"),
-        (lambda r: r.__setitem__("dependency_wheels", [
-            {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(np_root)},
-        ]), "wheel roots must be distinct"),
-        (lambda r: r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], str(np_root), str(fw_root), str(dep_a), str(co)]), "must contain every wheel root once each"),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels", [{"wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}]
+            ),
+            "object keys do not match exact schema",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels", [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl")}]
+            ),
+            "object keys do not match exact schema",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [{"dist": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}],
+            ),
+            "object keys do not match exact schema",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [
+                    {
+                        "distribution": "attrs",
+                        "wheel": str(tmp_path / "a.whl"),
+                        "root": str(dep_a),
+                        "extra": 1,
+                    }
+                ],
+            ),
+            "object keys do not match exact schema",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [{"distribution": "", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}],
+            ),
+            "expected non-empty str",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [{"distribution": "attrs", "wheel": "rel/a.whl", "root": str(dep_a)}],
+            ),
+            "non-canonical absolute path",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [{"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": "rel/root"}],
+            ),
+            "non-canonical absolute path",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [
+                    {
+                        "distribution": "jsonschema",
+                        "wheel": str(tmp_path / "b.whl"),
+                        "root": str(dep_b),
+                    },
+                    {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
+                ],
+            ),
+            "strictly sorted by unique root",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [
+                    {"distribution": "attrs", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)},
+                    {"distribution": "attrs", "wheel": str(tmp_path / "b.whl"), "root": str(dep_b)},
+                ],
+            ),
+            "duplicate distribution",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [
+                    {
+                        "distribution": "attrs",
+                        "wheel": str(tmp_path / "same.whl"),
+                        "root": str(dep_a),
+                    },
+                    {
+                        "distribution": "jsonschema",
+                        "wheel": str(tmp_path / "same.whl"),
+                        "root": str(dep_b),
+                    },
+                ],
+            ),
+            "wheel archive paths must be pairwise distinct",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "dependency_wheels",
+                [
+                    {
+                        "distribution": "attrs",
+                        "wheel": str(tmp_path / "a.whl"),
+                        "root": str(np_root),
+                    },
+                ],
+            ),
+            "wheel roots must be distinct",
+        ),
+        (
+            lambda r: r.__setitem__(
+                "import_paths",
+                [*NO_SYMLINK_PROBE["sys_path"], str(np_root), str(fw_root), str(dep_a), str(co)],
+            ),
+            "must contain every wheel root once each",
+        ),
     ):
         bad_rt = copy.deepcopy(rt_base)
         mut(bad_rt)
@@ -4600,7 +5258,11 @@ def test_decisions29_dependency_wheels_and_import_paths(
             dw["root"],
             dep_obj["runtime"]["import_paths"][-1],
         ]
-        bad_dep_path = tmp_path / f"bad_d29_{field_name}_{'co' if 'checkout' in expected_msg else 'out'}" / "v03-matrix-deployment.json"
+        bad_dep_path = (
+            tmp_path
+            / f"bad_d29_{field_name}_{'co' if 'checkout' in expected_msg else 'out'}"
+            / "v03-matrix-deployment.json"
+        )
         bad_sha = _write_canonical(bad_dep_path, dep_obj)
         with pytest.raises(entry.CheckError, match=expected_msg):
             entry.load_verified_checker_deployment(
@@ -4657,7 +5319,9 @@ class _FaultSelector:
         if self._mode == "unregister_stdin" and fileobj is self._stdin:
             self._unreg_calls += 1
             if self._unreg_calls > 5:
-                raise AssertionError("infinite loop in selector unregister_stdin when guard disabled")
+                raise AssertionError(
+                    "infinite loop in selector unregister_stdin when guard disabled"
+                )
             raise KeyError("injected unregister_stdin failure")
         if self._mode == "unregister_pipe" and fileobj is not self._stdin:
             self._unreg_calls += 1
@@ -4673,9 +5337,7 @@ class _FaultSelector:
 def _make_fake_batch_script(root: Path, body: str) -> Path:
     script = root / "fake_catfile_git"
     script.write_text(
-        "#!/usr/bin/python3 -B\n"
-        "import os, sys, time, hashlib\n"
-        "out = sys.stdout.buffer\n" + body,
+        "#!/usr/bin/python3 -B\nimport os, sys, time, hashlib\nout = sys.stdout.buffer\n" + body,
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -4734,10 +5396,14 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_id: str, expected_msg: str
 ) -> None:
     """B1 (review 14 r3): caller-scoped fault injection for all 31 OSError/selector/I/O guards."""
-    first_is = lambda v: (lambda a, k: bool(a) and a[0] == v)
+
+    def first_is(v):
+        return lambda a, k: bool(a) and a[0] == v
 
     if case_id == "R035":
-        with _inject_for_caller(os, "open", "_open_dir_nofollow_parts", _boom_oserror(errno.EIO), first_is("/")):
+        with _inject_for_caller(
+            os, "open", "_open_dir_nofollow_parts", _boom_oserror(errno.EIO), first_is("/")
+        ):
             with pytest.raises(entry.CheckError, match=expected_msg):
                 entry._open_dir_nofollow_parts(("tmp",))
         return
@@ -4752,10 +5418,13 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
         plain = tmp_path / "plain.bin"
         plain.write_bytes(b"abc")
         if case_id == "R040":
-            with _inject_for_caller(os, "fstat", "_read_regular_at_with_stat", _boom_oserror(errno.EIO)):
+            with _inject_for_caller(
+                os, "fstat", "_read_regular_at_with_stat", _boom_oserror(errno.EIO)
+            ):
                 with pytest.raises(entry.CheckError, match=expected_msg):
                     entry.read_regular_bytes(str(plain))
         else:
+
             class _FailStream:
                 def __init__(self, fd: int):
                     self._fd = fd
@@ -4770,7 +5439,9 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
                 def read(self):
                     raise OSError(errno.EIO, "injected read failure")
 
-            with _inject_for_caller(os, "fdopen", "_read_regular_at_with_stat", lambda _r, a, _k: _FailStream(a[0])):
+            with _inject_for_caller(
+                os, "fdopen", "_read_regular_at_with_stat", lambda _r, a, _k: _FailStream(a[0])
+            ):
                 with pytest.raises(entry.CheckError, match=expected_msg):
                     entry.read_regular_bytes(str(plain))
         return
@@ -4788,13 +5459,25 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
         return
 
     if case_id == "R077":
-        with _inject_for_caller(os, "lstat", "_resolve_git_in_path", _boom_oserror(errno.EIO), lambda a, k: "dir_fd" not in k):
+        with _inject_for_caller(
+            os,
+            "lstat",
+            "_resolve_git_in_path",
+            _boom_oserror(errno.EIO),
+            lambda a, k: "dir_fd" not in k,
+        ):
             with pytest.raises(entry.CheckError, match=expected_msg):
                 entry._resolve_git_in_path(f"{tmp_path}/nodir/bin:/usr/bin")
         return
 
     if case_id == "R079":
-        with _inject_for_caller(os, "lstat", "_resolve_git_in_path", _boom_oserror(errno.EACCES), lambda a, k: "dir_fd" in k):
+        with _inject_for_caller(
+            os,
+            "lstat",
+            "_resolve_git_in_path",
+            _boom_oserror(errno.EACCES),
+            lambda a, k: "dir_fd" in k,
+        ):
             with pytest.raises(entry.CheckError, match=expected_msg):
                 entry._resolve_git_in_path("/usr/bin:/bin")
         return
@@ -4810,14 +5493,25 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
             "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
             "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
             "dependency_wheels": [],
-        "openblas_version": "0.3.34.237.2",
+            "openblas_version": "0.3.34.237.2",
             "threads": {"openblas": 1, "omp_num_threads_env": "1"},
         }
-        dep = {"runtime": {"interpreter": NO_SYMLINK_PYTHON, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": []}}
+        dep = {
+            "runtime": {
+                "interpreter": NO_SYMLINK_PYTHON,
+                "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+                "dependency_wheels": [],
+            }
+        }
         with monkeypatch.context() as mp:
             mp.setattr(sys, "executable", NO_SYMLINK_PYTHON)
             if case_id == "R107":
-                with _inject_for_caller(os, "readlink", "observe_and_verify_checker_environment", _boom_oserror(errno.EIO)):
+                with _inject_for_caller(
+                    os,
+                    "readlink",
+                    "observe_and_verify_checker_environment",
+                    _boom_oserror(errno.EIO),
+                ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         entry.observe_and_verify_checker_environment(env_exp, dep)
             else:
@@ -4843,7 +5537,9 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
         fake_main.__file__ = str(REPO_ROOT / "validation" / "v03_check_fit.py")
         with monkeypatch.context() as mp:
             mp.setattr(sys, "modules", {"__main__": fake_main, "fake_std_mod": fake_mod})
-            with _inject_for_caller(os, "open", "_verify_module_whitelist", _boom_oserror(errno.ELOOP)):
+            with _inject_for_caller(
+                os, "open", "_verify_module_whitelist", _boom_oserror(errno.ELOOP)
+            ):
                 with pytest.raises(entry.CheckError, match=expected_msg):
                     entry._verify_module_whitelist(
                         checkout=str(REPO_ROOT),
@@ -4855,7 +5551,19 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
                     )
         return
 
-    if case_id in ("R166", "R168", "R169", "R172", "R174", "R176", "R177", "R184", "R188", "R193", "R207"):
+    if case_id in (
+        "R166",
+        "R168",
+        "R169",
+        "R172",
+        "R174",
+        "R176",
+        "R177",
+        "R184",
+        "R188",
+        "R193",
+        "R207",
+    ):
         repo = tmp_path / f"repo_{case_id}"
         _init_formal_temp_repo(repo)
         c1 = _commit_file(repo, "a.txt", b"a\n", "c1")
@@ -4888,11 +5596,15 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
         rd = entry.StrictOfflineGitReader(str(repo), git_pin=git_pin)
         try:
             if case_id == "R197":
-                with _inject_for_caller(subprocess, "Popen", "_run_capped_git", _boom_oserror(errno.EAGAIN)):
+                with _inject_for_caller(
+                    subprocess, "Popen", "_run_capped_git", _boom_oserror(errno.EAGAIN)
+                ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         rd.resolve_v03_tag()
             else:
-                with _inject_for_caller(os, "fstat", "_recheck_repo_and_git", _boom_oserror(errno.EIO)):
+                with _inject_for_caller(
+                    os, "fstat", "_recheck_repo_and_git", _boom_oserror(errno.EIO)
+                ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         rd.resolve_v03_tag()
             assert rd._failed is True
@@ -4923,19 +5635,28 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
         try:
             if case_id == "F251":
                 with _inject_for_caller(
-                    selectors, "DefaultSelector", "_pump_io", lambda r, _a, _k: _FaultSelector(r(), "register", batch._proc.stdin)
+                    selectors,
+                    "DefaultSelector",
+                    "_pump_io",
+                    lambda r, _a, _k: _FaultSelector(r(), "register", batch._proc.stdin),
                 ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         batch.read_object(_FAKE_BATCH_OID)
             elif case_id == "F257":
                 with _inject_for_caller(
-                    selectors, "DefaultSelector", "_pump_io", lambda r, _a, _k: _FaultSelector(r(), "unregister_stdin", batch._proc.stdin)
+                    selectors,
+                    "DefaultSelector",
+                    "_pump_io",
+                    lambda r, _a, _k: _FaultSelector(r(), "unregister_stdin", batch._proc.stdin),
                 ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         batch.read_object(_FAKE_BATCH_OID)
             elif case_id == "F259":
                 with _inject_for_caller(
-                    selectors, "DefaultSelector", "_pump_io", lambda r, _a, _k: _FaultSelector(r(), "unregister_pipe", batch._proc.stdin)
+                    selectors,
+                    "DefaultSelector",
+                    "_pump_io",
+                    lambda r, _a, _k: _FaultSelector(r(), "unregister_pipe", batch._proc.stdin),
                 ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         batch.read_object(_FAKE_BATCH_OID)
@@ -4962,7 +5683,10 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
             elif case_id == "F228":
                 assert batch.read_object(_FAKE_BATCH_OID) == ("blob", b"abc")
                 with _inject_for_caller(
-                    selectors, "DefaultSelector", "close", lambda r, _a, _k: _FaultSelector(r(), "register", batch._proc.stdin)
+                    selectors,
+                    "DefaultSelector",
+                    "close",
+                    lambda r, _a, _k: _FaultSelector(r(), "register", batch._proc.stdin),
                 ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         batch.close()
@@ -4974,7 +5698,10 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
             elif case_id == "F231":
                 assert batch.read_object(_FAKE_BATCH_OID) == ("blob", b"abc")
                 with _inject_for_caller(
-                    selectors, "DefaultSelector", "close", lambda r, _a, _k: _FaultSelector(r(), "unregister_pipe", batch._proc.stdin)
+                    selectors,
+                    "DefaultSelector",
+                    "close",
+                    lambda r, _a, _k: _FaultSelector(r(), "unregister_pipe", batch._proc.stdin),
                 ):
                     with pytest.raises(entry.CheckError, match=expected_msg):
                         batch.close()
@@ -5085,13 +5812,17 @@ def test_b1_six_dedicated_guards_r067_r154_c267_c060_r061_f202(
     assert not [n for n in os.listdir(pub_c060) if n.endswith(".partial")]
 
     # 6. F202: child closes stdout while keeping stderr open and sleeping 8s -> must fail in <2s
-    fake_git = _make_fake_batch_script(tmp_path, "sys.stdin.buffer.readline()\nos.close(1)\ntime.sleep(8)\n")
+    fake_git = _make_fake_batch_script(
+        tmp_path, "sys.stdin.buffer.readline()\nos.close(1)\ntime.sleep(8)\n"
+    )
     with monkeypatch.context() as mp:
         mp.setattr(entry, "FORMAL_GIT_EXECUTABLE", str(fake_git))
         batch = entry._CatFileBatch(str(tmp_path))
         try:
             t0 = time.monotonic()
-            with pytest.raises(entry.CheckError, match="Invalid or truncated header from git cat-file --batch"):
+            with pytest.raises(
+                entry.CheckError, match="Invalid or truncated header from git cat-file --batch"
+            ):
                 batch.read_object(_FAKE_BATCH_OID)
             elapsed = time.monotonic() - t0
             assert elapsed < 2.0, f"F202 waited too long ({elapsed:.2f}s)"
@@ -5162,7 +5893,9 @@ def test_b1_real_state_symlinks_and_unreadable_dirs(tmp_path: Path) -> None:
     vd_ro = entry.VerifiedDirectory(str(pub_ro))
     os.chmod(pub_ro, 0o500)
     try:
-        with pytest.raises(entry.CheckError, match="publication failed during temporary file creation"):
+        with pytest.raises(
+            entry.CheckError, match="publication failed during temporary file creation"
+        ):
             entry.publish_canonical_json_once(vd_ro, "out.json", {"a": 1})
     finally:
         os.chmod(pub_ro, 0o700)
@@ -5174,7 +5907,9 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
     # 1. _read_regular_at_with_stat L479: _validate_path_component(filename, label=role)
     dfd = os.open(str(tmp_path), os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with pytest.raises(entry.CheckError, match="x: path component contains disallowed characters"):
+        with pytest.raises(
+            entry.CheckError, match="x: path component contains disallowed characters"
+        ):
             entry._read_regular_at_with_stat(dfd, "../evil", role="x")
     finally:
         os.close(dfd)
@@ -5186,7 +5921,9 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
         d1 / SPEC_ROOT_ID_FILENAME,
         {"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "a" * 32},
     )
-    vd = entry.VerifiedDirectory(str(d1), expected_purpose="public_output", expected_root_id_sha256=rid_sha)
+    vd = entry.VerifiedDirectory(
+        str(d1), expected_purpose="public_output", expected_root_id_sha256=rid_sha
+    )
     # Tamper root-id in place -> L647 catches it on held fd
     (d1 / SPEC_ROOT_ID_FILENAME).write_text("{}", encoding="utf-8")
     with pytest.raises(entry.CheckError, match="SHA-256 mismatch|exact schema"):
@@ -5234,14 +5971,44 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
     co_r.mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(entry, "derive_actual_stdlib_roots", lambda: [str(fake_std)])
-        with pytest.raises(entry.CheckError, match="import_paths.checkout: non-canonical absolute path"):
-            entry.verify_checker_import_paths([], checkout="rel/co", default_sys_path=[str(fake_std)], numpy_root=str(np_r), formal_wheel_root=str(fw_r))
-        with pytest.raises(entry.CheckError, match="import_paths.numpy_root: non-canonical absolute path"):
-            entry.verify_checker_import_paths([], checkout=str(co_r), default_sys_path=[str(fake_std)], numpy_root="rel/np", formal_wheel_root=str(fw_r))
-        with pytest.raises(entry.CheckError, match="import_paths.formal_wheel_root: non-canonical absolute path"):
-            entry.verify_checker_import_paths([], checkout=str(co_r), default_sys_path=[str(fake_std)], numpy_root=str(np_r), formal_wheel_root="rel/fw")
+        with pytest.raises(
+            entry.CheckError, match="import_paths.checkout: non-canonical absolute path"
+        ):
+            entry.verify_checker_import_paths(
+                [],
+                checkout="rel/co",
+                default_sys_path=[str(fake_std)],
+                numpy_root=str(np_r),
+                formal_wheel_root=str(fw_r),
+            )
+        with pytest.raises(
+            entry.CheckError, match="import_paths.numpy_root: non-canonical absolute path"
+        ):
+            entry.verify_checker_import_paths(
+                [],
+                checkout=str(co_r),
+                default_sys_path=[str(fake_std)],
+                numpy_root="rel/np",
+                formal_wheel_root=str(fw_r),
+            )
+        with pytest.raises(
+            entry.CheckError, match="import_paths.formal_wheel_root: non-canonical absolute path"
+        ):
+            entry.verify_checker_import_paths(
+                [],
+                checkout=str(co_r),
+                default_sys_path=[str(fake_std)],
+                numpy_root=str(np_r),
+                formal_wheel_root="rel/fw",
+            )
         with pytest.raises(entry.CheckError, match="import_paths: non-canonical absolute path"):
-            entry.verify_checker_import_paths([str(fake_std), "rel/item"], checkout=str(co_r), default_sys_path=[str(fake_std)], numpy_root=str(np_r), formal_wheel_root=str(fw_r))
+            entry.verify_checker_import_paths(
+                [str(fake_std), "rel/item"],
+                checkout=str(co_r),
+                default_sys_path=[str(fake_std)],
+                numpy_root=str(np_r),
+                formal_wheel_root=str(fw_r),
+            )
 
     # 5. StrictOfflineGitReader _ensure_usable() on all 9 methods + validate_repo_relative_path in verify_immutable_first_parent_addition
     repo = tmp_path / "b2_repo"
@@ -5277,12 +6044,42 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
     fit_auth = copy.deepcopy(ctx["fit_auth"])
     for stage_name, base_auth, key_path, bad_val, expected_msg in (
         ("matrix", mat_auth, "revision", "not-a-sha", "auth.matrix"),
-        ("matrix", mat_auth, "environment_expectation", {"path": "wrong.json", "sha256": "0" * 64}, "auth.matrix.environment_expectation"),
-        ("matrix", mat_auth, "build_receipt", {"path": "wrong.json", "sha256": "0" * 64}, "auth.matrix.build_receipt"),
-        ("fit", fit_auth, "matrix_run", {"path": "wrong.json", "sha256": "0" * 64}, "auth.fit.matrix_run"),
+        (
+            "matrix",
+            mat_auth,
+            "environment_expectation",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "auth.matrix.environment_expectation",
+        ),
+        (
+            "matrix",
+            mat_auth,
+            "build_receipt",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "auth.matrix.build_receipt",
+        ),
+        (
+            "fit",
+            fit_auth,
+            "matrix_run",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "auth.fit.matrix_run",
+        ),
         ("fit", fit_auth, "matrix", {"path": "wrong.json", "sha256": "0" * 64}, "auth.fit.matrix"),
-        ("fit", fit_auth, "row_inventory", {"path": "wrong.json", "sha256": "0" * 64}, "auth.fit.row_inventory"),
-        ("fit", fit_auth, "stage1_receipt", {"path": "wrong.json", "sha256": "0" * 64}, "auth.fit.stage1_receipt"),
+        (
+            "fit",
+            fit_auth,
+            "row_inventory",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "auth.fit.row_inventory",
+        ),
+        (
+            "fit",
+            fit_auth,
+            "stage1_receipt",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "auth.fit.stage1_receipt",
+        ),
     ):
         bad_a = copy.deepcopy(base_auth)
         bad_a[key_path] = bad_val
@@ -5291,7 +6088,9 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     # 8. Deployment / wheel / runtime path checks (L3288, L3296, L3311, L3312, L3324, L3350, L3364)
     with pytest.raises(entry.CheckError, match="d.path: non-canonical absolute path"):
-        entry._validate_directory_identity({"path": "relative/../x", "root_id_sha256": "0" * 64}, label="d")
+        entry._validate_directory_identity(
+            {"path": "relative/../x", "root_id_sha256": "0" * 64}, label="d"
+        )
     with pytest.raises(entry.CheckError, match="s.path: non-canonical absolute path"):
         entry._validate_source_root({"path": "../outside"}, label="s")
     fw_base = {
@@ -5302,9 +6101,15 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
         "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
     }
     for mut, msg in (
-        (lambda w: w.__setitem__("archive", "rel/a.whl"), "fw.archive: non-canonical absolute path"),
+        (
+            lambda w: w.__setitem__("archive", "rel/a.whl"),
+            "fw.archive: non-canonical absolute path",
+        ),
         (lambda w: w.__setitem__("root", "rel/root"), "fw.root: non-canonical absolute path"),
-        (lambda w: w.__setitem__("modules", [["virtualgpu", "../outside.py"]]), r"fw\.modules\[0\]\[1\]"),
+        (
+            lambda w: w.__setitem__("modules", [["virtualgpu", "../outside.py"]]),
+            r"fw\.modules\[0\]\[1\]",
+        ),
     ):
         bw = copy.deepcopy(fw_base)
         mut(bw)
@@ -5322,7 +6127,13 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
         entry._validate_fit_runtime_paths(brt_lib, label="rt")
 
     # 9. _validate_difference & _validate_b_result numerical checks (L3796, L3797, L3805, L3888, L3889, L3890, L3892)
-    diff_base = {"official": "1.0", "reference": "1.0", "absolute": "0", "normalized": "0", "relative": "0"}
+    diff_base = {
+        "official": "1.0",
+        "reference": "1.0",
+        "absolute": "0",
+        "normalized": "0",
+        "relative": "0",
+    }
     for field_name, bad_val in (("absolute", "-1"), ("normalized", "-5"), ("relative", "-0.5")):
         bd = dict(diff_base)
         bd[field_name] = bad_val
@@ -5332,10 +6143,19 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
     s2_base = _base_stage2_receipt()
     b_base = s2_base["families"]["gemm"]["class_b"]
     for mut, msg in (
-        (lambda b: b["diagnostics"]["center"][0].__setitem__("absolute", "-1"), r"br\.diagnostics\.center\[0\]\.absolute"),
-        (lambda b: b["diagnostics"]["intercept"].__setitem__("normalized", "-2"), r"br\.diagnostics\.intercept\.normalized"),
+        (
+            lambda b: b["diagnostics"]["center"][0].__setitem__("absolute", "-1"),
+            r"br\.diagnostics\.center\[0\]\.absolute",
+        ),
+        (
+            lambda b: b["diagnostics"]["intercept"].__setitem__("normalized", "-2"),
+            r"br\.diagnostics\.intercept\.normalized",
+        ),
         (lambda b: b["diagnostics"].__setitem__("kappa_inf", "-1"), r"br\.diagnostics\.kappa_inf"),
-        (lambda b: b["diagnostics"].__setitem__("residual_l2_approx", "-1"), r"br\.diagnostics\.residual_l2_approx"),
+        (
+            lambda b: b["diagnostics"].__setitem__("residual_l2_approx", "-1"),
+            r"br\.diagnostics\.residual_l2_approx",
+        ),
     ):
         bb = copy.deepcopy(b_base)
         mut(bb)
@@ -5346,11 +6166,23 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
     s1_base = _base_stage1_receipt()
     for field_name, bad_val, msg in (
         ("identity", {**s1_base["identity"], "revision": "bad"}, "stage1_receipt.identity"),
-        ("authorization", {"path": "wrong.json", "commit": "0" * 40, "sha256": "0" * 64}, "stage1_receipt.authorization"),
+        (
+            "authorization",
+            {"path": "wrong.json", "commit": "0" * 40, "sha256": "0" * 64},
+            "stage1_receipt.authorization",
+        ),
         ("matrix_run", {"path": "wrong.json", "sha256": "0" * 64}, "stage1_receipt.matrix_run"),
         ("matrix", {"path": "wrong.json", "sha256": "0" * 64}, "stage1_receipt.matrix"),
-        ("row_inventory", {"path": "wrong.json", "sha256": "0" * 64}, "stage1_receipt.row_inventory"),
-        ("environment_receipt", {"path": "wrong.json", "sha256": "0" * 64}, "stage1_receipt.environment_receipt"),
+        (
+            "row_inventory",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "stage1_receipt.row_inventory",
+        ),
+        (
+            "environment_receipt",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "stage1_receipt.environment_receipt",
+        ),
     ):
         bs1 = copy.deepcopy(s1_base)
         bs1[field_name] = bad_val
@@ -5360,14 +6192,30 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
     # 11. validate_stage2_receipt callsites (identity, authorization, matrix_run, fit_run, matrix, row_inventory, fits, stage1_receipt, environment_receipt)
     for field_name, bad_val, msg in (
         ("identity", {**s2_base["identity"], "revision": "bad"}, "stage2_receipt.identity"),
-        ("authorization", {"path": "wrong.json", "commit": "0" * 40, "sha256": "0" * 64}, "stage2_receipt.authorization"),
+        (
+            "authorization",
+            {"path": "wrong.json", "commit": "0" * 40, "sha256": "0" * 64},
+            "stage2_receipt.authorization",
+        ),
         ("matrix_run", {"path": "wrong.json", "sha256": "0" * 64}, "stage2_receipt.matrix_run"),
         ("fit_run", {"path": "wrong.json", "sha256": "0" * 64}, "stage2_receipt.fit_run"),
         ("matrix", {"path": "wrong.json", "sha256": "0" * 64}, "stage2_receipt.matrix"),
-        ("row_inventory", {"path": "wrong.json", "sha256": "0" * 64}, "stage2_receipt.row_inventory"),
+        (
+            "row_inventory",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "stage2_receipt.row_inventory",
+        ),
         ("fits", {"path": "wrong.json", "sha256": "0" * 64}, "stage2_receipt.fits"),
-        ("stage1_receipt", {"path": "wrong.json", "sha256": "0" * 64}, "stage2_receipt.stage1_receipt"),
-        ("environment_receipt", {"path": "wrong.json", "sha256": "0" * 64}, "stage2_receipt.environment_receipt"),
+        (
+            "stage1_receipt",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "stage2_receipt.stage1_receipt",
+        ),
+        (
+            "environment_receipt",
+            {"path": "wrong.json", "sha256": "0" * 64},
+            "stage2_receipt.environment_receipt",
+        ),
     ):
         bs2 = copy.deepcopy(s2_base)
         bs2[field_name] = bad_val
@@ -5388,24 +6236,38 @@ def test_b2_assigned_callsites_and_exact_keys(
         entry._resolve_git_in_path("rel/bin:/usr/bin")
     with pytest.raises(entry.CheckError, match="non-canonical absolute path"):
         entry._validate_real_stdlib_roots_list(["rel/std"], label="s")
-    with pytest.raises(entry.CheckError, match="standard_library.roots: non-canonical absolute path"):
+    with pytest.raises(
+        entry.CheckError, match="standard_library.roots: non-canonical absolute path"
+    ):
         entry.verify_standard_library({"roots": ["rel/std"]})
-    with pytest.raises(entry.CheckError, match="import_paths.stdlib_zip: non-canonical absolute path"):
+    with pytest.raises(
+        entry.CheckError, match="import_paths.stdlib_zip: non-canonical absolute path"
+    ):
         entry._expected_stdlib_zip_path(["rel/std"])
     fake_std = tmp_path / "b2a_std"
     fake_std.mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(entry, "derive_actual_stdlib_roots", lambda: ["rel/obs"])
-        with pytest.raises(entry.CheckError, match="standard_library.observed: non-canonical absolute path"):
+        with pytest.raises(
+            entry.CheckError, match="standard_library.observed: non-canonical absolute path"
+        ):
             entry.verify_standard_library({"roots": [str(fake_std)]})
-        with pytest.raises(entry.CheckError, match="standard_library.observed: non-canonical absolute path"):
+        with pytest.raises(
+            entry.CheckError, match="standard_library.observed: non-canonical absolute path"
+        ):
             entry.verify_default_sys_path([str(fake_std)])
         mp.setattr(entry, "derive_actual_stdlib_roots", lambda: [str(fake_std)])
-        with pytest.raises(entry.CheckError, match="standard_library.roots: non-canonical absolute path"):
+        with pytest.raises(
+            entry.CheckError, match="standard_library.roots: non-canonical absolute path"
+        ):
             entry.verify_default_sys_path([str(fake_std)], expected_stdlib_roots=["rel/std"])
-        with pytest.raises(entry.CheckError, match="import_paths.default_sys_path: non-canonical absolute path"):
+        with pytest.raises(
+            entry.CheckError, match="import_paths.default_sys_path: non-canonical absolute path"
+        ):
             entry.verify_default_sys_path(["rel/std"])
-        with pytest.raises(entry.CheckError, match="import_paths.checkout: non-canonical absolute path"):
+        with pytest.raises(
+            entry.CheckError, match="import_paths.checkout: non-canonical absolute path"
+        ):
             entry.verify_default_sys_path([str(fake_std)], expected_checkout="rel/co")
         # A174: second derive_actual_stdlib_roots() inside verify_checker_import_paths
         np_r = tmp_path / "b2a_np"
@@ -5421,7 +6283,9 @@ def test_b2_assigned_callsites_and_exact_keys(
             return [str(fake_std)] if calls_std[0] == 1 else ["rel/obs2"]
 
         mp.setattr(entry, "derive_actual_stdlib_roots", _std_second_bad)
-        with pytest.raises(entry.CheckError, match="standard_library.observed: non-canonical absolute path"):
+        with pytest.raises(
+            entry.CheckError, match="standard_library.observed: non-canonical absolute path"
+        ):
             entry.verify_checker_import_paths(
                 [str(fake_std), str(np_r), str(fw_r), str(co_r)],
                 checkout=str(co_r),
@@ -5478,13 +6342,23 @@ def test_b2_assigned_callsites_and_exact_keys(
     _init_formal_temp_repo(repo)
     c1 = _commit_file(repo, "a.txt", b"a\n", "c1")
     _pin_local_main(repo, c1)
-    with entry.StrictOfflineGitReader(str(repo), git_pin={"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}) as rd:
+    with entry.StrictOfflineGitReader(
+        str(repo), git_pin={"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+    ) as rd:
         with pytest.raises(entry.CheckError, match="git_path: invalid path component"):
             rd.tree_entry_at_commit(c1, "../bad.txt")
 
     # 2. All _require_exact_keys assigned callsites via extra key '__rogue__': 1
     with pytest.raises(entry.CheckError, match="exact schema"):
-        entry.validate_root_id_object({"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "a" * 32, "__rogue__": 1}, expected_purpose="public_output")
+        entry.validate_root_id_object(
+            {
+                "schema": SPEC_ROOT_ID_SCHEMA,
+                "purpose": "public_output",
+                "nonce": "a" * 32,
+                "__rogue__": 1,
+            },
+            expected_purpose="public_output",
+        )
     with pytest.raises(entry.CheckError, match="exact schema"):
         entry.verify_git_pin({"executable": REAL_GIT, "sha256": REAL_GIT_SHA256, "__rogue__": 1})
     with pytest.raises(entry.CheckError, match="exact schema"):
@@ -5492,19 +6366,31 @@ def test_b2_assigned_callsites_and_exact_keys(
     with pytest.raises(entry.CheckError, match="exact schema"):
         entry.validate_ref({"path": "a.json", "sha256": "0" * 64, "__rogue__": 1}, label="r")
     with pytest.raises(entry.CheckError, match="exact schema"):
-        entry.validate_authorization_ref({"path": "a.json", "commit": "0" * 40, "sha256": "0" * 64, "__rogue__": 1}, label="ar")
+        entry.validate_authorization_ref(
+            {"path": "a.json", "commit": "0" * 40, "sha256": "0" * 64, "__rogue__": 1}, label="ar"
+        )
     with pytest.raises(entry.CheckError, match="exact schema"):
-        entry._validate_directory_identity({"path": "/tmp/x", "root_id_sha256": "0" * 64, "__rogue__": 1}, label="d")
+        entry._validate_directory_identity(
+            {"path": "/tmp/x", "root_id_sha256": "0" * 64, "__rogue__": 1}, label="d"
+        )
     with pytest.raises(entry.CheckError, match="exact schema"):
         entry._validate_source_root({"path": "/tmp/x", "__rogue__": 1}, label="s")
 
     env_base = {
         "git": {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
-        "python": {"implementation": "cpython", "version": NO_SYMLINK_PROBE["version"], "executable_sha256": NO_SYMLINK_PYTHON_SHA256},
+        "python": {
+            "implementation": "cpython",
+            "version": NO_SYMLINK_PROBE["version"],
+            "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
+        },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
         "libraries": {
             "libm": NO_SYMLINK_PROBE["libm_sha256"],
-            "openblas": {"distribution": "numpy", "member": "numpy.libs/libopenblas.so", "sha256": "3" * 64},
+            "openblas": {
+                "distribution": "numpy",
+                "member": "numpy.libs/libopenblas.so",
+                "sha256": "3" * 64,
+            },
         },
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
@@ -5525,7 +6411,15 @@ def test_b2_assigned_callsites_and_exact_keys(
     be_obs = copy.deepcopy(env_base)
     be_obs["__rogue__"] = 1
     with pytest.raises(entry.CheckError, match="exact schema"):
-        entry.observe_and_verify_checker_environment(be_obs, {"runtime": {"interpreter": NO_SYMLINK_PYTHON, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}}})
+        entry.observe_and_verify_checker_environment(
+            be_obs,
+            {
+                "runtime": {
+                    "interpreter": NO_SYMLINK_PYTHON,
+                    "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+                }
+            },
+        )
 
     # Identity, auth, deployment, runtime assigned callsites
     ctx = _build_end_to_end_temp_repo(tmp_path / "b2a_e2e")
@@ -5557,8 +6451,14 @@ def test_b2_assigned_callsites_and_exact_keys(
     for mut, msg in (
         (lambda r: r.__setitem__("__rogue__", 1), "exact schema"),
         (lambda r: r["standard_library"].__setitem__("__rogue__", 1), "exact schema"),
-        (lambda r: r["standard_library"].__setitem__("roots", ["rel/std"]), r"rt\.standard_library\.roots: non-canonical absolute path"),
-        (lambda r: r.__setitem__("import_paths", ["rel/p"]), r"rt\.import_paths: non-canonical absolute path"),
+        (
+            lambda r: r["standard_library"].__setitem__("roots", ["rel/std"]),
+            r"rt\.standard_library\.roots: non-canonical absolute path",
+        ),
+        (
+            lambda r: r.__setitem__("import_paths", ["rel/p"]),
+            r"rt\.import_paths: non-canonical absolute path",
+        ),
     ):
         br = copy.deepcopy(rt_base)
         mut(br)
@@ -5567,19 +6467,26 @@ def test_b2_assigned_callsites_and_exact_keys(
 
     dep_path = Path(ctx["mat_dep_path"])  # type: ignore[arg-type]
     repo_dir = Path(ctx["repo"])  # type: ignore[arg-type]
-    for idx, (mut, msg) in enumerate((
-        (lambda d: d.__setitem__("__rogue__", 1), "exact schema"),
-        (lambda d: d["output_root"].__setitem__("__rogue__", 1), "exact schema"),
-        (lambda d: d["private_evidence_root"].__setitem__("__rogue__", 1), "exact schema"),
-        (lambda d: d["input_roots"].__setitem__("__rogue__", 1), "exact schema"),
-        (lambda d: d["input_roots"]["build"].__setitem__("__rogue__", 1), "exact schema"),
-    )):
+    for idx, (mut, msg) in enumerate(
+        (
+            (lambda d: d.__setitem__("__rogue__", 1), "exact schema"),
+            (lambda d: d["output_root"].__setitem__("__rogue__", 1), "exact schema"),
+            (lambda d: d["private_evidence_root"].__setitem__("__rogue__", 1), "exact schema"),
+            (lambda d: d["input_roots"].__setitem__("__rogue__", 1), "exact schema"),
+            (lambda d: d["input_roots"]["build"].__setitem__("__rogue__", 1), "exact schema"),
+        )
+    ):
         bd = json.loads(dep_path.read_text(encoding="utf-8"))
         mut(bd)
         p = tmp_path / f"bad_dep_a_{idx}" / "v03-matrix-deployment.json"
         sha = _write_canonical(p, bd)
         with pytest.raises(entry.CheckError, match=msg):
-            entry.load_verified_checker_deployment(str(p), expected_stage="matrix", expected_deployment_sha256=sha, expected_checkout=str(repo_dir))
+            entry.load_verified_checker_deployment(
+                str(p),
+                expected_stage="matrix",
+                expected_deployment_sha256=sha,
+                expected_checkout=str(repo_dir),
+            )
 
     # Receipt exact-keys & nested validator callsites (A507, A519, A525, A533, A537, A543, A552, A571, A574, A592, A593, A594)
     s1 = _base_stage1_receipt()
@@ -5594,11 +6501,25 @@ def test_b2_assigned_callsites_and_exact_keys(
         (lambda r: r["families"].__setitem__("__rogue__", {}), "exact schema"),
         (lambda r: r["families"]["gemm"].__setitem__("__rogue__", 1), "exact schema"),
         (lambda r: r["families"]["gemm"]["class_a"].__setitem__("__rogue__", 1), "exact schema"),
-        (lambda r: r["families"]["gemm"]["class_a"].__setitem__("checked_rows", -1), "must equal 3612"),
+        (
+            lambda r: r["families"]["gemm"]["class_a"].__setitem__("checked_rows", -1),
+            "must equal 3612",
+        ),
         (lambda r: r["families"]["gemm"]["class_b"].__setitem__("__rogue__", 1), "exact schema"),
-        (lambda r: r["families"]["gemm"]["class_b"]["maxima"].__setitem__("__rogue__", "0"), "exact schema"),
-        (lambda r: r["families"]["gemm"]["class_b"]["diagnostics"].__setitem__("__rogue__", 1), "exact schema"),
-        (lambda r: r["families"]["gemm"]["class_b"]["diagnostics"]["intercept"].__setitem__("__rogue__", 1), "exact schema"),
+        (
+            lambda r: r["families"]["gemm"]["class_b"]["maxima"].__setitem__("__rogue__", "0"),
+            "exact schema",
+        ),
+        (
+            lambda r: r["families"]["gemm"]["class_b"]["diagnostics"].__setitem__("__rogue__", 1),
+            "exact schema",
+        ),
+        (
+            lambda r: r["families"]["gemm"]["class_b"]["diagnostics"]["intercept"].__setitem__(
+                "__rogue__", 1
+            ),
+            "exact schema",
+        ),
     ):
         bs2 = copy.deepcopy(s2)
         mut(bs2)
@@ -5606,9 +6527,18 @@ def test_b2_assigned_callsites_and_exact_keys(
             entry.validate_stage2_receipt(bs2)
 
     with pytest.raises(entry.CheckError, match="exact schema"):
-        entry._validate_failure_list([{"rule": "A1", "row_index": 0, "field": "x", "__rogue__": 1}], family="gemm", allowed_rules=frozenset({"A1"}), label="fl")
+        entry._validate_failure_list(
+            [{"rule": "A1", "row_index": 0, "field": "x", "__rogue__": 1}],
+            family="gemm",
+            allowed_rules=frozenset({"A1"}),
+            label="fl",
+        )
     with pytest.raises(entry.CheckError, match="exact schema"):
-        entry._validate_row_key({"source": "gemm", "case_id": "c", "config_id": "cfg", "cache": "cold", "__rogue__": 1}, family="gemm", label="rk")
+        entry._validate_row_key(
+            {"source": "gemm", "case_id": "c", "config_id": "cfg", "cache": "cold", "__rogue__": 1},
+            family="gemm",
+            label="rk",
+        )
 
     # A501 & A502: bootstrap_checker_context calls verify_standard_library & verify_checker_import_paths
     mat_dep_obj = copy.deepcopy(ctx["mat_dep_obj"])
@@ -5625,16 +6555,24 @@ def test_b2_assigned_callsites_and_exact_keys(
         mp.setattr(sys, "path", [str(fake_std), str(repo_dir)])
         dep_bad_std = copy.deepcopy(mat_dep_obj)
         dep_bad_std["runtime"]["standard_library"] = {"roots": [str(wrong_std)]}
-        mp.setattr(entry, "load_verified_checker_deployment", lambda *a, **k: (dep_bad_std, None, None))
+        mp.setattr(
+            entry, "load_verified_checker_deployment", lambda *a, **k: (dep_bad_std, None, None)
+        )
         with pytest.raises(entry.CheckError, match="standard_library"):
-            entry.bootstrap_checker_context(stage="matrix", deployment_path=str(dep_path), default_sys_path=[str(fake_std)])
+            entry.bootstrap_checker_context(
+                stage="matrix", deployment_path=str(dep_path), default_sys_path=[str(fake_std)]
+            )
         # A502: valid standard_library (mocked) but bad import_paths
         dep_bad_imp = copy.deepcopy(mat_dep_obj)
         dep_bad_imp["runtime"]["import_paths"] = [str(repo_dir)]
-        mp.setattr(entry, "load_verified_checker_deployment", lambda *a, **k: (dep_bad_imp, None, None))
+        mp.setattr(
+            entry, "load_verified_checker_deployment", lambda *a, **k: (dep_bad_imp, None, None)
+        )
         mp.setattr(entry, "verify_standard_library", lambda _s: [str(fake_std)])
         with pytest.raises(entry.CheckError, match="import_paths"):
-            entry.bootstrap_checker_context(stage="matrix", deployment_path=str(dep_path), default_sys_path=[str(fake_std)])
+            entry.bootstrap_checker_context(
+                stage="matrix", deployment_path=str(dep_path), default_sys_path=[str(fake_std)]
+            )
 
 
 def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
@@ -5681,16 +6619,37 @@ def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
         (lambda e: e.__setitem__("dependency_wheels", "bad"), "expected list"),
         (lambda e: e["dependency_wheels"][0].pop("version"), "exact schema"),
         (lambda e: e["dependency_wheels"][0].__setitem__("extra", 1), "exact schema"),
-        (lambda e: e["dependency_wheels"][0].__setitem__("distribution", ""), "expected non-empty str"),
+        (
+            lambda e: e["dependency_wheels"][0].__setitem__("distribution", ""),
+            "expected non-empty str",
+        ),
         (lambda e: e["dependency_wheels"][0].__setitem__("version", ""), "expected non-empty str"),
         (lambda e: e["dependency_wheels"][0].__setitem__("wheel_sha256", "bad"), "invalid sha256"),
         (lambda e: e["dependency_wheels"][0].__setitem__("roles", "bad"), "expected list"),
         (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("extra", 1), "exact schema"),
-        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", ""), r"roles\[0\]\.distribution: must equal parent distribution"),
-        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("member", "../bad.so"), r"roles\[0\]\.member"),
-        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("sha256", "bad"), r"roles\[0\]\.sha256: invalid"),
-        (lambda e: e.__setitem__("dependency_wheels", list(reversed(e["dependency_wheels"]))), "strictly sorted by unique distribution"),
-        (lambda e: e.__setitem__("dependency_wheels", [e["dependency_wheels"][0], copy.deepcopy(e["dependency_wheels"][0])]), "strictly sorted by unique distribution"),
+        (
+            lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", ""),
+            r"roles\[0\]\.distribution: must equal parent distribution",
+        ),
+        (
+            lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("member", "../bad.so"),
+            r"roles\[0\]\.member",
+        ),
+        (
+            lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("sha256", "bad"),
+            r"roles\[0\]\.sha256: invalid",
+        ),
+        (
+            lambda e: e.__setitem__("dependency_wheels", list(reversed(e["dependency_wheels"]))),
+            "strictly sorted by unique distribution",
+        ),
+        (
+            lambda e: e.__setitem__(
+                "dependency_wheels",
+                [e["dependency_wheels"][0], copy.deepcopy(e["dependency_wheels"][0])],
+            ),
+            "strictly sorted by unique distribution",
+        ),
     ):
         be = copy.deepcopy(env_valid)
         mut(be)
@@ -5718,18 +6677,36 @@ def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
         for bad_dw, msg in (
             (None, "missing or not a list"),
             ("bad", "missing or not a list"),
-            ([{"distribution": "", "wheel": "/tmp/a.whl", "root": "/tmp/r"}], "invalid deployment dependency_wheels entry"),
-            ([{"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"}, {"distribution": "attrs", "wheel": "/tmp/b.whl", "root": "/tmp/r2"}], "duplicate distribution"),
-            ([{"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r"}], "distribution set disagrees"),
-            ([
-                {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"},
-                {"distribution": "jsonschema", "wheel": "/tmp/j.whl", "root": "/tmp/r2"},
-                {"distribution": "referencing", "wheel": "/tmp/f.whl", "root": "/tmp/r3"},
-            ], "distribution set disagrees"),
-            ([
-                {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"},
-                {"distribution": "otherpkg", "wheel": "/tmp/o.whl", "root": "/tmp/r2"},
-            ], "distribution set disagrees"),
+            (
+                [{"distribution": "", "wheel": "/tmp/a.whl", "root": "/tmp/r"}],
+                "invalid deployment dependency_wheels entry",
+            ),
+            (
+                [
+                    {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"},
+                    {"distribution": "attrs", "wheel": "/tmp/b.whl", "root": "/tmp/r2"},
+                ],
+                "duplicate distribution",
+            ),
+            (
+                [{"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r"}],
+                "distribution set disagrees",
+            ),
+            (
+                [
+                    {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"},
+                    {"distribution": "jsonschema", "wheel": "/tmp/j.whl", "root": "/tmp/r2"},
+                    {"distribution": "referencing", "wheel": "/tmp/f.whl", "root": "/tmp/r3"},
+                ],
+                "distribution set disagrees",
+            ),
+            (
+                [
+                    {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/r1"},
+                    {"distribution": "otherpkg", "wheel": "/tmp/o.whl", "root": "/tmp/r2"},
+                ],
+                "distribution set disagrees",
+            ),
         ):
             bad_dep = copy.deepcopy(cur_dep)
             if bad_dw is None:
@@ -5749,7 +6726,9 @@ def test_r4_b1_a548_f264_and_decisions29c_wheel_disjointness(
     for bad_e in ("-1", "-0.5", "abc", "NaN"):
         bs2 = copy.deepcopy(s2_base)
         bs2["families"]["gemm"]["class_b"]["maxima"]["e"] = bad_e
-        with pytest.raises(entry.CheckError, match=r"stage2_receipt\.families\.gemm\.class_b\.maxima\.e"):
+        with pytest.raises(
+            entry.CheckError, match=r"stage2_receipt\.families\.gemm\.class_b\.maxima\.e"
+        ):
             entry.validate_stage2_receipt(bs2)
 
     # 2. F264: header declares size over GIT_STDOUT_LIMIT without sending payload -> must fail in <2s
@@ -5793,7 +6772,11 @@ def test_r4_b1_a548_f264_and_decisions29c_wheel_disjointness(
         },
         "dependency_wheels": [
             {"distribution": "attrs", "wheel": "/tmp/d29c/root3.whl", "root": "/tmp/d29c/root3"},
-            {"distribution": "jsonschema", "wheel": "/tmp/d29c/root30.whl", "root": "/tmp/d29c/root30"},
+            {
+                "distribution": "jsonschema",
+                "wheel": "/tmp/d29c/root30.whl",
+                "root": "/tmp/d29c/root30",
+            },
         ],
         "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
@@ -5815,7 +6798,9 @@ def test_r4_b1_a548_f264_and_decisions29c_wheel_disjointness(
         lambda r: r["formal_wheel"].__setitem__("archive", r["numpy_wheel"]),
         lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["numpy_wheel"]),
         lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["formal_wheel"]["archive"]),
-        lambda r: r["dependency_wheels"][1].__setitem__("wheel", r["dependency_wheels"][0]["wheel"]),
+        lambda r: r["dependency_wheels"][1].__setitem__(
+            "wheel", r["dependency_wheels"][0]["wheel"]
+        ),
     ):
         bad = copy.deepcopy(rt_ok)
         mut(bad)
@@ -5826,37 +6811,85 @@ def test_r4_b1_a548_f264_and_decisions29c_wheel_disjointness(
     for mut in (
         lambda r: (
             r["dependency_wheels"][0].__setitem__("root", "/tmp/d29c/root/sub"),
-            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root", "/tmp/d29c/root2", "/tmp/d29c/root/sub", "/tmp/d29c/root30", "/tmp/d29c/co"]),
+            r.__setitem__(
+                "import_paths",
+                [
+                    *NO_SYMLINK_PROBE["sys_path"],
+                    "/tmp/d29c/root",
+                    "/tmp/d29c/root2",
+                    "/tmp/d29c/root/sub",
+                    "/tmp/d29c/root30",
+                    "/tmp/d29c/co",
+                ],
+            ),
         ),
         lambda r: (
             r.__setitem__("numpy_root", "/tmp/d29c/root3/sub"),
-            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root3/sub", "/tmp/d29c/root2", "/tmp/d29c/root3", "/tmp/d29c/root30", "/tmp/d29c/co"]),
+            r.__setitem__(
+                "import_paths",
+                [
+                    *NO_SYMLINK_PROBE["sys_path"],
+                    "/tmp/d29c/root3/sub",
+                    "/tmp/d29c/root2",
+                    "/tmp/d29c/root3",
+                    "/tmp/d29c/root30",
+                    "/tmp/d29c/co",
+                ],
+            ),
         ),
         lambda r: (
             r["formal_wheel"].__setitem__("root", "/tmp/d29c/root/fw"),
-            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root", "/tmp/d29c/root/fw", "/tmp/d29c/root3", "/tmp/d29c/root30", "/tmp/d29c/co"]),
+            r.__setitem__(
+                "import_paths",
+                [
+                    *NO_SYMLINK_PROBE["sys_path"],
+                    "/tmp/d29c/root",
+                    "/tmp/d29c/root/fw",
+                    "/tmp/d29c/root3",
+                    "/tmp/d29c/root30",
+                    "/tmp/d29c/co",
+                ],
+            ),
         ),
         lambda r: (
             r["dependency_wheels"][1].__setitem__("root", "/tmp/d29c/root3/nested"),
-            r.__setitem__("import_paths", [*NO_SYMLINK_PROBE["sys_path"], "/tmp/d29c/root", "/tmp/d29c/root2", "/tmp/d29c/root3", "/tmp/d29c/root3/nested", "/tmp/d29c/co"]),
+            r.__setitem__(
+                "import_paths",
+                [
+                    *NO_SYMLINK_PROBE["sys_path"],
+                    "/tmp/d29c/root",
+                    "/tmp/d29c/root2",
+                    "/tmp/d29c/root3",
+                    "/tmp/d29c/root3/nested",
+                    "/tmp/d29c/co",
+                ],
+            ),
         ),
     ):
         bad = copy.deepcopy(rt_ok)
         mut(bad)
-        with pytest.raises(entry.CheckError, match="wheel roots must be distinct and non-overlapping"):
+        with pytest.raises(
+            entry.CheckError, match="wheel roots must be distinct and non-overlapping"
+        ):
             entry._validate_fit_runtime_paths(bad, label="rt")
 
     # Negative: wheel archive equals or lies inside any wheel root
     for mut in (
         lambda r: r.__setitem__("numpy_wheel", r["numpy_root"]),
         lambda r: r.__setitem__("numpy_wheel", r["numpy_root"] + "/numpy.whl"),
-        lambda r: r["formal_wheel"].__setitem__("archive", r["dependency_wheels"][0]["root"] + "/vgpu.whl"),
+        lambda r: r["formal_wheel"].__setitem__(
+            "archive", r["dependency_wheels"][0]["root"] + "/vgpu.whl"
+        ),
         lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["dependency_wheels"][0]["root"]),
-        lambda r: r["dependency_wheels"][0].__setitem__("wheel", r["formal_wheel"]["root"] + "/attrs.whl"),
+        lambda r: r["dependency_wheels"][0].__setitem__(
+            "wheel", r["formal_wheel"]["root"] + "/attrs.whl"
+        ),
     ):
         bad = copy.deepcopy(rt_ok)
         mut(bad)
-        with pytest.raises(entry.CheckError, match="wheel archive path must not equal or lie inside any wheel root"):
+        with pytest.raises(
+            entry.CheckError, match="wheel archive path must not equal or lie inside any wheel root"
+        ):
             entry._validate_fit_runtime_paths(bad, label="rt")
 
 
@@ -5898,24 +6931,80 @@ def test_decisions29d_dependency_names_pep503_and_roles(
     # 1. Tagged expectation role & PEP 503 rejections
     for mut, msg in (
         # Role distribution != parent distribution (other name & PEP 503 variant)
-        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", "jsonschema_specifications"), "must equal parent distribution"),
-        (lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", "rpds-py"), "must equal parent distribution"),
+        (
+            lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__(
+                "distribution", "jsonschema_specifications"
+            ),
+            "must equal parent distribution",
+        ),
+        (
+            lambda e: e["dependency_wheels"][1]["roles"][0].__setitem__("distribution", "rpds-py"),
+            "must equal parent distribution",
+        ),
         # Identical duplicate role
-        (lambda e: e["dependency_wheels"][1]["roles"].append(copy.deepcopy(e["dependency_wheels"][1]["roles"][0])), "duplicate member rejected"),
+        (
+            lambda e: e["dependency_wheels"][1]["roles"].append(
+                copy.deepcopy(e["dependency_wheels"][1]["roles"][0])
+            ),
+            "duplicate member rejected",
+        ),
         # Same member with different sha256
-        (lambda e: e["dependency_wheels"][1]["roles"].append({"distribution": "rpds_py", "member": "rpds/rpds.abi3.so", "sha256": "e" * 64}), "duplicate member rejected"),
+        (
+            lambda e: e["dependency_wheels"][1]["roles"].append(
+                {"distribution": "rpds_py", "member": "rpds/rpds.abi3.so", "sha256": "e" * 64}
+            ),
+            "duplicate member rejected",
+        ),
         # PEP 503 duplicates in tagged expectation (sorted as written, equal after normalization)
-        (lambda e: e.__setitem__("dependency_wheels", [
-            {"distribution": "Foo-Bar", "version": "1.0", "wheel_sha256": "a" * 64, "roles": []},
-            {"distribution": "foo__bar", "version": "1.0", "wheel_sha256": "b" * 64, "roles": []},
-        ]), "duplicate distribution after PEP 503 normalization"),
-        (lambda e: e.__setitem__("dependency_wheels", [
-            {"distribution": "a--b", "version": "1.0", "wheel_sha256": "a" * 64, "roles": []},
-            {"distribution": "a..b", "version": "1.0", "wheel_sha256": "b" * 64, "roles": []},
-        ]), "duplicate distribution after PEP 503 normalization"),
+        (
+            lambda e: e.__setitem__(
+                "dependency_wheels",
+                [
+                    {
+                        "distribution": "Foo-Bar",
+                        "version": "1.0",
+                        "wheel_sha256": "a" * 64,
+                        "roles": [],
+                    },
+                    {
+                        "distribution": "foo__bar",
+                        "version": "1.0",
+                        "wheel_sha256": "b" * 64,
+                        "roles": [],
+                    },
+                ],
+            ),
+            "duplicate distribution after PEP 503 normalization",
+        ),
+        (
+            lambda e: e.__setitem__(
+                "dependency_wheels",
+                [
+                    {
+                        "distribution": "a--b",
+                        "version": "1.0",
+                        "wheel_sha256": "a" * 64,
+                        "roles": [],
+                    },
+                    {
+                        "distribution": "a..b",
+                        "version": "1.0",
+                        "wheel_sha256": "b" * 64,
+                        "roles": [],
+                    },
+                ],
+            ),
+            "duplicate distribution after PEP 503 normalization",
+        ),
         # Reserved names in tagged expectation
-        (lambda e: e["dependency_wheels"][0].__setitem__("distribution", "NumPy"), "reserved distribution name"),
-        (lambda e: e["dependency_wheels"][0].__setitem__("distribution", "VIRTUALGPU"), "reserved distribution name"),
+        (
+            lambda e: e["dependency_wheels"][0].__setitem__("distribution", "NumPy"),
+            "reserved distribution name",
+        ),
+        (
+            lambda e: e["dependency_wheels"][0].__setitem__("distribution", "VIRTUALGPU"),
+            "reserved distribution name",
+        ),
     ):
         be = copy.deepcopy(env_ok)
         mut(be)
@@ -5936,7 +7025,11 @@ def test_decisions29d_dependency_names_pep503_and_roles(
         },
         "dependency_wheels": [
             {"distribution": "rpds_py", "wheel": "/tmp/d29d/r.whl", "root": "/tmp/d29d/a_root"},
-            {"distribution": "jsonschema_specifications", "wheel": "/tmp/d29d/j.whl", "root": "/tmp/d29d/b_root"},
+            {
+                "distribution": "jsonschema_specifications",
+                "wheel": "/tmp/d29d/j.whl",
+                "root": "/tmp/d29d/b_root",
+            },
         ],
         "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
@@ -5954,9 +7047,18 @@ def test_decisions29d_dependency_names_pep503_and_roles(
     entry._validate_fit_runtime_paths(rt_ok, label="rt")
 
     for mut, msg in (
-        (lambda r: r["dependency_wheels"][1].__setitem__("distribution", "RPDS--py"), "duplicate distribution after PEP 503 normalization"),
-        (lambda r: r["dependency_wheels"][0].__setitem__("distribution", "numpy"), "reserved distribution name"),
-        (lambda r: r["dependency_wheels"][0].__setitem__("distribution", "VirtualGPU"), "reserved distribution name"),
+        (
+            lambda r: r["dependency_wheels"][1].__setitem__("distribution", "RPDS--py"),
+            "duplicate distribution after PEP 503 normalization",
+        ),
+        (
+            lambda r: r["dependency_wheels"][0].__setitem__("distribution", "numpy"),
+            "reserved distribution name",
+        ),
+        (
+            lambda r: r["dependency_wheels"][0].__setitem__("distribution", "VirtualGPU"),
+            "reserved distribution name",
+        ),
     ):
         br = copy.deepcopy(rt_ok)
         mut(br)
@@ -5964,7 +7066,13 @@ def test_decisions29d_dependency_names_pep503_and_roles(
             entry._validate_fit_runtime_paths(br, label="rt")
 
     # 3. Exact as-written comparison between pin and private record (PEP 503 equivalent spelling MUST NOT match)
-    dep_exact = {"runtime": {"interpreter": NO_SYMLINK_PYTHON, "libraries": {"libm": NO_SYMLINK_PROBE["libm"]}, "dependency_wheels": copy.deepcopy(rt_ok["dependency_wheels"])}}
+    dep_exact = {
+        "runtime": {
+            "interpreter": NO_SYMLINK_PYTHON,
+            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "dependency_wheels": copy.deepcopy(rt_ok["dependency_wheels"]),
+        }
+    }
     with monkeypatch.context() as mp:
         mp.setattr(sys, "executable", NO_SYMLINK_PYTHON)
         res = entry.observe_and_verify_checker_environment(env_ok, dep_exact)

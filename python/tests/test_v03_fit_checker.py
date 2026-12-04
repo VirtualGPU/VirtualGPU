@@ -61,7 +61,13 @@ def official_numpy_fit(
     normalized = (matrix - center) / scale
     target = np.asarray(
         [
-            math.log(max(((r["measured_ns"] - r["tile"]["launch_ns"]) / r["tile"]["waves"]) / r["tile"]["wave_floor_ns"], 1.0))
+            math.log(
+                max(
+                    ((r["measured_ns"] - r["tile"]["launch_ns"]) / r["tile"]["waves"])
+                    / r["tile"]["wave_floor_ns"],
+                    1.0,
+                )
+            )
             for r in rows
         ],
         dtype=np.float64,
@@ -96,7 +102,11 @@ def make_rows(
         cache = "warm" if i % 2 else "cold"
         if mode == "builders":
             if family == "gemm":
-                shape = [rng.choice([256, 512, 1024]), rng.choice([256, 512]), rng.choice([256, 512])]
+                shape = [
+                    rng.choice([256, 512, 1024]),
+                    rng.choice([256, 512]),
+                    rng.choice([256, 512]),
+                ]
                 bm, bn, bk = rng.choice([32, 64, 128]), rng.choice([32, 64]), rng.choice([32, 64])
                 w, st, gm = rng.choice([4, 8]), rng.choice([2, 3, 4]), rng.choice([1, 4, 8])
                 cfg = {
@@ -132,7 +142,9 @@ def make_rows(
                 }
                 tile = chk.attention_tile_features(case, cfg, SYNTHETIC_PROFILE, cache)
                 cfg_id = f"m{bm}n{bn}-w{w}-s{st}"
-            meas = tile["launch_ns"] + tile["waves"] * tile["wave_floor_ns"] * rng.uniform(0.92, 2.4)
+            meas = tile["launch_ns"] + tile["waves"] * tile["wave_floor_ns"] * rng.uniform(
+                0.92, 2.4
+            )
         else:
             if mode == "exact_collinear":
                 vals = [rng.uniform(-2.0, 10.0) for _ in range(p - 2)]
@@ -141,7 +153,11 @@ def make_rows(
             else:
                 vals = [rng.uniform(-2.0, 10.0) for _ in range(p - 1)] + [float(i % 2)]
             wf, waves, launch = rng.uniform(500.0, 5000.0), rng.randint(1, 8), 4500.0
-            slow = rng.uniform(0.5, 0.99) if (mode == "mostly_clamped" and i % 10 != 0) else rng.uniform(0.92, 2.4)
+            slow = (
+                rng.uniform(0.5, 0.99)
+                if (mode == "mostly_clamped" and i % 10 != 0)
+                else rng.uniform(0.92, 2.4)
+            )
             meas = launch + waves * wf * slow
             tile = {"values": vals, "wave_floor_ns": wf, "waves": waves, "launch_ns": launch}
             cfg_id = "m64n64k32-w4-s2-g1" if family == "gemm" else "m64n64-w4-s2"
@@ -182,8 +198,14 @@ def test_checker_stdlib_only_and_no_broad_except():
 def test_fixed_constants_signatures_and_snapshot_isolation():
     assert chk.CANDIDATE_EPS_DEC == Decimal(chk.CANDIDATE_EPS_STR)
     assert list(inspect.signature(chk.solve_reference_decimal).parameters.keys()) == ["rows"]
-    assert list(inspect.signature(chk.exact_equation_residual_l2_approx).parameters.keys()) == ["cand_fit", "ref_rows"]
-    assert list(inspect.signature(chk.evaluate_candidate_fit).parameters.keys()) == ["cand_fit", "ref_fit"]
+    assert list(inspect.signature(chk.exact_equation_residual_l2_approx).parameters.keys()) == [
+        "cand_fit",
+        "ref_rows",
+    ]
+    assert list(inspect.signature(chk.evaluate_candidate_fit).parameters.keys()) == [
+        "cand_fit",
+        "ref_fit",
+    ]
 
     rows = make_rows(40, "gemm", 101)
     fit = official_numpy_fit(rows)
@@ -212,28 +234,49 @@ def test_fixed_constants_signatures_and_snapshot_isolation():
 def test_class_a_negatives_and_both_sides_huge_waves():
     s2 = make_rows(32, "gemm", 201, with_target=True)
     s1 = [{k: v for k, v in r.items() if k != "target"} for r in s2]
-    assert chk.compare_feature_matrices(s2, copy.deepcopy(s2), family="gemm", require_target=True)["pass"] is True
-    assert chk.compare_feature_matrices(s1, copy.deepcopy(s1), family="gemm", require_target=False)["pass"] is True
+    assert (
+        chk.compare_feature_matrices(s2, copy.deepcopy(s2), family="gemm", require_target=True)[
+            "pass"
+        ]
+        is True
+    )
+    assert (
+        chk.compare_feature_matrices(s1, copy.deepcopy(s1), family="gemm", require_target=False)[
+            "pass"
+        ]
+        is True
+    )
 
     # Signed zero, missing/unexpected target, int vs str coercion, bad family, invalid require_target
     m_sz = copy.deepcopy(s2)
     iz = next(i for i, r in enumerate(m_sz) if r["tile"]["values"][12] == 0.0)
     m_sz[iz]["tile"]["values"][12] = -0.0
-    assert chk.compare_feature_matrices(m_sz, s2, family="gemm", require_target=True)["pass"] is False
+    assert (
+        chk.compare_feature_matrices(m_sz, s2, family="gemm", require_target=True)["pass"] is False
+    )
 
     m_no_t = copy.deepcopy(s2)
     del m_no_t[0]["target"]
-    assert chk.compare_feature_matrices(m_no_t, s2, family="gemm", require_target=True)["pass"] is False
+    assert (
+        chk.compare_feature_matrices(m_no_t, s2, family="gemm", require_target=True)["pass"]
+        is False
+    )
 
     m_ext_t = copy.deepcopy(s1)
     m_ext_t[0]["target"] = 0.0
-    assert chk.compare_feature_matrices(m_ext_t, s1, family="gemm", require_target=False)["pass"] is False
+    assert (
+        chk.compare_feature_matrices(m_ext_t, s1, family="gemm", require_target=False)["pass"]
+        is False
+    )
 
     m_int_id = copy.deepcopy(s2)
     m_str_id = copy.deepcopy(s2)
     m_int_id[0]["case_id"] = 0
     m_str_id[0]["case_id"] = "0"
-    assert chk.compare_feature_matrices(m_int_id, m_str_id, family="gemm", require_target=True)["pass"] is False
+    assert (
+        chk.compare_feature_matrices(m_int_id, m_str_id, family="gemm", require_target=True)["pass"]
+        is False
+    )
 
     for bad_fam in ("unknown", None, 10**5000):
         res = chk.compare_feature_matrices(s2, s2, family=bad_fam, require_target=True)
@@ -249,7 +292,9 @@ def test_class_a_negatives_and_both_sides_huge_waves():
         for rows_src, req_t in ((s1, False), (s2, True)):
             rw = copy.deepcopy(rows_src)
             rw[0]["tile"]["waves"] = w_val
-            res = chk.compare_feature_matrices(rw, copy.deepcopy(rw), family="gemm", require_target=req_t)
+            res = chk.compare_feature_matrices(
+                rw, copy.deepcopy(rw), family="gemm", require_target=req_t
+            )
             assert res["pass"] is False
             chk.canonical_json_bytes(res)
 
@@ -259,14 +304,26 @@ def test_target_division_order_bit_difference(family: str, seed: int):
     rows_ref = make_rows(64, family, seed, with_target=True)
     diff_idx = None
     for idx, r in enumerate(rows_ref):
-        t_wrong = math.log(max(((r["measured_ns"] - r["tile"]["launch_ns"]) / r["tile"]["wave_floor_ns"]) / r["tile"]["waves"], 1.0))
+        t_wrong = math.log(
+            max(
+                ((r["measured_ns"] - r["tile"]["launch_ns"]) / r["tile"]["wave_floor_ns"])
+                / r["tile"]["waves"],
+                1.0,
+            )
+        )
         if chk.float_bits(t_wrong) != chk.float_bits(r["target"]):
             diff_idx = idx
             break
     assert diff_idx is not None
     rows_bad = copy.deepcopy(rows_ref)
     rd = rows_bad[diff_idx]
-    rd["target"] = math.log(max(((rd["measured_ns"] - rd["tile"]["launch_ns"]) / rd["tile"]["wave_floor_ns"]) / rd["tile"]["waves"], 1.0))
+    rd["target"] = math.log(
+        max(
+            ((rd["measured_ns"] - rd["tile"]["launch_ns"]) / rd["tile"]["wave_floor_ns"])
+            / rd["tile"]["waves"],
+            1.0,
+        )
+    )
     res = chk.compare_feature_matrices(rows_bad, rows_ref, family=family, require_target=True)
     assert res["pass"] is False
 
@@ -328,12 +385,16 @@ def test_qualified_builders_and_fault_detection(family: str):
 def test_collinear_clamped_extreme_json_and_1ulp_boundary():
     r_col = make_rows(48, "gemm", 501, mode="exact_collinear")
     ref_col = chk.solve_reference_decimal(r_col)
-    ev_col = chk.evaluate_candidate_fit(official_numpy_fit(r_col, perturb_w=[(0, 1.0), (11, -1.0)]), ref_col)
+    ev_col = chk.evaluate_candidate_fit(
+        official_numpy_fit(r_col, perturb_w=[(0, 1.0), (11, -1.0)]), ref_col
+    )
     assert "B_d_weights" in ev_col["failed_checks"]
 
     r_clmp = make_rows(48, "gemm", 502, mode="mostly_clamped")
     ref_clmp = chk.solve_reference_decimal(r_clmp)
-    ev_clmp = chk.evaluate_candidate_fit(official_numpy_fit(r_clmp, intercept_offset=-1e-4), ref_clmp)
+    ev_clmp = chk.evaluate_candidate_fit(
+        official_numpy_fit(r_clmp, intercept_offset=-1e-4), ref_clmp
+    )
     assert "B_c_intercept" in ev_clmp["failed_checks"]
 
     # Extreme legal binary64 candidate -> valid canonical JSON with no 'inf'
@@ -346,7 +407,9 @@ def test_collinear_clamped_extreme_json_and_1ulp_boundary():
     assert ev_ext["pass"] is False
     raw = chk.canonical_json_bytes(ev_ext)
     assert b"Infinity" not in raw and b"NaN" not in raw
-    res80 = ev_ext["descriptive_parameters"]["exact_official_equation_residual"]["l2_residual_80digit_approx"]
+    res80 = ev_ext["descriptive_parameters"]["exact_official_equation_residual"][
+        "l2_residual_80digit_approx"
+    ]
     assert Decimal(res80).is_finite()
 
     # 1-ULP boundary on intercept (c)
@@ -362,7 +425,10 @@ def test_collinear_clamped_extreme_json_and_1ulp_boundary():
         f = float(dref["intercept"] + chk.CANDIDATE_EPS_DEC)
         while abs(Decimal.from_float(f) - dref["intercept"]) > chk.CANDIDATE_EPS_DEC:
             f = math.nextafter(f, -math.inf)
-        while abs(Decimal.from_float(math.nextafter(f, math.inf)) - dref["intercept"]) <= chk.CANDIDATE_EPS_DEC:
+        while (
+            abs(Decimal.from_float(math.nextafter(f, math.inf)) - dref["intercept"])
+            <= chk.CANDIDATE_EPS_DEC
+        ):
             f = math.nextafter(f, math.inf)
     c_pass = copy.deepcopy(base_cand)
     c_fail = copy.deepcopy(base_cand)

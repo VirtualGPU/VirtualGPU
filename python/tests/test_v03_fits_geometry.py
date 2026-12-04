@@ -108,7 +108,7 @@ def test_single_explicit_fit_and_published_reference(tmp_path, fit_bundle):
         pytest.param(b"1e999", "Non-finite JSON number", id="positive-overflow"),
         pytest.param(b"-1e999", "Non-finite JSON number", id="negative-overflow"),
         pytest.param(b"NaN", "Non-finite JSON number", id="nan"),
-        pytest.param(b"0, \"intercept\": 0", "Duplicate JSON field", id="duplicate-field"),
+        pytest.param(b'0, "intercept": 0', "Duplicate JSON field", id="duplicate-field"),
         pytest.param(b"9" * 10_000, "Invalid JSON", id="integer-digit-limit"),
         pytest.param(b"[" * 10_000 + b"0" + b"]" * 10_000, "Invalid JSON", id="nesting-limit"),
     ],
