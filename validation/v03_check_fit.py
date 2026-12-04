@@ -36,8 +36,9 @@ Formal Stage 1/2 comparison entry points follow SCHEMAS-v10, DECISIONS-17A/19B/2
     comparison failure when the comparison receipt has been published); 2 = CLI, bootstrap,
     input-gate, environment, or implementation-conflict error (no receipt published);
     130 = KeyboardInterrupt.
-  - Limitation: SIGINT arriving during CPython interpreter startup before this module
-    begins executing cannot be intercepted by Python code.
+  - Limitation: SIGINT arriving during CPython interpreter startup or at module line 0
+    before the first Python statement executes cannot be intercepted by Python code and
+    may print a single-line traceback referencing this entry path.
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ from collections import deque
 import copy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, Overflow as DecOverflow, ROUND_HALF_EVEN, localcontext
+import fcntl
 import hashlib
 import importlib.machinery
 import json
@@ -5067,12 +5069,11 @@ def verify_historical_manifest_and_files(
     hist_root: str,
     *,
     expected_report_paths: frozenset[str] | set[str],
-    expected_sha256: str = HISTORICAL_INPUTS_SHA256,
 ) -> dict[str, bytes]:
     """Verify SHA256SUMS digest, exact 261+7 planned names, and no-follow SHA-256 of every member."""
     root_parts = validate_private_abs_path(hist_root, label="historical_inputs.root")
     manifest_raw, manifest_sha = read_regular_bytes(f"{hist_root}/SHA256SUMS", role="historical_inputs.manifest")
-    if manifest_sha != expected_sha256:
+    if manifest_sha != HISTORICAL_INPUTS_SHA256:
         raise CheckError("historical_inputs.manifest: SHA-256 mismatch")
     try:
         manifest_text = manifest_raw.decode("ascii")
@@ -5151,13 +5152,10 @@ def verify_historical_manifest_and_files(
 def verify_ir_index_and_files(
     ir_root: str,
     tsv_bytes: bytes,
-    *,
-    expected_tsv_sha256: str = IR_INDEX_SHA256,
-    expected_count: int = IR_EXPECTED_COUNT,
 ) -> dict[tuple[str, str, str], tuple[dict[str, Any], str]]:
     """Verify TSV index digest, parse unique (cohort, case, config) -> sha256, and load all IR JSONs."""
     validate_private_abs_path(ir_root, label="historical_ir.root")
-    if hashlib.sha256(tsv_bytes).hexdigest() != expected_tsv_sha256:
+    if hashlib.sha256(tsv_bytes).hexdigest() != IR_INDEX_SHA256:
         raise CheckError("historical_ir.index: TSV SHA-256 mismatch")
     try:
         lines = tsv_bytes.decode("utf-8").splitlines()
@@ -5179,8 +5177,8 @@ def verify_ir_index_and_files(
             raise CheckError("historical_ir.index: duplicate (cohort, case, configuration)")
         entries[key] = sha
 
-    if len(entries) != expected_count:
-        raise CheckError(f"historical_ir.index: expected {expected_count} entries, got {len(entries)}")
+    if len(entries) != IR_EXPECTED_COUNT:
+        raise CheckError(f"historical_ir.index: expected {IR_EXPECTED_COUNT} entries, got {len(entries)}")
 
     loaded: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = {}
     for (cohort, case_id, cfg_id), exp_sha in entries.items():
@@ -5747,6 +5745,7 @@ def build_expected_historical_report_plan(git_ev: dict[str, Any]) -> dict[str, A
     source_cases: dict[str, dict[str, Any]] = {}
     report_slots: dict[tuple[str, str, str], list[str]] = {}
 
+    ATTENTION_SHAPE_FIELDS = ("batch", "query_heads", "kv_heads", "seq_len", "head_dim", "causal")
     for src, spec in HISTORICAL_SOURCE_SPECS.items():
         fam = spec["family"]
         h_entry = history.get(fam, {}).get(spec["history_key"])
@@ -5825,7 +5824,6 @@ def load_and_verify_historical_inputs(
     contents = verify_historical_manifest_and_files(
         hist_root,
         expected_report_paths=plan["expected_report_paths"],
-        expected_sha256=HISTORICAL_INPUTS_SHA256,
     )
     for aux_rel, exp_sha in HISTORICAL_OLD_INDEX_SHAS.items():
         if hashlib.sha256(contents[aux_rel]).hexdigest() != exp_sha:
@@ -5840,9 +5838,7 @@ def load_and_verify_historical_inputs(
             contents["index/attention-training-inputs.json"], family="attention"
         ),
     }
-    ir_entries = verify_ir_index_and_files(
-        ir_root, git_ev["ir_tsv_bytes"], expected_tsv_sha256=IR_INDEX_SHA256
-    )
+    ir_entries = verify_ir_index_and_files(ir_root, git_ev["ir_tsv_bytes"])
     return {
         "plan": plan,
         "contents": contents,
@@ -5876,8 +5872,8 @@ def _decode_attn_cfg_id(cfg_id: str) -> tuple[int, int, int, int]:
 
 
 def _check_cache_control_probe(probe: Any, *, label: str) -> None:
-    """K14 cache_control_ns: non-empty positive finite warm/cold vectors with median(cold) > median(warm)."""
-    if type(probe) is not dict:
+    """K14 cache_control_ns: exact {'warm', 'cold'} non-empty positive finite vectors with median(cold) > median(warm)."""
+    if type(probe) is not dict or set(probe.keys()) != {"warm", "cold"}:
         raise CheckError(f"{label}: missing or invalid cache_control_ns")
     warm = probe.get("warm")
     cold = probe.get("cold")
@@ -6034,6 +6030,7 @@ def reconstruct_reference_from_verified_inputs(
         if type(cobj) is dict and type(cobj.get("config_id")) is str:
             v02_gemm_cfgs[cobj["config_id"]] = cobj
 
+    ATTENTION_SHAPE_FIELDS = ("batch", "query_heads", "kv_heads", "seq_len", "head_dim", "causal")
     for src, spec in HISTORICAL_SOURCE_SPECS.items():
         fam = spec["family"]
         dev = spec["device"]
@@ -6100,11 +6097,11 @@ def reconstruct_reference_from_verified_inputs(
                         if not sid or sid in m2_sids:
                             raise CheckError(f"k01.m2.{cid}: missing or duplicate session_id")
                         m2_sids.add(sid)
-                        m2_gk = (rep.get("gpu"), rep.get("kernel_sha256"))
+                        m2_gk = (rep.get("gpu"), rep.get("software"), rep.get("kernel_sha256"))
                         if m2_case_gpu_kernel_ref is None:
                             m2_case_gpu_kernel_ref = m2_gk
                         elif m2_gk != m2_case_gpu_kernel_ref:
-                            raise CheckError(f"k01.m2.{cid}: inconsistent GPU or kernel_sha256 across sessions")
+                            raise CheckError(f"k01.m2.{cid}: inconsistent GPU, software, or kernel_sha256 across sessions")
                         cstates = proto.get("cache_states", ("warm", "cold"))
                         if cstates is None or not set(regimes).issubset(set(cstates)):
                             raise CheckError(f"k02.m2.{cid}: protocol.cache_states missing requested regime")
@@ -6170,6 +6167,9 @@ def reconstruct_reference_from_verified_inputs(
                             raise CheckError(f"k05.{src}.{cid}: split or manifest_sha256 mismatch")
                         if rep.get("shape") != cases_dict[cid]:
                             raise CheckError(f"k05.{src}.{cid}: shape mismatch")
+                        expected_cohort = "primary" if src == "gb10-phase2-primary" else "secondary"
+                        if rep.get("cohort") != expected_cohort:
+                            raise CheckError(f"k05.{src}.{cid}: report cohort mismatch (expected {expected_cohort!r})")
                         if rep.get("frozen_revision") != K05_FROZEN_REVISION:
                             raise CheckError(f"k05.{src}.{cid}: frozen_revision mismatch")
                         gpu = rep.get("gpu")
@@ -6187,18 +6187,20 @@ def reconstruct_reference_from_verified_inputs(
                             raise CheckError(f"k06.{src}.{cid}: source.commit not in registered harness commits")
                         l2b = proto.get("l2_bytes")
                         evb = proto.get("eviction_bytes")
+                        tw = proto.get("thermal_warmup_seconds")
                         if (
                             proto.get("order_seed") != 100 + ordinal
                             or proto.get("blocks") != 10
                             or proto.get("cache_states") != ["warm", "cold"]
-                            or proto.get("timer") not in ("cuda_graph", "cuda_graph_single_launch")
+                            or proto.get("timer") != "cuda_graph_single_launch"
                             or rep.get("complete_blocks") != 10
                             or proto.get("cold_flush") != "read_cg"
                             or not is_exact_int(l2b)
                             or l2b <= 0
                             or not is_exact_int(evb)
                             or evb < max(3 * l2b, 128 * 1024 * 1024)
-                            or (proto.get("warmup_s", 0) < 60)
+                            or not (is_finite_float(tw) or is_exact_int(tw))
+                            or float(tw) < 60.0
                         ):
                             raise CheckError(f"k07.{src}.{cid}: protocol check failed")
 
@@ -6206,9 +6208,19 @@ def reconstruct_reference_from_verified_inputs(
                         # K08
                         if rep.get("split") != "development" or rep.get("manifest_sha256") != git_ev["plan_shas"]["attention-suite"]:
                             raise CheckError(f"k08.ad.{cid}: split or suite SHA mismatch")
-                        if rep.get("shape") != cases_dict[cid]:
+                        ad_case_obj = suite_cases_by_id[cid]
+                        exp_ad_shape = [ad_case_obj[k] for k in ATTENTION_SHAPE_FIELDS]
+                        if ad_case_obj.get("seq_len") != cases_dict[cid] or rep.get("shape") != exp_ad_shape:
                             raise CheckError(f"k08.ad.{cid}: shape mismatch")
-                        if proto.get("order_seed") != 100 + ordinal or proto.get("blocks") != 10 or proto.get("warmup_s", 0) < 2:
+                        tw = proto.get("thermal_warmup_seconds")
+                        if (
+                            proto.get("order_seed") != 100 + ordinal
+                            or proto.get("blocks") != 10
+                            or proto.get("cache_states") != ["warm", "cold"]
+                            or proto.get("timer") != "cuda_graph_single_launch"
+                            or not (is_finite_float(tw) or is_exact_int(tw))
+                            or float(tw) < 2.0
+                        ):
                             raise CheckError(f"k08.ad.{cid}: seed/blocks/warmup check failed")
 
                     elif is_ir:
@@ -6225,7 +6237,16 @@ def reconstruct_reference_from_verified_inputs(
                             raise CheckError(f"k11.{src}.{cid}: timestamp_utc disagrees with receipt")
                         if rep.get("split") != "holdout" or rep.get("manifest_sha256") != seal_obj.get("manifest_sha256"):
                             raise CheckError(f"k11.{src}.{cid}: split or manifest_sha256 mismatch")
-                        if rep.get("shape") != cases_dict[cid]:
+                        if fam == "attention":
+                            ir_case_obj = (
+                                gb10_attn_cases_by_id[cid]
+                                if src == "gb10-v02-attention"
+                                else suite_cases_by_id[cid]
+                            )
+                            exp_ir_shape = [ir_case_obj[k] for k in ATTENTION_SHAPE_FIELDS]
+                            if ir_case_obj.get("seq_len") != cases_dict[cid] or rep.get("shape") != exp_ir_shape:
+                                raise CheckError(f"k11.{src}.{cid}: shape mismatch")
+                        elif rep.get("shape") != cases_dict[cid]:
                             raise CheckError(f"k11.{src}.{cid}: shape mismatch")
                         if rep.get("aot_sha256") != seal_obj.get("aot_sha256_by_case", {}).get(cid):
                             raise CheckError(f"k11.{src}.{cid}: aot_sha256 disagrees with seal")
@@ -6259,17 +6280,21 @@ def reconstruct_reference_from_verified_inputs(
                         # K14
                         l2b = proto.get("l2_bytes")
                         evb = proto.get("eviction_bytes")
+                        tw = proto.get("thermal_warmup_seconds")
                         if (
                             proto.get("order_seed") != 100 + ordinal
                             or proto.get("blocks") != 10
                             or proto.get("cache_states") != ["warm", "cold"]
-                            or proto.get("timer") not in ("cuda_graph", "cuda_graph_single_launch")
+                            or proto.get("timer") != "cuda_graph_single_launch"
                             or proto.get("cold_flush") != "read_cg"
                             or not is_exact_int(l2b)
                             or l2b <= 0
                             or not is_exact_int(evb)
                             or evb < max(3 * l2b, 128 * 1024 * 1024)
-                            or (dev == "gb10" and proto.get("warmup_s", 0) < 60)
+                            or (
+                                dev == "gb10"
+                                and (not (is_finite_float(tw) or is_exact_int(tw)) or float(tw) < 60.0)
+                            )
                         ):
                             raise CheckError(f"k14.{src}.{cid}: protocol policy failed")
                         _check_cache_control_probe(rep.get("cache_control_ns"), label=f"k14.{src}.{cid}")
@@ -7443,7 +7468,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_run_capped_git",),
-        "lineno": 2070,
+        "lineno": 2072,
         "col_offset": 15,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7455,7 +7480,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_CatFileBatch", "__init__"),
-        "lineno": 2199,
+        "lineno": 2201,
         "col_offset": 25,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7692,10 +7717,10 @@ def _write_private_failure_once(
 
 
 def _redirect_stdio_to_devnull() -> tuple[int | None, bool]:
-    """Save original stderr fd and redirect fd 1 & 2 to os.devnull (DECISIONS-36 §4)."""
+    """Save original stderr fd above 0/1/2 via F_DUPFD_CLOEXEC and redirect fd 1 & 2 to devnull (DECISIONS-36/36A)."""
     saved_stderr_fd: int | None = None
     try:
-        saved_stderr_fd = os.dup(2)
+        saved_stderr_fd = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     except OSError:
         saved_stderr_fd = None
 

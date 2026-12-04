@@ -9389,7 +9389,9 @@ def test_p2_b2_build_receipt_guards_and_bootstrap_to_comparison_e2e(tmp_path: Pa
     assert proc.stdout.strip() == "B2_E2E_OK"
 
 
-def test_p2_b1_step1_historical_git_evidence_and_268_manifest_plan(tmp_path: Path):
+def test_p2_b1_step1_historical_git_evidence_and_268_manifest_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     # 1. Load real public historical Git evidence (K15, K09, K10, seals, retry, plans, profiles, TSV)
     e2e = _build_end_to_end_temp_repo(tmp_path / "b1_s1", raw_entry=True)
     repo: Path = e2e["repo"]  # type: ignore[assignment]
@@ -9432,27 +9434,27 @@ def test_p2_b1_step1_historical_git_evidence_and_268_manifest_plan(tmp_path: Pat
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
     (hist_root / "SHA256SUMS").write_bytes(manifest_raw)
 
+    monkeypatch.setattr(entry, "HISTORICAL_INPUTS_SHA256", manifest_sha)
     contents = entry.verify_historical_manifest_and_files(
         str(hist_root),
         expected_report_paths=expected_reports,
-        expected_sha256=manifest_sha,
     )
     assert len(contents) == 268
 
     # Negative: wrong manifest SHA, extra file under reports/, tampered file byte
-    with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
-        entry.verify_historical_manifest_and_files(
-            str(hist_root),
-            expected_report_paths=expected_reports,
-            expected_sha256="0" * 64,
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", "0" * 64)
+        with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+            entry.verify_historical_manifest_and_files(
+                str(hist_root),
+                expected_report_paths=expected_reports,
+            )
     extra_f = hist_root / "reports" / "results" / "extra.json"
     extra_f.write_bytes(b"{}\n")
     with pytest.raises(entry.CheckError, match="extra or missing files"):
         entry.verify_historical_manifest_and_files(
             str(hist_root),
             expected_report_paths=expected_reports,
-            expected_sha256=manifest_sha,
         )
     extra_f.unlink()
     some_rel = next(iter(expected_reports))
@@ -9461,7 +9463,6 @@ def test_p2_b1_step1_historical_git_evidence_and_268_manifest_plan(tmp_path: Pat
         entry.verify_historical_manifest_and_files(
             str(hist_root),
             expected_report_paths=expected_reports,
-            expected_sha256=manifest_sha,
         )
 
 
@@ -9555,6 +9556,10 @@ def _build_synthetic_9source_env(
     file_digests: list[tuple[str, str]] = []
 
     suite_cases_by_id = {c["case_id"]: c for c in git_ev["plans"]["attention-suite"]["cases"]}
+    gb10_attn_cases_by_id = {
+        c["case_id"]: c
+        for c in git_ev["plans"]["v02-attention-holdout"]["devices"]["gb10"]["cases"]
+    }
     gemm_cfg_pool = [c["config_id"] for c in git_ev["plans"]["v02-gemm-holdout"]["configs"]]
 
     def _gemm_cfgs_for(src: str, cid: str, idx: int) -> list[str]:
@@ -9670,17 +9675,42 @@ def _build_synthetic_9source_env(
                                     }
                                 )
 
+                    if fam == "attention":
+                        attn_cobj = (
+                            gb10_attn_cases_by_id[cid]
+                            if src == "gb10-v02-attention"
+                            else suite_cases_by_id[cid]
+                        )
+                        rep_shape: object = [
+                            attn_cobj[k]
+                            for k in (
+                                "batch",
+                                "query_heads",
+                                "kv_heads",
+                                "seq_len",
+                                "head_dim",
+                                "causal",
+                            )
+                        ]
+                    else:
+                        rep_shape = cases_dict[cid]
                     rep_obj: dict[str, object] = {
                         "case_id": cid,
                         "split": spl,
                         "manifest_sha256": msha,
                         "timestamp_utc": ts_utc,
                         "session_id": f"sess-{sid_counter}",
-                        "shape": cases_dict[cid],
+                        "shape": rep_shape,
                         "kernel_sha256": "9" * 64,
                         "gpu": {
                             "arch": "sm_121" if dev == "gb10" else "sm_89",
                             "uuid": f"GPU-{dev}-0001",
+                        },
+                        "software": {
+                            "os": "6.8.0",
+                            "torch": "2.6.0",
+                            "triton": "3.9.0",
+                            "cuda": "12.8",
                         },
                         "protocol": {
                             "cache_states": list(regimes),
@@ -9688,15 +9718,18 @@ def _build_synthetic_9source_env(
                             "order_seed": 100 + ordinal,
                             "cold_flush": "read_cg",
                             "clock_policy": "locked",
-                            "timer": "cuda_graph",
+                            "timer": "cuda_graph_single_launch",
                             "l2_bytes": 37748736,
                             "eviction_bytes": 134217728,
-                            "warmup_s": 60,
+                            "thermal_warmup_seconds": 60,
                         },
                         "configs": cfgs_map,
                         "samples": samples,
                     }
                     if src in ("gb10-phase2-primary", "gb10-phase2-secondary"):
+                        rep_obj["cohort"] = (
+                            "primary" if src == "gb10-phase2-primary" else "secondary"
+                        )
                         rep_obj["frozen_revision"] = entry.K05_FROZEN_REVISION
                         rep_obj["prediction_archive_sha256"] = entry.K06_PREDICTION_ARCHIVE_SHA256
                         rep_obj["source"] = {"commit": next(iter(entry.K06_HARNESS_COMMITS))}
@@ -10531,18 +10564,18 @@ def test_p2_b3_stage2_bundle_and_v9_crosscheck_guards(
         ctx["public_dir"].close()
 
 
-def test_p2_b3_historical_ir_r05_old_index_and_closure_guards(tmp_path: Path):
+def test_p2_b3_historical_ir_r05_old_index_and_closure_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     # 1. verify_ir_index_and_files guards
     ir_root = tmp_path / "ir_g"
     ir_root.mkdir()
     tsv_bad_utf8 = b"\xff\xfe"
-    with pytest.raises(entry.CheckError, match="invalid UTF-8"):
-        entry.verify_ir_index_and_files(
-            str(ir_root),
-            tsv_bad_utf8,
-            expected_tsv_sha256=hashlib.sha256(tsv_bad_utf8).hexdigest(),
-            expected_count=0,
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "IR_INDEX_SHA256", hashlib.sha256(tsv_bad_utf8).hexdigest())
+        mp.setattr(entry, "IR_EXPECTED_COUNT", 0)
+        with pytest.raises(entry.CheckError, match="invalid UTF-8"):
+            entry.verify_ir_index_and_files(str(ir_root), tsv_bad_utf8)
     for bad_tsv, pat in (
         (b"wrong\theader\n", "invalid header"),
         (b"cohort\tcase\tconfiguration\tir_sha256\na\tb\n", "malformed row"),
@@ -10556,13 +10589,11 @@ def test_p2_b3_historical_ir_r05_old_index_and_closure_guards(tmp_path: Path):
             "expected 2 entries",
         ),
     ):
-        with pytest.raises(entry.CheckError, match=pat):
-            entry.verify_ir_index_and_files(
-                str(ir_root),
-                bad_tsv,
-                expected_tsv_sha256=hashlib.sha256(bad_tsv).hexdigest(),
-                expected_count=2,
-            )
+        with monkeypatch.context() as mp:
+            mp.setattr(entry, "IR_INDEX_SHA256", hashlib.sha256(bad_tsv).hexdigest())
+            mp.setattr(entry, "IR_EXPECTED_COUNT", 2)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.verify_ir_index_and_files(str(ir_root), bad_tsv)
 
     # 2. parse_old_training_index guards
     with pytest.raises(entry.CheckError, match="invalid family"):
@@ -11557,13 +11588,17 @@ def test_p2_a1_20_historical_bad_inputs_and_n7(tmp_path: Path, monkeypatch: pyte
     # 5-6: M2 kernel_sha256 & GPU mismatch across sessions
     m2_s2_warm = _first_slot("rtx4070-m2-development", "warm", 1)
     bad_m2_ksha = _mutated_report(m2_s2_warm, lambda o: o.__setitem__("kernel_sha256", "0" * 64))
-    with pytest.raises(entry.CheckError, match=r"k01\.m2\..*inconsistent GPU or kernel_sha256"):
+    with pytest.raises(
+        entry.CheckError, match=r"k01\.m2\..*inconsistent GPU, software, or kernel_sha256"
+    ):
         entry.reconstruct_reference_from_verified_inputs(git_ev, bad_m2_ksha)
 
     bad_m2_gpu = _mutated_report(
         m2_s2_warm, lambda o: o.__setitem__("gpu", {"arch": "sm_89", "uuid": "GPU-DIFF"})
     )
-    with pytest.raises(entry.CheckError, match=r"k01\.m2\..*inconsistent GPU or kernel_sha256"):
+    with pytest.raises(
+        entry.CheckError, match=r"k01\.m2\..*inconsistent GPU, software, or kernel_sha256"
+    ):
         entry.reconstruct_reference_from_verified_inputs(git_ev, bad_m2_gpu)
 
     # 7-10: M2 clock_policy, timer, l2_bytes within regime; cold eviction_bytes across sessions
@@ -12341,54 +12376,59 @@ def test_p2_b1_unit_reconstruction_primitives_and_git_evidence(
     # R106: non-ASCII manifest
     m_nonascii = tmp_path / "m_r106"
     raw_na = b"\xff  reports/results/a.json\n"
-    with pytest.raises(entry.CheckError, match="non-ASCII"):
-        entry.verify_historical_manifest_and_files(
-            str(m_nonascii),
-            expected_report_paths=frozenset(),
-            expected_sha256=_write_manifest(m_nonascii, raw_na),
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", _write_manifest(m_nonascii, raw_na))
+        with pytest.raises(entry.CheckError, match="non-ASCII"):
+            entry.verify_historical_manifest_and_files(
+                str(m_nonascii),
+                expected_report_paths=frozenset(),
+            )
 
     # R107: malformed line
     m_badline = tmp_path / "m_r107"
     raw_bl = b"not-a-valid-sha-line\n"
-    with pytest.raises(entry.CheckError, match="malformed line"):
-        entry.verify_historical_manifest_and_files(
-            str(m_badline),
-            expected_report_paths=frozenset(),
-            expected_sha256=_write_manifest(m_badline, raw_bl),
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", _write_manifest(m_badline, raw_bl))
+        with pytest.raises(entry.CheckError, match="malformed line"):
+            entry.verify_historical_manifest_and_files(
+                str(m_badline),
+                expected_report_paths=frozenset(),
+            )
 
     # R108: duplicate member path
     m_dup = tmp_path / "m_r108"
     raw_dup = f"{'a' * 64}  reports/results/a.json\n{'a' * 64}  reports/results/a.json\n".encode(
         "ascii"
     )
-    with pytest.raises(entry.CheckError, match="duplicate entry"):
-        entry.verify_historical_manifest_and_files(
-            str(m_dup),
-            expected_report_paths=frozenset(),
-            expected_sha256=_write_manifest(m_dup, raw_dup),
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", _write_manifest(m_dup, raw_dup))
+        with pytest.raises(entry.CheckError, match="duplicate entry"):
+            entry.verify_historical_manifest_and_files(
+                str(m_dup),
+                expected_report_paths=frozenset(),
+            )
 
     # R109: bad report path shape (not reports/results/...json)
     m_badrep = tmp_path / "m_r109"
     raw_br = f"{'a' * 64}  reports/other/a.txt\n".encode("ascii")
-    with pytest.raises(entry.CheckError, match="invalid report path"):
-        entry.verify_historical_manifest_and_files(
-            str(m_badrep),
-            expected_report_paths=frozenset(),
-            expected_sha256=_write_manifest(m_badrep, raw_br),
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", _write_manifest(m_badrep, raw_br))
+        with pytest.raises(entry.CheckError, match="invalid report path"):
+            entry.verify_historical_manifest_and_files(
+                str(m_badrep),
+                expected_report_paths=frozenset(),
+            )
 
     # R110: wrong expected_report_paths count
     m_cnt = tmp_path / "m_r110"
     raw_ok = b""
-    with pytest.raises(entry.CheckError, match="must equal 261"):
-        entry.verify_historical_manifest_and_files(
-            str(m_cnt),
-            expected_report_paths=frozenset({"reports/results/a.json"}),
-            expected_sha256=_write_manifest(m_cnt, raw_ok),
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", _write_manifest(m_cnt, raw_ok))
+        with pytest.raises(entry.CheckError, match="must equal 261"):
+            entry.verify_historical_manifest_and_files(
+                str(m_cnt),
+                expected_report_paths=frozenset({"reports/results/a.json"}),
+            )
 
     # R111, R112, C113, R114: use a valid 268-member synthetic manifest
     exp_261 = frozenset(f"reports/results/c/r{i:03d}.json" for i in range(261))
@@ -12407,37 +12447,38 @@ def test_p2_b1_unit_reconstruction_primitives_and_git_evidence(
     # R111: missing one auxiliary member in manifest
     raw_267 = ("\n".join(lines_268[:-1]) + "\n").encode("ascii")
     m_r111 = tmp_path / "m_r111"
-    with pytest.raises(entry.CheckError, match="member set disagrees with independent plan"):
-        entry.verify_historical_manifest_and_files(
-            str(m_r111),
-            expected_report_paths=exp_261,
-            expected_sha256=_write_manifest(m_r111, raw_267),
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", _write_manifest(m_r111, raw_267))
+        with pytest.raises(entry.CheckError, match="member set disagrees with independent plan"):
+            entry.verify_historical_manifest_and_files(
+                str(m_r111),
+                expected_report_paths=exp_261,
+            )
 
     # R112: reports/ is a symlink
     m_r112 = tmp_path / "m_r112"
     m_r112.mkdir()
     (m_r112 / "SHA256SUMS").write_bytes(raw_268)
     (m_r112 / "reports").symlink_to(m_base / "reports")
-    with pytest.raises(entry.CheckError, match="reports directory invalid or symlink"):
-        entry.verify_historical_manifest_and_files(
-            str(m_r112), expected_report_paths=exp_261, expected_sha256=sha_268
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", sha_268)
+        with pytest.raises(entry.CheckError, match="reports directory invalid or symlink"):
+            entry.verify_historical_manifest_and_files(str(m_r112), expected_report_paths=exp_261)
 
     # C113: unlisted file with v03 in name inside reports/
     (m_base / "reports" / "results" / "v03_sneaky.json").write_bytes(b"{}\n")
-    with pytest.raises(entry.CheckError, match="unapproved v0.3 path rejected"):
-        entry.verify_historical_manifest_and_files(
-            str(m_base), expected_report_paths=exp_261, expected_sha256=sha_268
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", sha_268)
+        with pytest.raises(entry.CheckError, match="unapproved v0.3 path rejected"):
+            entry.verify_historical_manifest_and_files(str(m_base), expected_report_paths=exp_261)
     (m_base / "reports" / "results" / "v03_sneaky.json").unlink()
 
     # R114: non-regular entry (symlink) inside reports/
     (m_base / "reports" / "results" / "sneaky_link.json").symlink_to(m_base / "SHA256SUMS")
-    with pytest.raises(entry.CheckError, match="non-regular entry in reports"):
-        entry.verify_historical_manifest_and_files(
-            str(m_base), expected_report_paths=exp_261, expected_sha256=sha_268
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "HISTORICAL_INPUTS_SHA256", sha_268)
+        with pytest.raises(entry.CheckError, match="non-regular entry in reports"):
+            entry.verify_historical_manifest_and_files(str(m_base), expected_report_paths=exp_261)
     (m_base / "reports" / "results" / "sneaky_link.json").unlink()
 
     # 3. verify_ir_index_and_files (C117, R118, C125, R126, R127)
@@ -12445,10 +12486,10 @@ def test_p2_b1_unit_reconstruction_primitives_and_git_evidence(
     ir_dir.mkdir()
     # C117: relative ir_root rejected
     with pytest.raises(entry.CheckError, match="historical_ir.root"):
-        entry.verify_ir_index_and_files("relative/ir", b"", expected_tsv_sha256="a" * 64)
+        entry.verify_ir_index_and_files("relative/ir", b"")
     # R118: TSV SHA mismatch
     with pytest.raises(entry.CheckError, match="TSV SHA-256 mismatch"):
-        entry.verify_ir_index_and_files(str(ir_dir), b"x\n", expected_tsv_sha256="a" * 64)
+        entry.verify_ir_index_and_files(str(ir_dir), b"x\n")
 
     # Build a minimal valid TSV with expected_count=1 to test C125, R126, R127
     hdr = "cohort\tcase\tconfiguration\tir_sha256"
@@ -12460,35 +12501,32 @@ def test_p2_b1_unit_reconstruction_primitives_and_git_evidence(
 
     # C125: bad relative path in TSV ('..' segment)
     bad_tsv_c125 = f"{hdr}\nc0\t..\tcfg0000\t{ir_good_sha}\n".encode("ascii")
-    with pytest.raises(entry.CheckError, match="historical_ir.entry"):
-        entry.verify_ir_index_and_files(
-            str(ir_dir),
-            bad_tsv_c125,
-            expected_tsv_sha256=hashlib.sha256(bad_tsv_c125).hexdigest(),
-            expected_count=1,
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "IR_INDEX_SHA256", hashlib.sha256(bad_tsv_c125).hexdigest())
+        mp.setattr(entry, "IR_EXPECTED_COUNT", 1)
+        with pytest.raises(entry.CheckError, match="historical_ir.entry"):
+            entry.verify_ir_index_and_files(str(ir_dir), bad_tsv_c125)
 
     # R126: IR file SHA mismatch
     good_tsv = f"{hdr}\nc0\tcase0\tcfg0000\t{ir_good_sha}\n".encode("ascii")
     good_tsv_sha = hashlib.sha256(good_tsv).hexdigest()
     fp0.write_bytes(b'{"tampered":true}\n')
-    with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
-        entry.verify_ir_index_and_files(
-            str(ir_dir), good_tsv, expected_tsv_sha256=good_tsv_sha, expected_count=1
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "IR_INDEX_SHA256", good_tsv_sha)
+        mp.setattr(entry, "IR_EXPECTED_COUNT", 1)
+        with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+            entry.verify_ir_index_and_files(str(ir_dir), good_tsv)
 
     # R127: IR file JSON is a list (not dict)
     list_bytes = b"[1,2,3]\n"
     list_sha = hashlib.sha256(list_bytes).hexdigest()
     fp0.write_bytes(list_bytes)
     list_tsv = f"{hdr}\nc0\tcase0\tcfg0000\t{list_sha}\n".encode("ascii")
-    with pytest.raises(entry.CheckError, match="expected JSON object"):
-        entry.verify_ir_index_and_files(
-            str(ir_dir),
-            list_tsv,
-            expected_tsv_sha256=hashlib.sha256(list_tsv).hexdigest(),
-            expected_count=1,
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "IR_INDEX_SHA256", hashlib.sha256(list_tsv).hexdigest())
+        mp.setattr(entry, "IR_EXPECTED_COUNT", 1)
+        with pytest.raises(entry.CheckError, match="expected JSON object"):
+            entry.verify_ir_index_and_files(str(ir_dir), list_tsv)
 
     # 4. check_r05_artifact_match (R131-R145)
     valid_jit = {
@@ -13175,7 +13213,10 @@ def test_p2_b1_reconstruct_reference_all_57_rejection_points_and_n3(
             r"k06\..*prediction_archive_sha256",
         ),
         (lambda o: o.__setitem__("source", {"commit": "0" * 40}), r"k06\..*source\.commit"),
-        (lambda o: o["protocol"].__setitem__("warmup_s", 1), r"k07\..*protocol check failed"),
+        (
+            lambda o: o["protocol"].__setitem__("thermal_warmup_seconds", 1),
+            r"k07\..*protocol check failed",
+        ),
     ):
         with pytest.raises(entry.CheckError, match=pat):
             _run_with_rep_mut(p2_s1, mut)
@@ -13185,7 +13226,7 @@ def test_p2_b1_reconstruct_reference_all_57_rejection_points_and_n3(
     with pytest.raises(entry.CheckError, match=r"k08\.ad\..*split or suite SHA"):
         _run_with_rep_mut(ad_s1, lambda o: o.__setitem__("split", "holdout"))
     with pytest.raises(entry.CheckError, match=r"k08\.ad\..*seed/blocks/warmup"):
-        _run_with_rep_mut(ad_s1, lambda o: o["protocol"].__setitem__("warmup_s", 0))
+        _run_with_rep_mut(ad_s1, lambda o: o["protocol"].__setitem__("thermal_warmup_seconds", 0))
 
     # R250-R262: IR sources (RG, RA)
     rg_s1 = _slot("rtx4070-v02-gemm", "warm", 0)
@@ -13497,3 +13538,160 @@ def test_p2_b1_reconstruct_reference_all_57_rejection_points_and_n3(
         entry.CheckError, match=r"r01\.rtx4070-m2-development: reconstructed 509 rows"
     ):
         _run_with_all_3_mut("rtx4070-m2-development", _drop_one_m2_cfg, regime="warm")
+
+
+def test_p2_c1_c4_and_decisions36a_legacy_format_and_closed_stdio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """C1-C4 (Review 14 recheck), legacy writer alignment, bypass-param removal, and DECISIONS-36A §1."""
+    import inspect
+
+    # 1. Bypass-parameter removal checks
+    sig_hist = inspect.signature(entry.verify_historical_manifest_and_files)
+    assert list(sig_hist.parameters.keys()) == ["hist_root", "expected_report_paths"]
+    sig_ir = inspect.signature(entry.verify_ir_index_and_files)
+    assert list(sig_ir.parameters.keys()) == ["ir_root", "tsv_bytes"]
+
+    # 2. _check_cache_control_probe rejects extra keys (v02_score.py:265 exact {"warm", "cold"})
+    with pytest.raises(entry.CheckError, match="missing or invalid cache_control_ns"):
+        entry._check_cache_control_probe(
+            {"warm": [10.0], "cold": [20.0], "extra": [30.0]}, label="probe_extra"
+        )
+
+    # 3. Build valid synthetic 9-source environment (already uses real legacy keys:
+    #    thermal_warmup_seconds, cuda_graph_single_launch, cohort, software, 6-elem attention shape)
+    env = _build_synthetic_9source_env(tmp_path / "c1c4_env", monkeypatch)
+    base_git_ev = env["git_ev"]
+    base_loaded = env["loaded_hist"]
+    base_plan = base_loaded["plan"]  # type: ignore[index]
+
+    # Baseline with real legacy field names passes cleanly
+    ref_ok = entry.reconstruct_reference_from_verified_inputs(base_git_ev, base_loaded)
+    assert len(ref_ok["families"]["gemm"]) == 3612
+    assert len(ref_ok["families"]["attention"]) == 1128
+
+    def _slot(src: str, reg: str, idx: int) -> str:
+        cid = sorted(base_plan["source_cases"][src].keys())[0]
+        return base_plan["report_slots"][(src, cid, reg)][idx]
+
+    def _run_with_rep_mut(rel: str, mut_fn: object) -> None:
+        obj = json.loads(base_loaded["contents"][rel].decode("utf-8"))  # type: ignore[index]
+        mut_fn(obj)  # type: ignore[operator]
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+        cloned = {
+            **base_loaded,
+            "contents": {**base_loaded["contents"], rel: raw},  # type: ignore[dict-item]
+        }
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned)
+
+    p2_pri = _slot("gb10-phase2-primary", "warm", 0)
+    p2_sec = _slot("gb10-phase2-secondary", "warm", 0)
+    ad_s1 = _slot("rtx4070-attention-development", "warm", 0)
+    ad_s2 = _slot("rtx4070-attention-development", "warm", 1)
+    gg_s1 = _slot("gb10-v02-gemm", "warm", 0)
+    ga_s1 = _slot("gb10-v02-attention", "warm", 0)
+    m2_w2 = _slot("rtx4070-m2-development", "warm", 1)
+    m2_w3 = _slot("rtx4070-m2-development", "warm", 2)
+
+    # C1: thermal_warmup_seconds (not warmup_s) and missing-key rejection
+    def _set_low_thermal_with_legacy_warmup_s(
+        o: dict[str, object], low: float, fake_w: float
+    ) -> None:
+        o["protocol"]["thermal_warmup_seconds"] = low  # type: ignore[index]
+        o["protocol"]["warmup_s"] = fake_w  # type: ignore[index]
+
+    def _drop_thermal(o: dict[str, object]) -> None:
+        o["protocol"].pop("thermal_warmup_seconds", None)  # type: ignore[union-attr]
+
+    with pytest.raises(entry.CheckError, match=r"k07\..*protocol check failed"):
+        _run_with_rep_mut(p2_pri, lambda o: _set_low_thermal_with_legacy_warmup_s(o, 0.0, 60.0))
+    with pytest.raises(entry.CheckError, match=r"k07\..*protocol check failed"):
+        _run_with_rep_mut(p2_pri, _drop_thermal)
+    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*seed/blocks/warmup"):
+        _run_with_rep_mut(ad_s1, lambda o: _set_low_thermal_with_legacy_warmup_s(o, 0.0, 2.0))
+    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*seed/blocks/warmup"):
+        _run_with_rep_mut(ad_s1, _drop_thermal)
+    with pytest.raises(entry.CheckError, match=r"k14\..*protocol policy failed"):
+        _run_with_rep_mut(ga_s1, lambda o: _set_low_thermal_with_legacy_warmup_s(o, 0.0, 60.0))
+    with pytest.raises(entry.CheckError, match=r"k14\..*protocol policy failed"):
+        _run_with_rep_mut(gg_s1, _drop_thermal)
+
+    # C2: timer must be exact "cuda_graph_single_launch" ("cuda_graph" rejected)
+    with pytest.raises(entry.CheckError, match=r"k07\..*protocol check failed"):
+        _run_with_rep_mut(p2_pri, lambda o: o["protocol"].__setitem__("timer", "cuda_graph"))
+    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*seed/blocks/warmup"):
+        _run_with_rep_mut(ad_s1, lambda o: o["protocol"].__setitem__("timer", "cuda_graph"))
+    with pytest.raises(entry.CheckError, match=r"k14\..*protocol policy failed"):
+        _run_with_rep_mut(gg_s1, lambda o: o["protocol"].__setitem__("timer", "cuda_graph"))
+
+    # C3: Phase 2 cohort check ("primary" vs "secondary")
+    with pytest.raises(entry.CheckError, match=r"k05\..*cohort mismatch"):
+        _run_with_rep_mut(p2_pri, lambda o: o.__setitem__("cohort", "secondary"))
+    with pytest.raises(entry.CheckError, match=r"k05\..*cohort mismatch"):
+        _run_with_rep_mut(p2_pri, lambda o: o.pop("cohort", None))
+    with pytest.raises(entry.CheckError, match=r"k05\..*cohort mismatch"):
+        _run_with_rep_mut(p2_sec, lambda o: o.__setitem__("cohort", "primary"))
+
+    # C4: 4 mutation survivors from Review 14 recheck (R054, R055, R056, R061)
+    m2_cfg0 = sorted(
+        json.loads(base_loaded["contents"][m2_w2].decode("utf-8"))["configs"].keys()  # type: ignore[index]
+    )[0]
+    ad_cfg0 = next(
+        k
+        for k, v in json.loads(base_loaded["contents"][ad_s2].decode("utf-8"))["configs"].items()  # type: ignore[index]
+        if v.get("status") == "ok"
+    )
+    # R054: non-IR GEMM per-session mma_shapes != ["16x8x16"]
+    with pytest.raises(entry.CheckError, match=r"r04\..*mma_shapes must be"):
+        _run_with_rep_mut(
+            m2_w2, lambda o: o["configs"][m2_cfg0].__setitem__("mma_shapes", ["16x8x8"])
+        )
+    # R055: non-IR GEMM per-session non-int resources
+    with pytest.raises(entry.CheckError, match=r"r04\..*missing integer resources"):
+        _run_with_rep_mut(
+            m2_w2, lambda o: o["configs"][m2_cfg0].__setitem__("registers_per_thread", "64")
+        )
+    # R056: non-IR GEMM 3-session resource consistency
+    with pytest.raises(entry.CheckError, match=r"r04\..*inconsistent resources across sessions"):
+        _run_with_rep_mut(
+            m2_w3, lambda o: o["configs"][m2_cfg0].__setitem__("registers_per_thread", 96)
+        )
+    # R061: AD per-session non-int resources
+    with pytest.raises(entry.CheckError, match=r"r04\..*missing integer resources"):
+        _run_with_rep_mut(
+            ad_s2, lambda o: o["configs"][ad_cfg0].__setitem__("registers_per_thread", True)
+        )
+
+    # Legacy alignment: M2 cross-session software mismatch & attention 6-element shape mismatch
+    with pytest.raises(
+        entry.CheckError, match=r"k01\.m2\..*inconsistent GPU, software, or kernel_sha256"
+    ):
+        _run_with_rep_mut(m2_w2, lambda o: o["software"].__setitem__("triton", "3.9.999"))
+    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*shape mismatch"):
+        _run_with_rep_mut(ad_s1, lambda o: o.__setitem__("shape", [1, 1, 1, 1, 1, True]))
+    with pytest.raises(entry.CheckError, match=r"k11\..*shape mismatch"):
+        _run_with_rep_mut(ga_s1, lambda o: o.__setitem__("shape", [1, 1, 1, 1, 1, True]))
+
+    # DECISIONS-36A §1: real -I -S -B launch with stdout closed (and separately stdin closed)
+    # + invalid CLI option -> exit 2 and exact fixed public error line still appears on stderr.
+    entry_script = str(REPO_ROOT / "validation" / "v03_check_fit.py")
+    for close_fd in (1, 0):
+        launcher = (
+            "import os, sys; "
+            f"os.close({close_fd}); "
+            "os.execv(sys.executable, [sys.executable, '-I', '-S', '-B', "
+            f"{entry_script!r}, '--no-such-option-36a'])"
+        )
+        proc = subprocess.run(
+            ["/usr/bin/python3", "-I", "-S", "-B", "-c", launcher],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (
+            f"close_fd={close_fd}: rc={proc.returncode}, err={proc.stderr!r}"
+        )
+        assert proc.stderr == f"{entry.PUBLIC_ERR_INVALID_ARGS}\n", (
+            f"close_fd={close_fd}: stderr={proc.stderr!r}"
+        )
+        assert proc.stdout == "", f"close_fd={close_fd}: stdout={proc.stdout!r}"
