@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 import sysconfig
+import traceback
 import typing as _STDLIB_TYPING
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -27,6 +28,20 @@ if __name__ != "__main__":
     from validation.v03_artifacts import sync_directory
 
 IR_DIRECTORY = "ir"
+PRIVATE_FAILURE_FILENAME = "v03-forecast-failure-private.json"
+PRIVATE_FAILURE_KEYS = frozenset(
+    {
+        "stage",
+        "identity",
+        "authorization_sha256",
+        "marker_sha256",
+        "rule",
+        "exception_type",
+        "message",
+        "traceback",
+        "tool_output",
+    }
+)
 _ENTRY_RELATIVE_PATH = "validation/v03_forecast.py"
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
@@ -88,11 +103,28 @@ FORECAST_FAILURE_RULES = FORECAST_POST_MARKER_RULES | frozenset(
 class ForecastRuleError(ValueError):
     """Fixed public failure rule for the formal forecast entry; never quotes paths or input."""
 
-    def __init__(self, rule):
+    def __init__(
+        self,
+        rule,
+        *,
+        original_type=None,
+        original_message=None,
+        original_traceback=None,
+    ):
         if rule not in FORECAST_FAILURE_RULES:
             rule = "unexpected"
         super().__init__(f"Formal forecast failed: {rule}")
         self.rule = rule
+        self.original_type = original_type
+        self.original_message = original_message
+        self.original_traceback = original_traceback
+
+
+def _exception_type_name(exc):
+    cls = type(exc)
+    if cls.__module__ in ("builtins", "__main__"):
+        return cls.__qualname__
+    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _step(rule, fn):
@@ -101,8 +133,13 @@ def _step(rule, fn):
         return fn()
     except ForecastRuleError:
         raise
-    except (Exception, SystemExit):
-        raise ForecastRuleError(rule) from None
+    except (Exception, SystemExit) as exc:
+        raise ForecastRuleError(
+            rule,
+            original_type=_exception_type_name(exc),
+            original_message=str(exc),
+            original_traceback=traceback.format_exc(),
+        ) from None
 
 
 def store_ir(root, bodies):
@@ -1259,6 +1296,51 @@ def execute_and_publish_forecast(
     }
 
 
+def build_private_failure_record(prepared, marker, error):
+    """Build the SCHEMAS-v10 §9 / DECISIONS-35 item 3 private failure diagnostic record."""
+    if isinstance(error, ForecastRuleError) and error.rule in FORECAST_POST_MARKER_RULES:
+        rule = error.rule
+    else:
+        rule = "unexpected"
+
+    if isinstance(error, ForecastRuleError) and error.original_type is not None:
+        exception_type = str(error.original_type)
+        message = "" if error.original_message is None else str(error.original_message)
+        tb_text = "" if error.original_traceback is None else str(error.original_traceback)
+    else:
+        exception_type = _exception_type_name(error)
+        message = str(error)
+        tb_text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+
+    tool_output = [
+        {"tool": str(row["tool"]), "output_base64": str(row["output_base64"])}
+        for row in prepared.tool_outputs
+    ]
+    return {
+        "stage": "forecast",
+        "identity": prepared.authority.identity,
+        "authorization_sha256": prepared.authority.authorization["sha256"],
+        "marker_sha256": marker["sha256"],
+        "rule": rule,
+        "exception_type": exception_type,
+        "message": message,
+        "traceback": tb_text,
+        "tool_output": tool_output,
+    }
+
+
+def persist_private_failure_evidence(evidence_root, prepared, marker, error):
+    """Attempt one exclusive write of v03-forecast-failure-private.json in private_evidence_root."""
+    from validation import v03_artifacts
+
+    record = build_private_failure_record(prepared, marker, error)
+    raw = v03_artifacts.canonical_json(record)
+    v03_artifacts.read_canonical(raw)
+    evidence_root.recheck()
+    v03_artifacts.publish_exclusive(evidence_root.descriptor, PRIVATE_FAILURE_FILENAME, raw)
+    return {"path": PRIVATE_FAILURE_FILENAME, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
 def run_formal_forecast(
     deployment_path,
     *,
@@ -1291,13 +1373,23 @@ def run_formal_forecast(
         prereqs, marker = reserve_forecast_marker_with_prerequisites(
             prepared, public_root, evidence_root
         )
-        return execute_and_publish_forecast(
-            prepared,
-            prereqs,
-            public_root,
-            marker,
-            predict_case_fn=predict_case_fn,
-        )
+        try:
+            return execute_and_publish_forecast(
+                prepared,
+                prereqs,
+                public_root,
+                marker,
+                predict_case_fn=predict_case_fn,
+            )
+        except (Exception, SystemExit) as primary:
+            try:
+                persist_private_failure_evidence(evidence_root, prepared, marker, primary)
+            except Exception:
+                # SCHEMAS-v10 §9: a failure to persist private evidence never hides the primary error.
+                pass
+            if isinstance(primary, ForecastRuleError):
+                raise
+            raise ForecastRuleError("unexpected") from None
 
 
 _PUBLIC_STDERR_FD = None

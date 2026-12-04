@@ -2925,3 +2925,225 @@ def test_formal_forecast_decisions_36_all_four_items():
         assert p_noisy_fail.returncode == 1
         assert p_noisy_fail.stdout == ""
         assert p_noisy_fail.stderr == "Formal forecast failed: prerequisites\n"
+
+
+def test_formal_forecast_part4_private_failure_evidence():
+    """Part 4 (SCHEMAS-v10 §9 + DECISIONS-35 item 3): post-marker exclusive v03-forecast-failure-private.json."""
+    import base64
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from validation.v03_artifacts import read_canonical
+    from validation.v03_forecast import PRIVATE_FAILURE_FILENAME, PRIVATE_FAILURE_KEYS
+
+    expected_before_tools = [
+        {"tool": "sm_121:ptxas-blackwell", "output_base64": base64.b64encode(b"BLK").decode()},
+        {"tool": "sm_89:ptxas", "output_base64": base64.b64encode(b"EOF").decode()},
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="v03-fc-p4-") as temp:
+        base = Path(temp)
+
+        # 1. Success path MUST NOT write v03-forecast-failure-private.json.
+        fx_ok = _build_formal_forecast_env(base / "ok")
+        p_ok = subprocess.run(
+            [
+                fx_ok["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_ok["entry"]),
+                "--deployment",
+                str(fx_ok["deployment_path"]),
+            ],
+            env=fx_ok["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_ok.returncode == 0, p_ok.stdout + p_ok.stderr
+        assert not (fx_ok["ev_dir"] / PRIVATE_FAILURE_FILENAME).exists()
+
+        # 2. Pre-marker failures (prerequisites, marker) MUST NOT write v03-forecast-failure-private.json.
+        fx_pre = _build_formal_forecast_env(base / "pre_fail")
+        (fx_pre["out_dir"] / "v03-fit-run.json").unlink()
+        p_pre = subprocess.run(
+            [
+                fx_pre["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_pre["entry"]),
+                "--deployment",
+                str(fx_pre["deployment_path"]),
+            ],
+            env=fx_pre["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_pre.returncode == 1
+        assert p_pre.stderr == "Formal forecast failed: prerequisites\n"
+        assert not (fx_pre["ev_dir"] / PRIVATE_FAILURE_FILENAME).exists()
+
+        # 3. Post-marker aot_input failure writes exact canonical 9-key record with raw exception & tool_output.
+        fx_aot = _build_formal_forecast_env(base / "aot_fail")
+        aot_path = Path(fx_aot["aot_case_files"][0])
+        aot_path.write_bytes(aot_path.read_bytes() + b" ")
+        p_aot = subprocess.run(
+            [
+                fx_aot["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_aot["entry"]),
+                "--deployment",
+                str(fx_aot["deployment_path"]),
+            ],
+            env=fx_aot["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_aot.returncode == 1
+        assert p_aot.stdout == ""
+        assert p_aot.stderr == "Formal forecast failed: aot_input\n"
+        marker_raw = (
+            fx_aot["out_dir"] / f".v03-forecast-{fx_aot['pred_auth_sha']}.started.json"
+        ).read_bytes()
+        assert not (fx_aot["out_dir"] / "v03-forecast-run.json").exists()
+        priv_path = fx_aot["ev_dir"] / PRIVATE_FAILURE_FILENAME
+        assert priv_path.is_file()
+        priv = read_canonical(priv_path.read_bytes())
+        assert set(priv) == PRIVATE_FAILURE_KEYS
+        assert priv["stage"] == "forecast"
+        assert priv["authorization_sha256"] == fx_aot["pred_auth_sha"]
+        assert priv["marker_sha256"] == sha256(marker_raw)
+        assert priv["identity"]["revision"] == fx_aot["tag_revision"]
+        assert priv["identity"]["tag_object"] == fx_aot["tag_object"]
+        assert priv["rule"] == "aot_input"
+        assert priv["exception_type"] == "ValueError"
+        assert "AOT case file digest differs" in priv["message"]
+        assert "read_bound_aot_case" in priv["traceback"]
+        assert priv["tool_output"] == expected_before_tools
+
+        # 4. Post-marker forecast_compute failure preserves raw secret path privately, emits ONLY fixed rule publicly.
+        secret_msg = "/private/internal/ptxas-missing-sentinel"
+        fx_fc = _build_formal_forecast_env(
+            base / "fc_fail",
+            extra_gemm_configs=[
+                {
+                    "config_id": "cfg_fnf",
+                    "tile": [202, 64, 32],
+                    "group_m": 1,
+                    "num_warps": 4,
+                    "num_stages": 2,
+                }
+            ],
+            synth_hook={"errors_by_bm": {"202": ["FileNotFoundError", secret_msg]}},
+        )
+        p_fc = subprocess.run(
+            [
+                fx_fc["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_fc["entry"]),
+                "--deployment",
+                str(fx_fc["deployment_path"]),
+            ],
+            env=fx_fc["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_fc.returncode == 1
+        assert p_fc.stdout == ""
+        assert p_fc.stderr == "Formal forecast failed: forecast_compute\n"
+        assert secret_msg not in p_fc.stderr
+        priv_fc = read_canonical((fx_fc["ev_dir"] / PRIVATE_FAILURE_FILENAME).read_bytes())
+        assert set(priv_fc) == PRIVATE_FAILURE_KEYS
+        assert priv_fc["rule"] == "forecast_compute"
+        assert priv_fc["exception_type"] == "FileNotFoundError"
+        assert priv_fc["message"] == secret_msg
+        assert "FileNotFoundError" in priv_fc["traceback"]
+        assert priv_fc["tool_output"] == expected_before_tools
+
+        # 5. Post-marker publication failure (ir/ injected after marker) captures ALL 4 tool_output entries (before + after).
+        pub_dir = base / "pub_fail"
+        fx_pub = _build_formal_forecast_env(
+            pub_dir, synth_hook={"mkdir_path": str(pub_dir / "public_out/ir")}
+        )
+        p_pub = subprocess.run(
+            [
+                fx_pub["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_pub["entry"]),
+                "--deployment",
+                str(fx_pub["deployment_path"]),
+            ],
+            env=fx_pub["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_pub.returncode == 1
+        assert p_pub.stderr == "Formal forecast failed: publication\n"
+        priv_pub = read_canonical((fx_pub["ev_dir"] / PRIVATE_FAILURE_FILENAME).read_bytes())
+        assert priv_pub["rule"] == "publication"
+        assert priv_pub["exception_type"] == "FileExistsError"
+        assert priv_pub["tool_output"] == [*expected_before_tools, *expected_before_tools]
+
+        # 6. Pre-existing v03-forecast-failure-private.json is NEVER overwritten and NEVER hides the primary error.
+        fx_exist = _build_formal_forecast_env(base / "priv_exists")
+        existing_priv = fx_exist["ev_dir"] / PRIVATE_FAILURE_FILENAME
+        existing_priv.write_bytes(b"pre-existing-private-evidence\n")
+        aot_e = Path(fx_exist["aot_case_files"][0])
+        aot_e.write_bytes(aot_e.read_bytes() + b" ")
+        p_exist = subprocess.run(
+            [
+                fx_exist["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_exist["entry"]),
+                "--deployment",
+                str(fx_exist["deployment_path"]),
+            ],
+            env=fx_exist["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_exist.returncode == 1
+        assert p_exist.stdout == ""
+        assert p_exist.stderr == "Formal forecast failed: aot_input\n"
+        assert existing_priv.read_bytes() == b"pre-existing-private-evidence\n"
+        assert (
+            fx_exist["out_dir"] / f".v03-forecast-{fx_exist['pred_auth_sha']}.started.json"
+        ).is_file()
+        assert not (fx_exist["out_dir"] / "v03-forecast-run.json").exists()
+
+        # 7. Unwritable private_evidence_root (0o500) fails persistence silently without hiding the primary error.
+        fx_ro = _build_formal_forecast_env(base / "priv_ro")
+        aot_ro = Path(fx_ro["aot_case_files"][0])
+        aot_ro.write_bytes(aot_ro.read_bytes() + b" ")
+        fx_ro["ev_dir"].chmod(0o500)
+        try:
+            p_ro = subprocess.run(
+                [
+                    fx_ro["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    str(fx_ro["entry"]),
+                    "--deployment",
+                    str(fx_ro["deployment_path"]),
+                ],
+                env=fx_ro["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert p_ro.returncode == 1
+            assert p_ro.stdout == ""
+            assert p_ro.stderr == "Formal forecast failed: aot_input\n"
+            assert not (fx_ro["ev_dir"] / PRIVATE_FAILURE_FILENAME).exists()
+        finally:
+            fx_ro["ev_dir"].chmod(0o700)
