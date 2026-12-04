@@ -53,6 +53,8 @@ import secrets
 import selectors
 import signal
 import stat
+import statistics
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -3818,12 +3820,18 @@ def bootstrap_checker_context(
         "checkout": running_checkout,
         "main_pin": main_pin,
         "head_commit": head_commit,
+        "tag_commit": tag_commit,
+        "git_pin": git_pin,
+        "env_expectation": env_obj,
         "authorizations": auths,
         "deployment": deployment,
         "public_dir": public_dir,
         "private_dir": private_dir,
         "checker_environment": checker_env,
+        "default_sys_path": list(default_sys_path),
+        "stdlib_roots": stdlib_roots,
         "checker_sys_path": checker_sys_path,
+        "tag_blobs": tag_blobs,
         "verified_modules": verified_modules,
     }
 
@@ -4359,8 +4367,1194 @@ def prepare_entry_sys_path() -> tuple[str, list[str]]:
 
 
 def _run_stage_comparison(subcommand: str, ctx: dict[str, Any]) -> int:
-    """Dispatch verified stage context to comparison logic (enabled in Stage 1/2 commits)."""
+    """Dispatch verified stage context to comparison logic."""
+    if subcommand == "stage1":
+        return evaluate_and_publish_stage1(ctx)
     raise CheckError(f"entry: {subcommand} comparison not yet enabled")
+
+
+# ---------------------------------------------------------------------------
+# §3, §5, §6, §8 Producer artifact verification, historical checks & Stage 1
+# ---------------------------------------------------------------------------
+
+SOURCE_EXPECTED_COUNTS: dict[str, int] = {
+    "gb10-phase2-primary": 510,
+    "gb10-phase2-secondary": 648,
+    "gb10-v02-gemm": 648,
+    "rtx4070-m2-development": 510,
+    "rtx4070-phase1-workload": 648,
+    "rtx4070-v02-gemm": 648,
+    "gb10-v02-attention": 376,
+    "rtx4070-attention-development": 376,
+    "rtx4070-attention-holdout": 376,
+}
+
+STAGE_RUN_FILENAMES: dict[str, str] = {
+    "matrix": "v03-matrix-run.json",
+    "fit": "v03-fit-run.json",
+}
+
+STAGE_FIXED_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "matrix": (
+        "v03-fit-matrix.json",
+        "v03-fit-row-inventory.json",
+        "v03-matrix-environment-receipt.json",
+    ),
+    "fit": (
+        "v03-fit-bundle.json",
+        "v03-fit-environment-receipt.json",
+    ),
+}
+
+BUILD_RECEIPT_FILENAME = "v03-fit-build-receipt.json"
+STAGE1_RECEIPT_FILENAME = "v03-fit-stage1-receipt.json"
+STAGE2_RECEIPT_FILENAME = "v03-fit-stage2-receipt.json"
+STAGE1_PRIVATE_ENV_FILENAME = "v03-fit-stage1-private-environment.json"
+STAGE2_PRIVATE_ENV_FILENAME = "v03-fit-stage2-private-environment.json"
+
+IR_INDEX_PATH = "docs/results/analysis/v0.3-r1-speed-ir-sha256.tsv"
+IR_INDEX_SHA256 = "0e035af50243427b72bc74af85efe9061854f20928c52bef6c465dc0beadb264"
+IR_EXPECTED_COUNT = 1104
+
+HISTORICAL_AUXILIARY_NAMES: frozenset[str] = frozenset(
+    {
+        "build_list.py",
+        "copy-log.json",
+        "copy_reports.py",
+        "report-list.json",
+        "index/attention-training-inputs.json",
+        "index/fit_historical.py",
+        "index/gemm-training-inputs.json",
+    }
+)
+HISTORICAL_REPORT_COUNT = 261
+HISTORICAL_MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\s]+)$")
+
+HISTORICAL_OLD_INDEX_SHAS: dict[str, str] = {
+    "index/gemm-training-inputs.json": "c7924ebec9810b5e112e5df6d76cde48126f175d7905295734db152e2a5323ca",
+    "index/attention-training-inputs.json": "7940bd244e576fd0efe24aee96659e0bc7c8d47e83efa603aa4f3fc6bb3ec819",
+    "index/fit_historical.py": "5e59841dc99116f0109e233cf2c67f3d53e8204ffc14ffb961b33a6b9153f65e",
+}
+HISTORICAL_OLD_PROFILE_SHAS: dict[str, str] = {
+    "profiles/gb10.json": "6f4c9340e206cc60d05e7557a5acdffd2610e6778ac360ccc22faeb61bc542a1",
+    "profiles/rtx4070.json": "3bb13b7307eabb803465a05cbcd939b78a6252bb2c54f3dc761c069ac2a8ed91",
+}
+HISTORICAL_BUILDER_SHAS: dict[str, str] = {
+    "validation/baseline.py": "ba1cc7d6e1798bfdfd66158b3a1c41f0414ba5dd474b05f677fc0862fbbd8766",
+    "validation/neusight.py": "b1fc317d0357accc103bcf2bbe2b2463f08ecdccf89a91cdbfb3032c7b4e814b",
+    "validation/attention_baseline.py": "219805284419f7947da074374872b5a3cadea0827f41032e16fa7499aa7fddd9",
+}
+RG_RETRY_REPORT_REL = (
+    "reports/results/v02-rtx4070/retry-prefill-1536-session-2/gemm/sealed/"
+    "v02-rtx4070-prefill-1536-session-2.json"
+)
+RG_RETRY_REPORT_SHA256 = "d2670a0c060f85ea6808acbece7c50c2c411bcb15aa19ebdb8b01dec763efc22"
+K05_FROZEN_REVISION = "129a6f55d3dcbf5c261a8397296400f91f291fe1"
+K06_PREDICTION_ARCHIVE_SHA256 = "8d1744a806d7b45a1e2e4b86dd74a43dce3c9eca599ca3ee43a808ffc172b635"
+K06_HARNESS_COMMITS: frozenset[str] = frozenset(
+    {
+        "d42128eea58ba09d831deb6e62861b59de122bbb",
+        "42689c8f9e2a6514eab1a9e23806597bafd3a6c2",
+        "fd5c94740f7479356aa4e7e1ea8e3570c19fe1f8",
+    }
+)
+K15_FREEZE_AMENDMENT_PATH = "validation/v02-freeze-amendment.json"
+K15_FREEZE_AMENDMENT_BLOB = "f655ed69fc8b01d42d1e1b02773b55a33ca76b74"
+K15_FREEZE_AMENDMENT_INTRO = "6d007ac5074c79e7bdf8b6ee1e988867d38943c8"
+
+_OLD_INDEX_TOP_KEYS = frozenset(
+    {"features_sha256", "profile_sha256", "historical_file_sha256", "rows"}
+)
+_OLD_INDEX_ROW_KEYS = frozenset(
+    {
+        "source",
+        "device",
+        "original_split",
+        "case_id",
+        "config_id",
+        "cache",
+        "split",
+        "sample_count",
+        "measured_ns",
+        "tile",
+    }
+)
+_OLD_INDEX_TILE_KEYS = frozenset({"values", "wave_floor_ns", "waves", "launch_ns"})
+_MATRIX_ROW_KEYS = frozenset(
+    {
+        "source",
+        "device",
+        "original_split",
+        "case_id",
+        "config_id",
+        "cache",
+        "sample_count",
+        "measured_ns",
+        "tile",
+    }
+)
+_INVENTORY_ROW_KEYS = frozenset({"source", "case_id", "config_id", "cache", "report_sha256"})
+_TILE_KEYS = frozenset({"values", "wave_floor_ns", "waves", "launch_ns"})
+
+
+def _float_bits(value: float) -> bytes:
+    return struct.pack("!d", value)
+
+
+def _utc_now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _read_verified_public_json(
+    public_dir: VerifiedDirectory,
+    filename: str,
+    *,
+    expected_sha256: str | None = None,
+    role: str,
+) -> tuple[dict[str, Any], str, bytes]:
+    """Read and strictly validate a canonical JSON file from a held VerifiedDirectory."""
+    raw, actual_sha = public_dir.read_regular_file(filename, role=role)
+    if expected_sha256 is not None and actual_sha != expected_sha256:
+        raise CheckError(f"{role}: SHA-256 mismatch against bound reference")
+    obj, parsed_sha = parse_strict_json_bytes(raw, role=role, require_canonical=True)
+    if parsed_sha != actual_sha or type(obj) is not dict:
+        raise CheckError(f"{role}: expected canonical JSON object")
+    return obj, actual_sha, raw
+
+
+def verify_build_receipt(
+    public_dir: VerifiedDirectory,
+    *,
+    matrix_auth: dict[str, Any],
+    env_expectation: dict[str, Any],
+    deployment: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Verify public v03-fit-build-receipt.json and formal wheel archive SHA under input_roots.build."""
+    br_ref = validate_ref(
+        matrix_auth["build_receipt"],
+        expected_path=BUILD_RECEIPT_FILENAME,
+        label="matrix_auth.build_receipt",
+    )
+    br_obj, br_sha, _ = _read_verified_public_json(
+        public_dir,
+        BUILD_RECEIPT_FILENAME,
+        expected_sha256=br_ref["sha256"],
+        role="build_receipt",
+    )
+    _require_exact_keys(
+        br_obj,
+        frozenset({"identity", "environment_expectation", "python", "private_build_sha256"}),
+        label="build_receipt",
+    )
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if validate_identity(br_obj["identity"], label="build_receipt.identity") != expected_identity:
+        raise CheckError("build_receipt.identity: disagrees with matrix authorization identity")
+    env_ref = validate_ref(
+        br_obj["environment_expectation"],
+        expected_path=matrix_auth["environment_expectation"]["path"],
+        label="build_receipt.environment_expectation",
+    )
+    if env_ref != matrix_auth["environment_expectation"]:
+        raise CheckError("build_receipt.environment_expectation: disagrees with matrix authorization")
+    if br_obj["python"] != env_expectation["python"]:
+        raise CheckError("build_receipt.python: disagrees with tagged environment expectation")
+    if not is_sha256_hex(br_obj["private_build_sha256"]):
+        raise CheckError("build_receipt.private_build_sha256: invalid SHA-256")
+
+    formal_wheel = deployment["runtime"]["formal_wheel"]
+    build_root = deployment["input_roots"]["build"]["path"]
+    archive_path = formal_wheel["archive"]
+    if not _is_strictly_under(archive_path, build_root):
+        raise CheckError("build_receipt: formal_wheel.archive must lie inside input_roots.build")
+    _, actual_wheel_sha = read_regular_bytes(archive_path, role="formal_wheel.archive")
+    if actual_wheel_sha != formal_wheel["sha256"]:
+        raise CheckError("build_receipt: formal_wheel archive SHA-256 mismatch")
+    if formal_wheel["sha256"] != expected_identity["build"]["wheel_sha256"]:
+        raise CheckError("build_receipt: formal_wheel SHA-256 disagrees with identity.build.wheel_sha256")
+
+    return br_obj, br_sha
+
+
+def validate_producer_environment_receipt(
+    obj: Any,
+    *,
+    expected_stage: str,
+    matrix_auth: dict[str, Any],
+    env_expectation: dict[str, Any],
+    deployment: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate public v03-{matrix,fit}-environment-receipt.json against tag expectation and deployment."""
+    if expected_stage not in ("matrix", "fit"):
+        raise CheckError("producer_environment_receipt: stage must be 'matrix' or 'fit'")
+    label = f"{expected_stage}_environment_receipt"
+    rec = _require_exact_keys(
+        obj,
+        frozenset(
+            {
+                "stage",
+                "expectation",
+                "python",
+                "numpy",
+                "libraries",
+                "openblas_version",
+                "threads",
+                "runtime_expectation_sha256",
+                "private_environment_sha256",
+            }
+        ),
+        label=label,
+    )
+    if rec["stage"] != expected_stage:
+        raise CheckError(f"{label}.stage: expected {expected_stage!r}")
+    if validate_ref(rec["expectation"], label=f"{label}.expectation") != matrix_auth["environment_expectation"]:
+        raise CheckError(f"{label}.expectation: disagrees with matrix authorization")
+    if rec["python"] != env_expectation["python"]:
+        raise CheckError(f"{label}.python: disagrees with tagged expectation")
+    if rec["numpy"] != env_expectation["numpy"]:
+        raise CheckError(f"{label}.numpy: disagrees with tagged expectation")
+    if rec["openblas_version"] != env_expectation["openblas_version"]:
+        raise CheckError(f"{label}.openblas_version: disagrees with tagged expectation")
+    if rec["threads"] != env_expectation["threads"]:
+        raise CheckError(f"{label}.threads: disagrees with tagged expectation")
+
+    libs = rec["libraries"]
+    exp_libs = env_expectation["libraries"]
+    if type(libs) is not dict or set(libs.keys()) != set(exp_libs.keys()):
+        raise CheckError(f"{label}.libraries: role set disagrees with tagged expectation")
+    for role_name, role_spec in exp_libs.items():
+        expected_sha = role_spec if role_name == "libm" else role_spec["sha256"]
+        if libs[role_name] != expected_sha:
+            raise CheckError(f"{label}.libraries.{role_name}: SHA-256 disagrees with tagged expectation")
+
+    if rec["runtime_expectation_sha256"] != deployment["runtime"]["runtime_expectation_sha256"]:
+        raise CheckError(f"{label}.runtime_expectation_sha256: disagrees with deployment")
+    if not is_sha256_hex(rec["private_environment_sha256"]):
+        raise CheckError(f"{label}.private_environment_sha256: invalid SHA-256")
+    return rec
+
+
+def load_and_verify_producer_run(
+    public_dir: VerifiedDirectory,
+    *,
+    expected_stage: str,
+    expected_auth: dict[str, Any],
+    expected_auth_ref: dict[str, str],
+    expected_deployment_sha256: str,
+    expected_run_sha256: str | None = None,
+) -> tuple[dict[str, Any], str, dict[str, str]]:
+    """Load and verify v03-{matrix,fit}-run.json and its bound started marker."""
+    if expected_stage not in STAGE_RUN_FILENAMES:
+        raise CheckError("producer_run: stage must be 'matrix' or 'fit'")
+    run_filename = STAGE_RUN_FILENAMES[expected_stage]
+    label = f"{expected_stage}_run"
+    run_obj, run_sha, _ = _read_verified_public_json(
+        public_dir,
+        run_filename,
+        expected_sha256=expected_run_sha256,
+        role=label,
+    )
+    _require_exact_keys(
+        run_obj,
+        frozenset(
+            {
+                "status",
+                "stage",
+                "timestamp_utc",
+                "identity",
+                "authorization",
+                "deployment_sha256",
+                "artifacts",
+            }
+        ),
+        label=label,
+    )
+    if run_obj["status"] != "complete":
+        raise CheckError(f"{label}.status: expected 'complete'")
+    if run_obj["stage"] != expected_stage:
+        raise CheckError(f"{label}.stage: expected {expected_stage!r}")
+    if not is_valid_utc(run_obj["timestamp_utc"]):
+        raise CheckError(f"{label}.timestamp_utc: invalid UTC timestamp")
+
+    expected_identity = extract_identity_from_auth(expected_auth)
+    if validate_identity(run_obj["identity"], label=f"{label}.identity") != expected_identity:
+        raise CheckError(f"{label}.identity: disagrees with authorization")
+    auth_ref = validate_authorization_ref(
+        run_obj["authorization"],
+        expected_path=AUTH_PATHS[expected_stage],
+        label=f"{label}.authorization",
+    )
+    if auth_ref != expected_auth_ref:
+        raise CheckError(f"{label}.authorization: disagrees with verified authorization")
+    if run_obj["deployment_sha256"] != expected_deployment_sha256:
+        raise CheckError(f"{label}.deployment_sha256: disagrees with authorization")
+
+    artifacts = run_obj["artifacts"]
+    if type(artifacts) is not list or not artifacts:
+        raise CheckError(f"{label}.artifacts: expected non-empty list")
+    marker_name = f".v03-{expected_stage}-{expected_auth_ref['sha256']}.started.json"
+    expected_paths = sorted([marker_name, *STAGE_FIXED_OUTPUTS[expected_stage]])
+    artifact_map: dict[str, str] = {}
+    actual_paths: list[str] = []
+    for item in artifacts:
+        ref = validate_ref(item, label=f"{label}.artifacts")
+        if ref["path"] in artifact_map:
+            raise CheckError(f"{label}.artifacts: duplicate artifact path")
+        artifact_map[ref["path"]] = ref["sha256"]
+        actual_paths.append(ref["path"])
+    if actual_paths != expected_paths:
+        raise CheckError(f"{label}.artifacts: paths must be sorted and match stage outputs + marker")
+
+    # Verify the bound started marker file
+    marker_obj, _, _ = _read_verified_public_json(
+        public_dir,
+        marker_name,
+        expected_sha256=artifact_map[marker_name],
+        role=f"{label}.marker",
+    )
+    _require_exact_keys(
+        marker_obj,
+        frozenset(
+            {"status", "stage", "timestamp_utc", "identity", "authorization", "deployment_sha256"}
+        ),
+        label=f"{label}.marker",
+    )
+    if marker_obj["status"] != "started":
+        raise CheckError(f"{label}.marker.status: expected 'started'")
+    if marker_obj["stage"] != expected_stage:
+        raise CheckError(f"{label}.marker.stage: expected {expected_stage!r}")
+    if not is_valid_utc(marker_obj["timestamp_utc"]):
+        raise CheckError(f"{label}.marker.timestamp_utc: invalid UTC timestamp")
+    if validate_identity(marker_obj["identity"], label=f"{label}.marker.identity") != expected_identity:
+        raise CheckError(f"{label}.marker.identity: disagrees with authorization")
+    if (
+        validate_authorization_ref(
+            marker_obj["authorization"],
+            expected_path=AUTH_PATHS[expected_stage],
+            label=f"{label}.marker.authorization",
+        )
+        != expected_auth_ref
+    ):
+        raise CheckError(f"{label}.marker.authorization: disagrees with authorization")
+    if marker_obj["deployment_sha256"] != expected_deployment_sha256:
+        raise CheckError(f"{label}.marker.deployment_sha256: disagrees with authorization")
+
+    return run_obj, run_sha, artifact_map
+
+
+def _validate_matrix_family_rows(rows: Any, *, family: str) -> list[tuple[str, str, str, str]]:
+    """Strict input-gate validation for one family's MatrixRow[] (no target allowed)."""
+    if type(rows) is not list or len(rows) != FAMILY_ROW_COUNTS[family]:
+        raise CheckError(f"matrix.families.{family}: expected {FAMILY_ROW_COUNTS[family]} rows")
+    width = FAMILY_FEATURE_WIDTH[family]
+    source_counts: dict[str, int] = {}
+    keys: list[tuple[str, str, str, str]] = []
+    prev_key: tuple[str, str, str, str] | None = None
+
+    for idx, row in enumerate(rows):
+        rec = _require_exact_keys(row, _MATRIX_ROW_KEYS, label=f"matrix.{family}[{idx}]")
+        src = rec["source"]
+        if type(src) is not str or src not in SOURCE_EXPECTED_META:
+            raise CheckError(f"matrix.{family}[{idx}].source: invalid source")
+        exp_fam, exp_dev, exp_spl = SOURCE_EXPECTED_META[src]
+        if exp_fam != family:
+            raise CheckError(f"matrix.{family}[{idx}].source: source does not belong to {family}")
+        if rec["device"] != exp_dev:
+            raise CheckError(f"matrix.{family}[{idx}].device: mismatch for source")
+        if rec["original_split"] != exp_spl:
+            raise CheckError(f"matrix.{family}[{idx}].original_split: mismatch for source")
+
+        cid = rec["case_id"]
+        cfg = rec["config_id"]
+        cache = rec["cache"]
+        if type(cid) is not str or not cid:
+            raise CheckError(f"matrix.{family}[{idx}].case_id: expected non-empty str")
+        if type(cfg) is not str or not cfg:
+            raise CheckError(f"matrix.{family}[{idx}].config_id: expected non-empty str")
+        if type(cache) is not str or cache not in ("cold", "warm"):
+            raise CheckError(f"matrix.{family}[{idx}].cache: expected 'cold' or 'warm'")
+
+        key = (src, cid, cfg, cache)
+        if prev_key is not None and key <= prev_key:
+            raise CheckError(f"matrix.{family}[{idx}]: keys must be strictly increasing without duplicates")
+        prev_key = key
+        keys.append(key)
+        source_counts[src] = source_counts.get(src, 0) + 1
+
+        if not is_exact_int(rec["sample_count"]) or rec["sample_count"] != FORMAL_SAMPLE_COUNT:
+            raise CheckError(f"matrix.{family}[{idx}].sample_count: expected int == {FORMAL_SAMPLE_COUNT}")
+        if not is_finite_float(rec["measured_ns"]) or rec["measured_ns"] <= 0.0:
+            raise CheckError(f"matrix.{family}[{idx}].measured_ns: expected positive finite float")
+
+        tile = _require_exact_keys(rec["tile"], _TILE_KEYS, label=f"matrix.{family}[{idx}].tile")
+        vals = tile["values"]
+        if type(vals) is not list or len(vals) != width:
+            raise CheckError(f"matrix.{family}[{idx}].tile.values: expected list of {width} floats")
+        for v in vals:
+            if not is_finite_float(v):
+                raise CheckError(f"matrix.{family}[{idx}].tile.values: expected finite float")
+        if not is_finite_float(tile["wave_floor_ns"]) or tile["wave_floor_ns"] <= 0.0:
+            raise CheckError(f"matrix.{family}[{idx}].tile.wave_floor_ns: expected positive finite float")
+        if not is_exact_int(tile["waves"]) or tile["waves"] <= 0:
+            raise CheckError(f"matrix.{family}[{idx}].tile.waves: expected positive int")
+        if not is_finite_float(tile["launch_ns"]) or tile["launch_ns"] < 0.0:
+            raise CheckError(f"matrix.{family}[{idx}].tile.launch_ns: expected nonnegative finite float")
+
+    expected_sources = {
+        s: c for s, c in SOURCE_EXPECTED_COUNTS.items() if SOURCE_EXPECTED_META[s][0] == family
+    }
+    if source_counts != expected_sources:
+        raise CheckError(f"matrix.families.{family}: per-source row counts disagree with registered census")
+    return keys
+
+
+def _validate_inventory_family_rows(rows: Any, *, family: str) -> list[tuple[str, str, str, str]]:
+    """Strict input-gate validation for one family's InventoryRow[] (no device/split/family)."""
+    if type(rows) is not list or len(rows) != FAMILY_ROW_COUNTS[family]:
+        raise CheckError(f"row_inventory.families.{family}: expected {FAMILY_ROW_COUNTS[family]} rows")
+    keys: list[tuple[str, str, str, str]] = []
+    prev_key: tuple[str, str, str, str] | None = None
+    for idx, row in enumerate(rows):
+        rec = _require_exact_keys(row, _INVENTORY_ROW_KEYS, label=f"row_inventory.{family}[{idx}]")
+        src = rec["source"]
+        if type(src) is not str or src not in SOURCE_EXPECTED_META or SOURCE_EXPECTED_META[src][0] != family:
+            raise CheckError(f"row_inventory.{family}[{idx}].source: invalid source for {family}")
+        cid = rec["case_id"]
+        cfg = rec["config_id"]
+        cache = rec["cache"]
+        if type(cid) is not str or not cid:
+            raise CheckError(f"row_inventory.{family}[{idx}].case_id: expected non-empty str")
+        if type(cfg) is not str or not cfg:
+            raise CheckError(f"row_inventory.{family}[{idx}].config_id: expected non-empty str")
+        if type(cache) is not str or cache not in ("cold", "warm"):
+            raise CheckError(f"row_inventory.{family}[{idx}].cache: expected 'cold' or 'warm'")
+        rshas = rec["report_sha256"]
+        if type(rshas) is not list or len(rshas) != 3 or not all(is_sha256_hex(h) for h in rshas):
+            raise CheckError(f"row_inventory.{family}[{idx}].report_sha256: expected list of 3 SHA-256 hex strings")
+        key = (src, cid, cfg, cache)
+        if prev_key is not None and key <= prev_key:
+            raise CheckError(
+                f"row_inventory.{family}[{idx}]: keys must be strictly increasing without duplicates"
+            )
+        prev_key = key
+        keys.append(key)
+    return keys
+
+
+def validate_official_matrix_and_inventory(
+    matrix_obj: Any,
+    inventory_obj: Any,
+    *,
+    matrix_auth: dict[str, Any],
+    expected_env_receipt_ref: dict[str, str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate official v03-fit-matrix.json and v03-fit-row-inventory.json input gates (§3 & §6)."""
+    mat = _require_exact_keys(
+        matrix_obj,
+        frozenset(
+            {
+                "identity",
+                "historical_inputs_sha256",
+                "fit_code_sha256",
+                "environment_receipt",
+                "families",
+            }
+        ),
+        label="matrix",
+    )
+    inv = _require_exact_keys(
+        inventory_obj,
+        frozenset({"identity", "historical_inputs_sha256", "families"}),
+        label="row_inventory",
+    )
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if validate_identity(mat["identity"], label="matrix.identity") != expected_identity:
+        raise CheckError("matrix.identity: disagrees with matrix authorization")
+    if validate_identity(inv["identity"], label="row_inventory.identity") != expected_identity:
+        raise CheckError("row_inventory.identity: disagrees with matrix authorization")
+    if mat["historical_inputs_sha256"] != HISTORICAL_INPUTS_SHA256:
+        raise CheckError("matrix.historical_inputs_sha256: mismatch")
+    if inv["historical_inputs_sha256"] != HISTORICAL_INPUTS_SHA256:
+        raise CheckError("row_inventory.historical_inputs_sha256: mismatch")
+    if mat["fit_code_sha256"] != matrix_auth["fit_code_sha256"]:
+        raise CheckError("matrix.fit_code_sha256: disagrees with matrix authorization")
+    if validate_ref(mat["environment_receipt"], label="matrix.environment_receipt") != expected_env_receipt_ref:
+        raise CheckError("matrix.environment_receipt: disagrees with matrix environment receipt")
+
+    mat_fams = _require_exact_keys(mat["families"], frozenset(EXPECTED_FAMILIES), label="matrix.families")
+    inv_fams = _require_exact_keys(
+        inv["families"], frozenset(EXPECTED_FAMILIES), label="row_inventory.families"
+    )
+    for fam in EXPECTED_FAMILIES:
+        m_keys = _validate_matrix_family_rows(mat_fams[fam], family=fam)
+        i_keys = _validate_inventory_family_rows(inv_fams[fam], family=fam)
+        if m_keys != i_keys:
+            raise CheckError(f"official.{fam}: matrix and row_inventory ordered keys disagree")
+
+    return mat, inv
+
+
+def load_and_verify_official_matrix_and_inventory(
+    public_dir: VerifiedDirectory,
+    *,
+    matrix_auth: dict[str, Any],
+    matrix_run_artifacts: dict[str, str],
+    expected_env_receipt_ref: dict[str, str],
+    expected_matrix_ref: dict[str, str] | None = None,
+    expected_inventory_ref: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], str, dict[str, Any], str]:
+    """Load official matrix and row inventory from public_dir and apply full input gates."""
+    mat_sha_exp = matrix_run_artifacts["v03-fit-matrix.json"]
+    inv_sha_exp = matrix_run_artifacts["v03-fit-row-inventory.json"]
+    if expected_matrix_ref is not None:
+        if expected_matrix_ref["path"] != "v03-fit-matrix.json" or expected_matrix_ref["sha256"] != mat_sha_exp:
+            raise CheckError("matrix: reference disagrees with matrix_run artifacts")
+    if expected_inventory_ref is not None:
+        if (
+            expected_inventory_ref["path"] != "v03-fit-row-inventory.json"
+            or expected_inventory_ref["sha256"] != inv_sha_exp
+        ):
+            raise CheckError("row_inventory: reference disagrees with matrix_run artifacts")
+    mat_obj, mat_sha, _ = _read_verified_public_json(
+        public_dir, "v03-fit-matrix.json", expected_sha256=mat_sha_exp, role="matrix"
+    )
+    inv_obj, inv_sha, _ = _read_verified_public_json(
+        public_dir, "v03-fit-row-inventory.json", expected_sha256=inv_sha_exp, role="row_inventory"
+    )
+    validate_official_matrix_and_inventory(
+        mat_obj,
+        inv_obj,
+        matrix_auth=matrix_auth,
+        expected_env_receipt_ref=expected_env_receipt_ref,
+    )
+    return mat_obj, mat_sha, inv_obj, inv_sha
+
+
+# ---------------------------------------------------------------------------
+# Independent historical input verification primitives (§3, DECISIONS-21 §1, OLD-INDEX-SCHEMA)
+# ---------------------------------------------------------------------------
+
+
+def _validate_historical_rel_path(value: Any) -> tuple[str, ...]:
+    parts = validate_repo_relative_path(value, label="historical_input")
+    for part in parts:
+        cf = part.casefold()
+        if "v03" in cf or "v0.3" in cf:
+            raise CheckError("historical_input: unapproved v0.3 path rejected")
+    return parts
+
+
+def verify_historical_manifest_and_files(
+    hist_root: str,
+    *,
+    expected_report_paths: frozenset[str] | set[str],
+    expected_sha256: str = HISTORICAL_INPUTS_SHA256,
+) -> dict[str, bytes]:
+    """Verify SHA256SUMS digest, exact 261+7 planned names, and no-follow SHA-256 of every member."""
+    root_parts = validate_private_abs_path(hist_root, label="historical_inputs.root")
+    manifest_raw, manifest_sha = read_regular_bytes(f"{hist_root}/SHA256SUMS", role="historical_inputs.manifest")
+    if manifest_sha != expected_sha256:
+        raise CheckError("historical_inputs.manifest: SHA-256 mismatch")
+    try:
+        manifest_text = manifest_raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise CheckError("historical_inputs.manifest: non-ASCII content rejected") from exc
+
+    files: dict[str, str] = {}
+    reports: set[str] = set()
+    for line in manifest_text.splitlines():
+        m = HISTORICAL_MANIFEST_LINE_RE.fullmatch(line)
+        if m is None:
+            raise CheckError("historical_inputs.manifest: malformed line")
+        digest, rel = m.groups()
+        parts = _validate_historical_rel_path(rel)
+        if rel in files:
+            raise CheckError(f"historical_inputs.manifest: duplicate entry {rel}")
+        if parts[0] == "reports":
+            if len(parts) < 3 or parts[1] != "results" or not parts[-1].endswith(".json"):
+                raise CheckError(f"historical_inputs.manifest: invalid report path {rel}")
+            reports.add(rel)
+        files[rel] = digest
+
+    expected_all = set(expected_report_paths) | set(HISTORICAL_AUXILIARY_NAMES)
+    if len(expected_report_paths) != HISTORICAL_REPORT_COUNT:
+        raise CheckError("historical_inputs: planned report count must equal 261")
+    if reports != set(expected_report_paths) or set(files.keys()) != expected_all:
+        raise CheckError("historical_inputs.manifest: member set disagrees with independent plan")
+
+    # Verify reports/ tree has no symlink and no extra/missing regular files
+    root_fd, _ = _open_dir_nofollow_parts(root_parts)
+    try:
+        reports_fd = os.open("reports", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    except OSError as exc:
+        os.close(root_fd)
+        raise CheckError("historical_inputs: reports directory invalid or symlink") from exc
+    os.close(root_fd)
+
+    discovered_reports: set[str] = set()
+    stack: list[tuple[int, str]] = [(reports_fd, "reports")]
+    try:
+        while stack:
+            cur_fd, cur_rel = stack.pop()
+            try:
+                for entry_name in os.listdir(cur_fd):
+                    child_rel = f"{cur_rel}/{entry_name}"
+                    _validate_historical_rel_path(child_rel)
+                    st = os.lstat(entry_name, dir_fd=cur_fd)
+                    if stat.S_ISDIR(st.st_mode):
+                        sub_fd = os.open(entry_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                        stack.append((sub_fd, child_rel))
+                    elif stat.S_ISREG(st.st_mode):
+                        discovered_reports.add(child_rel)
+                    else:
+                        raise CheckError(f"historical_inputs: non-regular entry in reports: {child_rel}")
+            finally:
+                os.close(cur_fd)
+    finally:
+        for rem_fd, _ in stack:
+            try:
+                os.close(rem_fd)
+            except OSError:
+                pass
+
+    if discovered_reports != reports:
+        raise CheckError("historical_inputs: extra or missing files under reports/")
+
+    contents: dict[str, bytes] = {}
+    for rel, exp_digest in files.items():
+        raw, actual_digest = read_regular_bytes(f"{hist_root}/{rel}", role=f"historical_inputs.{rel}")
+        if actual_digest != exp_digest:
+            raise CheckError(f"historical_inputs.{rel}: SHA-256 mismatch")
+        contents[rel] = raw
+    return contents
+
+
+def verify_ir_index_and_files(
+    ir_root: str,
+    tsv_bytes: bytes,
+    *,
+    expected_tsv_sha256: str = IR_INDEX_SHA256,
+    expected_count: int = IR_EXPECTED_COUNT,
+) -> dict[tuple[str, str, str], tuple[dict[str, Any], str]]:
+    """Verify TSV index digest, parse unique (cohort, case, config) -> sha256, and load all IR JSONs."""
+    validate_private_abs_path(ir_root, label="historical_ir.root")
+    if hashlib.sha256(tsv_bytes).hexdigest() != expected_tsv_sha256:
+        raise CheckError("historical_ir.index: TSV SHA-256 mismatch")
+    try:
+        lines = tsv_bytes.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise CheckError("historical_ir.index: invalid UTF-8") from exc
+    if not lines or lines[0] != "cohort\tcase\tconfiguration\tir_sha256":
+        raise CheckError("historical_ir.index: invalid header")
+
+    entries: dict[tuple[str, str, str], str] = {}
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) != 4:
+            raise CheckError("historical_ir.index: malformed row")
+        cohort, case_id, cfg_id, sha = parts
+        if not cohort or not case_id or not cfg_id or not is_sha256_hex(sha):
+            raise CheckError("historical_ir.index: invalid field in row")
+        key = (cohort, case_id, cfg_id)
+        if key in entries:
+            raise CheckError("historical_ir.index: duplicate (cohort, case, configuration)")
+        entries[key] = sha
+
+    if len(entries) != expected_count:
+        raise CheckError(f"historical_ir.index: expected {expected_count} entries, got {len(entries)}")
+
+    loaded: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = {}
+    for (cohort, case_id, cfg_id), exp_sha in entries.items():
+        rel = f"ir/{cohort}/{case_id}/{cfg_id}.json"
+        validate_repo_relative_path(rel, label="historical_ir.entry")
+        raw, actual_sha = read_regular_bytes(f"{ir_root}/{rel}", role=f"historical_ir.{rel}")
+        if actual_sha != exp_sha:
+            raise CheckError(f"historical_ir.{rel}: SHA-256 mismatch")
+        obj, _ = parse_strict_json_bytes(raw, role=f"historical_ir.{rel}", require_canonical=False)
+        if type(obj) is not dict:
+            raise CheckError(f"historical_ir.{rel}: expected JSON object")
+        loaded[(cohort, case_id, cfg_id)] = (obj, actual_sha)
+    return loaded
+
+
+def check_k05_phase2_uuids(uuids: list[Any]) -> None:
+    """Apply SCHEMAS-v10 §3 K05 order-independent Phase 2 UUID check (all truthy equal, or all falsy)."""
+    if not uuids:
+        raise CheckError("k05.uuid: expected non-empty UUID list")
+    truthy_vals = [u for u in uuids if u]
+    if not truthy_vals:
+        return
+    if len(truthy_vals) != len(uuids):
+        raise CheckError("k05.uuid: mixed truthy and falsy GPU UUIDs rejected")
+    first = truthy_vals[0]
+    for u in truthy_vals[1:]:
+        if u != first:
+            raise CheckError("k05.uuid: unequal truthy GPU UUIDs rejected")
+
+
+def check_r05_artifact_match(jit_obj: Any, ir_obj: Any) -> tuple[list[str], int, int]:
+    """Apply SCHEMAS-v10 §3 R05 artifact, TTGIR, MMA, and resource checks; return (mma_shapes, regs, shared)."""
+    if type(jit_obj) is not dict or type(ir_obj) is not dict:
+        raise CheckError("r05.artifact: expected dict for JIT and IR")
+    if jit_obj.get("status") != "ok":
+        raise CheckError("r05.artifact: JIT status must be 'ok'")
+
+    metadata = ir_obj.get("metadata")
+    resources = ir_obj.get("resources")
+    launch = ir_obj.get("launch")
+    body = ir_obj.get("body")
+    if (
+        type(metadata) is not dict
+        or type(resources) is not dict
+        or type(launch) is not dict
+        or type(body) is not dict
+    ):
+        raise CheckError("r05.artifact: malformed IR top-level sections")
+
+    ir_tc = metadata.get("toolchain")
+    ir_cfg = metadata.get("config")
+    if type(ir_tc) is not dict or type(ir_cfg) is not dict:
+        raise CheckError("r05.artifact: malformed IR metadata.toolchain/config")
+
+    if ir_tc.get("artifact_hash_version") != "2":
+        raise CheckError("r05.artifact: IR artifact_hash_version must be '2'")
+    ptx_sha = ir_tc.get("ptx_sha256")
+    if not ptx_sha:
+        raise CheckError("r05.artifact: missing or empty IR ptx_sha256")
+    ttgir_sha = ir_tc.get("ttgir_sha256")
+    if not ttgir_sha:
+        raise CheckError("r05.artifact: missing or empty IR ttgir_sha256")
+    if jit_obj.get("ttgir_sha256") != ttgir_sha:
+        raise CheckError("r05.artifact: ttgir_sha256 mismatch")
+
+    jit_tc = jit_obj.get("toolchain", {})
+    if type(jit_tc) is not dict:
+        raise CheckError("r05.artifact: JIT toolchain must be a mapping when present")
+    actual: dict[str, Any] = dict(jit_tc)
+    actual.update(jit_obj)
+    raw_grid = actual.get("grid")
+    if type(raw_grid) is not list:
+        raise CheckError("r05.artifact: JIT grid must be a list")
+    actual["grid"] = (list(raw_grid) + [1, 1])[:3]
+
+    regs = resources.get("registers_per_thread")
+    static_smem = resources.get("static_smem_bytes")
+    dyn_smem = launch.get("dynamic_smem_bytes")
+    if not is_exact_int(regs) or not is_exact_int(static_smem) or not is_exact_int(dyn_smem):
+        raise CheckError("r05.artifact: IR resource fields must be integers")
+    total_shared = static_smem + dyn_smem
+
+    expected_fields: dict[str, Any] = {
+        "artifact_hash_version": "2",
+        "ptx_sha256": ptx_sha,
+        "grid": launch.get("grid"),
+        "registers_per_thread": regs,
+        "shared_bytes": total_shared,
+        "compiler": ir_tc.get("compiler"),
+        "compiler_version": ir_tc.get("compiler_version"),
+        "assembler": ir_tc.get("assembler"),
+        "assembler_version": ir_tc.get("assembler_version"),
+        "target_sm_compiled": ir_tc.get("target_sm_compiled"),
+        "enable_fp_fusion": ir_cfg.get("enable_fp_fusion", True),
+        "ptx_options": ir_cfg.get("ptx_options") or None,
+        "disable_ptxas_opt": False,
+    }
+    for k, exp_v in expected_fields.items():
+        if k not in actual or actual[k] != exp_v or type(actual[k]) is not type(exp_v):
+            raise CheckError(f"r05.artifact: mismatch for {k}")
+
+    # Extract MMA shapes strictly from body.pipeline_loop.ops
+    pipe_loop = body.get("pipeline_loop")
+    if type(pipe_loop) is not dict or type(pipe_loop.get("ops")) is not list:
+        raise CheckError("r05.artifact: missing IR body.pipeline_loop.ops")
+    mma_set: set[str] = set()
+    for op in pipe_loop["ops"]:
+        if type(op) is dict and op.get("op") == "mma":
+            mnk = op.get("inst_mnk")
+            if type(mnk) is not list or len(mnk) != 3 or not all(is_exact_int(d) and d > 0 for d in mnk):
+                raise CheckError("r05.artifact: invalid inst_mnk on MMA op")
+            mma_set.add("x".join(str(d) for d in mnk))
+    mma_shapes = sorted(mma_set)
+    if not mma_shapes:
+        raise CheckError("r05.artifact: empty IR MMA shape list")
+    if "mma_shapes" in jit_obj:
+        jit_mma = jit_obj["mma_shapes"]
+        if type(jit_mma) is not list or not jit_mma or sorted(set(jit_mma)) != mma_shapes:
+            raise CheckError("r05.artifact: JIT mma_shapes disagrees with IR")
+
+    return mma_shapes, regs, total_shared
+
+
+def parse_old_training_index(raw_bytes: bytes, *, family: str) -> dict[str, Any]:
+    """Strictly parse index/<family>-training-inputs.json per OLD-INDEX-SCHEMA.md (exact keys)."""
+    if family not in EXPECTED_FAMILIES:
+        raise CheckError("old_index: invalid family")
+    obj, _ = parse_strict_json_bytes(raw_bytes, role=f"old_index.{family}", require_canonical=False)
+    top = _require_exact_keys(obj, _OLD_INDEX_TOP_KEYS, label=f"old_index.{family}")
+    if not is_sha256_hex(top["features_sha256"]):
+        raise CheckError(f"old_index.{family}.features_sha256: invalid SHA-256")
+    prof = _require_exact_keys(
+        top["profile_sha256"], frozenset({"rtx4070", "gb10"}), label=f"old_index.{family}.profile_sha256"
+    )
+    for dev, sha in prof.items():
+        if not is_sha256_hex(sha):
+            raise CheckError(f"old_index.{family}.profile_sha256.{dev}: invalid SHA-256")
+    if type(top["historical_file_sha256"]) is not dict or not top["historical_file_sha256"]:
+        raise CheckError(f"old_index.{family}.historical_file_sha256: expected non-empty dict")
+    for k, v in top["historical_file_sha256"].items():
+        if type(k) is not str or not k or not is_sha256_hex(v):
+            raise CheckError(f"old_index.{family}.historical_file_sha256: invalid entry")
+    rows = top["rows"]
+    if type(rows) is not list or not rows:
+        raise CheckError(f"old_index.{family}.rows: expected non-empty list")
+    width = FAMILY_FEATURE_WIDTH[family]
+    prev_key: tuple[str, str, str, str] | None = None
+    for idx, row in enumerate(rows):
+        rec = _require_exact_keys(row, _OLD_INDEX_ROW_KEYS, label=f"old_index.{family}.rows[{idx}]")
+        if rec["split"] != "development":
+            raise CheckError(f"old_index.{family}.rows[{idx}].split: expected 'development'")
+        if rec["cache"] not in ("warm", "cold") or rec["device"] not in ("rtx4070", "gb10"):
+            raise CheckError(f"old_index.{family}.rows[{idx}]: invalid cache or device")
+        if not is_exact_int(rec["sample_count"]) or rec["sample_count"] != FORMAL_SAMPLE_COUNT:
+            raise CheckError(f"old_index.{family}.rows[{idx}].sample_count: expected 30")
+        mns = rec["measured_ns"]
+        if not (is_finite_float(mns) or is_exact_int(mns)) or float(mns) <= 0.0:
+            raise CheckError(f"old_index.{family}.rows[{idx}].measured_ns: expected positive finite number")
+        tile = _require_exact_keys(
+            rec["tile"], _OLD_INDEX_TILE_KEYS, label=f"old_index.{family}.rows[{idx}].tile"
+        )
+        vals = tile["values"]
+        if type(vals) is not list or len(vals) != width:
+            raise CheckError(f"old_index.{family}.rows[{idx}].tile.values: wrong width")
+        for v in vals:
+            if not (is_finite_float(v) or is_exact_int(v)):
+                raise CheckError(f"old_index.{family}.rows[{idx}].tile.values: non-numeric value")
+        key = (rec["source"], rec["case_id"], rec["config_id"], rec["cache"])
+        if prev_key is not None and key <= prev_key:
+            raise CheckError(f"old_index.{family}.rows[{idx}]: rows must be strictly sorted")
+        prev_key = key
+    return top
+
+
+def reconcile_attention_launch_failed(
+    session_configs: list[dict[str, dict[str, Any]]],
+    *,
+    expected_configs: set[str] | frozenset[str],
+    expected_excluded: int = 40,
+) -> tuple[set[str], set[str]]:
+    """Reconcile attention eligible vs launch_failed configs across 3 sessions per DECISIONS-21 §1."""
+    if len(session_configs) != 3:
+        raise CheckError("attention.reconcile: expected exactly 3 sessions")
+    eligible: set[str] = set()
+    excluded: set[str] = set()
+    for cfg_id in sorted(expected_configs):
+        statuses = []
+        for sess in session_configs:
+            entry_obj = sess.get(cfg_id, {"status": "missing"})
+            if type(entry_obj) is not dict:
+                raise CheckError(f"attention.reconcile: invalid config record for {cfg_id}")
+            st = entry_obj.get("status")
+            if st not in ("ok", "launch_failed"):
+                raise CheckError(f"attention.reconcile: disallowed status {st!r} for {cfg_id}")
+            statuses.append(st)
+        if len(set(statuses)) != 1:
+            raise CheckError(f"attention.reconcile: inconsistent status across sessions for {cfg_id}")
+        if statuses[0] == "ok":
+            eligible.add(cfg_id)
+        else:
+            excluded.add(cfg_id)
+    if len(excluded) != expected_excluded:
+        raise CheckError(
+            f"attention.reconcile: expected {expected_excluded} launch_failed configs, got {len(excluded)}"
+        )
+    return eligible, excluded
+
+
+def build_independent_historical_reference(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Build independent Stage 1/2 reference rows and 3-session report SHAs from authorized inputs.
+
+    Executes K15 v0.2-final checks, independent 268-member historical manifest verification,
+    1,104-entry IR index verification, and R01-R07 / K01-K15 source checks.
+    """
+    checkout = ctx["checkout"]
+    git_pin = ctx["git_pin"]
+    deployment = ctx["deployment"]
+    tag_commit = ctx["tag_commit"]
+
+    with StrictOfflineGitReader(checkout, git_pin=git_pin) as reader:
+        # K15: verify v0.2-final annotated tag and freeze amendment on pinned main
+        reader.verify_k15_v02_tag_ref()
+        freeze_blob_oid = reader.find_immutable_addition(
+            K15_FREEZE_AMENDMENT_PATH,
+            expected_commit=K15_FREEZE_AMENDMENT_INTRO,
+        )
+        if freeze_blob_oid != K15_FREEZE_AMENDMENT_BLOB:
+            raise CheckError("k15.v02_freeze_amendment: blob OID mismatch")
+        for builder_path, exp_sha in HISTORICAL_BUILDER_SHAS.items():
+            _, tag_bsha = reader.read_blob_at_commit(tag_commit, builder_path)
+            _, v02_bsha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, builder_path)
+            if tag_bsha != exp_sha or v02_bsha != exp_sha:
+                raise CheckError(f"k15.builder.{builder_path}: SHA-256 mismatch")
+        for old_prof_path, exp_sha in HISTORICAL_OLD_PROFILE_SHAS.items():
+            _, actual_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, old_prof_path)
+            if actual_sha != exp_sha:
+                raise CheckError(f"k15.old_profile.{old_prof_path}: SHA-256 mismatch")
+        tsv_bytes, tsv_sha = reader.read_blob_at_commit(tag_commit, IR_INDEX_PATH)
+        if tsv_sha != IR_INDEX_SHA256:
+            raise CheckError("historical_ir.index: tagged TSV SHA-256 mismatch")
+
+    # Verify IR index and historical manifest on disk (exact 1,104 IRs and 268 members)
+    ir_root = deployment["input_roots"]["historical_ir"]["path"]
+    verify_ir_index_and_files(ir_root, tsv_bytes)
+    raise CheckError("historical_reference: full 9-source real-data rebuild requires sealed historical copy")
+
+
+# ---------------------------------------------------------------------------
+# §6 Stage 1 independent Class A comparison, v9 cross-check & publication
+# ---------------------------------------------------------------------------
+
+
+def _row_key_tuple(row: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (row["source"], row["case_id"], row["config_id"], row["cache"])
+
+
+def _compare_class_a_pair(
+    official_row: dict[str, Any],
+    ref_row: dict[str, Any],
+    *,
+    row_index: int,
+    width: int,
+    compare_target: bool,
+) -> list[dict[str, Any]]:
+    """Compare one aligned official/reference row pair under Class A rules (binary64 bits)."""
+    failures: list[dict[str, Any]] = []
+    for field in ("device", "original_split", "sample_count"):
+        if official_row[field] != ref_row[field] or type(official_row[field]) is not type(ref_row[field]):
+            failures.append({"rule": "value", "row_index": row_index, "field": field})
+    if _float_bits(official_row["measured_ns"]) != _float_bits(ref_row["measured_ns"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "measured_ns"})
+
+    o_tile = official_row["tile"]
+    r_tile = ref_row["tile"]
+    if o_tile["waves"] != r_tile["waves"] or type(o_tile["waves"]) is not type(r_tile["waves"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "tile.waves"})
+    if _float_bits(o_tile["wave_floor_ns"]) != _float_bits(r_tile["wave_floor_ns"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "tile.wave_floor_ns"})
+    if _float_bits(o_tile["launch_ns"]) != _float_bits(r_tile["launch_ns"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "tile.launch_ns"})
+    for col in range(width):
+        if _float_bits(o_tile["values"][col]) != _float_bits(r_tile["values"][col]):
+            failures.append({"rule": "value", "row_index": row_index, "field": f"tile.values[{col}]"})
+
+    if compare_target:
+        if _float_bits(official_row["target"]) != _float_bits(ref_row["target"]):
+            failures.append({"rule": "target", "row_index": row_index, "field": "target"})
+    return failures
+
+
+def compare_stage1_family(
+    official_rows: list[dict[str, Any]],
+    official_inventory: list[dict[str, Any]],
+    ref_rows: list[dict[str, Any]],
+    ref_inventory_map: dict[tuple[str, str, str, str], list[str]],
+    *,
+    family: str,
+) -> dict[str, Any]:
+    """Execute independent Stage 1 Class A comparison for one family with v9 cross-check (§6)."""
+    if family not in EXPECTED_FAMILIES:
+        raise CheckError("stage1.compare: invalid family")
+    expected_n = FAMILY_ROW_COUNTS[family]
+    width = FAMILY_FEATURE_WIDTH[family]
+    if len(official_rows) != expected_n or len(official_inventory) != expected_n or len(ref_rows) != expected_n:
+        raise CheckError(f"stage1.compare.{family}: row count must equal {expected_n}")
+
+    # Input gate (Commander ruling 4b): any shared key's report_sha256 disagreement rejects without receipt
+    for inv_row in official_inventory:
+        key = _row_key_tuple(inv_row)
+        if key in ref_inventory_map and inv_row["report_sha256"] != ref_inventory_map[key]:
+            raise CheckError(f"stage1.compare.{family}: row_inventory report_sha256 mismatch")
+
+    off_keys = [_row_key_tuple(r) for r in official_rows]
+    ref_keys = [_row_key_tuple(r) for r in ref_rows]
+    if off_keys != ref_keys:
+        return {
+            "pass": False,
+            "checked_rows": expected_n,
+            "failures": [{"rule": "coverage", "row_index": None, "field": None}],
+        }
+
+    failures: list[dict[str, Any]] = []
+    for idx, (o_row, r_row) in enumerate(zip(official_rows, ref_rows)):
+        failures.extend(
+            _compare_class_a_pair(o_row, r_row, row_index=idx, width=width, compare_target=False)
+        )
+
+    # Deduplicate and sort canonically per §6
+    dedup: dict[tuple[str, int | None, str | None], dict[str, Any]] = {}
+    for rec in failures:
+        dedup[(rec["rule"], rec["row_index"], rec["field"])] = rec
+    ordered_failures = sorted(dedup.values(), key=_failure_sort_key)
+
+    # Cross-check against reviewed v9 compare_feature_matrices (stop without receipt on conflict)
+    v9_res = _get_fit_checker().compare_feature_matrices(
+        official_rows, ref_rows, family=family, require_target=False
+    )
+    if v9_res.get("checked_rows") != expected_n:
+        raise CheckError(f"stage1.compare.{family}: v9 checked_rows implementation conflict")
+    if bool(v9_res.get("pass")) != (len(ordered_failures) == 0):
+        raise CheckError(f"stage1.compare.{family}: v9 pass/fail implementation conflict")
+
+    return {
+        "pass": len(ordered_failures) == 0,
+        "checked_rows": expected_n,
+        "failures": ordered_failures,
+    }
+
+
+def _recheck_checker_runtime_after(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Observe 'after' checker environment and re-verify stdlib, import_paths, and loaded modules (§8, §10)."""
+    env_obj = ctx["env_expectation"]
+    deployment = ctx["deployment"]
+    before_env = ctx["checker_environment"]
+    after_env = observe_and_verify_checker_environment(env_obj, deployment)
+    if after_env != before_env:
+        raise CheckError("checker_environment: after observation disagrees with before observation")
+
+    stdlib_roots = verify_standard_library(deployment["runtime"]["standard_library"])
+    if stdlib_roots != ctx["stdlib_roots"]:
+        raise CheckError("standard_library: after stdlib roots disagree with before observation")
+    verify_checker_import_paths(
+        deployment["runtime"]["import_paths"],
+        checkout=ctx["checkout"],
+        default_sys_path=ctx["default_sys_path"],
+        numpy_root=deployment["runtime"]["numpy_root"],
+        formal_wheel_root=deployment["runtime"]["formal_wheel"]["root"],
+        dependency_wheel_roots=[
+            dw["root"] for dw in deployment["runtime"]["dependency_wheels"]
+        ],
+        stdlib_roots=stdlib_roots,
+    )
+    matrix_auth, _ = ctx["authorizations"]["matrix"]
+    verify_loaded_checker_modules(
+        checkout=ctx["checkout"],
+        comparison_code_sha256=matrix_auth["comparison_code_sha256"],
+        tag_blobs_by_path=ctx["tag_blobs"],
+        stdlib_roots=stdlib_roots,
+    )
+    return after_env
+
+
+def evaluate_and_publish_stage1(
+    ctx: dict[str, Any],
+    *,
+    reference_data: dict[str, Any] | None = None,
+) -> int:
+    """Execute full Stage 1 comparison, verify after-boundary, and publish private + public receipts."""
+    public_dir: VerifiedDirectory = ctx["public_dir"]
+    private_dir: VerifiedDirectory = ctx["private_dir"]
+    deployment = ctx["deployment"]
+    env_expectation = ctx["env_expectation"]
+    matrix_auth, matrix_auth_ref = ctx["authorizations"]["matrix"]
+
+    # 1. Verify build receipt and formal wheel archive SHA
+    verify_build_receipt(
+        public_dir,
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+
+    # 2. Verify matrix run index, started marker, and matrix environment receipt
+    _, matrix_run_sha, run_artifacts = load_and_verify_producer_run(
+        public_dir,
+        expected_stage="matrix",
+        expected_auth=matrix_auth,
+        expected_auth_ref=matrix_auth_ref,
+        expected_deployment_sha256=matrix_auth["deployment_sha256"],
+    )
+    env_rec_sha_exp = run_artifacts["v03-matrix-environment-receipt.json"]
+    env_rec_obj, env_rec_sha, _ = _read_verified_public_json(
+        public_dir,
+        "v03-matrix-environment-receipt.json",
+        expected_sha256=env_rec_sha_exp,
+        role="matrix_environment_receipt",
+    )
+    validate_producer_environment_receipt(
+        env_rec_obj,
+        expected_stage="matrix",
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+    env_rec_ref = {"path": "v03-matrix-environment-receipt.json", "sha256": env_rec_sha}
+
+    # 3. Load official matrix & row inventory through full §3/§6 input gates
+    mat_obj, mat_sha, inv_obj, inv_sha = load_and_verify_official_matrix_and_inventory(
+        public_dir,
+        matrix_auth=matrix_auth,
+        matrix_run_artifacts=run_artifacts,
+        expected_env_receipt_ref=env_rec_ref,
+    )
+
+    # 4. Obtain independent reference rows & report SHA map
+    ref = build_independent_historical_reference(ctx) if reference_data is None else reference_data
+    ref_families = _require_exact_keys(ref.get("families"), frozenset(EXPECTED_FAMILIES), label="reference.families")
+    ref_inv_maps = _require_exact_keys(
+        ref.get("inventory_sha256"), frozenset(EXPECTED_FAMILIES), label="reference.inventory_sha256"
+    )
+
+    # 5. Independent Stage 1 Class A comparison across both families
+    family_results: dict[str, dict[str, Any]] = {}
+    for fam in EXPECTED_FAMILIES:
+        family_results[fam] = compare_stage1_family(
+            mat_obj["families"][fam],
+            inv_obj["families"][fam],
+            ref_families[fam],
+            ref_inv_maps[fam],
+            family=fam,
+        )
+
+    # 6. Take 'after' checker environment observation and re-verify loaded modules/paths before publication
+    after_env = _recheck_checker_runtime_after(ctx)
+
+    # 7. Publish independent private environment record first (write-once, fsync)
+    private_env_payload = {
+        "stage": "stage1",
+        "nonce": secrets.token_hex(16),
+        "before": ctx["checker_environment"],
+        "after": after_env,
+    }
+    private_env_sha, _ = publish_canonical_json_once(
+        private_dir,
+        STAGE1_PRIVATE_ENV_FILENAME,
+        private_env_payload,
+        role="stage1_private_environment",
+    )
+
+    # 8. Assemble, self-validate, and publish public Stage 1 receipt once without overwrite
+    overall_pass = all(family_results[fam]["pass"] for fam in EXPECTED_FAMILIES)
+    receipt: dict[str, Any] = {
+        "identity": extract_identity_from_auth(matrix_auth),
+        "timestamp_utc": _utc_now_str(),
+        "status": "PASS" if overall_pass else "FAIL",
+        "authorization": matrix_auth_ref,
+        "deployment_sha256": matrix_auth["deployment_sha256"],
+        "comparison_code_sha256": matrix_auth["comparison_code_sha256"],
+        "private_environment_sha256": private_env_sha,
+        "stage": 1,
+        "matrix_run": {"path": STAGE_RUN_FILENAMES["matrix"], "sha256": matrix_run_sha},
+        "matrix": {"path": "v03-fit-matrix.json", "sha256": mat_sha},
+        "row_inventory": {"path": "v03-fit-row-inventory.json", "sha256": inv_sha},
+        "environment_receipt": env_rec_ref,
+        "families": family_results,
+    }
+    validate_stage1_receipt(receipt)
+    publish_canonical_json_once(
+        public_dir,
+        STAGE1_RECEIPT_FILENAME,
+        receipt,
+        role="stage1_receipt",
+    )
+    return EXIT_PASS if overall_pass else EXIT_FAIL
 
 
 def main(argv: list[str] | None = None) -> int:

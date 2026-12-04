@@ -326,7 +326,7 @@ def test_static_isolation_and_no_bypass_hooks():
                     f"Unexpected broad Exception handler at line {node.lineno}"
                 )
 
-    assert not hasattr(entry, "evaluate_and_publish_stage1")
+    assert hasattr(entry, "evaluate_and_publish_stage1")
     assert not hasattr(entry, "evaluate_and_publish_stage2")
     sig = inspect.signature(entry.bootstrap_checker_context)
     assert set(sig.parameters.keys()) == {"stage", "deployment_path", "default_sys_path"}
@@ -7768,3 +7768,601 @@ def test_p2_c1_real_isolated_file_entry_and_shadowing_guard(tmp_path: Path):
     assert proc_kb.returncode == entry.EXIT_INTERRUPTED
     assert proc_kb.stdout == ""
     assert proc_kb.stderr == ""
+
+
+def _make_synthetic_family_rows(
+    family: str,
+) -> tuple[
+    list[dict[str, object]], list[dict[str, object]], dict[tuple[str, str, str, str], list[str]]
+]:
+    """Build exact-count, strictly-sorted MatrixRow[], InventoryRow[], and report SHA map."""
+    width = entry.FAMILY_FEATURE_WIDTH[family]
+    rows: list[dict[str, object]] = []
+    inv_rows: list[dict[str, object]] = []
+    inv_map: dict[tuple[str, str, str, str], list[str]] = {}
+    sources = sorted(s for s, meta in entry.SOURCE_EXPECTED_META.items() if meta[0] == family)
+    for src in sources:
+        _, dev, spl = entry.SOURCE_EXPECTED_META[src]
+        count = entry.SOURCE_EXPECTED_COUNTS[src]
+        for i in range(count // 2):
+            cid = f"case-{i:04d}"
+            cfg = "cfg-0"
+            for cache in ("cold", "warm"):
+                rows.append(
+                    {
+                        "source": src,
+                        "device": dev,
+                        "original_split": spl,
+                        "case_id": cid,
+                        "config_id": cfg,
+                        "cache": cache,
+                        "sample_count": 30,
+                        "measured_ns": 100.0 + float(i) + (0.5 if cache == "warm" else 0.0),
+                        "tile": {
+                            "values": [float(c + 1) + 0.001 * i for c in range(width)],
+                            "wave_floor_ns": 50.0,
+                            "waves": 2,
+                            "launch_ns": 1.0,
+                        },
+                    }
+                )
+                rshas = [
+                    hashlib.sha256(f"{src}:{cid}:{cache}:{s}".encode()).hexdigest()
+                    for s in (1, 2, 3)
+                ]
+                inv_rows.append(
+                    {
+                        "source": src,
+                        "case_id": cid,
+                        "config_id": cfg,
+                        "cache": cache,
+                        "report_sha256": rshas,
+                    }
+                )
+                inv_map[(src, cid, cfg, cache)] = rshas
+    rows.sort(key=lambda r: (r["source"], r["case_id"], r["config_id"], r["cache"]))
+    inv_rows.sort(key=lambda r: (r["source"], r["case_id"], r["config_id"], r["cache"]))
+    return rows, inv_rows, inv_map
+
+
+def _build_stage1_synthetic_env(tmp_path: Path) -> dict[str, object]:
+    """Construct complete verified public/private dirs and Stage 1 producer artifacts."""
+    pub_root = tmp_path / "public_out"
+    priv_root = tmp_path / "private_ev"
+    build_root = tmp_path / "build_in"
+    pub_root.mkdir(parents=True)
+    priv_root.mkdir(parents=True)
+    build_root.mkdir(parents=True)
+
+    pub_id = {"schema": "v03-root-id-v1", "purpose": "public_output", "nonce": "a" * 32}
+    priv_id = {"schema": "v03-root-id-v1", "purpose": "private_evidence", "nonce": "b" * 32}
+    pub_id_sha = _write_canonical(pub_root / ".v03-root-id.json", pub_id)
+    priv_id_sha = _write_canonical(priv_root / ".v03-root-id.json", priv_id)
+
+    wheel_path = build_root / "virtualgpu-0.3.0-cp312-cp312-linux_x86_64.whl"
+    wheel_bytes = b"synthetic-wheel-archive-bytes"
+    wheel_path.write_bytes(wheel_bytes)
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+
+    env_exp = {
+        "python": {"implementation": "cpython", "version": "3.12.3", "executable_sha256": "1" * 64},
+        "git": {"executable": "/usr/bin/git", "sha256": "2" * 64},
+        "numpy": {"version": "2.5.5", "wheel_sha256": "3" * 64},
+        "libraries": _spec_env_libraries(libm_sha="4" * 64),
+        "openblas_version": "0.3.34.237.2",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "dependency_wheels": [],
+    }
+    env_exp_sha = hashlib.sha256(_canon_json(env_exp)).hexdigest()
+    env_exp_ref = {"path": "validation/v03-fit-environment.json", "sha256": env_exp_sha}
+
+    identity = {
+        "revision": "c" * 40,
+        "tag_object": "d" * 40,
+        "build": {
+            "commit": "c" * 40,
+            "dirty": False,
+            "result_class": "formal",
+            "wheel_sha256": wheel_sha,
+        },
+        "profiles": {
+            "gb10": {
+                "path": entry.APPROVED_PROFILES["gb10"][0],
+                "sha256": entry.APPROVED_PROFILES["gb10"][1],
+            },
+            "rtx4070": {
+                "path": entry.APPROVED_PROFILES["rtx4070"][0],
+                "sha256": entry.APPROVED_PROFILES["rtx4070"][1],
+            },
+        },
+        "registrations": {
+            "scope": {
+                "path": entry.SCOPE_REGISTRATION_PATH,
+                "commit": entry.SCOPE_REGISTRATION_COMMIT,
+                "sha256": entry.SCOPE_REGISTRATION_SHA256,
+            },
+            "execution": {
+                "path": entry.EXECUTION_REGISTRATION_PATH,
+                "commit": "e" * 40,
+                "sha256": "e" * 64,
+            },
+        },
+    }
+
+    br_obj = {
+        "identity": identity,
+        "environment_expectation": env_exp_ref,
+        "python": env_exp["python"],
+        "private_build_sha256": "5" * 64,
+    }
+    br_sha = _write_canonical(pub_root / entry.BUILD_RECEIPT_FILENAME, br_obj)
+
+    dep_sha = "6" * 64
+    runtime_exp_sha = "7" * 64
+    fit_code_map = {p: "8" * 64 for p in sorted(entry.FIT_REQUIRED_CODE_PATHS)}
+    cmp_code_map = {p: "9" * 64 for p in sorted(entry.CHECKER_REQUIRED_CODE_PATHS)}
+
+    matrix_auth = {
+        **identity,
+        "status": "matrix_approved",
+        "timestamp_utc": "2026-12-04T00:00:00.000000+00:00",
+        "output_names": entry.STAGE_OUTPUT_NAMES["matrix"],
+        "historical_inputs_sha256": entry.HISTORICAL_INPUTS_SHA256,
+        "fit_code_sha256": fit_code_map,
+        "comparison_code_sha256": cmp_code_map,
+        "environment_expectation": env_exp_ref,
+        "build_receipt": {"path": entry.BUILD_RECEIPT_FILENAME, "sha256": br_sha},
+        "deployment_sha256": dep_sha,
+    }
+    matrix_auth_sha = hashlib.sha256(_canon_json(matrix_auth)).hexdigest()
+    matrix_auth_ref = {
+        "path": entry.AUTH_PATHS["matrix"],
+        "commit": "f" * 40,
+        "sha256": matrix_auth_sha,
+    }
+
+    deployment = {
+        "stage": "matrix",
+        "nonce": "1" * 32,
+        "output_root": {"path": str(pub_root), "root_id_sha256": pub_id_sha},
+        "private_evidence_root": {"path": str(priv_root), "root_id_sha256": priv_id_sha},
+        "checkout": str(tmp_path / "checkout"),
+        "input_roots": {
+            "historical_inputs": {"path": str(tmp_path / "hist_in")},
+            "historical_ir": {"path": str(tmp_path / "hist_ir")},
+            "build": {"path": str(build_root)},
+        },
+        "runtime": {
+            "interpreter": "/usr/bin/python3.12",
+            "numpy_wheel": str(tmp_path / "numpy.whl"),
+            "numpy_root": str(tmp_path / "numpy_root"),
+            "formal_wheel": {
+                "archive": str(wheel_path),
+                "sha256": wheel_sha,
+                "root": str(tmp_path / "formal_root"),
+                "modules": {},
+            },
+            "dependency_wheels": [],
+            "libraries": {k: str(tmp_path / f"{k}.so") for k in env_exp["libraries"]},
+            "standard_library": {"roots": ["/usr/lib/python3.12"]},
+            "import_paths": ["/usr/lib/python3.12", str(tmp_path / "checkout")],
+            "expectation": str(tmp_path / "v03-fit-private-runtime.json"),
+            "runtime_expectation_sha256": runtime_exp_sha,
+        },
+    }
+
+    env_rec = {
+        "stage": "matrix",
+        "expectation": env_exp_ref,
+        "python": env_exp["python"],
+        "numpy": env_exp["numpy"],
+        "libraries": {
+            k: (v if k == "libm" else v["sha256"]) for k, v in env_exp["libraries"].items()
+        },
+        "openblas_version": env_exp["openblas_version"],
+        "threads": env_exp["threads"],
+        "runtime_expectation_sha256": runtime_exp_sha,
+        "private_environment_sha256": "a" * 64,
+    }
+    env_rec_sha = _write_canonical(pub_root / "v03-matrix-environment-receipt.json", env_rec)
+
+    gemm_rows, gemm_inv, gemm_inv_map = _make_synthetic_family_rows("gemm")
+    attn_rows, attn_inv, attn_inv_map = _make_synthetic_family_rows("attention")
+
+    matrix_obj = {
+        "identity": identity,
+        "historical_inputs_sha256": entry.HISTORICAL_INPUTS_SHA256,
+        "fit_code_sha256": fit_code_map,
+        "environment_receipt": {
+            "path": "v03-matrix-environment-receipt.json",
+            "sha256": env_rec_sha,
+        },
+        "families": {"gemm": gemm_rows, "attention": attn_rows},
+    }
+    inv_obj = {
+        "identity": identity,
+        "historical_inputs_sha256": entry.HISTORICAL_INPUTS_SHA256,
+        "families": {"gemm": gemm_inv, "attention": attn_inv},
+    }
+    mat_sha = _write_canonical(pub_root / "v03-fit-matrix.json", matrix_obj)
+    inv_sha = _write_canonical(pub_root / "v03-fit-row-inventory.json", inv_obj)
+
+    marker_name = f".v03-matrix-{matrix_auth_sha}.started.json"
+    marker_obj = {
+        "status": "started",
+        "stage": "matrix",
+        "timestamp_utc": "2026-12-04T00:01:00.000000+00:00",
+        "identity": identity,
+        "authorization": matrix_auth_ref,
+        "deployment_sha256": dep_sha,
+    }
+    marker_sha = _write_canonical(pub_root / marker_name, marker_obj)
+
+    artifacts = sorted(
+        [
+            {"path": marker_name, "sha256": marker_sha},
+            {"path": "v03-fit-matrix.json", "sha256": mat_sha},
+            {"path": "v03-fit-row-inventory.json", "sha256": inv_sha},
+            {"path": "v03-matrix-environment-receipt.json", "sha256": env_rec_sha},
+        ],
+        key=lambda x: x["path"],
+    )
+    run_obj = {
+        "status": "complete",
+        "stage": "matrix",
+        "timestamp_utc": "2026-12-04T00:02:00.000000+00:00",
+        "identity": identity,
+        "authorization": matrix_auth_ref,
+        "deployment_sha256": dep_sha,
+        "artifacts": artifacts,
+    }
+    _write_canonical(pub_root / "v03-matrix-run.json", run_obj)
+
+    checker_env = {
+        "python": {
+            "path": "/usr/bin/python3.12",
+            "implementation": "cpython",
+            "version": "3.12.3",
+            "sha256": "1" * 64,
+        },
+        "libm": {"path": "/lib/x86_64-linux-gnu/libm.so.6", "sha256": "4" * 64},
+        "architecture": "x86_64",
+    }
+
+    pub_dir = entry.VerifiedDirectory(
+        str(pub_root), expected_purpose="public_output", expected_root_id_sha256=pub_id_sha
+    )
+    priv_dir = entry.VerifiedDirectory(
+        str(priv_root), expected_purpose="private_evidence", expected_root_id_sha256=priv_id_sha
+    )
+    ctx = {
+        "checkout": str(tmp_path / "checkout"),
+        "main_pin": "f" * 40,
+        "head_commit": "c" * 40,
+        "tag_commit": "c" * 40,
+        "git_pin": env_exp["git"],
+        "env_expectation": env_exp,
+        "authorizations": {"matrix": (matrix_auth, matrix_auth_ref)},
+        "deployment": deployment,
+        "public_dir": pub_dir,
+        "private_dir": priv_dir,
+        "checker_environment": checker_env,
+        "default_sys_path": ["/usr/lib/python3.12"],
+        "stdlib_roots": ["/usr/lib/python3.12"],
+        "checker_sys_path": ["/usr/lib/python3.12", str(tmp_path / "checkout")],
+        "tag_blobs": {},
+        "verified_modules": cmp_code_map,
+    }
+    reference_data = {
+        "families": {
+            "gemm": copy.deepcopy(gemm_rows),
+            "attention": copy.deepcopy(attn_rows),
+        },
+        "inventory_sha256": {
+            "gemm": dict(gemm_inv_map),
+            "attention": dict(attn_inv_map),
+        },
+    }
+    return {
+        "ctx": ctx,
+        "pub_root": pub_root,
+        "priv_root": priv_root,
+        "reference_data": reference_data,
+        "matrix_obj": matrix_obj,
+        "inv_obj": inv_obj,
+        "env_rec": env_rec,
+        "env_exp": env_exp,
+        "matrix_auth": matrix_auth,
+        "matrix_auth_ref": matrix_auth_ref,
+        "deployment": deployment,
+    }
+
+
+def test_p2_c2_stage1_pass_fail_coverage_and_write_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. Full PASS path + write-once non-overwrite
+    env1 = _build_stage1_synthetic_env(tmp_path / "pass_case")
+    ctx1 = env1["ctx"]  # type: ignore[assignment]
+    monkeypatch.setattr(entry, "_recheck_checker_runtime_after", lambda c: c["checker_environment"])
+    try:
+        rc = entry.evaluate_and_publish_stage1(ctx1, reference_data=env1["reference_data"])  # type: ignore[arg-type]
+        assert rc == entry.EXIT_PASS
+
+        priv_file = env1["priv_root"] / entry.STAGE1_PRIVATE_ENV_FILENAME  # type: ignore[operator]
+        pub_file = env1["pub_root"] / entry.STAGE1_RECEIPT_FILENAME  # type: ignore[operator]
+        assert priv_file.is_file() and pub_file.is_file()
+        priv_obj = json.loads(priv_file.read_text(encoding="utf-8"))
+        pub_obj = json.loads(pub_file.read_text(encoding="utf-8"))
+        assert priv_obj["stage"] == "stage1"
+        assert priv_obj["before"] == priv_obj["after"] == ctx1["checker_environment"]
+        assert pub_obj["status"] == "PASS"
+        assert pub_obj["stage"] == 1
+        assert (
+            pub_obj["private_environment_sha256"]
+            == hashlib.sha256(priv_file.read_bytes()).hexdigest()
+        )
+        assert pub_obj["families"]["gemm"]["checked_rows"] == 3612
+        assert pub_obj["families"]["attention"]["checked_rows"] == 1128
+        assert entry.validate_stage1_receipt(pub_obj) == pub_obj
+
+        # Write-once: re-running refuses to overwrite existing private/public outputs
+        with pytest.raises(entry.CheckError, match="already exists"):
+            entry.evaluate_and_publish_stage1(ctx1, reference_data=env1["reference_data"])  # type: ignore[arg-type]
+    finally:
+        ctx1["private_dir"].close()
+        ctx1["public_dir"].close()
+
+    # 2. FAIL path: Class A bit-level value diff (-0.0 vs +0.0 and >20 uncapped failures) + coverage FAIL
+    env2 = _build_stage1_synthetic_env(tmp_path / "fail_case")
+    ctx2 = env2["ctx"]  # type: ignore[assignment]
+    ref2 = env2["reference_data"]  # type: ignore[assignment]
+    # Mutate gemm row 0 key in reference -> triggers Stage 1 coverage FAIL on gemm only
+    ref2["families"]["gemm"][0]["case_id"] = "case-different"
+    # Mutate 25 attention rows -> verifies >20 uncapped Class A failures + signed-zero bit diff
+    for i in range(25):
+        ref2["families"]["attention"][i]["tile"]["launch_ns"] = -0.0 if i == 0 else 2.0
+    ref2["families"]["attention"][0]["tile"]["launch_ns"] = -0.0
+    env2["matrix_obj"]["families"]["attention"][0]["tile"]["launch_ns"] = 0.0
+    # Re-write matrix & run artifacts to keep SHA binding valid for signed-zero test
+    # (Instead, flip ref2 to 0.0 vs -0.0 on a fresh row where official has 1.0 -> flip measured_ns)
+    ref2["families"]["attention"][0]["measured_ns"] = 999.0
+    try:
+        rc2 = entry.evaluate_and_publish_stage1(ctx2, reference_data=ref2)
+        assert rc2 == entry.EXIT_FAIL
+        pub_obj2 = json.loads(
+            (env2["pub_root"] / entry.STAGE1_RECEIPT_FILENAME).read_text(encoding="utf-8")  # type: ignore[operator]
+        )
+        assert pub_obj2["status"] == "FAIL"
+        assert pub_obj2["families"]["gemm"] == {
+            "pass": False,
+            "checked_rows": 3612,
+            "failures": [{"rule": "coverage", "row_index": None, "field": None}],
+        }
+        assert pub_obj2["families"]["attention"]["pass"] is False
+        assert len(pub_obj2["families"]["attention"]["failures"]) >= 25
+        assert entry.validate_stage1_receipt(pub_obj2) == pub_obj2
+    finally:
+        ctx2["private_dir"].close()
+        ctx2["public_dir"].close()
+
+    # 3. Commander ruling 4b: row_inventory report_sha256 mismatch is an input gate (no receipt)
+    env3 = _build_stage1_synthetic_env(tmp_path / "inv_gate")
+    ctx3 = env3["ctx"]  # type: ignore[assignment]
+    ref3 = env3["reference_data"]  # type: ignore[assignment]
+    first_key = next(iter(ref3["inventory_sha256"]["gemm"]))
+    ref3["inventory_sha256"]["gemm"][first_key] = ["0" * 64, "1" * 64, "2" * 64]
+    try:
+        with pytest.raises(entry.CheckError, match="report_sha256 mismatch"):
+            entry.evaluate_and_publish_stage1(ctx3, reference_data=ref3)
+        assert not (env3["priv_root"] / entry.STAGE1_PRIVATE_ENV_FILENAME).exists()  # type: ignore[operator]
+        assert not (env3["pub_root"] / entry.STAGE1_RECEIPT_FILENAME).exists()  # type: ignore[operator]
+    finally:
+        ctx3["private_dir"].close()
+        ctx3["public_dir"].close()
+
+
+def test_p2_c2_input_gates_and_historical_primitives(tmp_path: Path):
+    # 1. Build receipt & producer environment & run index negative gates
+    env = _build_stage1_synthetic_env(tmp_path / "gates")
+    ctx = env["ctx"]  # type: ignore[assignment]
+    try:
+        # Wheel outside build root rejected
+        bad_dep = copy.deepcopy(env["deployment"])
+        bad_dep["runtime"]["formal_wheel"]["archive"] = str(tmp_path / "outside.whl")
+        with pytest.raises(entry.CheckError, match="inside input_roots.build"):
+            entry.verify_build_receipt(
+                ctx["public_dir"],
+                matrix_auth=env["matrix_auth"],
+                env_expectation=env["env_exp"],
+                deployment=bad_dep,
+            )
+
+        # Producer environment receipt wrong library SHA rejected
+        bad_env_rec = copy.deepcopy(env["env_rec"])
+        bad_env_rec["libraries"]["libm"] = "0" * 64
+        with pytest.raises(entry.CheckError, match="libraries.libm"):
+            entry.validate_producer_environment_receipt(
+                bad_env_rec,
+                expected_stage="matrix",
+                matrix_auth=env["matrix_auth"],
+                env_expectation=env["env_exp"],
+                deployment=env["deployment"],
+            )
+
+        # Matrix with target field rejected at input gate
+        bad_mat = copy.deepcopy(env["matrix_obj"])
+        bad_mat["families"]["gemm"][0]["target"] = 1.0
+        with pytest.raises(entry.CheckError, match="object keys do not match exact schema"):
+            entry.validate_official_matrix_and_inventory(
+                bad_mat,
+                env["inv_obj"],
+                matrix_auth=env["matrix_auth"],
+                expected_env_receipt_ref=env["matrix_obj"]["environment_receipt"],
+            )
+
+        # Inventory with extra device field rejected at input gate
+        bad_inv = copy.deepcopy(env["inv_obj"])
+        bad_inv["families"]["gemm"][0]["device"] = "gb10"
+        with pytest.raises(entry.CheckError, match="object keys do not match exact schema"):
+            entry.validate_official_matrix_and_inventory(
+                env["matrix_obj"],
+                bad_inv,
+                matrix_auth=env["matrix_auth"],
+                expected_env_receipt_ref=env["matrix_obj"]["environment_receipt"],
+            )
+
+        # Out-of-order matrix rows rejected
+        bad_order = copy.deepcopy(env["matrix_obj"])
+        bad_order["families"]["attention"][0], bad_order["families"]["attention"][1] = (
+            bad_order["families"]["attention"][1],
+            bad_order["families"]["attention"][0],
+        )
+        with pytest.raises(entry.CheckError, match="strictly increasing"):
+            entry.validate_official_matrix_and_inventory(
+                bad_order,
+                env["inv_obj"],
+                matrix_auth=env["matrix_auth"],
+                expected_env_receipt_ref=env["matrix_obj"]["environment_receipt"],
+            )
+    finally:
+        ctx["private_dir"].close()
+        ctx["public_dir"].close()
+
+    # 2. K05 Phase 2 UUID order-independent rule
+    entry.check_k05_phase2_uuids(["GPU-1", "GPU-1", "GPU-1"])
+    entry.check_k05_phase2_uuids(["", None, ""])
+    for bad_uuids in ([], ["", "GPU-1"], ["GPU-1", ""], ["GPU-1", "GPU-2"]):
+        with pytest.raises(entry.CheckError):
+            entry.check_k05_phase2_uuids(bad_uuids)
+
+    # 3. DECISIONS-21 §1 attention launch_failed reconciliation
+    cfgs = {f"cfg-{i}" for i in range(45)}
+    sess = [
+        {c: {"status": "launch_failed" if i < 40 else "ok"} for i, c in enumerate(sorted(cfgs))}
+        for _ in range(3)
+    ]
+    elig, excl = entry.reconcile_attention_launch_failed(sess, expected_configs=cfgs)
+    assert len(elig) == 5 and len(excl) == 40
+    # Inconsistent status across sessions rejected
+    sess_bad = copy.deepcopy(sess)
+    sess_bad[1]["cfg-0"] = {"status": "ok"}
+    with pytest.raises(entry.CheckError, match="inconsistent status"):
+        entry.reconcile_attention_launch_failed(sess_bad, expected_configs=cfgs)
+    # Wrong excluded count rejected
+    sess_39 = copy.deepcopy(sess)
+    for s in sess_39:
+        s["cfg-0"] = {"status": "ok"}
+    with pytest.raises(entry.CheckError, match="expected 40 launch_failed"):
+        entry.reconcile_attention_launch_failed(sess_39, expected_configs=cfgs)
+
+    # 4. R05 artifact / TTGIR / MMA match
+    ir_obj = {
+        "metadata": {
+            "toolchain": {
+                "artifact_hash_version": "2",
+                "ptx_sha256": "a" * 64,
+                "ttgir_sha256": "b" * 64,
+                "compiler": "triton",
+                "compiler_version": "3.9.0",
+                "assembler": "ptxas",
+                "assembler_version": "12.8",
+                "target_sm_compiled": "sm_89",
+            },
+            "config": {"enable_fp_fusion": True, "ptx_options": None},
+        },
+        "resources": {"registers_per_thread": 64, "static_smem_bytes": 4096},
+        "launch": {"grid": [16, 1, 1], "dynamic_smem_bytes": 1024},
+        "body": {"pipeline_loop": {"ops": [{"op": "mma", "inst_mnk": [16, 8, 16]}]}},
+    }
+    jit_obj = {
+        "status": "ok",
+        "artifact_hash_version": "2",
+        "ptx_sha256": "a" * 64,
+        "ttgir_sha256": "b" * 64,
+        "grid": [16],
+        "registers_per_thread": 64,
+        "shared_bytes": 5120,
+        "compiler": "triton",
+        "compiler_version": "3.9.0",
+        "assembler": "ptxas",
+        "assembler_version": "12.8",
+        "target_sm_compiled": "sm_89",
+        "enable_fp_fusion": True,
+        "ptx_options": None,
+        "disable_ptxas_opt": False,
+        "mma_shapes": ["16x8x16"],
+    }
+    assert entry.check_r05_artifact_match(jit_obj, ir_obj) == (["16x8x16"], 64, 5120)
+    bad_jit = dict(jit_obj, ttgir_sha256="c" * 64)
+    with pytest.raises(entry.CheckError, match="ttgir_sha256"):
+        entry.check_r05_artifact_match(bad_jit, ir_obj)
+    bad_jit2 = dict(jit_obj, mma_shapes=["16x8x8"])
+    with pytest.raises(entry.CheckError, match="mma_shapes"):
+        entry.check_r05_artifact_match(bad_jit2, ir_obj)
+
+    # 5. OLD-INDEX-SCHEMA.md exact-key parser
+    old_idx = {
+        "features_sha256": "1" * 64,
+        "profile_sha256": {"rtx4070": "2" * 64, "gb10": "3" * 64},
+        "historical_file_sha256": {"results/m2/a.json": "4" * 64},
+        "rows": [
+            {
+                "source": "rtx4070-m2-development",
+                "device": "rtx4070",
+                "original_split": "development",
+                "case_id": "c1",
+                "config_id": "cfg1",
+                "cache": "warm",
+                "split": "development",
+                "sample_count": 30,
+                "measured_ns": 10,
+                "tile": {
+                    "values": [0.0] * 13,
+                    "wave_floor_ns": 5.0,
+                    "waves": 1,
+                    "launch_ns": 1.0,
+                },
+            }
+        ],
+    }
+    parsed_old = entry.parse_old_training_index(
+        (json.dumps(old_idx, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"),
+        family="gemm",
+    )
+    assert len(parsed_old["rows"]) == 1
+    bad_old = copy.deepcopy(old_idx)
+    bad_old["extra"] = 1
+    with pytest.raises(entry.CheckError, match="object keys do not match exact schema"):
+        entry.parse_old_training_index(
+            (json.dumps(bad_old, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"),
+            family="gemm",
+        )
+
+    # 6. Class A signed-zero bit-level diff and isolated device/original_split/sample_count checks
+    o_row = {
+        "source": "gb10-v02-gemm",
+        "device": "gb10",
+        "original_split": "holdout",
+        "case_id": "c0",
+        "config_id": "k0",
+        "cache": "warm",
+        "sample_count": 30,
+        "measured_ns": 10.0,
+        "tile": {"values": [0.0] * 13, "wave_floor_ns": 5.0, "waves": 1, "launch_ns": 0.0},
+    }
+    r_row = copy.deepcopy(o_row)
+    r_row["device"] = "rtx4070"
+    r_row["original_split"] = "development"
+    r_row["sample_count"] = 29
+    r_row["tile"]["launch_ns"] = -0.0
+    r_row["tile"]["values"][0] = -0.0
+    diffs = entry._compare_class_a_pair(o_row, r_row, row_index=0, width=13, compare_target=False)
+    diff_fields = {d["field"] for d in diffs}
+    assert diff_fields == {
+        "device",
+        "original_split",
+        "sample_count",
+        "tile.launch_ns",
+        "tile.values[0]",
+    }
