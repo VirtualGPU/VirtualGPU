@@ -1022,8 +1022,8 @@ def _verify_geometry_wheel_path_relations(core_wheel, private_deps):
     _check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots)
 
 
-def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout):
-    """Verify every private dependency wheel against the single tagged fit-environment pin set."""
+def _verify_dependency_wheel_metadata(private_deps, pinned_by_dist, core_root, checkout):
+    """Zero-I/O check of private dependency metadata (DECISIONS-29C paths/roots + 29D names)."""
     if type(private_deps) is not list:
         raise ValueError("GeometryEnvironment dependency_wheels must be a list")
     seen_roots = []
@@ -1071,6 +1071,12 @@ def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout)
         raise ValueError(
             "GeometryEnvironment dependency_wheels distribution set differs from the tagged pin set"
         )
+
+
+def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout):
+    """Verify every private dependency wheel against the single tagged fit-environment pin set."""
+    _verify_dependency_wheel_metadata(private_deps, pinned_by_dist, core_root, checkout)
+    _require_approved_x86_64_interpreter()
 
     verified_roots = {}
     stamps = []
@@ -1143,6 +1149,7 @@ def _verify_core_wheel_archive_and_tree(
 
     Runs BEFORE the wheel root is added to sys.path or virtualgpu is imported.
     """
+    _require_approved_x86_64_interpreter()
     require_digest(expected_wheel_sha256, "Core wheel")
     if type(core_wheel) is not dict or set(core_wheel) != CORE_WHEEL_KEYS:
         raise ValueError("Core wheel binding must contain the exact five registered keys")
@@ -1215,6 +1222,7 @@ def verify_geometry_core_wheel(
     expected_import_paths=None,
 ):
     """Verify the approved core wheel archive, members, RECORD, unpacked tree, and loaded _core."""
+    _require_approved_x86_64_interpreter()
     pin, members, core_member = _verify_core_wheel_archive_and_tree(
         core_wheel,
         expected_wheel_sha256,
@@ -1834,8 +1842,10 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 raise ValueError(f"Missing tagged blob: {path}")
             return tag_blobs[path]
 
-        # Enforce DECISIONS-29C wheel path/root relations BEFORE opening any wheel file or directory.
+        # Complete all zero-I/O metadata checks (DECISIONS-29C paths/roots + DECISIONS-29D names)
+        # BEFORE opening the core wheel or any dependency wheel.
         _verify_geometry_wheel_path_relations(core_wheel, dep_wheels)
+        _verify_dependency_wheel_metadata(dep_wheels, dep_pins, core_wheel["root"], checkout)
 
         # Verify core wheel and all dependency wheels (RECORD, tags, native roles, DECISIONS-17B #2)
         # BEFORE modifying sys.path or importing virtualgpu.

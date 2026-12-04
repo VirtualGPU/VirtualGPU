@@ -4990,3 +4990,233 @@ def test_geometry_requires_64bit_x86_64_interpreter_and_rejects_32bit_userspace(
             assert proc.stderr == "Formal geometry failed: environment_before\n"
             assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
             assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+# --- Audit-hook zero-wheel-open ordering tests (29D private metadata & x86_64 width gate) ---
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exact_duplicate",
+        "pep503_collision",
+        "reserved_numpy",
+        "reserved_virtualgpu",
+        "pin_spelling_mismatch",
+    ],
+)
+def test_formal_geometry_decisions_29d_private_names_rejected_before_any_wheel_open_audit_hook(
+    case,
+):
+    """Audit hook proves 29D private metadata fails with ZERO opens of core or dependency wheels."""
+    import json
+    import subprocess
+    import tempfile
+
+    def mutate_private(env, base):
+        deps = env["dependency_wheels"]
+        if case == "exact_duplicate":
+            deps[1]["distribution"] = deps[0]["distribution"]
+        elif case == "pep503_collision":
+            deps[0]["distribution"] = "acme...tools"
+            deps[1]["distribution"] = "ACME___Tools"
+        elif case == "reserved_numpy":
+            deps[0]["distribution"] = "NuMpY"
+        elif case == "reserved_virtualgpu":
+            deps[0]["distribution"] = "VirtUalGPU"
+        elif case == "pin_spelling_mismatch":
+            for entry in deps:
+                if entry["distribution"] == "rpds-py":
+                    entry["distribution"] = "rpds_py"
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-29d-audit-") as temp:
+        fx = _build_formal_geometry_env(Path(temp), deployment_env_mutator=mutate_private)
+        dep_env = json.loads(fx["deployment_path"].read_bytes())["environment"]
+        watched_paths = [
+            dep_env["core"]["archive"],
+            dep_env["core"]["root"],
+            *[entry["wheel"] for entry in dep_env["dependency_wheels"]],
+            *[entry["root"] for entry in dep_env["dependency_wheels"]],
+        ]
+        watched_names = sorted({os.path.basename(p) for p in watched_paths})
+        audited_driver = (
+            "import json, os, sys\n"
+            "entry, dep_path, paths_json, names_json = sys.argv[1:5]\n"
+            "watched_paths = set(json.loads(paths_json))\n"
+            "watched_names = set(json.loads(names_json))\n"
+            "opened = []\n"
+            "def hook(event, args):\n"
+            "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+            "        p = os.fsdecode(args[0])\n"
+            "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+            "            opened.append(p)\n"
+            "sys.addaudithook(hook)\n"
+            "sys.argv = [entry, '--deployment', dep_path]\n"
+            "__file__ = entry\n"
+            "src = open(entry, 'rb').read()\n"
+            "rc = None\n"
+            "try:\n"
+            "    exec(compile(src, entry, 'exec'))\n"
+            "except SystemExit as exc:\n"
+            "    rc = exc.code\n"
+            "assert rc == 1, f'expected rc=1, got {rc}'\n"
+            "assert not opened, f'wheel opened before 29D rejection: {opened}'\n"
+        )
+        proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                audited_driver,
+                str(fx["entry"]),
+                str(fx["deployment_path"]),
+                json.dumps(watched_paths),
+                json.dumps(watched_names),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: environment_before\n"
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+def test_width_gate_rejects_before_any_wheel_open_on_all_call_paths_audit_hook():
+    """Audit hook proves 64-bit x86_64 gate triggers ZERO wheel opens across public, checkout, and CLI paths."""
+    import json
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-width-audit-") as temp:
+        base = Path(temp)
+        # (A) Public verify_geometry_core_wheel AND (B) legacy verify_diagnostic_checkout path.
+        core_wheel, wheel_sha, _, _ = _build_synthetic_core_wheel(base / "wheel")
+        core_archive = core_wheel["archive"]
+        core_root = core_wheel["root"]
+        watched_paths = [core_archive, core_root]
+        watched_names = sorted({os.path.basename(p) for p in watched_paths})
+
+        public_and_checkout_probe = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "from types import SimpleNamespace\n"
+            "from unittest.mock import patch\n"
+            "from validation import v03_near_l2_diagnostic as diag\n"
+            "core_wheel = json.loads(sys.argv[1])\n"
+            "wheel_sha = sys.argv[2]\n"
+            "watched_paths = set(json.loads(sys.argv[3]))\n"
+            "watched_names = set(json.loads(sys.argv[4]))\n"
+            "opened = []\n"
+            "def hook(event, args):\n"
+            "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+            "        p = os.fsdecode(args[0])\n"
+            "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+            "            opened.append(p)\n"
+            "sys.addaudithook(hook)\n"
+            "fake_core = SimpleNamespace(\n"
+            "    __file__=str(Path(core_wheel['root']) / 'virtualgpu/_core.cpython-312-x86_64-linux-gnu.so'),\n"
+            "    build_info=lambda: {'commit': '1' * 40, 'dirty': False, 'result_class': 'formal'},\n"
+            ")\n"
+            "for arch, maxsz in (('x86_64', 2**31 - 1), ('aarch64', 2**63 - 1)):\n"
+            "    with patch.object(diag.platform, 'machine', return_value=arch), patch.object(sys, 'maxsize', maxsz):\n"
+            "        # Path A: public verify_geometry_core_wheel\n"
+            "        try:\n"
+            "            diag.verify_geometry_core_wheel(core_wheel, wheel_sha, fake_core, '1' * 40, lambda c, p: b'')\n"
+            "        except ValueError as err:\n"
+            "            assert '64-bit x86_64 Linux interpreter' in str(err), str(err)\n"
+            "        else:\n"
+            "            raise AssertionError('Expected width gate ValueError in verify_geometry_core_wheel')\n"
+            "        # Path B: legacy verify_diagnostic_checkout calling verify_geometry_core_wheel\n"
+            "        with (\n"
+            "            patch.object(diag, 'published_tag_revision', return_value='1' * 40),\n"
+            "            patch.object(diag, 'read_published', return_value=({'score_code_commit': '1' * 40, 'profiles': {}}, '2' * 64)),\n"
+            "            patch.object(diag, 'verify_score_approval', return_value='1' * 40),\n"
+            "            patch.object(diag, 'require_reviewed_code', return_value='1' * 40),\n"
+            "            patch.object(diag, 'verify_prediction_profiles', return_value=None),\n"
+            "        ):\n"
+            "            try:\n"
+            "                diag.verify_diagnostic_checkout('main', {}, '3' * 64, fake_core, core_wheel, wheel_sha)\n"
+            "            except ValueError as err:\n"
+            "                assert '64-bit x86_64 Linux interpreter' in str(err), str(err)\n"
+            "            else:\n"
+            "                raise AssertionError('Expected width gate ValueError in verify_diagnostic_checkout')\n"
+            "assert not opened, f'wheel opened before width gate rejection: {opened}'\n"
+        )
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(v03_plan.REPO_ROOT)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc_pub = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                public_and_checkout_probe,
+                json.dumps(core_wheel),
+                wheel_sha,
+                json.dumps(watched_paths),
+                json.dumps(watched_names),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_pub.returncode == 0, proc_pub.stdout + proc_pub.stderr
+
+        # (C) Formal -I -S -B CLI path under simulated 32-bit userspace also opens ZERO wheels.
+        fx = _build_formal_geometry_env(base / "formal")
+        dep_env = json.loads(fx["deployment_path"].read_bytes())["environment"]
+        cli_paths = [
+            dep_env["core"]["archive"],
+            dep_env["core"]["root"],
+            *[entry["wheel"] for entry in dep_env["dependency_wheels"]],
+            *[entry["root"] for entry in dep_env["dependency_wheels"]],
+        ]
+        cli_names = sorted({os.path.basename(p) for p in cli_paths})
+        cli_probe = (
+            "import json, os, platform, sys\n"
+            "entry, dep_path, paths_json, names_json = sys.argv[1:5]\n"
+            "watched_paths = set(json.loads(paths_json))\n"
+            "watched_names = set(json.loads(names_json))\n"
+            "opened = []\n"
+            "def hook(event, args):\n"
+            "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+            "        p = os.fsdecode(args[0])\n"
+            "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+            "            opened.append(p)\n"
+            "sys.addaudithook(hook)\n"
+            "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+            "ns = {'__name__': '__main__', '__file__': entry}\n"
+            "exec(compile(src, entry, 'exec'), ns)\n"
+            "sys.maxsize = 2**31 - 1\n"
+            "platform.machine = lambda: 'x86_64'\n"
+            "rc = ns['main'](['--deployment', dep_path])\n"
+            "assert rc == 1, f'expected rc=1, got {rc}'\n"
+            "assert not opened, f'wheel opened before width gate rejection in CLI: {opened}'\n"
+        )
+        proc_cli = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                cli_probe,
+                str(fx["entry"]),
+                str(fx["deployment_path"]),
+                json.dumps(cli_paths),
+                json.dumps(cli_names),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_cli.returncode == 0, proc_cli.stdout + proc_cli.stderr
+        assert proc_cli.stdout == ""
+        assert proc_cli.stderr == "Formal geometry failed: environment_before\n"
+        assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
