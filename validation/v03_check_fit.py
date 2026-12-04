@@ -5726,6 +5726,7 @@ def load_and_verify_historical_inputs(
     git_ev: dict[str, Any],
     *,
     expected_manifest_sha256: str = HISTORICAL_INPUTS_SHA256,
+    expected_tsv_sha256: str = IR_INDEX_SHA256,
     verify_sealed_shas: bool = True,
 ) -> dict[str, Any]:
     """Verify 268-member historical manifest, old indexes, sealed report SHAs, and 1,104 IR files."""
@@ -5749,12 +5750,585 @@ def load_and_verify_historical_inputs(
             contents["index/attention-training-inputs.json"], family="attention"
         ),
     }
-    ir_entries = verify_ir_index_and_files(ir_root, git_ev["ir_tsv_bytes"])
+    ir_entries = verify_ir_index_and_files(
+        ir_root, git_ev["ir_tsv_bytes"], expected_tsv_sha256=expected_tsv_sha256
+    )
     return {
         "plan": plan,
         "contents": contents,
         "old_indexes": old_indexes,
         "ir_entries": ir_entries,
+    }
+
+
+_GEMM_CFG_RE = re.compile(
+    r"^m([1-9][0-9]*)n([1-9][0-9]*)k([1-9][0-9]*)-w([1-9][0-9]*)-s([1-9][0-9]*)-g([1-9][0-9]*)$"
+)
+_ATTN_CFG_RE = re.compile(
+    r"^m([1-9][0-9]*)n([1-9][0-9]*)-w([1-9][0-9]*)-s([1-9][0-9]*)$"
+)
+
+
+def _decode_gemm_cfg_id(cfg_id: str) -> tuple[list[int], int, int, int]:
+    m = _GEMM_CFG_RE.fullmatch(cfg_id)
+    if m is None:
+        raise CheckError(f"historical.gemm: invalid config_id {cfg_id!r}")
+    bm, bn, bk, w, s, g = (int(x) for x in m.groups())
+    return [bm, bn, bk], w, s, g
+
+
+def _decode_attn_cfg_id(cfg_id: str) -> tuple[int, int, int, int]:
+    m = _ATTN_CFG_RE.fullmatch(cfg_id)
+    if m is None:
+        raise CheckError(f"historical.attention: invalid config_id {cfg_id!r}")
+    bm, bn, w, s = (int(x) for x in m.groups())
+    return bm, bn, w, s
+
+
+def _check_cache_control_probe(probe: Any, *, label: str) -> None:
+    """K14 cache_control_ns: non-empty positive finite warm/cold vectors with median(cold) > median(warm)."""
+    if type(probe) is not dict:
+        raise CheckError(f"{label}: missing or invalid cache_control_ns")
+    warm = probe.get("warm")
+    cold = probe.get("cold")
+    if type(warm) is not list or not warm or type(cold) is not list or not cold:
+        raise CheckError(f"{label}: empty warm/cold cache_control_ns")
+    for vec in (warm, cold):
+        for v in vec:
+            if not (is_finite_float(v) or is_exact_int(v)) or float(v) <= 0.0:
+                raise CheckError(f"{label}: non-positive or non-finite cache_control_ns sample")
+    if statistics.median(float(x) for x in cold) <= statistics.median(float(x) for x in warm):
+        raise CheckError(f"{label}: cold probe median must exceed warm probe median")
+
+
+def _extract_session_samples(
+    report_obj: dict[str, Any],
+    *,
+    eligible_configs: set[str] | frozenset[str],
+    regimes: tuple[str, ...],
+    label: str,
+) -> dict[tuple[str, str], list[float]]:
+    """Extract unique (config_id, cache, block 0..9) finite positive samples for selected regimes (R01)."""
+    raw_samples = report_obj.get("samples")
+    if type(raw_samples) is not list or not raw_samples:
+        raise CheckError(f"{label}: missing or empty samples list")
+    grid: dict[tuple[str, str], dict[int, float]] = {}
+    regime_set = set(regimes)
+    for item in raw_samples:
+        if type(item) is not dict:
+            raise CheckError(f"{label}: sample entry must be dict")
+        cache = item.get("cache")
+        if cache not in regime_set:
+            continue
+        cfg = item.get("config_id")
+        if cfg not in eligible_configs:
+            raise CheckError(f"{label}: unexpected config_id in selected regime samples")
+        blk = item.get("block")
+        if not is_exact_int(blk) or blk < 0 or blk >= 10:
+            raise CheckError(f"{label}: sample block must be int in 0..9")
+        val = item.get("latency_ns", item.get("measured_ns"))
+        if not (is_finite_float(val) or is_exact_int(val)) or float(val) <= 0.0:
+            raise CheckError(f"{label}: sample latency must be positive finite number")
+        key = (cfg, cache)
+        per_blk = grid.setdefault(key, {})
+        if blk in per_blk:
+            raise CheckError(f"{label}: duplicate sample block for {key}")
+        per_blk[blk] = float(val)
+
+    out: dict[tuple[str, str], list[float]] = {}
+    for cfg in eligible_configs:
+        for reg in regimes:
+            per_blk = grid.get((cfg, reg))
+            if per_blk is None or len(per_blk) != 10:
+                raise CheckError(f"{label}: missing blocks for ({cfg}, {reg})")
+            out[(cfg, reg)] = [per_blk[b] for b in range(10)]
+    return out
+
+
+def _legacy_tile_numeric_equal(computed: dict[str, Any], indexed: dict[str, Any], *, label: str) -> None:
+    """R04 numeric equality check against bound old index (allows 0 / 0.0 / -0.0 numeric equality)."""
+    if int(computed["waves"]) != int(indexed["waves"]):
+        raise CheckError(f"{label}: legacy waves replay mismatch")
+    for k in ("wave_floor_ns", "launch_ns"):
+        if float(computed[k]) != float(indexed[k]):
+            raise CheckError(f"{label}: legacy {k} replay mismatch")
+    c_vals = computed["values"]
+    i_vals = indexed["values"]
+    if len(c_vals) != len(i_vals):
+        raise CheckError(f"{label}: legacy feature width mismatch")
+    for j, (cv, iv) in enumerate(zip(c_vals, i_vals)):
+        if float(cv) != float(iv):
+            raise CheckError(f"{label}: legacy feature[{j}] replay mismatch")
+
+
+def reconstruct_reference_from_verified_inputs(
+    git_ev: dict[str, Any],
+    loaded_hist: dict[str, Any],
+) -> dict[str, Any]:
+    """Independently execute R01-R07 & K01-K14 across all 9 historical sources and rebuild 3,612 + 1,128 rows."""
+    fc = _get_fit_checker()
+    plan = loaded_hist["plan"]
+    contents: dict[str, bytes] = loaded_hist["contents"]
+    old_indexes = loaded_hist["old_indexes"]
+    ir_entries: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = loaded_hist["ir_entries"]
+    seals = git_ev["seals"]
+    plans = git_ev["plans"]
+    old_profiles = git_ev["old_profiles"]
+    v03_profiles = git_ev["v03_profiles"]
+    history = git_ev["history"]
+
+    # Index bound old training rows by (source, case_id, config_id, cache)
+    old_row_maps: dict[str, dict[tuple[str, str, str, str], dict[str, Any]]] = {}
+    for fam in EXPECTED_FAMILIES:
+        rmap: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for r in old_indexes[fam]["rows"]:
+            rmap[(r["source"], r["case_id"], r["config_id"], r["cache"])] = r
+        old_row_maps[fam] = rmap
+
+    # Parse all 261 reports strictly once and compute effective SHA-256
+    parsed_reports: dict[str, tuple[dict[str, Any], str]] = {}
+    for rel in plan["expected_report_paths"]:
+        raw = contents[rel]
+        sha = hashlib.sha256(raw).hexdigest()
+        obj = _parse_json_blob(raw, role=f"historical_report.{rel}")
+        parsed_reports[rel] = (obj, sha)
+
+    gemm_rows: list[dict[str, Any]] = []
+    attn_rows: list[dict[str, Any]] = []
+    gemm_inv: dict[tuple[str, str, str, str], list[str]] = {}
+    attn_inv: dict[tuple[str, str, str, str], list[str]] = {}
+
+    # Shared K05 Phase 2 UUID pool (54 reports across P2D & P2H) and K11 IR global session/UUID trackers
+    p2_uuids: list[Any] = []
+    p2_session_ids: set[str] = set()
+    ir_session_ids: set[str] = set()
+    ir_device_uuids: dict[str, str] = {}
+
+    # Pre-index attention suite cases by case_id for AD & RA
+    attn_suite = plans["attention-suite"]
+    suite_cases_by_id: dict[str, dict[str, Any]] = {}
+    for cobj in attn_suite.get("cases", []):
+        if type(cobj) is dict and type(cobj.get("case_id")) is str:
+            suite_cases_by_id[cobj["case_id"]] = cobj
+
+    v02_attn_plan = plans["v02-attention-holdout"]
+    gb10_attn_cases_by_id: dict[str, dict[str, Any]] = {}
+    for cobj in v02_attn_plan.get("devices", {}).get("gb10", {}).get("cases", []):
+        if type(cobj) is dict and type(cobj.get("case_id")) is str:
+            gb10_attn_cases_by_id[cobj["case_id"]] = cobj
+
+    v02_gemm_plan = plans["v02-gemm-holdout"]
+    v02_gemm_cfgs: dict[str, dict[str, Any]] = {}
+    for cobj in v02_gemm_plan.get("configs", []):
+        if type(cobj) is dict and type(cobj.get("config_id")) is str:
+            v02_gemm_cfgs[cobj["config_id"]] = cobj
+
+    for src, spec in HISTORICAL_SOURCE_SPECS.items():
+        fam = spec["family"]
+        dev = spec["device"]
+        spl = spec["original_split"]
+        cases_dict = plan["source_cases"][src]
+        h_entry = history[fam][spec["history_key"]]
+        expected_manifest_sha = h_entry.get("manifest_sha256")
+        v03_prof = v03_profiles[dev]
+        old_prof = old_profiles[dev]
+        target_rows = gemm_rows if fam == "gemm" else attn_rows
+        target_inv = gemm_inv if fam == "gemm" else attn_inv
+
+        is_old = src in (
+            "rtx4070-m2-development",
+            "rtx4070-phase1-workload",
+            "gb10-phase2-primary",
+            "gb10-phase2-secondary",
+            "rtx4070-attention-development",
+        )
+        is_ir = spec["ir_cohort"] is not None
+
+        # Per-source attention launch_failed counter (DECISIONS-21 §1: 40 excluded configs per attention cohort)
+        attn_excluded_total = 0
+
+        for cid in sorted(cases_dict.keys()):
+            # M2 has separate warm & clean-cold directories; all other sources share one 3-session trio per case
+            regime_groups: list[tuple[tuple[str, ...], list[str]]] = (
+                [
+                    (("warm",), plan["report_slots"][(src, cid, "warm")]),
+                    (("cold",), plan["report_slots"][(src, cid, "cold")]),
+                ]
+                if src == "rtx4070-m2-development"
+                else [(("warm", "cold"), plan["report_slots"][(src, cid, "warm")])]
+            )
+
+            for regimes, slot_paths in regime_groups:
+                reps = [parsed_reports[p][0] for p in slot_paths]
+                rep_shas = [parsed_reports[p][1] for p in slot_paths]
+                seal_key = spec["seal"]
+                seal_obj = seals[seal_key] if seal_key is not None else None
+                seal_prefix = spec.get("seal_prefix", "")
+
+                # Source-specific K01..K14 report-level checks
+                m2_sids: set[str] = set()
+                p1_proto_ref: tuple[Any, ...] | None = None
+                for ordinal, (rep, rpath) in enumerate(zip(reps, slot_paths), start=1):
+                    if rep.get("case_id") != cid:
+                        raise CheckError(f"historical.{src}.{cid}: report case_id mismatch")
+                    proto = rep.get("protocol")
+                    if type(proto) is not dict:
+                        raise CheckError(f"historical.{src}.{cid}: missing protocol dict")
+
+                    if src == "rtx4070-m2-development":
+                        # K01 & K02
+                        if rep.get("split") != "development" or rep.get("manifest_sha256") != expected_manifest_sha:
+                            raise CheckError(f"k01.m2.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"k01.m2.{cid}: shape mismatch")
+                        sid = rep.get("session_id")
+                        if not sid or sid in m2_sids:
+                            raise CheckError(f"k01.m2.{cid}: missing or duplicate session_id")
+                        m2_sids.add(sid)
+                        cstates = proto.get("cache_states", ("warm", "cold"))
+                        if cstates is None or not set(regimes).issubset(set(cstates)):
+                            raise CheckError(f"k02.m2.{cid}: protocol.cache_states missing requested regime")
+                        if proto.get("blocks") != 10:
+                            raise CheckError(f"k02.m2.{cid}: protocol.blocks != 10")
+                        if regimes == ("cold",):
+                            l2b = proto.get("l2_bytes")
+                            evb = proto.get("eviction_bytes")
+                            if (
+                                proto.get("cold_flush") != "read_cg"
+                                or not is_exact_int(l2b)
+                                or not is_exact_int(evb)
+                                or evb < 2 * l2b
+                            ):
+                                raise CheckError(f"k02.m2.{cid}: invalid cold eviction policy")
+
+                    elif src == "rtx4070-phase1-workload":
+                        # K03 & K04
+                        assert seal_obj is not None
+                        bname = rpath.rsplit("/", 1)[-1]
+                        s_rec = seal_obj["reports"].get(bname, {})
+                        if rep.get("timestamp_utc") != s_rec.get("timestamp_utc"):
+                            raise CheckError(f"k03.p1.{cid}: report timestamp_utc disagrees with seal")
+                        if rep.get("split") != "holdout" or rep.get("manifest_sha256") != seal_obj.get("manifest_sha256"):
+                            raise CheckError(f"k03.p1.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("manifest_sha256") != expected_manifest_sha:
+                            raise CheckError(f"k03.p1.{cid}: manifest_sha256 disagrees with novelty history")
+                        p_sig = (
+                            rep.get("gpu"),
+                            rep.get("kernel_sha256"),
+                            proto.get("clock_policy"),
+                            proto.get("timer"),
+                            proto.get("l2_bytes"),
+                            proto.get("eviction_bytes"),
+                        )
+                        if p1_proto_ref is None:
+                            p1_proto_ref = p_sig
+                        elif p_sig != p1_proto_ref:
+                            raise CheckError(f"k04.p1.{cid}: inconsistent session protocol/GPU metadata")
+
+                    elif src in ("gb10-phase2-primary", "gb10-phase2-secondary"):
+                        # K05, K06, K07
+                        assert seal_obj is not None
+                        if seal_obj.get("device") != "GB10":
+                            raise CheckError("k05.p2: seal device must be GB10")
+                        bname = rpath.rsplit("/", 1)[-1]
+                        s_rec = seal_obj["reports"].get(f"{seal_prefix}{bname}", {})
+                        if rep.get("timestamp_utc") != s_rec.get("timestamp_utc"):
+                            raise CheckError(f"k05.{src}.{cid}: timestamp_utc disagrees with seal")
+                        if rep.get("split") != spl or rep.get("manifest_sha256") != expected_manifest_sha:
+                            raise CheckError(f"k05.{src}.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"k05.{src}.{cid}: shape mismatch")
+                        if rep.get("frozen_revision") != K05_FROZEN_REVISION:
+                            raise CheckError(f"k05.{src}.{cid}: frozen_revision mismatch")
+                        gpu = rep.get("gpu")
+                        if type(gpu) is not dict or "uuid" not in gpu or gpu.get("arch") != "sm_121":
+                            raise CheckError(f"k05.{src}.{cid}: invalid GPU dict or arch != sm_121")
+                        p2_uuids.append(gpu["uuid"])
+                        sid = rep.get("session_id")
+                        if not sid or sid in p2_session_ids:
+                            raise CheckError(f"k05.{src}.{cid}: missing or duplicate session_id")
+                        p2_session_ids.add(sid)
+                        if rep.get("prediction_archive_sha256") != K06_PREDICTION_ARCHIVE_SHA256:
+                            raise CheckError(f"k06.{src}.{cid}: prediction_archive_sha256 mismatch")
+                        r_src = rep.get("source")
+                        if type(r_src) is not dict or r_src.get("commit") not in K06_HARNESS_COMMITS:
+                            raise CheckError(f"k06.{src}.{cid}: source.commit not in registered harness commits")
+                        l2b = proto.get("l2_bytes")
+                        evb = proto.get("eviction_bytes")
+                        if (
+                            proto.get("order_seed") != 100 + ordinal
+                            or proto.get("blocks") != 10
+                            or proto.get("cold_flush") != "read_cg"
+                            or not is_exact_int(l2b)
+                            or l2b <= 0
+                            or not is_exact_int(evb)
+                            or evb < max(3 * l2b, 128 * 1024 * 1024)
+                            or (proto.get("warmup_s", 0) < 60)
+                        ):
+                            raise CheckError(f"k07.{src}.{cid}: protocol check failed")
+
+                    elif src == "rtx4070-attention-development":
+                        # K08
+                        if rep.get("split") != "development" or rep.get("manifest_sha256") != git_ev["plan_shas"]["attention-suite"]:
+                            raise CheckError(f"k08.ad.{cid}: split or suite SHA mismatch")
+                        if proto.get("order_seed") != 100 + ordinal or proto.get("blocks") != 10 or proto.get("warmup_s", 0) < 2:
+                            raise CheckError(f"k08.ad.{cid}: seed/blocks/warmup check failed")
+
+                    elif is_ir:
+                        # K11, K12, K13, K14
+                        assert seal_obj is not None
+                        is_legacy_ra = src == "rtx4070-attention-holdout"
+                        bname = rpath.rsplit("/", 1)[-1]
+                        s_rec = (
+                            git_ev["retry"]["retry_receipt"]
+                            if rpath == RG_RETRY_REPORT_REL
+                            else seal_obj["reports"].get(bname, {})
+                        )
+                        if rep.get("timestamp_utc") != s_rec.get("timestamp_utc"):
+                            raise CheckError(f"k11.{src}.{cid}: timestamp_utc disagrees with receipt")
+                        if rep.get("split") != "holdout" or rep.get("manifest_sha256") != seal_obj.get("manifest_sha256"):
+                            raise CheckError(f"k11.{src}.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("aot_sha256") != seal_obj.get("aot_sha256_by_case", {}).get(cid):
+                            raise CheckError(f"k11.{src}.{cid}: aot_sha256 disagrees with seal")
+                        gpu = rep.get("gpu")
+                        exp_arch = "sm_89" if dev == "rtx4070" else "sm_121"
+                        if type(gpu) is not dict or gpu.get("arch") != exp_arch or not gpu.get("uuid"):
+                            raise CheckError(f"k11.{src}.{cid}: invalid GPU arch or empty uuid")
+                        prev_uuid = ir_device_uuids.setdefault(dev, gpu["uuid"])
+                        if gpu["uuid"] != prev_uuid:
+                            raise CheckError(f"k11.{src}.{cid}: inconsistent per-device GPU UUID")
+                        sid = rep.get("session_id")
+                        if not sid or sid in ir_session_ids:
+                            raise CheckError(f"k11.{src}.{cid}: duplicate or missing session_id")
+                        ir_session_ids.add(sid)
+
+                        if is_legacy_ra:
+                            # K13
+                            if rep.get("kernel_key") != seal_obj.get("kernel_key"):
+                                raise CheckError(f"k13.ra.{cid}: kernel_key disagrees with seal")
+                            if rep.get("complete_blocks", 10) != 10 or rep.get("collection_status", "complete") != "complete":
+                                raise CheckError(f"k13.ra.{cid}: incomplete report")
+                        else:
+                            # K12
+                            if rep.get("source") != seal_obj.get("source"):
+                                raise CheckError(f"k12.{src}.{cid}: source disagrees with seal")
+                            if rep.get("profile_sha256") != seal_obj.get("profile_sha256"):
+                                raise CheckError(f"k12.{src}.{cid}: profile_sha256 disagrees with seal")
+                            if rep.get("complete_blocks") != 10 or rep.get("collection_status") != "complete":
+                                raise CheckError(f"k14.{src}.{cid}: incomplete modern report")
+
+                        # K14
+                        l2b = proto.get("l2_bytes")
+                        evb = proto.get("eviction_bytes")
+                        if (
+                            proto.get("order_seed") != 100 + ordinal
+                            or proto.get("blocks") != 10
+                            or proto.get("cold_flush") != "read_cg"
+                            or not is_exact_int(l2b)
+                            or l2b <= 0
+                            or not is_exact_int(evb)
+                            or evb < max(3 * l2b, 128 * 1024 * 1024)
+                            or (dev == "gb10" and proto.get("warmup_s", 0) < 60)
+                        ):
+                            raise CheckError(f"k14.{src}.{cid}: protocol policy failed")
+                        _check_cache_control_probe(rep.get("cache_control_ns"), label=f"k14.{src}.{cid}")
+
+                # Determine eligible & excluded configs across the 3 sessions
+                rep_cfgs = [r.get("configs") for r in reps]
+                if any(type(rc) is not dict for rc in rep_cfgs):
+                    raise CheckError(f"historical.{src}.{cid}: missing configs mapping")
+                all_cfg_ids = set(rep_cfgs[0].keys())
+                if fam == "attention":
+                    # Per-case reconciliation; cohort total excluded checked after case loop
+                    case_elig: set[str] = set()
+                    case_excl: set[str] = set()
+                    for cfg_id in sorted(all_cfg_ids):
+                        sts = []
+                        for rc in rep_cfgs:
+                            cobj = rc.get(cfg_id, {"status": "missing"})
+                            if type(cobj) is not dict or cobj.get("status") not in ("ok", "launch_failed"):
+                                raise CheckError(f"historical.{src}.{cid}.{cfg_id}: disallowed status")
+                            sts.append(cobj["status"])
+                        if len(set(sts)) != 1:
+                            raise CheckError(f"historical.{src}.{cid}.{cfg_id}: inconsistent status across sessions")
+                        if sts[0] == "ok":
+                            case_elig.add(cfg_id)
+                        else:
+                            case_excl.add(cfg_id)
+                    attn_excluded_total += len(case_excl)
+                    if is_ir:
+                        for ex_cfg in case_excl:
+                            if (spec["ir_cohort"], cid, ex_cfg) not in ir_entries:
+                                raise CheckError(f"r05.{src}.{cid}.{ex_cfg}: excluded config absent from IR index")
+                    eligible_cfgs = case_elig
+                else:
+                    eligible_cfgs = set()
+                    for cfg_id in sorted(all_cfg_ids):
+                        sts = [rc.get(cfg_id, {"status": "missing"}).get("status") for rc in rep_cfgs]
+                        if len(set(sts)) != 1:
+                            raise CheckError(f"historical.{src}.{cid}.{cfg_id}: inconsistent status across sessions")
+                        if sts[0] == "ok":
+                            eligible_cfgs.add(cfg_id)
+
+                # Extract 30 samples per (config_id, regime)
+                per_sess = [
+                    _extract_session_samples(
+                        rep,
+                        eligible_configs=eligible_cfgs,
+                        regimes=regimes,
+                        label=f"historical.{src}.{cid}.s{i}",
+                    )
+                    for i, rep in enumerate(reps, start=1)
+                ]
+
+                for cfg_id in sorted(eligible_cfgs):
+                    jit0 = rep_cfgs[0][cfg_id]
+                    if src == "rtx4070-phase1-workload":
+                        if jit0.get("artifact_hash_version") != "2" or not jit0.get("ptx_sha256"):
+                            raise CheckError(f"k04.p1.{cid}.{cfg_id}: invalid JIT artifact hash metadata")
+
+                    if fam == "gemm":
+                        tile_dims, nw, ns, gm = _decode_gemm_cfg_id(cfg_id)
+                        shape = cases_dict[cid]
+                        if is_ir:
+                            ir_key = (spec["ir_cohort"], cid, cfg_id)
+                            if ir_key not in ir_entries:
+                                raise CheckError(f"r05.{src}.{cid}.{cfg_id}: missing IR entry")
+                            ir_obj, _ = ir_entries[ir_key]
+                            mma_shapes, regs, smem = check_r05_artifact_match(jit0, ir_obj)
+                            if cfg_id in v02_gemm_cfgs:
+                                mcfg = v02_gemm_cfgs[cfg_id]
+                                if (
+                                    mcfg.get("tile") != tile_dims
+                                    or mcfg.get("num_warps") != nw
+                                    or mcfg.get("num_stages") != ns
+                                    or mcfg.get("group_m") != gm
+                                ):
+                                    raise CheckError(f"r05.{src}.{cid}.{cfg_id}: manifest config mismatch")
+                        else:
+                            mma_shapes = jit0.get("mma_shapes")
+                            if mma_shapes != ["16x8x16"]:
+                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}: mma_shapes must be ['16x8x16']")
+                            regs = jit0.get("registers_per_thread")
+                            smem = jit0.get("shared_bytes")
+                            if not is_exact_int(regs) or not is_exact_int(smem):
+                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                        cfg_dict = {
+                            "tile": tile_dims,
+                            "num_warps": nw,
+                            "num_stages": ns,
+                            "group_m": gm,
+                            "registers_per_thread": regs,
+                            "shared_bytes": smem,
+                            "mma_shapes": mma_shapes,
+                        }
+                        for reg in regimes:
+                            s30 = per_sess[0][(cfg_id, reg)] + per_sess[1][(cfg_id, reg)] + per_sess[2][(cfg_id, reg)]
+                            med = float(statistics.median(s30))
+                            if is_old:
+                                old_rec = old_row_maps["gemm"].get((src, cid, cfg_id, reg))
+                                if old_rec is None:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old GEMM index")
+                                if float(old_rec["measured_ns"]) != med:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
+                                old_tile = fc.gemm_tile_features(shape, cfg_dict, old_prof, reg)
+                                _legacy_tile_numeric_equal(
+                                    old_tile, old_rec["tile"], label=f"r04.{src}.{cid}.{cfg_id}.{reg}"
+                                )
+                            new_tile = fc.gemm_tile_features(shape, cfg_dict, v03_prof, reg)
+                            row_key = (src, cid, cfg_id, reg)
+                            target_rows.append(
+                                {
+                                    "source": src,
+                                    "device": dev,
+                                    "original_split": spl,
+                                    "case_id": cid,
+                                    "config_id": cfg_id,
+                                    "cache": reg,
+                                    "sample_count": FORMAL_SAMPLE_COUNT,
+                                    "measured_ns": med,
+                                    "tile": new_tile,
+                                }
+                            )
+                            target_inv[row_key] = list(rep_shas)
+                    else:
+                        bm, bn, nw, ns = _decode_attn_cfg_id(cfg_id)
+                        case_obj = (
+                            gb10_attn_cases_by_id[cid]
+                            if src == "gb10-v02-attention"
+                            else suite_cases_by_id[cid]
+                        )
+                        if is_ir:
+                            ir_key = (spec["ir_cohort"], cid, cfg_id)
+                            if ir_key not in ir_entries:
+                                raise CheckError(f"r05.{src}.{cid}.{cfg_id}: missing IR entry")
+                            ir_obj, _ = ir_entries[ir_key]
+                            mma_shapes, regs, smem = check_r05_artifact_match(jit0, ir_obj)
+                        else:
+                            mma_shapes = ["16x8x16"]
+                            regs = jit0.get("registers_per_thread")
+                            smem = jit0.get("shared_bytes")
+                            if not is_exact_int(regs) or not is_exact_int(smem):
+                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                        cfg_dict = {
+                            "block_m": bm,
+                            "block_n": bn,
+                            "num_warps": nw,
+                            "num_stages": ns,
+                            "registers_per_thread": regs,
+                            "shared_bytes": smem,
+                            "mma_shapes": mma_shapes,
+                        }
+                        for reg in regimes:
+                            s30 = per_sess[0][(cfg_id, reg)] + per_sess[1][(cfg_id, reg)] + per_sess[2][(cfg_id, reg)]
+                            med = float(statistics.median(s30))
+                            if is_old:
+                                old_rec = old_row_maps["attention"].get((src, cid, cfg_id, reg))
+                                if old_rec is None:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old attention index")
+                                if float(old_rec["measured_ns"]) != med:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
+                                old_tile = fc.attention_tile_features(case_obj, cfg_dict, old_prof, reg)
+                                _legacy_tile_numeric_equal(
+                                    old_tile, old_rec["tile"], label=f"r04.{src}.{cid}.{cfg_id}.{reg}"
+                                )
+                            new_tile = fc.attention_tile_features(case_obj, cfg_dict, v03_prof, reg)
+                            row_key = (src, cid, cfg_id, reg)
+                            target_rows.append(
+                                {
+                                    "source": src,
+                                    "device": dev,
+                                    "original_split": spl,
+                                    "case_id": cid,
+                                    "config_id": cfg_id,
+                                    "cache": reg,
+                                    "sample_count": FORMAL_SAMPLE_COUNT,
+                                    "measured_ns": med,
+                                    "tile": new_tile,
+                                }
+                            )
+                            target_inv[row_key] = list(rep_shas)
+
+        if fam == "attention" and attn_excluded_total != 40:
+            raise CheckError(
+                f"attention.reconcile.{src}: expected 40 launch_failed configs, got {attn_excluded_total}"
+            )
+
+    # K05: order-independent UUID check across all 54 Phase 2 reports
+    if len(p2_uuids) != 54:
+        raise CheckError(f"k05.uuid: expected 54 Phase 2 reports, got {len(p2_uuids)}")
+    check_k05_phase2_uuids(p2_uuids)
+
+    gemm_rows.sort(key=_row_key_tuple)
+    attn_rows.sort(key=_row_key_tuple)
+    if len(gemm_rows) != FAMILY_ROW_COUNTS["gemm"] or len(attn_rows) != FAMILY_ROW_COUNTS["attention"]:
+        raise CheckError(
+            f"historical_reference: reconstructed row counts ({len(gemm_rows)}, {len(attn_rows)}) "
+            f"disagree with registered totals ({FAMILY_ROW_COUNTS['gemm']}, {FAMILY_ROW_COUNTS['attention']})"
+        )
+    return {
+        "families": {"gemm": gemm_rows, "attention": attn_rows},
+        "inventory_sha256": {"gemm": gemm_inv, "attention": attn_inv},
     }
 
 
@@ -5772,8 +6346,8 @@ def build_independent_historical_reference(ctx: dict[str, Any]) -> dict[str, Any
     git_ev = load_historical_git_evidence(checkout, git_pin=git_pin, tag_commit=tag_commit)
     hist_root = deployment["input_roots"]["historical_inputs"]["path"]
     ir_root = deployment["input_roots"]["historical_ir"]["path"]
-    load_and_verify_historical_inputs(hist_root, ir_root, git_ev)
-    raise CheckError("historical_reference: R/K row reconstruction step pending B1-step2/3")
+    loaded_hist = load_and_verify_historical_inputs(hist_root, ir_root, git_ev)
+    return reconstruct_reference_from_verified_inputs(git_ev, loaded_hist)
 
 
 # ---------------------------------------------------------------------------
@@ -5911,11 +6485,7 @@ def _recheck_checker_runtime_after(ctx: dict[str, Any]) -> dict[str, Any]:
     return after_env
 
 
-def evaluate_and_publish_stage1(
-    ctx: dict[str, Any],
-    *,
-    reference_data: dict[str, Any] | None = None,
-) -> int:
+def evaluate_and_publish_stage1(ctx: dict[str, Any]) -> int:
     """Execute full Stage 1 comparison, verify after-boundary, and publish private + public receipts."""
     public_dir: VerifiedDirectory = ctx["public_dir"]
     private_dir: VerifiedDirectory = ctx["private_dir"]
@@ -5964,7 +6534,7 @@ def evaluate_and_publish_stage1(
     )
 
     # 4. Obtain independent reference rows & report SHA map
-    ref = build_independent_historical_reference(ctx) if reference_data is None else reference_data
+    ref = build_independent_historical_reference(ctx)
     ref_families = _require_exact_keys(ref.get("families"), frozenset(EXPECTED_FAMILIES), label="reference.families")
     ref_inv_maps = _require_exact_keys(
         ref.get("inventory_sha256"), frozenset(EXPECTED_FAMILIES), label="reference.inventory_sha256"
@@ -6454,11 +7024,7 @@ def compare_stage2_family(
     return {"class_a": class_a, "class_b": class_b}
 
 
-def evaluate_and_publish_stage2(
-    ctx: dict[str, Any],
-    *,
-    reference_data: dict[str, Any] | None = None,
-) -> int:
+def evaluate_and_publish_stage2(ctx: dict[str, Any]) -> int:
     """Execute full Stage 2 comparison, verify after-boundary, and publish private + public receipts."""
     public_dir: VerifiedDirectory = ctx["public_dir"]
     private_dir: VerifiedDirectory = ctx["private_dir"]
@@ -6558,7 +7124,7 @@ def evaluate_and_publish_stage2(
     )
 
     # 5. Obtain independent reference rows & report SHA map
-    ref = build_independent_historical_reference(ctx) if reference_data is None else reference_data
+    ref = build_independent_historical_reference(ctx)
     ref_families = _require_exact_keys(ref.get("families"), frozenset(EXPECTED_FAMILIES), label="reference.families")
     ref_inv_maps = _require_exact_keys(
         ref.get("inventory_sha256"), frozenset(EXPECTED_FAMILIES), label="reference.inventory_sha256"
@@ -6779,10 +7345,15 @@ def _collect_import_bindings_and_local_deps(
                         local_deps.extend(_resolve_local_module_paths(checkout, cand_mod))
             else:
                 mod_name = node.module or ""
-                if mod_name:
-                    local_deps.extend(_resolve_local_module_paths(checkout, mod_name))
+                resolved_local = _resolve_local_module_paths(checkout, mod_name) if mod_name else []
+                local_deps.extend(resolved_local)
                 for alias in node.names:
                     if alias.name == "*":
+                        top_mod = mod_name.split(".", 1)[0] if mod_name else ""
+                        if top_mod in sys.stdlib_module_names or not resolved_local:
+                            raise CheckError(
+                                f"closure: wildcard import from stdlib/non-local module rejected: {mod_name}"
+                            )
                         continue
                     local_name = alias.asname or alias.name
                     target = f"{mod_name}.{alias.name}" if mod_name else alias.name
