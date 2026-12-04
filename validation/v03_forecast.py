@@ -12,6 +12,7 @@ if __name__ == "__main__":
     _signal.signal(_signal.SIGINT, _early_sigint_handler)
 
 import argparse  # noqa: E402
+import fcntl  # noqa: E402
 import hashlib  # noqa: E402
 import importlib.machinery  # noqa: E402
 import os  # noqa: E402
@@ -480,18 +481,27 @@ def verify_forecast_fit_cross_bindings(
     return fit_record
 
 
+_SELECTOR_PROBE_EVENT = "virtualgpu.v03_forecast.selector_gate_probe"
 _SELECTOR_AUDIT_STATE = {
     "installed": False,
     "active": False,
     "allowed_paths": frozenset(),
+    "probe_token": None,
+    "probe_seen": False,
+    "refused": False,
 }
 
 
 def _selector_process_gate(event, args):
-    """DECISIONS-38 item 1: active only during Triton ptxas selector window."""
+    """DECISIONS-38 item 1 & DECISIONS-36A item 2: active only during Triton ptxas selector window."""
     if not _SELECTOR_AUDIT_STATE["active"]:
         return
+    if event == _SELECTOR_PROBE_EVENT:
+        if len(args) == 1 and args[0] is _SELECTOR_AUDIT_STATE["probe_token"]:
+            _SELECTOR_AUDIT_STATE["probe_seen"] = True
+        return
     if event == "os.system":
+        _SELECTOR_AUDIT_STATE["refused"] = True
         raise PermissionError("Unapproved process launch during Triton ptxas selection")
     if event == "subprocess.Popen":
         executable, argv, _cwd, _env = args
@@ -501,15 +511,20 @@ def _selector_process_gate(event, args):
         return
 
     if not isinstance(executable, (str, bytes, os.PathLike)):
+        _SELECTOR_AUDIT_STATE["refused"] = True
         raise PermissionError("Unapproved process executable during Triton ptxas selection")
     exe_str = os.fsdecode(executable)
     if exe_str not in _SELECTOR_AUDIT_STATE["allowed_paths"]:
+        _SELECTOR_AUDIT_STATE["refused"] = True
         raise PermissionError("Unapproved process executable during Triton ptxas selection")
     if not isinstance(argv, (list, tuple)) or len(argv) != 2:
+        _SELECTOR_AUDIT_STATE["refused"] = True
         raise PermissionError("Unapproved process arguments during Triton ptxas selection")
     if not all(isinstance(item, (str, bytes, os.PathLike)) for item in argv):
+        _SELECTOR_AUDIT_STATE["refused"] = True
         raise PermissionError("Unapproved process arguments during Triton ptxas selection")
     if os.fsdecode(argv[0]) != exe_str or os.fsdecode(argv[1]) != "--version":
+        _SELECTOR_AUDIT_STATE["refused"] = True
         raise PermissionError("Unapproved process arguments during Triton ptxas selection")
 
 
@@ -520,10 +535,11 @@ def _ensure_selector_audit_hook():
 
 
 def _resolve_runtime_assemblers(toolchain, find_bundled_ptxas_fn, get_ptxas_fn):
-    """DECISIONS-36 item 1 & DECISIONS-38 item 1: verify identity BEFORE triggering Triton selector.
+    """DECISIONS-36 item 1, DECISIONS-38 item 1 & DECISIONS-36A item 2: verify identity BEFORE selector.
 
-    Installs a one-time audit hook active only during the selector window to refuse any process
-    launch whose executable is not the verified target path or whose argv is not [path, "--version"].
+    Installs a one-time audit hook active only during the selector window, proves the hook is live
+    via a per-window audited probe event, and records any refusal stickily so a caught/swallowed
+    error inside the selector still fails environment_before.
     """
     from validation.v03_ptxas import TARGETS as _PTXAS_TARGETS
 
@@ -543,18 +559,32 @@ def _resolve_runtime_assemblers(toolchain, find_bundled_ptxas_fn, get_ptxas_fn):
             raise ValueError(f"{target}: bundled ptxas path differs from approved pin")
         bundled_by_target[target] = Path(bundled_path)
 
-    # 2. Trigger Triton's real selector under the active process-launch audit gate.
+    # 2. Trigger Triton's real selector under the verified-live, sticky process-launch audit gate.
     _ensure_selector_audit_hook()
     resolved = {}
     for target, pin in pins_by_target.items():
         arch_num = int(target.removeprefix("sm_"))
+        probe_token = object()
         _SELECTOR_AUDIT_STATE["allowed_paths"] = frozenset({str(pin.path)})
+        _SELECTOR_AUDIT_STATE["probe_token"] = probe_token
+        _SELECTOR_AUDIT_STATE["probe_seen"] = False
+        _SELECTOR_AUDIT_STATE["refused"] = False
         _SELECTOR_AUDIT_STATE["active"] = True
         try:
+            sys.audit(_SELECTOR_PROBE_EVENT, probe_token)
+            if not _SELECTOR_AUDIT_STATE["probe_seen"]:
+                raise ValueError("Triton ptxas selector process audit gate is not active")
             selected = get_ptxas_fn(arch_num)
+            if _SELECTOR_AUDIT_STATE["refused"]:
+                raise ValueError(
+                    f"{target}: Triton ptxas selector attempted an unapproved process launch"
+                )
         finally:
             _SELECTOR_AUDIT_STATE["active"] = False
             _SELECTOR_AUDIT_STATE["allowed_paths"] = frozenset()
+            _SELECTOR_AUDIT_STATE["probe_token"] = None
+            _SELECTOR_AUDIT_STATE["probe_seen"] = False
+            _SELECTOR_AUDIT_STATE["refused"] = False
         if isinstance(selected, (str, bytes, os.PathLike)):
             raise ValueError(
                 f"{target}: Triton ptxas selector must return a tool object with .path"
@@ -1415,16 +1445,13 @@ def run_formal_forecast(
             try:
                 persist_private_failure_evidence(evidence_root, prepared, marker, primary)
             except KeyboardInterrupt as interrupt:
-                if isinstance(primary, KeyboardInterrupt):
-                    raise primary from None
+                # DECISIONS-39 & DECISIONS-36A item 3: raise the second interrupt chained from primary.
                 raise interrupt from primary
             except BaseException:
                 # DECISIONS-39 item 1: any failure while writing evidence (including SystemExit)
                 # is swallowed so the first error is preserved and re-raised unchanged.
                 pass
-            if isinstance(primary, KeyboardInterrupt):
-                raise
-            if isinstance(primary, ForecastRuleError):
+            if isinstance(primary, (KeyboardInterrupt, SystemExit, ForecastRuleError)):
                 raise
             raise ForecastRuleError("unexpected") from None
 
@@ -1445,7 +1472,7 @@ def _write_public_stderr(message):
 
 
 def _install_output_boundary():
-    """DECISIONS-36 item 4: save original stderr fd and redirect fd 1 and fd 2 to os.devnull."""
+    """DECISIONS-36 item 4 & DECISIONS-36A item 1: save stderr >= 3 via F_DUPFD_CLOEXEC, redirect fd 1/2 to devnull."""
     global _PUBLIC_STDERR_FD
     if _PUBLIC_STDERR_FD is not None:
         return
@@ -1455,14 +1482,17 @@ def _install_output_boundary():
                 stream.flush()
             except Exception:
                 pass
-    saved = os.dup(2)
+    saved = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
         try:
-            os.dup2(devnull, 1)
-            os.dup2(devnull, 2)
+            if devnull != 1:
+                os.dup2(devnull, 1)
+            if devnull != 2:
+                os.dup2(devnull, 2)
         finally:
-            os.close(devnull)
+            if devnull not in (1, 2):
+                os.close(devnull)
     except BaseException:
         os.close(saved)
         raise

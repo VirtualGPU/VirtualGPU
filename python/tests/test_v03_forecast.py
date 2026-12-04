@@ -3237,6 +3237,36 @@ def test_formal_forecast_decisions_36_all_four_items():
         assert p_noisy_fail.stdout == ""
         assert p_noisy_fail.stderr == "Formal forecast failed: prerequisites\n"
 
+        # --- DECISIONS-36A item 1: stdout closed (fd 1) and stdin closed (fd 0) at exec ---
+        # With os.dup(2), closing fd 1 made saved==1 which dup2(devnull, 1) overwrote and lost stderr!
+        p_closed_out = subprocess.run(
+            [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), "--unknown-option"],
+            env=fx_cli["env"],
+            stdin=subprocess.DEVNULL,
+            stdout=None,
+            stderr=subprocess.PIPE,
+            preexec_fn=lambda: os.close(1),
+            text=True,
+        )
+        assert p_closed_out.returncode == 2, (p_closed_out.returncode, p_closed_out.stderr)
+        assert p_closed_out.stderr == "Formal forecast failed: usage\n"
+
+        p_closed_in = subprocess.run(
+            [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), "--unknown-option"],
+            env=fx_cli["env"],
+            stdin=None,
+            capture_output=True,
+            preexec_fn=lambda: os.close(0),
+            text=True,
+        )
+        assert p_closed_in.returncode == 2, (
+            p_closed_in.returncode,
+            p_closed_in.stdout,
+            p_closed_in.stderr,
+        )
+        assert p_closed_in.stdout == ""
+        assert p_closed_in.stderr == "Formal forecast failed: usage\n"
+
 
 def test_formal_forecast_part4_private_failure_evidence():
     """Part 4 (SCHEMAS-v10 §9 + DECISIONS-35 item 3): post-marker exclusive v03-forecast-failure-private.json."""
@@ -3462,6 +3492,7 @@ def test_formal_forecast_part4_private_failure_evidence():
 
 def test_decisions_38_ptxas_selector_process_gate():
     """DECISIONS-38 item 1: audit hook active during selector window blocks unapproved executables/argv BEFORE spawn."""
+    import json
     import subprocess
     import tempfile
     from pathlib import Path
@@ -3559,6 +3590,99 @@ def test_decisions_38_ptxas_selector_process_gate():
         assert p_argv.stdout == ""
         assert p_argv.stderr == "Formal forecast failed: environment_before\n"
 
+        # 4. DECISIONS-36A item 2 (sticky refusal): selector tries unapproved binary, catches
+        # PermissionError, and falls back to returning the approved NvidiaTool -> MUST STILL fail
+        # environment_before after selector returns, with zero probe execution and no marker!
+        probe_sticky = base / "probe_sticky_ran.txt"
+        evil_sticky = base / "evil_ptxas_sticky"
+        evil_sticky.write_text(
+            f"#!/bin/sh\necho RAN > {str(probe_sticky)!r}\necho 'release 13.0'\n",
+            encoding="utf-8",
+        )
+        evil_sticky.chmod(0o755)
+        fx_sticky = _build_formal_forecast_env(
+            base / "sticky_swallowed",
+            triton_compiler_override=(
+                "import subprocess\n"
+                "from triton import knobs\n"
+                "def get_ptxas(arch: int = 89):\n"
+                "    try:\n"
+                f"        subprocess.run([{str(evil_sticky)!r}, '--version'], check=False)\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "    return knobs.nvidia.ptxas if arch < 90 else knobs.nvidia.ptxas_blackwell\n"
+            ),
+        )
+        p_sticky = subprocess.run(
+            [
+                fx_sticky["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_sticky["entry"]),
+                "--deployment",
+                str(fx_sticky["deployment_path"]),
+            ],
+            env=fx_sticky["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_sticky.returncode == 1, (p_sticky.returncode, p_sticky.stdout, p_sticky.stderr)
+        assert p_sticky.stdout == ""
+        assert p_sticky.stderr == "Formal forecast failed: environment_before\n"
+        assert not probe_sticky.exists()
+        assert not list(fx_sticky["out_dir"].glob(".v03-forecast-*.started.json"))
+
+        # 5. DECISIONS-36A item 2 (liveness probe): if the audit hook is NOT actually registered
+        # (e.g. sys.addaudithook neutralized before window), the per-window audited probe detects
+        # inactivity and fails environment_before BEFORE calling the selector!
+        fx_dead_hook = _build_formal_forecast_env(base / "dead_hook")
+        dead_driver = (
+            "import json, sys, types\n"
+            "from pathlib import Path\n"
+            "entry, dep_path, res_path = sys.argv[1:4]\n"
+            "mod = types.ModuleType('__main__')\n"
+            "mod.__file__ = entry\n"
+            "sys.modules['__main__'] = mod\n"
+            "src = open(entry, 'rb').read().decode('utf-8').rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
+            "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
+            "# Pretend hook was already installed without registering it with sys.addaudithook.\n"
+            "mod._SELECTOR_AUDIT_STATE['installed'] = True\n"
+            "selector_called = []\n"
+            "orig_resolve = mod._resolve_runtime_assemblers\n"
+            "def wrapped_resolve(tc, find_fn, get_fn):\n"
+            "    def spy_get(arch):\n"
+            "        selector_called.append(arch)\n"
+            "        return get_fn(arch)\n"
+            "    return orig_resolve(tc, find_fn, spy_get)\n"
+            "mod._resolve_runtime_assemblers = wrapped_resolve\n"
+            "rc = mod.main(['--deployment', dep_path])\n"
+            "Path(res_path).write_text(json.dumps({'rc': rc, 'selector_called': selector_called}), encoding='utf-8')\n"
+            "raise SystemExit(rc)\n"
+        )
+        dead_res = base / "dead_hook_res.json"
+        p_dead = subprocess.run(
+            [
+                fx_dead_hook["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                dead_driver,
+                str(fx_dead_hook["entry"]),
+                str(fx_dead_hook["deployment_path"]),
+                str(dead_res),
+            ],
+            env=fx_dead_hook["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_dead.returncode == 1, (p_dead.returncode, p_dead.stdout, p_dead.stderr)
+        assert p_dead.stdout == ""
+        assert p_dead.stderr == "Formal forecast failed: environment_before\n"
+        assert json.loads(dead_res.read_text(encoding="utf-8")) == {"rc": 1, "selector_called": []}
+        assert not list(fx_dead_hook["out_dir"].glob(".v03-forecast-*.started.json"))
+
 
 def test_decisions_39_private_failure_evidence_interrupts_and_system_exit():
     """DECISIONS-39: SystemExit in evidence write keeps first error; KI in write chains __cause__ & exits 130; post-marker KI/SystemExit write evidence once."""
@@ -3584,6 +3708,7 @@ def test_decisions_39_private_failure_evidence_interrupts_and_system_exit():
                 "src = open(entry, 'rb').read().decode('utf-8').rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
                 "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
                 "writes = []\n"
+                "injected = {}\n"
                 "orig_persist = mod.persist_private_failure_evidence\n"
                 "def wrapped_persist(ev_root, prepared, marker, err):\n"
                 "    writes.append(type(err).__name__)\n"
@@ -3591,27 +3716,45 @@ def test_decisions_39_private_failure_evidence_interrupts_and_system_exit():
                 "        raise SystemExit(7)\n"
                 "    if mode == 'write_ki':\n"
                 "        raise KeyboardInterrupt('interrupt during persist')\n"
+                "    if mode == 'double_ki':\n"
+                "        ki2 = KeyboardInterrupt('second interrupt during persist')\n"
+                "        injected['second_ki'] = ki2\n"
+                "        raise ki2\n"
                 "    return orig_persist(ev_root, prepared, marker, err)\n"
                 "mod.persist_private_failure_evidence = wrapped_persist\n"
                 "orig_exec = mod.execute_and_publish_forecast\n"
                 "def wrapped_exec(*a, **kw):\n"
                 "    if mode == 'run_ki':\n"
                 "        raise KeyboardInterrupt('post-marker interrupt')\n"
+                "    if mode == 'double_ki':\n"
+                "        ki1 = KeyboardInterrupt('first post-marker interrupt')\n"
+                "        injected['first_ki'] = ki1\n"
+                "        raise ki1\n"
                 "    if mode == 'run_sysexit':\n"
-                "        raise SystemExit(0)\n"
+                "        se = SystemExit(0)\n"
+                "        injected['se'] = se\n"
+                "        raise se\n"
                 "    return orig_exec(*a, **kw)\n"
                 "mod.execute_and_publish_forecast = wrapped_exec\n"
                 "cause_box = [None]\n"
+                "identity_info = {}\n"
                 "orig_run = mod.run_formal_forecast\n"
                 "def spy_run(*a, **kw):\n"
                 "    try:\n"
                 "        return orig_run(*a, **kw)\n"
                 "    except KeyboardInterrupt as ki:\n"
                 "        cause_box[0] = None if ki.__cause__ is None else (type(ki.__cause__).__name__, str(ki.__cause__))\n"
+                "        if 'second_ki' in injected:\n"
+                "            identity_info['raised_is_second_ki'] = (ki is injected['second_ki'])\n"
+                "            identity_info['cause_is_first_ki'] = (ki.__cause__ is injected['first_ki'])\n"
+                "        raise\n"
+                "    except SystemExit as se:\n"
+                "        if 'se' in injected:\n"
+                "            identity_info['raised_is_same_se'] = (se is injected['se'])\n"
                 "        raise\n"
                 "mod.run_formal_forecast = spy_run\n"
                 "rc = mod.main(['--deployment', dep_path])\n"
-                "open(res_path, 'w', encoding='utf-8').write(json.dumps({'rc': rc, 'writes': writes, 'cause': cause_box[0]}))\n"
+                "open(res_path, 'w', encoding='utf-8').write(json.dumps({'rc': rc, 'writes': writes, 'cause': cause_box[0], 'identity': identity_info}))\n"
                 "raise SystemExit(rc)\n"
             )
             proc = subprocess.run(
@@ -3667,17 +3810,34 @@ def test_decisions_39_private_failure_evidence_interrupts_and_system_exit():
         assert "post-marker interrupt" in priv3["message"]
         assert not (fx3["out_dir"] / "v03-forecast-run.json").exists()
 
-        # 4. Post-marker SystemExit -> writes evidence once recording SystemExit, exits 1, fixed unexpected line, no index.
+        # 4. Post-marker SystemExit -> writes evidence once recording SystemExit, runner re-raises
+        # the EXACT same SystemExit object, CLI maps to fixed unexpected line and exit 1 (DECISIONS-36A item 3).
         fx4 = _build_formal_forecast_env(base / "run_sysexit")
         proc4, info4 = run_injected(fx4, "run_sysexit")
         assert proc4.returncode == 1
         assert proc4.stdout == ""
         assert proc4.stderr == "Formal forecast failed: unexpected\n"
         assert info4["writes"] == ["SystemExit"]
+        assert info4["identity"] == {"raised_is_same_se": True}, info4
         priv4 = read_canonical((fx4["ev_dir"] / PRIVATE_FAILURE_FILENAME).read_bytes())
         assert priv4["rule"] == "unexpected"
         assert priv4["exception_type"] == "SystemExit"
         assert not (fx4["out_dir"] / "v03-forecast-run.json").exists()
+
+        # 5. Double KeyboardInterrupt (first in stage, second during evidence write) -> raises second
+        # KeyboardInterrupt with first as __cause__, public "interrupted", exit 130 (DECISIONS-36A item 3).
+        fx5 = _build_formal_forecast_env(base / "double_ki")
+        proc5, info5 = run_injected(fx5, "double_ki")
+        assert proc5.returncode == 130
+        assert proc5.stdout == ""
+        assert proc5.stderr == "Formal forecast failed: interrupted\n"
+        assert info5["writes"] == ["KeyboardInterrupt"]
+        assert info5["cause"] == ["KeyboardInterrupt", "first post-marker interrupt"]
+        assert info5["identity"] == {
+            "raised_is_second_ki": True,
+            "cause_is_first_ki": True,
+        }, info5
+        assert not (fx5["out_dir"] / "v03-forecast-run.json").exists()
 
 
 def test_decisions_37_items_1_and_3_expected_outputs_and_file_name_delegation(monkeypatch):
