@@ -7527,24 +7527,26 @@ def _write_private_failure_once(
     public_reason: str,
     exc: BaseException,
 ) -> None:
-    """Publish private failure evidence once without overwrite (DECISIONS-19B §3 & 29 §2)."""
+    """Publish private failure evidence once without overwrite (DECISIONS-19B §3, 29 §2, 39)."""
     filename = FAILURE_EVIDENCE_FILENAMES.get(stage_label)
     if filename is None:
         return
-    payload = {
-        "stage": stage_label,
-        "public_reason": public_reason,
-        "exception": traceback.format_exception(type(exc), exc, exc.__traceback__),
-    }
     try:
+        payload = {
+            "stage": stage_label,
+            "public_reason": public_reason,
+            "exception": traceback.format_exception(type(exc), exc, exc.__traceback__),
+        }
         publish_canonical_json_once(
             private_dir,
             filename,
             payload,
             role=f"{stage_label}_private_failure",
         )
-    except (CheckError, OSError):
-        # Never replace original failure or leak internal error to terminal
+    except KeyboardInterrupt as ki:
+        raise ki from exc
+    except (Exception, SystemExit):
+        # Never replace original failure or leak internal error to terminal (DECISIONS-39 §1)
         return
 
 
@@ -7638,7 +7640,16 @@ def main(argv: list[str] | None = None, *, redirect_stdio: bool | None = None) -
                 default_sys_path=default_sys_path,
             )
             return _run_stage_comparison(subcommand, ctx)
-        except KeyboardInterrupt:
+        except KeyboardInterrupt as exc:
+            if ctx is not None:
+                priv_dir = ctx.get("private_dir")
+                if isinstance(priv_dir, VerifiedDirectory):
+                    _write_private_failure_once(
+                        priv_dir,
+                        stage_label=subcommand,
+                        public_reason=PUBLIC_ERR_CHECK_FAILED,
+                        exc=exc,
+                    )
             raise
         except (Exception, SystemExit) as exc:
             if ctx is not None:

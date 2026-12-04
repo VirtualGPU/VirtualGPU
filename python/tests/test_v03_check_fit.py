@@ -314,12 +314,17 @@ def test_static_isolation_and_no_bypass_hooks():
             exc_text = ast.unparse(node.type)
             assert "BaseException" not in exc_text
             if "Exception" in exc_text:
-                # DECISIONS-23 A4 & 19B §3: only cleanup helper and CLI main may catch Exception
+                # DECISIONS-23 A4, 19B §3 & 39 §1: only cleanup helper, failure writer, and CLI main may catch Exception
                 fn_nodes = [
                     n
                     for n in ast.walk(tree)
                     if isinstance(n, ast.FunctionDef)
-                    and n.name in {"_run_cleanup_steps_preserving_interrupts", "main"}
+                    and n.name
+                    in {
+                        "_run_cleanup_steps_preserving_interrupts",
+                        "_write_private_failure_once",
+                        "main",
+                    }
                     and n.lineno <= node.lineno <= (n.end_lineno or n.lineno)
                 ]
                 assert len(fn_nodes) == 1, (
@@ -8777,23 +8782,27 @@ def test_p2_c4_private_failure_evidence_and_boundary(
     assert cap_s1_again.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
     assert f1.read_bytes() == raw1
 
-    # 4. Stage 2 failure filename & KeyboardInterrupt writes nothing and propagates
+    # 4. Stage 2 failure filename & DECISIONS-39 §2: KeyboardInterrupt after verified deployment
+    #    tries once to record failure evidence and still re-raises KeyboardInterrupt
     monkeypatch.setattr(
         entry,
         "_run_stage_comparison",
-        lambda _sub, _ctx: (_ for _ in ()).throw(KeyboardInterrupt()),
+        lambda _sub, _ctx: (_ for _ in ()).throw(KeyboardInterrupt("s2-kb-after-auth")),
     )
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt, match="s2-kb-after-auth"):
         entry.main(["stage2", "--deployment", "/opt/v03/v03-fit-deployment.json"])
-    assert not (priv_root / "v03-fit-stage2-failure.json").exists()
+    f2 = priv_root / "v03-fit-stage2-failure.json"
+    assert f2.is_file()
+    raw2 = f2.read_bytes()
+    obj2 = json.loads(raw2.decode("utf-8"))
+    assert obj2["stage"] == "stage2"
+    assert "KeyboardInterrupt: s2-kb-after-auth" in "".join(obj2["exception"])
 
+    # Subsequent failure does not overwrite the recorded stage2 failure evidence
     monkeypatch.setattr(entry, "_run_stage_comparison", _chained_boom)
     rc_s2 = entry.main(["stage2", "--deployment", "/opt/v03/v03-fit-deployment.json"])
     assert rc_s2 == entry.EXIT_ERROR
-    f2 = priv_root / "v03-fit-stage2-failure.json"
-    assert f2.is_file()
-    obj2 = json.loads(f2.read_text(encoding="utf-8"))
-    assert obj2["stage"] == "stage2"
+    assert f2.read_bytes() == raw2
 
 
 def test_p2_c5_checker_closure_scanner_and_launch_registry(tmp_path: Path):
@@ -11015,3 +11024,381 @@ def test_p2_b5_decision_logic_23_mutations(tmp_path: Path, monkeypatch: pytest.M
         (d / "validation" / "m.py").write_text(code, encoding="utf-8")
         with pytest.raises(entry.CheckError, match="unapproved launch or dynamic import"):
             entry.scan_checker_closure(str(d), roots=["validation/m.py"], approved_sites=[])
+
+
+def test_p2_decisions39_failure_evidence_interrupts_and_sysexit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """DECISIONS-39: evidence write never replaces first error; post-auth KI/SystemExit recorded."""
+
+    def _make_roots(label: str) -> tuple[Path, Path, str, str]:
+        base = tmp_path / label
+        pub = base / "public"
+        priv = base / "private"
+        pub.mkdir(parents=True)
+        priv.mkdir(parents=True)
+        pub_sha = _write_canonical(
+            pub / ".v03-root-id.json",
+            {
+                "schema": "v03-root-id-v1",
+                "purpose": "public_output",
+                "nonce": hashlib.sha256(f"pub-{label}".encode()).hexdigest()[:32],
+            },
+        )
+        priv_sha = _write_canonical(
+            priv / ".v03-root-id.json",
+            {
+                "schema": "v03-root-id-v1",
+                "purpose": "private_evidence",
+                "nonce": hashlib.sha256(f"priv-{label}".encode()).hexdigest()[:32],
+            },
+        )
+        return pub, priv, pub_sha, priv_sha
+
+    def _open_ctx(pub: Path, priv: Path, pub_sha: str, priv_sha: str) -> dict[str, object]:
+        return {
+            "public_dir": entry.VerifiedDirectory(
+                str(pub),
+                expected_purpose="public_output",
+                expected_root_id_sha256=pub_sha,
+            ),
+            "private_dir": entry.VerifiedDirectory(
+                str(priv),
+                expected_purpose="private_evidence",
+                expected_root_id_sha256=priv_sha,
+            ),
+        }
+
+    monkeypatch.setattr(
+        entry, "prepare_entry_sys_path", lambda: (str(REPO_ROOT), ["/usr/lib/python3.12"])
+    )
+
+    # 1. Inject SystemExit into evidence write: swallowed, first error preserved, exit 2, 1 write attempt
+    for idx, first_exc in enumerate(
+        (RuntimeError("first-runtime-secret"), SystemExit(0)),
+    ):
+        pub, priv, pub_sha, priv_sha = _make_roots(f"write_sysexit_{idx}")
+        attempts: list[dict[str, object]] = []
+
+        def _write_raises_sysexit(
+            _d: object,
+            _fn: str,
+            payload: dict[str, object],
+            *,
+            role: str,
+            _attempts: list[dict[str, object]] = attempts,
+        ) -> str:
+            _attempts.append(payload)
+            raise SystemExit(0)
+
+        monkeypatch.setattr(
+            entry,
+            "bootstrap_checker_context",
+            lambda _p=pub, _r=priv, _ps=pub_sha, _rs=priv_sha, **_kw: _open_ctx(_p, _r, _ps, _rs),
+        )
+        monkeypatch.setattr(
+            entry,
+            "_run_stage_comparison",
+            lambda _sub, _ctx, _e=first_exc: (_ for _ in ()).throw(_e),
+        )
+        monkeypatch.setattr(entry, "publish_canonical_json_once", _write_raises_sysexit)
+
+        rc = entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+        cap = capsys.readouterr()
+        assert rc == entry.EXIT_ERROR
+        assert cap.out == ""
+        assert cap.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+        assert len(attempts) == 1
+        recorded_exc = "".join(attempts[0]["exception"])  # type: ignore[arg-type]
+        assert type(first_exc).__name__ in recorded_exc
+        if isinstance(first_exc, RuntimeError):
+            assert "first-runtime-secret" in recorded_exc
+
+    # 2. Inject KeyboardInterrupt into evidence write: re-raised with __cause__ = first_err, 1 write attempt
+    for idx, first_exc in enumerate(
+        (RuntimeError("first-before-ki"), SystemExit(7)),
+    ):
+        pub, priv, pub_sha, priv_sha = _make_roots(f"write_ki_{idx}")
+        attempts = []
+
+        def _write_raises_ki(
+            _d: object,
+            _fn: str,
+            payload: dict[str, object],
+            *,
+            role: str,
+            _attempts: list[dict[str, object]] = attempts,
+        ) -> str:
+            _attempts.append(payload)
+            raise KeyboardInterrupt("ki-during-write")
+
+        monkeypatch.setattr(
+            entry,
+            "bootstrap_checker_context",
+            lambda _p=pub, _r=priv, _ps=pub_sha, _rs=priv_sha, **_kw: _open_ctx(_p, _r, _ps, _rs),
+        )
+        monkeypatch.setattr(
+            entry,
+            "_run_stage_comparison",
+            lambda _sub, _ctx, _e=first_exc: (_ for _ in ()).throw(_e),
+        )
+        monkeypatch.setattr(entry, "publish_canonical_json_once", _write_raises_ki)
+
+        with pytest.raises(KeyboardInterrupt, match="ki-during-write") as exc_info:
+            entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+        cap = capsys.readouterr()
+        assert exc_info.value.__cause__ is first_exc
+        assert cap.out == ""
+        assert cap.err == ""
+        assert len(attempts) == 1
+        assert type(first_exc).__name__ in "".join(attempts[0]["exception"])  # type: ignore[arg-type]
+
+    # Restore real publish_canonical_json_once for real file-write assertions below
+    monkeypatch.undo()
+    real_publish = entry.publish_canonical_json_once
+    monkeypatch.setattr(
+        entry, "prepare_entry_sys_path", lambda: (str(REPO_ROOT), ["/usr/lib/python3.12"])
+    )
+
+    # 3. Post-auth SystemExit and KeyboardInterrupt in stage1 & stage2: recorded once in failure file
+    for sub, dep_name, fail_name in (
+        ("stage1", "v03-matrix-deployment.json", "v03-fit-stage1-failure.json"),
+        ("stage2", "v03-fit-deployment.json", "v03-fit-stage2-failure.json"),
+    ):
+        # 3a. Post-auth SystemExit -> exit 2, fixed public line, 1 write attempt, SystemExit recorded
+        pub_s, priv_s, pub_s_sha, priv_s_sha = _make_roots(f"post_sysexit_{sub}")
+        write_count_s = 0
+
+        def _counting_publish_s(*args: object, **kwargs: object) -> str:
+            nonlocal write_count_s
+            write_count_s += 1
+            return real_publish(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(
+            entry,
+            "bootstrap_checker_context",
+            lambda _p=pub_s, _r=priv_s, _ps=pub_s_sha, _rs=priv_s_sha, **_kw: _open_ctx(
+                _p, _r, _ps, _rs
+            ),
+        )
+        monkeypatch.setattr(
+            entry,
+            "_run_stage_comparison",
+            lambda _sub, _ctx: (_ for _ in ()).throw(SystemExit("post-auth-sysexit")),
+        )
+        monkeypatch.setattr(entry, "publish_canonical_json_once", _counting_publish_s)
+
+        rc_s = entry.main([sub, "--deployment", f"/opt/v03/{dep_name}"])
+        cap_s = capsys.readouterr()
+        assert rc_s == entry.EXIT_ERROR
+        assert cap_s.out == ""
+        assert cap_s.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+        assert write_count_s == 1
+        f_s = priv_s / fail_name
+        assert f_s.is_file()
+        obj_s = json.loads(f_s.read_text(encoding="utf-8"))
+        assert obj_s["stage"] == sub
+        assert obj_s["public_reason"] == entry.PUBLIC_ERR_CHECK_FAILED
+        assert "SystemExit: post-auth-sysexit" in "".join(obj_s["exception"])
+
+        # 3b. Post-auth KeyboardInterrupt -> re-raises KI, empty public output, 1 write attempt, KI recorded
+        pub_k, priv_k, pub_k_sha, priv_k_sha = _make_roots(f"post_ki_{sub}")
+        write_count_k = 0
+
+        def _counting_publish_k(*args: object, **kwargs: object) -> str:
+            nonlocal write_count_k
+            write_count_k += 1
+            return real_publish(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(
+            entry,
+            "bootstrap_checker_context",
+            lambda _p=pub_k, _r=priv_k, _ps=pub_k_sha, _rs=priv_k_sha, **_kw: _open_ctx(
+                _p, _r, _ps, _rs
+            ),
+        )
+        monkeypatch.setattr(
+            entry,
+            "_run_stage_comparison",
+            lambda _sub, _ctx: (_ for _ in ()).throw(KeyboardInterrupt("post-auth-ki")),
+        )
+        monkeypatch.setattr(entry, "publish_canonical_json_once", _counting_publish_k)
+
+        with pytest.raises(KeyboardInterrupt, match="post-auth-ki"):
+            entry.main([sub, "--deployment", f"/opt/v03/{dep_name}"])
+        cap_k = capsys.readouterr()
+        assert cap_k.out == ""
+        assert cap_k.err == ""
+        assert write_count_k == 1
+        f_k = priv_k / fail_name
+        assert f_k.is_file()
+        obj_k = json.loads(f_k.read_text(encoding="utf-8"))
+        assert obj_k["stage"] == sub
+        assert "KeyboardInterrupt: post-auth-ki" in "".join(obj_k["exception"])
+
+    # 3c. Post-auth KeyboardInterrupt + SystemExit during evidence write -> original KI still re-raised
+    pub_ks, priv_ks, pub_ks_sha, priv_ks_sha = _make_roots("post_ki_write_sysexit")
+    first_ki = KeyboardInterrupt("original-ki-preserved")
+    write_count_ks = 0
+
+    def _write_sysexit_on_ki(*_args: object, **_kwargs: object) -> str:
+        nonlocal write_count_ks
+        write_count_ks += 1
+        raise SystemExit(0)
+
+    monkeypatch.setattr(
+        entry,
+        "bootstrap_checker_context",
+        lambda **_kw: _open_ctx(pub_ks, priv_ks, pub_ks_sha, priv_ks_sha),
+    )
+    monkeypatch.setattr(
+        entry,
+        "_run_stage_comparison",
+        lambda _sub, _ctx: (_ for _ in ()).throw(first_ki),
+    )
+    monkeypatch.setattr(entry, "publish_canonical_json_once", _write_sysexit_on_ki)
+
+    with pytest.raises(KeyboardInterrupt) as ks_info:
+        entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    assert ks_info.value is first_ki
+    assert write_count_ks == 1
+    assert capsys.readouterr() == ("", "")
+
+    # 3d. Post-auth KeyboardInterrupt + second KeyboardInterrupt during write -> ki2.__cause__ is first_ki
+    pub_kk, priv_kk, pub_kk_sha, priv_kk_sha = _make_roots("post_ki_write_ki")
+    second_ki = KeyboardInterrupt("second-ki-during-write")
+    write_count_kk = 0
+
+    def _write_ki_on_ki(*_args: object, **_kwargs: object) -> str:
+        nonlocal write_count_kk
+        write_count_kk += 1
+        raise second_ki
+
+    monkeypatch.setattr(
+        entry,
+        "bootstrap_checker_context",
+        lambda **_kw: _open_ctx(pub_kk, priv_kk, pub_kk_sha, priv_kk_sha),
+    )
+    monkeypatch.setattr(
+        entry,
+        "_run_stage_comparison",
+        lambda _sub, _ctx: (_ for _ in ()).throw(first_ki),
+    )
+    monkeypatch.setattr(entry, "publish_canonical_json_once", _write_ki_on_ki)
+
+    with pytest.raises(KeyboardInterrupt) as kk_info:
+        entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    assert kk_info.value is second_ki
+    assert kk_info.value.__cause__ is first_ki
+    assert write_count_kk == 1
+    assert capsys.readouterr() == ("", "")
+
+    # 4. Control: KeyboardInterrupt / SystemExit BEFORE auth & deployment verified -> 0 write attempts
+    pre_attempts = 0
+
+    def _never_write(*_args: object, **_kwargs: object) -> str:
+        nonlocal pre_attempts
+        pre_attempts += 1
+        return "unused"
+
+    monkeypatch.setattr(entry, "publish_canonical_json_once", _never_write)
+    monkeypatch.setattr(
+        entry,
+        "bootstrap_checker_context",
+        lambda **_kw: (_ for _ in ()).throw(KeyboardInterrupt("pre-auth-ki")),
+    )
+    with pytest.raises(KeyboardInterrupt, match="pre-auth-ki"):
+        entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    assert pre_attempts == 0
+    assert capsys.readouterr() == ("", "")
+
+    monkeypatch.setattr(
+        entry,
+        "bootstrap_checker_context",
+        lambda **_kw: (_ for _ in ()).throw(SystemExit(0)),
+    )
+    rc_pre_se = entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    cap_pre_se = capsys.readouterr()
+    assert rc_pre_se == entry.EXIT_ERROR
+    assert cap_pre_se.out == ""
+    assert cap_pre_se.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    assert pre_attempts == 0
+
+    # 5. Real -I -S -B subprocess checks for CLI exit 130 (KI during write & KI after auth)
+    sys_py = os.path.realpath("/usr/bin/python3")
+    entry_file = Path(entry.__file__).resolve()
+
+    # 5a. KI during evidence write -> CLI exits 130, empty stdout/stderr, 1 write attempt
+    pub_sub1, priv_sub1, pub_sub1_sha, priv_sub1_sha = _make_roots("subproc_write_ki")
+    marker_sub1 = tmp_path / "subproc_write_ki_count.txt"
+    driver_sub1 = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('v03_check_fit_d39', {str(entry_file)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "def _boot(**_kw):\n"
+        "    return {\n"
+        f"        'public_dir': mod.VerifiedDirectory({str(pub_sub1)!r}, expected_purpose='public_output', expected_root_id_sha256={pub_sub1_sha!r}),\n"
+        f"        'private_dir': mod.VerifiedDirectory({str(priv_sub1)!r}, expected_purpose='private_evidence', expected_root_id_sha256={priv_sub1_sha!r}),\n"
+        "    }\n"
+        "mod.bootstrap_checker_context = _boot\n"
+        "def _boom(_sub, _ctx):\n"
+        "    raise RuntimeError('subproc-first-err')\n"
+        "mod._run_stage_comparison = _boom\n"
+        "def _ki_write(*_a, **_kw):\n"
+        f"    open({str(marker_sub1)!r}, 'a', encoding='utf-8').write('1\\n')\n"
+        "    raise KeyboardInterrupt('subproc-write-ki')\n"
+        "mod.publish_canonical_json_once = _ki_write\n"
+        f"sys.argv = [{str(entry_file)!r}, 'stage1', '--deployment', '/opt/v03/v03-matrix-deployment.json']\n"
+        "try:\n"
+        "    raise SystemExit(mod.main())\n"
+        "except KeyboardInterrupt:\n"
+        "    raise SystemExit(mod.EXIT_INTERRUPTED) from None\n"
+    )
+    proc_sub1 = subprocess.run(
+        [sys_py, "-I", "-S", "-B", "-c", driver_sub1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_sub1.returncode == entry.EXIT_INTERRUPTED
+    assert proc_sub1.stdout == ""
+    assert proc_sub1.stderr == ""
+    assert marker_sub1.read_text(encoding="utf-8").splitlines() == ["1"]
+
+    # 5b. KI after auth -> CLI exits 130, empty stdout/stderr, stage1 failure file records KI
+    pub_sub2, priv_sub2, pub_sub2_sha, priv_sub2_sha = _make_roots("subproc_post_ki")
+    driver_sub2 = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('v03_check_fit_d39', {str(entry_file)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "def _boot(**_kw):\n"
+        "    return {\n"
+        f"        'public_dir': mod.VerifiedDirectory({str(pub_sub2)!r}, expected_purpose='public_output', expected_root_id_sha256={pub_sub2_sha!r}),\n"
+        f"        'private_dir': mod.VerifiedDirectory({str(priv_sub2)!r}, expected_purpose='private_evidence', expected_root_id_sha256={priv_sub2_sha!r}),\n"
+        "    }\n"
+        "mod.bootstrap_checker_context = _boot\n"
+        "def _ki_stage(_sub, _ctx):\n"
+        "    raise KeyboardInterrupt('subproc-post-auth-ki')\n"
+        "mod._run_stage_comparison = _ki_stage\n"
+        f"sys.argv = [{str(entry_file)!r}, 'stage1', '--deployment', '/opt/v03/v03-matrix-deployment.json']\n"
+        "try:\n"
+        "    raise SystemExit(mod.main())\n"
+        "except KeyboardInterrupt:\n"
+        "    raise SystemExit(mod.EXIT_INTERRUPTED) from None\n"
+    )
+    proc_sub2 = subprocess.run(
+        [sys_py, "-I", "-S", "-B", "-c", driver_sub2],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_sub2.returncode == entry.EXIT_INTERRUPTED
+    assert proc_sub2.stdout == ""
+    assert proc_sub2.stderr == ""
+    f_sub2 = priv_sub2 / "v03-fit-stage1-failure.json"
+    assert f_sub2.is_file()
+    obj_sub2 = json.loads(f_sub2.read_text(encoding="utf-8"))
+    assert obj_sub2["stage"] == "stage1"
+    assert "KeyboardInterrupt: subproc-post-auth-ki" in "".join(obj_sub2["exception"])
