@@ -1096,6 +1096,15 @@ def test_expectation_schema_v10_core_git_canonical_and_pep508_503_names(bound_to
     with pytest.raises(ValueError, match="invalid distribution name"):
         load_expectation(encode(dup_case))
 
+    # Positive: 65-character valid PEP 508 distribution name accepted (DECISIONS-35 item 1).
+    long_name = "a" * 65
+    long_case = copy.deepcopy(expectation)
+    long_case["wheels"].append({"distribution": long_name, "version": "1.0", "sha256": "e" * 64})
+    long_case["wheels"].sort(key=lambda r: r["distribution"])
+    assert any(
+        row["distribution"] == long_name for row in load_expectation(encode(long_case))["wheels"]
+    )
+
     # Reserved virtualgpu (in any PEP 503 spelling) is rejected in third-party wheels.
     for bad_vgpu in ("virtualgpu", "VirtualGPU", "VIRTUALGPU"):
         case = copy.deepcopy(expectation)
@@ -1465,7 +1474,46 @@ def test_observe_boundary_typing_and_mp_main_rules(bound_toolchain):
                 observe_boundary(public, toolchain, bad_rt, expected_typing_refs=orig_refs)
 
 
-def test_observe_boundary_tool_outputs_separates_stdout_and_stderr(bound_toolchain):
+def test_private_binding_rejects_non_canonical_base64_version_output(bound_toolchain):
+    """DECISIONS-35 item 2: B base64 must round-trip identically; non-zero padding bits refused."""
+    import copy
+
+    from validation.v03_toolchain import (
+        decode_canonical_base64,
+        load_expectation,
+        load_private_binding,
+    )
+
+    expectation, binding, _, encode = bound_toolchain
+
+    # Direct helper checks: "YR==" decodes to b"a" just like canonical "YQ==", and "YWJ=" decodes
+    # to b"ab" just like canonical "YWI=", but both have non-zero padding bits and must be refused.
+    assert decode_canonical_base64("YQ==") == b"a"
+    assert decode_canonical_base64("YWI=") == b"ab"
+    for non_canonical in ("YR==", "YWJ=", "YQ==\n", " YQ==", "YQ=", "YQ==\u00e9"):
+        with pytest.raises(ValueError, match="base64"):
+            decode_canonical_base64(non_canonical)
+
+    # Full private binding check with matching SHA-256 for b"a": canonical "YQ==" accepted,
+    # non-canonical "YR==" refused (11's counterexample).
+    sha_a = hashlib.sha256(b"a").hexdigest()
+    exp_a = copy.deepcopy(expectation)
+    exp_a["assemblers"][0]["version_output_sha256"] = sha_a
+    public_a = load_expectation(encode(exp_a))
+
+    bnd_ok = copy.deepcopy(binding)
+    bnd_ok["assemblers"][0]["version_output"] = "YQ=="
+    loaded = load_private_binding(bnd_ok, public_a)
+    assert loaded.assemblers[0].version_output == b"a"
+
+    for bad_b64 in ("YR==", "YQ==\n", " YQ=="):
+        bnd_bad = copy.deepcopy(binding)
+        bnd_bad["assemblers"][0]["version_output"] = bad_b64
+        with pytest.raises(ValueError, match="Private toolchain binding: invalid version output"):
+            load_private_binding(bnd_bad, public_a)
+
+
+def test_observe_boundary_tool_outputs_records_single_merged_stream_field(bound_toolchain):
     import base64
 
     from validation.v03_toolchain import observe_boundary
@@ -1476,9 +1524,9 @@ def test_observe_boundary_tool_outputs_separates_stdout_and_stderr(bound_toolcha
     assert len(captured) == 2
     assert [row["tool"] for row in captured] == ["sm_121:ptxas-blackwell", "sm_89:ptxas"]
     for row in captured:
+        assert set(row) == {"tool", "output_base64"}
         assert SENTINEL not in row["tool"]
-        assert base64.b64decode(row["stdout_base64"]).endswith(SENTINEL.encode())
-        assert row["stderr_base64"] == ""
+        assert base64.b64decode(row["output_base64"]).endswith(SENTINEL.encode())
 
 
 def test_geometry_delegates_shared_checks_to_v03_toolchain():

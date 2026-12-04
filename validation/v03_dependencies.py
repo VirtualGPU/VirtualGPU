@@ -62,13 +62,13 @@ def _strict_git_site(owner, line, col, arguments, stdin):
 APPROVED_SITES = {
     DynamicSite(
         "validation/v03_ptxas.py",
-        "f34719db8374497dcb4923bba851d75c35462740486818bc3046edef03209a20",
+        "97781b56d0caa02fb5e9d1ae1431632754a5bfa9e2bc76a68d9725e65d6ef5bd",
         ("PtxasPin", "probe_version"),
         (45, 20),
         ast.dump(
             ast.parse(
                 'subprocess.run([os.fspath(self.path), "--version"], '
-                "capture_output=True, check=False)",
+                "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)",
                 mode="eval",
             ).body,
             include_attributes=False,

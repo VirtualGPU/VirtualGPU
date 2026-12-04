@@ -44,20 +44,21 @@ class PtxasPin:
         identity = self.file_identity()
         completed = subprocess.run(
             [os.fspath(self.path), "--version"],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             check=False,
         )
+        output = completed.stdout
         if tool_outputs is not None:
             tool_outputs.append(
                 {
                     "tool": f"{self.target}:{self.path.name}",
-                    "stdout_base64": base64.b64encode(completed.stdout).decode("ascii"),
-                    "stderr_base64": base64.b64encode(completed.stderr).decode("ascii"),
+                    "output_base64": base64.b64encode(output).decode("ascii"),
                 }
             )
         if completed.returncode != 0:
             raise ValueError("The frozen ptxas --version command failed")
-        self.check_version(completed.stdout + completed.stderr)
+        self.check_version(output)
         if self.file_identity() != identity:
             raise ValueError("The frozen ptxas changed while probing its version")
         return identity

@@ -1091,6 +1091,19 @@ def _directories(paths):
     return tuple(paths)
 
 
+def decode_canonical_base64(value):
+    """Decode standard base64 strictly and require exact canonical re-encoding (DECISIONS-35)."""
+    if type(value) is not str:
+        raise ValueError("Invalid base64 text")
+    try:
+        decoded = base64.b64decode(value.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, ValueError):
+        raise ValueError("Invalid base64 text") from None
+    if base64.b64encode(decoded).decode("ascii") != value:
+        raise ValueError("Non-canonical base64 text")
+    return decoded
+
+
 def _checked_private_reviewed_sources(rows):
     """Zero-I/O structural validation of ReviewedSources in ForecastPrivateToolchain."""
     if type(rows) is not list or not rows:
@@ -1194,7 +1207,7 @@ def load_private_binding(source, expectation, *, expected_checkout=None, expecte
     assemblers = []
     for public, row in local("assemblers", ("target", "path", "version_output"), "target"):
         try:
-            output = base64.b64decode(row["version_output"], validate=True)
+            output = decode_canonical_base64(row["version_output"])
         except ValueError:
             raise ValueError("Private toolchain binding: invalid version output") from None
         if hashlib.sha256(output).hexdigest() != public["version_output_sha256"]:
