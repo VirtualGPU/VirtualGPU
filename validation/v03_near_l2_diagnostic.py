@@ -1638,6 +1638,7 @@ def publish_geometry_artifact(root, artifact, filename=None):
     if filename is None:
         filename = GEOMETRY_ARTIFACT_NAME
     raw = canonical_json(artifact)
+    read_canonical(raw)
     root.recheck()
     publish_exclusive(root.descriptor, filename, raw)
     return {"path": filename, "sha256": sha256(raw)}

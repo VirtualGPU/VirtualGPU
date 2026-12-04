@@ -1824,6 +1824,7 @@ def _seed_forecast_run(
         root, "forecast", identity, forecast_deployment_sha, auth_ref
     )
     official_raw = canonical_json(official_payload)
+    expected_forecast = {}
     for name, raw in (
         (OFFICIAL_PREDICTIONS_NAME, official_raw),
         ("v03-sensitivity.json", canonical_json({"role": "sensitivity"})),
@@ -1831,7 +1832,8 @@ def _seed_forecast_run(
         ("v03-prediction-toolchain-receipt.json", canonical_json({"status": "observed"})),
     ):
         (out_dir / name).write_bytes(raw)
-    v03_approvals.publish_index(root, "forecast", forecast_marker)
+        expected_forecast[name] = sha256(raw)
+    v03_approvals.publish_index(root, "forecast", forecast_marker, expected_forecast)
     return v03_approvals.read_run(root, "forecast"), sha256(official_raw)
 
 
@@ -1881,9 +1883,12 @@ def test_geometry_forecast_authorization_and_identity_binding_lifecycle():
                 prediction_authorization=prediction_auth,
             )
             # 2. Canonical artifact publication + completion index publication succeeds.
-            diag.publish_geometry_artifact(root, artifact)
+            artifact_ref = diag.publish_geometry_artifact(root, artifact)
             index_ref = publish_geometry_index(
-                root, marker, prediction_authorization=prediction_auth
+                root,
+                marker,
+                prediction_authorization=prediction_auth,
+                expected_artifact_sha256=artifact_ref["sha256"],
             )
             # 3. Completed run reading succeeds and returns verified artifact.
             geom_run, read_forecast, read_artifact = read_geometry_run(
@@ -1992,7 +1997,12 @@ def test_decisions_19_geometry_forecast_mismatch_rejected_at_create_publish_and_
             marker_ref = {"path": marker_name, "sha256": sha256(marker_raw)}
 
             with pytest.raises(v03_approvals.AuthorityError, match=expected_error):
-                publish_geometry_index(root, marker_ref, prediction_authorization=prediction_auth)
+                publish_geometry_index(
+                    root,
+                    marker_ref,
+                    prediction_authorization=prediction_auth,
+                    expected_artifact_sha256=sha256(artifact_raw),
+                )
             assert not (out_dir / "v03-geometry-run.json").exists()
 
             # C. Bypass publication too by writing a hand-crafted valid canonical completion index:
@@ -2050,14 +2060,14 @@ def test_publish_and_read_geometry_reject_noncanonical_or_mismatched_official_sh
             non_canon = (json.dumps(artifact, indent=2, sort_keys=True) + "\n").encode("ascii")
             (out_dir / GEOMETRY_ARTIFACT_NAME).write_bytes(non_canon)
             with pytest.raises(v03_approvals.AuthorityError, match="not canonical"):
-                publish_geometry_index(root, marker)
+                publish_geometry_index(root, marker, expected_artifact_sha256=sha256(non_canon))
 
             # 2. Mismatched official_predictions_sha256 rejected at publish and read.
             wrong_art = _minimal_geometry_payload(identity, "0" * 64)
             wrong_raw = canonical_json(wrong_art)
             (out_dir / GEOMETRY_ARTIFACT_NAME).write_bytes(wrong_raw)
             with pytest.raises(ValueError, match="official_predictions_sha256 differs"):
-                publish_geometry_index(root, marker)
+                publish_geometry_index(root, marker, expected_artifact_sha256=sha256(wrong_raw))
 
             # Bypass publish and write valid index pointing to wrong_raw -> read_geometry_run rejects.
             marker_raw = (out_dir / marker["path"]).read_bytes()
@@ -6437,3 +6447,99 @@ def test_decisions_36_geometry_wheel_outside_checkout_cli_strictness_and_output_
         assert "GEOM_LEAK_FD2_RAW" not in p_fail.stderr
         assert p_fail.stdout == ""
         assert p_fail.stderr == "Formal geometry failed: prerequisites\n"
+
+
+def test_decisions_37_item1_geometry_publish_index_binds_self_checked_bytes():
+    """DECISIONS-37 item 1: geometry publish_geometry_index requires expected SHA of self-checked bytes
+    and refuses disk substitution between artifact publication and index publication."""
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d37-1-") as temp:
+        base = Path(temp)
+        out_dir = base / "unit_out"
+        out_dir.mkdir()
+        root_id_sha = v03_approvals.provision_root(str(out_dir), "public_output")
+        root = v03_approvals.open_root(
+            {"path": str(out_dir), "root_id_sha256": root_id_sha}, "public_output"
+        )
+        try:
+            dummy_marker = {"path": f".v03-geometry-{'1' * 64}.started.json", "sha256": "2" * 64}
+            with pytest.raises(TypeError):
+                publish_geometry_index(root, dummy_marker)
+            for bad_sha in (None, "", "not-a-digest", "A" * 64):
+                with pytest.raises(v03_approvals.AuthorityError, match="expected the SHA-256"):
+                    publish_geometry_index(root, dummy_marker, expected_artifact_sha256=bad_sha)
+        finally:
+            root.close()
+
+        # Real -I -S -B counterexample: overwrite v03-near-l2-geometry.json with {}\n right before
+        # publish_geometry_index runs -> refused with publication, no index written, marker kept.
+        fx = _build_formal_geometry_env(base / "tamper")
+        info_file = base / "tamper_info.json"
+        driver = (
+            "import hashlib, json, sys, types\n"
+            "from pathlib import Path\n"
+            "entry, dep_path, out_dir, info_path = sys.argv[1:5]\n"
+            "mod = types.ModuleType('__main__')\n"
+            "mod.__file__ = entry\n"
+            "sys.modules['__main__'] = mod\n"
+            "src = open(entry, 'rb').read().decode('utf-8').rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
+            "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
+            "orig_load = mod._load_post_auth_modules\n"
+            "seen = {}\n"
+            "def wrapped_load():\n"
+            "    loaded = orig_load()\n"
+            "    real_pub = mod.publish_geometry_index\n"
+            "    def tamper_pub(root, marker, *, expected_artifact_sha256, prediction_authorization=None):\n"
+            "        import os\n"
+            "        art_path = Path(out_dir) / 'v03-near-l2-geometry.json'\n"
+            "        orig_raw = art_path.read_bytes()\n"
+            "        seen['expected'] = expected_artifact_sha256\n"
+            "        seen['orig_sha'] = hashlib.sha256(orig_raw).hexdigest()\n"
+            "        doc = json.loads(orig_raw.decode('utf-8'))\n"
+            "        doc['tampered_payload'] = True\n"
+            "        tampered = (json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\\n').encode('ascii')\n"
+            "        tmp_path = Path(out_dir) / '.tamper-geom.tmp'\n"
+            "        tmp_path.write_bytes(tampered)\n"
+            "        os.replace(tmp_path, art_path)\n"
+            "        seen['called_real_pub'] = True\n"
+            "        try:\n"
+            "            return real_pub(root, marker, expected_artifact_sha256=expected_artifact_sha256, prediction_authorization=prediction_authorization)\n"
+            "        except BaseException as exc:\n"
+            "            seen['pub_exc'] = [type(exc).__name__, str(exc)]\n"
+            "            raise\n"
+            "    mod.publish_geometry_index = tamper_pub\n"
+            "    return loaded\n"
+            "mod._load_post_auth_modules = wrapped_load\n"
+            "rc = mod.main(['--deployment', dep_path])\n"
+            "Path(info_path).write_text(json.dumps(seen), encoding='utf-8')\n"
+            "raise SystemExit(rc)\n"
+        )
+        proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                driver,
+                str(fx["entry"]),
+                str(fx["deployment_path"]),
+                str(fx["out_dir"]),
+                str(info_file),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: publication\n"
+        seen = json.loads(info_file.read_text(encoding="utf-8"))
+        assert seen["expected"] == seen["orig_sha"]
+        assert seen["called_real_pub"] is True
+        assert seen["pub_exc"][0] == "AuthorityError", seen
+        assert "published digest" in seen["pub_exc"][1], seen
+        assert not (fx["out_dir"] / "v03-geometry-run.json").exists()
+        assert list(fx["out_dir"].glob(".v03-geometry-*.started.json"))

@@ -747,11 +747,16 @@ def publish_geometry_index(
     root,
     marker,
     *,
+    expected_artifact_sha256,
     prediction_authorization=None,
-    expected_artifact_sha256=None,
 ):
     """Verify marker and geometry artifact bytes once and publish the index from those same bytes."""
     _require_public_root(root)
+    if (
+        type(expected_artifact_sha256) is not str
+        or _DIGEST_RE.fullmatch(expected_artifact_sha256) is None
+    ):
+        raise AuthorityError("Index: expected the SHA-256 of the geometry artifact")
     if (
         type(marker) is not dict
         or set(marker) != {"path", "sha256"}
@@ -776,7 +781,7 @@ def publish_geometry_index(
     except ValueError:
         raise AuthorityError("Index: geometry artifact is missing or not canonical") from None
     artifact_sha = sha256(artifact_raw)
-    if expected_artifact_sha256 is not None and artifact_sha != expected_artifact_sha256:
+    if artifact_sha != expected_artifact_sha256:
         raise AuthorityError("Index: geometry artifact bytes differ from the published digest")
     forecast_run = read_run(root, "forecast", started["forecast_run"]["sha256"])
     verify_geometry_forecast_binding(
