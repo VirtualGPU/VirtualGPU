@@ -2354,6 +2354,27 @@ def _real_virtualgpu_sources() -> dict[str, bytes]:
     }
 
 
+def _synthetic_fit_libraries():
+    return {
+        "libm": "2" * 64,
+        "numpy_core": {
+            "distribution": "numpy",
+            "member": "numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "3" * 64,
+        },
+        "numpy_linalg": {
+            "distribution": "numpy",
+            "member": "numpy/linalg/_umath_linalg.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "4" * 64,
+        },
+        "openblas": {
+            "distribution": "numpy",
+            "member": "numpy.libs/libscipy_openblas64_-synthetic.so",
+            "sha256": "5" * 64,
+        },
+    }
+
+
 def _build_formal_geometry_env(
     base: Path,
     *,
@@ -2633,7 +2654,7 @@ def _build_formal_geometry_env(
         },
         "git": {"executable": "/usr/bin/git", "sha256": git_sha},
         "numpy": {"version": "2.5.5", "wheel_sha256": "1" * 64},
-        "libraries": {"libm": "2" * 64},
+        "libraries": _synthetic_fit_libraries(),
         "openblas_version": "0.3.29",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
         "dependency_wheels": dep_pins,
@@ -4615,7 +4636,7 @@ def test_decisions_29d_dependency_names_and_roles_unit():
             },
             "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
             "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-            "libraries": {"libm": "3" * 64},
+            "libraries": _synthetic_fit_libraries(),
             "openblas_version": "0.3.29",
             "threads": {"openblas": 1, "omp_num_threads_env": "1"},
             "dependency_wheels": dep_rows,
@@ -5400,7 +5421,7 @@ def test_decisions_32_pep508_dependency_names_unit_and_e2e():
             },
             "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
             "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-            "libraries": {"libm": "3" * 64},
+            "libraries": _synthetic_fit_libraries(),
             "openblas_version": "0.3.29",
             "threads": {"openblas": 1, "omp_num_threads_env": "1"},
             "dependency_wheels": dep_rows,
@@ -5551,3 +5572,179 @@ def test_decisions_32_pep508_dependency_names_unit_and_e2e():
                 base / f"bad_priv_{idx}", deployment_env_mutator=mutate_priv
             )
             _assert_zero_open_refusal(fx_priv)
+
+
+def test_decisions_32_fit_expectation_required_library_roles_unit_and_e2e():
+    """DECISIONS-32 item 2: geometry requires libm, numpy_core, numpy_linalg, openblas in tagged fit expectation."""
+    import json
+    import subprocess
+    import tempfile
+
+    def make_raw(libraries):
+        doc = {
+            "python": {
+                "implementation": "cpython",
+                "version": "3.12.3",
+                "executable_sha256": "0" * 64,
+            },
+            "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
+            "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+            "libraries": libraries,
+            "openblas_version": "0.3.29",
+            "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+            "dependency_wheels": [],
+        }
+        raw = canonical_json(doc)
+        return raw, sha256(raw)
+
+    # Positive unit: exact 4 required roles, and 4 required + valid extra numpy role.
+    base_libs = _synthetic_fit_libraries()
+    raw_ok, sha_ok = make_raw(base_libs)
+    assert diag._load_fit_dependency_wheel_pins(raw_ok, sha_ok) == {}
+    extra_libs = {
+        **base_libs,
+        "numpy_random": {
+            "distribution": "numpy",
+            "member": "numpy/random/_common.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "6" * 64,
+        },
+    }
+    raw_extra, sha_extra = make_raw(extra_libs)
+    assert diag._load_fit_dependency_wheel_pins(raw_extra, sha_extra) == {}
+
+    # Negative unit: libm-only (11's counterexample), missing any single required role, bad types/digests/members.
+    missing_cases = [
+        {"libm": "2" * 64},
+        {k: v for k, v in base_libs.items() if k != "libm"},
+        {k: v for k, v in base_libs.items() if k != "numpy_core"},
+        {k: v for k, v in base_libs.items() if k != "numpy_linalg"},
+        {k: v for k, v in base_libs.items() if k != "openblas"},
+        ["libm", "numpy_core", "numpy_linalg", "openblas"],
+        {**base_libs, "libm": "not-a-digest"},
+    ]
+    for bad_libs in missing_cases:
+        raw_bad, sha_bad = make_raw(bad_libs)
+        with pytest.raises(
+            ValueError, match="must declare libm, numpy_core, numpy_linalg, and openblas"
+        ):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    bad_role_cases = [
+        {**base_libs, "openblas": "5" * 64},
+        {
+            **base_libs,
+            "openblas": {
+                "distribution": "scipy",
+                "member": "numpy.libs/libscipy_openblas64_-synthetic.so",
+                "sha256": "5" * 64,
+            },
+        },
+        {
+            **base_libs,
+            "numpy_core": {
+                "distribution": "numpy",
+                "member": "numpy/_core/_multiarray_umath.so",
+                "sha256": "bad-sha",
+            },
+        },
+        {
+            **base_libs,
+            "numpy_linalg": {
+                "distribution": "numpy",
+                "member": "../escape.so",
+                "sha256": "4" * 64,
+            },
+        },
+        {
+            **base_libs,
+            "numpy_core": {
+                "distribution": "numpy",
+                "member": "numpy/_core/_multiarray_umath.so",
+                "sha256": "3" * 64,
+                "extra": "nope",
+            },
+        },
+    ]
+    for bad_libs in bad_role_cases:
+        raw_bad, sha_bad = make_raw(bad_libs)
+        with pytest.raises(ValueError):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # End-to-end -I -S -B CLI with audit hook: 11's libm-only counterexample and each missing required
+    # library role fail with environment_before and ZERO wheel opens (no marker, no artifact).
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d32-libs-") as temp:
+        base = Path(temp)
+        for label, bad_libs in (
+            ("libm_only", {"libm": "2" * 64}),
+            ("missing_openblas", {k: v for k, v in base_libs.items() if k != "openblas"}),
+            ("missing_numpy_core", {k: v for k, v in base_libs.items() if k != "numpy_core"}),
+            ("missing_numpy_linalg", {k: v for k, v in base_libs.items() if k != "numpy_linalg"}),
+        ):
+
+            def mutate_libs(fit_doc, dep_private, deps_dir, libs=bad_libs):
+                fit_doc["libraries"] = libs
+
+            fx = _build_formal_geometry_env(base / label, fit_env_mutator=mutate_libs)
+            dep_env = json.loads(fx["deployment_path"].read_bytes())["environment"]
+            watched_paths = [
+                dep_env["core"]["archive"],
+                dep_env["core"]["root"],
+                *[entry["wheel"] for entry in dep_env["dependency_wheels"]],
+                *[entry["root"] for entry in dep_env["dependency_wheels"]],
+            ]
+            watched_names = sorted({os.path.basename(p) for p in watched_paths})
+            driver = (
+                "import json, os, sys\n"
+                "entry, dep_path, paths_json, names_json = sys.argv[1:5]\n"
+                "watched_paths = set(json.loads(paths_json))\n"
+                "watched_names = set(json.loads(names_json))\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before libraries refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                    json.dumps(watched_paths),
+                    json.dumps(watched_names),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+        # Positive e2e -I -S -B CLI with all 4 required roles + valid extra role succeeds cleanly.
+        def add_extra_lib_role(fit_doc, dep_private, deps_dir):
+            fit_doc["libraries"] = extra_libs
+
+        fx_ok = _build_formal_geometry_env(base / "ok_extra", fit_env_mutator=add_extra_lib_role)
+        proc_ok = _run_formal_cli(fx_ok)
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        assert proc_ok.stdout == ""
+        assert proc_ok.stderr == ""
+        assert (fx_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()

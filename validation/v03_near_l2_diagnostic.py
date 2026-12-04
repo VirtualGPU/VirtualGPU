@@ -890,6 +890,7 @@ def _verify_wheel_interpreter_tag(
 _PEP503_RUN_RE = re.compile(r"[-_.]+")
 _PEP508_NAME_RE = re.compile(r"([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])", re.ASCII)
 _RESERVED_DEPENDENCY_DISTRIBUTIONS = frozenset({"numpy", "virtualgpu"})
+_REQUIRED_FIT_LIBRARY_ROLES = frozenset({"libm", "numpy_core", "numpy_linalg", "openblas"})
 
 
 def _normalize_distribution_name(name):
@@ -914,6 +915,30 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
     record = _read_canonical(raw)
     if type(record) is not dict or set(record) != FIT_ENVIRONMENT_KEYS:
         raise ValueError("Fit environment expectation has unexpected keys")
+    libraries = record["libraries"]
+    if (
+        type(libraries) is not dict
+        or not (_REQUIRED_FIT_LIBRARY_ROLES <= libraries.keys())
+        or type(libraries["libm"]) is not str
+        or _DIGEST_RE.fullmatch(libraries["libm"]) is None
+    ):
+        raise ValueError(
+            "Fit environment expectation libraries must declare libm, numpy_core, numpy_linalg, and openblas"
+        )
+    for role_name, pin in libraries.items():
+        if role_name == "libm":
+            continue
+        if (
+            type(pin) is not dict
+            or set(pin) != {"distribution", "member", "sha256"}
+            or pin["distribution"] != "numpy"
+            or type(pin["member"]) is not str
+            or not pin["member"]
+            or type(pin["sha256"]) is not str
+            or _DIGEST_RE.fullmatch(pin["sha256"]) is None
+        ):
+            raise ValueError(f"Fit environment expectation library role is invalid: {role_name}")
+        _toolchain_member_name(pin["member"])
     dep_pins = record["dependency_wheels"]
     if type(dep_pins) is not list:
         raise ValueError("Fit environment expectation dependency_wheels must be a list")
