@@ -14155,3 +14155,100 @@ def test_p2_d1_d2_n2_n5_final_review_fixes(tmp_path: Path, monkeypatch: pytest.M
         _run_with_rep_mut(ra_s1, lambda o: o["workload"].__setitem__("causal", "wrong"))
     with pytest.raises(entry.CheckError, match=r"k08\.ra\..*workload mismatch"):
         _run_with_rep_mut(ra_s1, lambda o: o.pop("workload", None))
+
+
+def test_decisions34_libraries_declaration_rules():
+    base_env = {
+        "python": {"implementation": "cpython", "version": "3.12.3", "executable_sha256": "1" * 64},
+        "git": {"executable": "/usr/bin/git", "sha256": "2" * 64},
+        "numpy": {"version": "2.5.5", "wheel_sha256": "3" * 64},
+        "dependency_wheels": [],
+        "libraries": {
+            **_spec_env_libraries(libm_sha="4" * 64),
+            "numpy_lapack_lite": {
+                "distribution": "numpy",
+                "member": "numpy/linalg/lapack_lite.so",
+                "sha256": "5" * 64,
+            },
+            "numpy_nested_val": {
+                "distribution": "numpy",
+                "member": "numpy/validation/helper.so",
+                "sha256": "6" * 64,
+            },
+        },
+        "openblas_version": "0.3.34.237.2",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+    }
+    assert (
+        entry.validate_fit_environment_expectation(base_env)["openblas_version"] == "0.3.34.237.2"
+    )
+
+    # Invalid role names (must match ^[a-z][a-z0-9_]*$)
+    for bad_role in ("", "OpenBLAS", "1role", "_role", "bad-role", "bad role", "bad.role"):
+        env = copy.deepcopy(base_env)
+        env["libraries"][bad_role] = {
+            "distribution": "numpy",
+            "member": "numpy/extra.so",
+            "sha256": "7" * 64,
+        }
+        with pytest.raises(entry.CheckError, match="invalid role key"):
+            entry.validate_fit_environment_expectation(env)
+
+    # Non-libm distribution must be exact "numpy" (no case folding, no other dist)
+    for bad_dist in ("other", "NumPy", "NUMPY", "scipy", "", None, 123):
+        env = copy.deepcopy(base_env)
+        env["libraries"]["openblas"]["distribution"] = bad_dist
+        with pytest.raises(entry.CheckError, match="must be exact 'numpy'"):
+            entry.validate_fit_environment_expectation(env)
+
+    # Top-level validation module or package rejected
+    for bad_val_member in (
+        "validation/openblas.so",
+        "validation.openblas.so",
+        "validation.py",
+        "validation/__init__.py",
+    ):
+        env = copy.deepcopy(base_env)
+        env["libraries"]["openblas"]["member"] = bad_val_member
+        with pytest.raises(entry.CheckError, match="top-level validation"):
+            entry.validate_fit_environment_expectation(env)
+
+    # Startup or relocation files rejected (DECISIONS-34 & DECISIONS-38 §2)
+    for bad_startup in (
+        "hook.pth",
+        "numpy/hook.pth",
+        "sitecustomize.py",
+        "sitecustomize/mod.so",
+        "usercustomize.py",
+        "usercustomize/mod.so",
+        "numpy-2.5.5.data/purelib/openblas.so",
+        "numpy/other.data/openblas.so",
+        "numpy/__editable__hook.so",
+        "numpy/__pycache__/openblas.so",
+        "numpy/openblas.pyc",
+        "numpy/module.pyc",
+        "numpy/module.pth",
+        "numpy/module.egg-link",
+        "numpy/direct_url.json",
+        "pkg.egg-link",
+    ):
+        env = copy.deepcopy(base_env)
+        env["libraries"]["openblas"]["member"] = bad_startup
+        with pytest.raises(entry.CheckError, match="startup or relocation"):
+            entry.validate_fit_environment_expectation(env)
+
+    # DECISIONS-38 §2: PurePosixPath.suffix semantics (literal dotfiles have empty suffix) and no .pyo rule
+    for ok_edge in (
+        "numpy/.pth",
+        "numpy/.egg-link",
+        "numpy/.pyc",
+        "numpy/openblas.pyo",
+        "numpy/.pyo",
+        "numpy/sitecustomize.so",
+    ):
+        env = copy.deepcopy(base_env)
+        env["libraries"]["openblas"]["member"] = ok_edge
+        assert (
+            entry.validate_fit_environment_expectation(env)["libraries"]["openblas"]["member"]
+            == ok_edge
+        )
