@@ -5,20 +5,29 @@ import os
 import pytest
 
 from validation.holdout import sha256
-from validation.v03_forecast import store_ir, verify_ir_store
+from validation.v03_forecast import _publish_ir_store_exclusive, verify_ir_store
 
 FIRST = b'{"body":1}'
 SECOND = b'{"body":2}'
 
 
+def _publish_ir_dir(root, bodies, official_ir):
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _publish_ir_store_exclusive(root_fd, bodies, official_ir)
+    finally:
+        os.close(root_fd)
+
+
 def test_ir_store_writes_exact_bytes_under_their_digest(tmp_path):
     bodies = {sha256(FIRST): FIRST, sha256(SECOND): SECOND}
-    store_ir(tmp_path, bodies)
+    _publish_ir_dir(tmp_path, bodies, _index(FIRST, SECOND))
     assert {path.name: path.read_bytes() for path in (tmp_path / "ir").iterdir()} == {
         f"{digest}.json": raw for digest, raw in bodies.items()
     }
-    store_ir(tmp_path, {sha256(FIRST): FIRST})
-    assert len(list((tmp_path / "ir").iterdir())) == 2
+    # Never reuses an existing ir/ directory.
+    with pytest.raises(FileExistsError):
+        _publish_ir_dir(tmp_path, {sha256(FIRST): FIRST}, _index(FIRST))
 
 
 @pytest.mark.parametrize(
@@ -27,15 +36,15 @@ def test_ir_store_writes_exact_bytes_under_their_digest(tmp_path):
 )
 def test_ir_store_writes_nothing_for_bytes_that_are_not_a_canonical_object(tmp_path, raw):
     with pytest.raises(ValueError):
-        store_ir(tmp_path, {sha256(FIRST): FIRST, sha256(raw): raw})
+        _publish_ir_dir(tmp_path, {sha256(FIRST): FIRST, sha256(raw): raw}, _index(FIRST, raw))
     assert not (tmp_path / "ir").exists()
-    store_ir(tmp_path, {sha256(FIRST): FIRST})
+    _publish_ir_dir(tmp_path, {sha256(FIRST): FIRST}, _index(FIRST))
     (tmp_path / "ir" / f"{sha256(raw)}.json").write_bytes(raw)
     with pytest.raises(ValueError):
         verify_ir_store(tmp_path, {"c": {"k": {"x": {"status": "ok", "sha256": sha256(raw)}}}})
 
 
-@pytest.mark.parametrize("change", ("digest", "name", "existing", "symlink-file", "symlink-root"))
+@pytest.mark.parametrize("change", ("digest", "name", "existing", "symlink-root"))
 def test_ir_store_rejects_substitution(tmp_path, change):
     digest = sha256(FIRST)
     directory = tmp_path / "ir"
@@ -48,15 +57,11 @@ def test_ir_store_rejects_substitution(tmp_path, change):
     if change == "existing":
         directory.mkdir()
         (directory / f"{digest}.json").write_bytes(SECOND)
-    if change == "symlink-file":
-        directory.mkdir()
-        (tmp_path / "elsewhere.json").write_bytes(FIRST)
-        os.symlink(tmp_path / "elsewhere.json", directory / f"{digest}.json")
     if change == "symlink-root":
         (tmp_path / "elsewhere").mkdir()
         os.symlink(tmp_path / "elsewhere", directory)
     with pytest.raises((ValueError, OSError)):
-        store_ir(tmp_path, bodies)
+        _publish_ir_dir(tmp_path, bodies, _index(FIRST))
     if change == "symlink-root":
         assert not list((tmp_path / "elsewhere").iterdir())
     if change == "existing":
@@ -70,7 +75,7 @@ def _index(*bodies):
 
 
 def test_stored_ir_matches_the_official_index(tmp_path):
-    store_ir(tmp_path, {sha256(FIRST): FIRST, sha256(SECOND): SECOND})
+    _publish_ir_dir(tmp_path, {sha256(FIRST): FIRST, sha256(SECOND): SECOND}, _index(FIRST, SECOND))
     verify_ir_store(tmp_path, _index(FIRST, SECOND, FIRST))
 
 
@@ -82,7 +87,7 @@ def test_ir_store_that_differs_from_the_index_is_rejected(tmp_path, change):
     spaced = b'{"body": 1}'
     second = {"noncanonical": spaced, "overflow": b'{"body":1e999}'}.get(change, SECOND)
     bodies = [FIRST, second]
-    store_ir(tmp_path, {sha256(FIRST): FIRST})
+    _publish_ir_dir(tmp_path, {sha256(FIRST): FIRST}, _index(FIRST))
     (tmp_path / "ir" / f"{sha256(second)}.json").write_bytes(second)
     target = tmp_path / "ir" / f"{sha256(SECOND)}.json"
     if change == "unreferenced":
@@ -117,7 +122,7 @@ def test_ir_store_that_differs_from_the_index_is_rejected(tmp_path, change):
 )
 def test_stored_ir_must_be_strict_utf8_even_with_a_matching_digest(tmp_path, raw):
     with pytest.raises(ValueError):
-        store_ir(tmp_path, {sha256(raw): raw})
+        _publish_ir_dir(tmp_path, {sha256(raw): raw}, _index(raw))
     assert not (tmp_path / "ir").exists()
     (tmp_path / "ir").mkdir()
     (tmp_path / "ir" / f"{sha256(raw)}.json").write_bytes(raw)
@@ -1154,6 +1159,7 @@ def _build_formal_forecast_env(
     triton_archive = wheels_dir / "triton-3.9.0.whl"
     triton_root = base / triton_root_rel
     triton_knobs_py = (
+        b"import os\n"
         b"import subprocess\n"
         b"from pathlib import Path\n\n"
         b"class NvidiaTool:\n"
@@ -1161,12 +1167,17 @@ def _build_formal_forecast_env(
         b"        self.path = path\n"
         b"        self.version = version\n\n"
         b"class env_nvidia_tool:\n"
-        b"    def __init__(self, basename):\n"
+        b"    def __init__(self, basename, env_key):\n"
         b"        self._basename = basename\n"
+        b"        self._env_key = env_key\n"
         b"        self._cached = None\n"
         b"    def __get__(self, obj, objclass=None):\n"
         b"        if obj is None:\n"
         b"            return self\n"
+        b"        override = getattr(obj, '_override_' + self._env_key, None) or os.environ.get(self._env_key)\n"
+        b"        if override:\n"
+        b"            out = subprocess.check_output([override, '--version'], stderr=subprocess.STDOUT)\n"
+        b"            return NvidiaTool(override, out.decode('utf-8', errors='replace'))\n"
         b"        if self._cached is None:\n"
         b"            bin_dir = Path(__file__).parent / 'backends' / 'nvidia' / 'bin'\n"
         b"            path = str(bin_dir / self._basename)\n"
@@ -1174,8 +1185,8 @@ def _build_formal_forecast_env(
         b"            self._cached = NvidiaTool(path, out.decode('utf-8', errors='replace'))\n"
         b"        return self._cached\n\n"
         b"class _NvidiaKnobs:\n"
-        b"    ptxas = env_nvidia_tool('ptxas')\n"
-        b"    ptxas_blackwell = env_nvidia_tool('ptxas-blackwell')\n\n"
+        b"    ptxas = env_nvidia_tool('ptxas', 'TRITON_PTXAS_PATH')\n"
+        b"    ptxas_blackwell = env_nvidia_tool('ptxas-blackwell', 'TRITON_PTXAS_BLACKWELL_PATH')\n\n"
         b"nvidia = _NvidiaKnobs()\n"
     )
     triton_compiler_py = (
@@ -3266,3 +3277,223 @@ def test_formal_forecast_part4_private_failure_evidence():
             assert not (fx_ro["ev_dir"] / PRIVATE_FAILURE_FILENAME).exists()
         finally:
             fx_ro["ev_dir"].chmod(0o700)
+
+
+def test_decisions_38_ptxas_selector_process_gate():
+    """DECISIONS-38 item 1: audit hook active during selector window blocks unapproved executables/argv BEFORE spawn."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory(prefix="v03-fc-d38-") as temp:
+        base = Path(temp)
+        spy_marker = base / "spy_executed.marker"
+        spy_bin = base / "spy_ptxas"
+        spy_bin.write_text(f"#!/bin/sh\necho RAN > {spy_marker}\necho FAKE\n", encoding="utf-8")
+        spy_bin.chmod(0o755)
+
+        # 1. Selector state mutated after module load via env override -> refused BEFORE spy_bin starts.
+        fx_env = _build_formal_forecast_env(
+            base / "env_override",
+            triton_import_extra_code=(
+                f"import os as _os\n_os.environ['TRITON_PTXAS_PATH'] = {str(spy_bin)!r}\n"
+            ),
+        )
+        p_env = subprocess.run(
+            [
+                fx_env["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_env["entry"]),
+                "--deployment",
+                str(fx_env["deployment_path"]),
+            ],
+            env=fx_env["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_env.returncode == 1
+        assert p_env.stdout == ""
+        assert p_env.stderr == "Formal forecast failed: environment_before\n"
+        assert not spy_marker.exists(), "Unapproved ptxas was executed despite selector audit hook"
+
+        # 2. Selector state mutated after module load via internal knob -> refused BEFORE spy_bin starts.
+        fx_knob = _build_formal_forecast_env(
+            base / "knob_override",
+            triton_import_extra_code=(
+                f"knobs.nvidia._override_TRITON_PTXAS_PATH = {str(spy_bin)!r}\n"
+            ),
+        )
+        p_knob = subprocess.run(
+            [
+                fx_knob["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_knob["entry"]),
+                "--deployment",
+                str(fx_knob["deployment_path"]),
+            ],
+            env=fx_knob["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_knob.returncode == 1
+        assert p_knob.stdout == ""
+        assert p_knob.stderr == "Formal forecast failed: environment_before\n"
+        assert not spy_marker.exists(), (
+            "Unapproved knob ptxas was executed despite selector audit hook"
+        )
+
+        # 3. Non-[path, "--version"] argv on approved path during selector window -> refused BEFORE spawn.
+        fx_bad_argv = _build_formal_forecast_env(
+            base / "bad_argv",
+            triton_compiler_override=(
+                "import subprocess\n"
+                "from pathlib import Path\n"
+                "from triton.knobs import NvidiaTool\n"
+                "def get_ptxas(arch: int = 89):\n"
+                "    name = 'ptxas' if arch < 90 else 'ptxas-blackwell'\n"
+                "    p = str(Path(__file__).parent / 'bin' / name)\n"
+                "    subprocess.check_output([p, '--help'])\n"
+                "    return NvidiaTool(p, '13.0')\n"
+            ),
+        )
+        p_argv = subprocess.run(
+            [
+                fx_bad_argv["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_bad_argv["entry"]),
+                "--deployment",
+                str(fx_bad_argv["deployment_path"]),
+            ],
+            env=fx_bad_argv["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_argv.returncode == 1
+        assert p_argv.stdout == ""
+        assert p_argv.stderr == "Formal forecast failed: environment_before\n"
+
+
+def test_decisions_39_private_failure_evidence_interrupts_and_system_exit():
+    """DECISIONS-39: SystemExit in evidence write keeps first error; KI in write chains __cause__ & exits 130; post-marker KI/SystemExit write evidence once."""
+    import json
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from validation.v03_artifacts import read_canonical
+    from validation.v03_forecast import PRIVATE_FAILURE_FILENAME
+
+    with tempfile.TemporaryDirectory(prefix="v03-fc-d39-") as temp:
+        base = Path(temp)
+
+        def run_injected(fx, mode):
+            result_file = base / f"res_{mode}.json"
+            driver = (
+                "import json, sys, types\n"
+                "entry, dep_path, mode, res_path = sys.argv[1:5]\n"
+                "mod = types.ModuleType('__main__')\n"
+                "mod.__file__ = entry\n"
+                "sys.modules['__main__'] = mod\n"
+                "src = open(entry, 'rb').read().decode('utf-8').split('\\nif __name__ == \"__main__\":')[0]\n"
+                "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
+                "writes = []\n"
+                "orig_persist = mod.persist_private_failure_evidence\n"
+                "def wrapped_persist(ev_root, prepared, marker, err):\n"
+                "    writes.append(type(err).__name__)\n"
+                "    if mode == 'write_sysexit':\n"
+                "        raise SystemExit(7)\n"
+                "    if mode == 'write_ki':\n"
+                "        raise KeyboardInterrupt('interrupt during persist')\n"
+                "    return orig_persist(ev_root, prepared, marker, err)\n"
+                "mod.persist_private_failure_evidence = wrapped_persist\n"
+                "orig_exec = mod.execute_and_publish_forecast\n"
+                "def wrapped_exec(*a, **kw):\n"
+                "    if mode == 'run_ki':\n"
+                "        raise KeyboardInterrupt('post-marker interrupt')\n"
+                "    if mode == 'run_sysexit':\n"
+                "        raise SystemExit(0)\n"
+                "    return orig_exec(*a, **kw)\n"
+                "mod.execute_and_publish_forecast = wrapped_exec\n"
+                "cause_box = [None]\n"
+                "orig_run = mod.run_formal_forecast\n"
+                "def spy_run(*a, **kw):\n"
+                "    try:\n"
+                "        return orig_run(*a, **kw)\n"
+                "    except KeyboardInterrupt as ki:\n"
+                "        cause_box[0] = None if ki.__cause__ is None else (type(ki.__cause__).__name__, str(ki.__cause__))\n"
+                "        raise\n"
+                "mod.run_formal_forecast = spy_run\n"
+                "rc = mod.main(['--deployment', dep_path])\n"
+                "open(res_path, 'w', encoding='utf-8').write(json.dumps({'rc': rc, 'writes': writes, 'cause': cause_box[0]}))\n"
+                "raise SystemExit(rc)\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                    mode,
+                    str(result_file),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            return proc, json.loads(result_file.read_text(encoding="utf-8"))
+
+        # 1. SystemExit injected into private evidence write on aot_input -> keeps aot_input, exit 1, 1 attempt.
+        fx1 = _build_formal_forecast_env(base / "write_sysexit")
+        p_aot = Path(fx1["aot_case_files"][0])
+        p_aot.write_bytes(p_aot.read_bytes() + b" ")
+        proc1, info1 = run_injected(fx1, "write_sysexit")
+        assert proc1.returncode == 1
+        assert proc1.stdout == ""
+        assert proc1.stderr == "Formal forecast failed: aot_input\n"
+        assert len(info1["writes"]) == 1
+
+        # 2. KeyboardInterrupt injected into evidence write on aot_input -> KI with __cause__=aot_input, exit 130, 1 attempt.
+        fx2 = _build_formal_forecast_env(base / "write_ki")
+        p_aot2 = Path(fx2["aot_case_files"][0])
+        p_aot2.write_bytes(p_aot2.read_bytes() + b" ")
+        proc2, info2 = run_injected(fx2, "write_ki")
+        assert proc2.returncode == 130
+        assert proc2.stdout == ""
+        assert proc2.stderr == "Formal forecast failed: interrupted\n"
+        assert len(info2["writes"]) == 1
+        assert info2["cause"] == ["ForecastRuleError", "Formal forecast failed: aot_input"]
+
+        # 3. Post-marker KeyboardInterrupt -> writes evidence once recording KeyboardInterrupt, exits 130, no index.
+        fx3 = _build_formal_forecast_env(base / "run_ki")
+        proc3, info3 = run_injected(fx3, "run_ki")
+        assert proc3.returncode == 130
+        assert proc3.stdout == ""
+        assert proc3.stderr == "Formal forecast failed: interrupted\n"
+        assert info3["writes"] == ["KeyboardInterrupt"]
+        priv3 = read_canonical((fx3["ev_dir"] / PRIVATE_FAILURE_FILENAME).read_bytes())
+        assert priv3["rule"] == "unexpected"
+        assert priv3["exception_type"] == "KeyboardInterrupt"
+        assert "post-marker interrupt" in priv3["message"]
+        assert not (fx3["out_dir"] / "v03-forecast-run.json").exists()
+
+        # 4. Post-marker SystemExit -> writes evidence once recording SystemExit, exits 1, fixed unexpected line, no index.
+        fx4 = _build_formal_forecast_env(base / "run_sysexit")
+        proc4, info4 = run_injected(fx4, "run_sysexit")
+        assert proc4.returncode == 1
+        assert proc4.stdout == ""
+        assert proc4.stderr == "Formal forecast failed: unexpected\n"
+        assert info4["writes"] == ["SystemExit"]
+        priv4 = read_canonical((fx4["ev_dir"] / PRIVATE_FAILURE_FILENAME).read_bytes())
+        assert priv4["rule"] == "unexpected"
+        assert priv4["exception_type"] == "SystemExit"
+        assert not (fx4["out_dir"] / "v03-forecast-run.json").exists()

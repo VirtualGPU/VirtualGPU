@@ -22,11 +22,6 @@ _STDLIB_TYPING_REFS = (
     getattr(_STDLIB_TYPING, "re", None),
 )
 
-if __name__ != "__main__":
-    from validation.holdout import sha256
-    from validation.v02_score import require_digest
-    from validation.v03_artifacts import sync_directory
-
 IR_DIRECTORY = "ir"
 PRIVATE_FAILURE_FILENAME = "v03-forecast-failure-private.json"
 PRIVATE_FAILURE_KEYS = frozenset(
@@ -159,32 +154,6 @@ def _write_ir_exclusive(directory, name, raw):
         os.fsync(descriptor)
 
 
-def store_ir(root, bodies):
-    """Write each matched official IR once as ir/<sha256>.json with its canonical bytes."""
-    from validation.v03_artifacts import PublicationInterrupted as _PublicationInterrupted
-    from validation.v03_artifacts import Releases as _Releases
-
-    for digest, raw in bodies.items():
-        require_digest(digest, "Official IR")
-        if sha256(raw) != digest or not _canonical_object(raw):
-            raise ValueError("Official IR is not a canonical object with its archived SHA-256")
-    try:
-        os.mkdir(root / IR_DIRECTORY, 0o700)
-    except FileExistsError:
-        pass
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with _Releases(_PublicationInterrupted) as held:
-        directory = held.acquire(os.open, root / IR_DIRECTORY, dir_flags)
-        for digest, raw in sorted(bodies.items()):
-            name = f"{digest}.json"
-            try:
-                _write_ir_exclusive(directory, name, raw)
-            except FileExistsError:
-                _require_same_ir(directory, name, raw)
-        os.fsync(directory)
-    sync_directory(root)
-
-
 def _canonical_object(raw):
     # Bytes and digest only. The frontend builds the IR and the core validates its schema.
     from validation.v03_artifacts import strict_json as _strict_json
@@ -192,14 +161,6 @@ def _canonical_object(raw):
 
     record = _strict_json(raw)
     return isinstance(record, dict) and _canonical_ir(record) == raw
-
-
-def _require_same_ir(directory, name, raw):
-    from validation.v03_artifacts import read_regular as _read_regular
-
-    existing, _ = _read_regular(directory, name)
-    if existing != raw:
-        raise ValueError(f"Stored official IR differs from the forecast: {name}")
 
 
 def verify_ir_store(root, official_ir):
@@ -477,11 +438,50 @@ def verify_forecast_fit_cross_bindings(
     return fit_record
 
 
-def _resolve_runtime_assemblers(toolchain, find_bundled_ptxas_fn, get_ptxas_fn):
-    """DECISIONS-36 item 1: verify approved ptxas identity BEFORE triggering Triton's selector.
+_SELECTOR_AUDIT_STATE = {
+    "installed": False,
+    "active": False,
+    "allowed_paths": frozenset(),
+}
 
-    Reads NvidiaTool.path from Triton's real selector (get_ptxas(arch)), then strictly compares
-    both Triton's selected path and the compiler-bundled resolver path against the approved pin.
+
+def _selector_process_gate(event, args):
+    """DECISIONS-38 item 1: active only during Triton ptxas selector window."""
+    if not _SELECTOR_AUDIT_STATE["active"]:
+        return
+    if event == "os.system":
+        raise PermissionError("Unapproved process launch during Triton ptxas selection")
+    if event == "subprocess.Popen":
+        executable, argv, _cwd, _env = args
+    elif event in ("os.posix_spawn", "os.posix_spawnp", "os.exec"):
+        executable, argv, _env = args
+    else:
+        return
+
+    if not isinstance(executable, (str, bytes, os.PathLike)):
+        raise PermissionError("Unapproved process executable during Triton ptxas selection")
+    exe_str = os.fsdecode(executable)
+    if exe_str not in _SELECTOR_AUDIT_STATE["allowed_paths"]:
+        raise PermissionError("Unapproved process executable during Triton ptxas selection")
+    if not isinstance(argv, (list, tuple)) or len(argv) != 2:
+        raise PermissionError("Unapproved process arguments during Triton ptxas selection")
+    if not all(isinstance(item, (str, bytes, os.PathLike)) for item in argv):
+        raise PermissionError("Unapproved process arguments during Triton ptxas selection")
+    if os.fsdecode(argv[0]) != exe_str or os.fsdecode(argv[1]) != "--version":
+        raise PermissionError("Unapproved process arguments during Triton ptxas selection")
+
+
+def _ensure_selector_audit_hook():
+    if not _SELECTOR_AUDIT_STATE["installed"]:
+        sys.addaudithook(_selector_process_gate)
+        _SELECTOR_AUDIT_STATE["installed"] = True
+
+
+def _resolve_runtime_assemblers(toolchain, find_bundled_ptxas_fn, get_ptxas_fn):
+    """DECISIONS-36 item 1 & DECISIONS-38 item 1: verify identity BEFORE triggering Triton selector.
+
+    Installs a one-time audit hook active only during the selector window to refuse any process
+    launch whose executable is not the verified target path or whose argv is not [path, "--version"].
     """
     from validation.v03_ptxas import TARGETS as _PTXAS_TARGETS
 
@@ -501,11 +501,18 @@ def _resolve_runtime_assemblers(toolchain, find_bundled_ptxas_fn, get_ptxas_fn):
             raise ValueError(f"{target}: bundled ptxas path differs from approved pin")
         bundled_by_target[target] = Path(bundled_path)
 
-    # 2. Trigger Triton's real selector and require an NvidiaTool-shaped object with `.path: str`.
+    # 2. Trigger Triton's real selector under the active process-launch audit gate.
+    _ensure_selector_audit_hook()
     resolved = {}
     for target, pin in pins_by_target.items():
         arch_num = int(target.removeprefix("sm_"))
-        selected = get_ptxas_fn(arch_num)
+        _SELECTOR_AUDIT_STATE["allowed_paths"] = frozenset({str(pin.path)})
+        _SELECTOR_AUDIT_STATE["active"] = True
+        try:
+            selected = get_ptxas_fn(arch_num)
+        finally:
+            _SELECTOR_AUDIT_STATE["active"] = False
+            _SELECTOR_AUDIT_STATE["allowed_paths"] = frozenset()
         if isinstance(selected, (str, bytes, os.PathLike)):
             raise ValueError(
                 f"{target}: Triton ptxas selector must return a tool object with .path"
@@ -1367,12 +1374,19 @@ def run_formal_forecast(
                 marker,
                 predict_case_fn=predict_case_fn,
             )
-        except (Exception, SystemExit) as primary:
+        except BaseException as primary:
             try:
                 persist_private_failure_evidence(evidence_root, prepared, marker, primary)
-            except Exception:
-                # SCHEMAS-v10 §9: a failure to persist private evidence never hides the primary error.
+            except KeyboardInterrupt as interrupt:
+                if isinstance(primary, KeyboardInterrupt):
+                    raise primary from None
+                raise interrupt from primary
+            except BaseException:
+                # DECISIONS-39 item 1: any failure while writing evidence (including SystemExit)
+                # is swallowed so the first error is preserved and re-raised unchanged.
                 pass
+            if isinstance(primary, KeyboardInterrupt):
+                raise
             if isinstance(primary, ForecastRuleError):
                 raise
             raise ForecastRuleError("unexpected") from None
