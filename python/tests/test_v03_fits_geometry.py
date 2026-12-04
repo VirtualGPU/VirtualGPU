@@ -1,25 +1,26 @@
 """Exercise the pre-opening fit and geometry gates without labels or real fits."""
 
 import json
-from subprocess import check_output
+import math
+import shutil
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from validation import v03_plan
+from validation import v03_approvals, v03_predict, v03_score
 from validation.holdout import sha256
+from validation.neusight import EfficiencyFit
 from validation.v03_artifacts import canonical_json
+from validation.v03_fit_historical import _fit_bundle
 from validation.v03_fits import (
-    APPROVED_STATUS,
-    FEATURE_WIDTHS,
-    FIT_CODE,
-    FIT_SETTINGS,
     HISTORICAL_MANIFEST,
-    SOURCES,
-    TRAINING_REGISTRATION,
-    load_bound_fit,
+    STAGE2_FAMILY_ROWS,
+    load_authorized_fit,
     load_fit_bundle,
-    tagged_training_approval,
+    verify_fit_identity,
 )
+from validation.v03_fits import STAGE2_FEATURE_WIDTH as FEATURE_WIDTHS
 from validation.v03_geometry import (
     DIAGNOSTIC_SOURCES,
     HIGH_BYTES,
@@ -37,245 +38,531 @@ TAG = "c" * 40
 
 
 @pytest.fixture
-def fit_bundle():
-    profiles = {
-        device: {"path": f"{device}.json", "sha256": DIGEST} for device in ("gb10", "rtx4070")
+def authorized_fit(tmp_path):
+    root_path = tmp_path / "forecast"
+    root_path.mkdir()
+    root_path_ref = {
+        "path": str(root_path),
+        "root_id_sha256": v03_approvals.provision_root(str(root_path), "public_output"),
     }
-    build = {"commit": REVISION, "dirty": False, "result_class": "formal"}
+    native = {"commit": REVISION, "dirty": False, "result_class": "formal"}
     identity = {
-        "profiles": profiles,
         "revision": REVISION,
         "tag_object": TAG,
-        "build": build,
-        "approval": {
-            "status": "training_profiles_approved",
-            "settings": FIT_SETTINGS,
-            "profiles": profiles,
-            "registration": {"commit": REVISION, "path": TRAINING_REGISTRATION, "sha256": DIGEST},
-            "feature_code_sha256": dict.fromkeys(FIT_CODE, DIGEST),
+        "build": {**native, "wheel_sha256": DIGEST},
+        "profiles": v03_approvals.PROFILES,
+        "registrations": {
+            role: {"path": path, "commit": "d" * 40, "sha256": DIGEST}
+            for role, path in v03_approvals.REGISTRATION_PATHS.items()
         },
     }
-    return identity, {
-        "core_revision": REVISION,
-        "registration": identity["approval"]["registration"].copy(),
-        "feature_code_sha256": identity["approval"]["feature_code_sha256"].copy(),
-        "tag_object": TAG,
-        "build": build,
-        "profile_sha256": dict.fromkeys(profiles, DIGEST),
-        "training_profile_sha256": dict.fromkeys(profiles, DIGEST),
-        "historical_manifest_sha256": HISTORICAL_MANIFEST,
-        "settings": FIT_SETTINGS,
-        "sources": {
-            source: {"device": device, "split": split, "family": family, "rows": count}
-            for source, (family, device, split, count) in SOURCES.items()
-        },
-        "training_inventory": {"sha256": DIGEST, "rows": 4740},
-        "runtime": {"numpy": "fixture", "python": "fixture", "environment_sha256": DIGEST},
-        "fits": {
-            name: {
-                "center": [1] * width,
-                "scale": [2] * width,
-                "weights": [3] * width,
-                "intercept": 0,
-                "training_inputs_sha256": DIGEST,
-                "feature_matrix_sha256": DIGEST,
-                "target": [0.0]
-                * sum(count for family, _, _, count in SOURCES.values() if family == name),
-            }
-            for name, width in FEATURE_WIDTHS.items()
-        },
-    }
+    timestamp = "2026-12-03T10:01:00.000000+00:00"
+    matrix_auth, fit_auth, prediction_auth = (
+        {"path": v03_approvals.APPROVALS[stage][0], "sha256": ch * 64, "commit": ch * 40}
+        for stage, ch in (("matrix", "1"), ("fit", "2"), ("prediction", "3"))
+    )
+    environment = {"path": "validation/v03-fit-environment.json", "sha256": DIGEST}
+    python = {"implementation": "cpython", "version": "3.12.3", "executable_sha256": DIGEST}
 
+    def publish(path, value):
+        raw = value if isinstance(value, bytes) else canonical_json(value)
+        (root_path / path).write_bytes(raw)
+        return {"path": path, "sha256": sha256(raw)}
 
-def test_single_explicit_fit_and_published_reference(tmp_path, fit_bundle):
-    identity, bundle = fit_bundle
-    path = "fit.json"
-    raw = json.dumps(bundle).encode()
-    (tmp_path / path).write_bytes(raw)
-    digest = sha256(raw)
-    reference = {"path": path, "sha256": digest}
-    fits = load_bound_fit(tmp_path, path, digest, expected_binding=reference, **identity)
-    assert {family: len(fit.weights) for family, fit in fits.items()} == FEATURE_WIDTHS
-    with pytest.raises(ValueError, match="published freeze"):
-        load_bound_fit(tmp_path, "different.json", digest, expected_binding=reference, **identity)
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        load_bound_fit(tmp_path, path, DIGEST, **identity)
-
-
-@pytest.mark.parametrize(
-    ("token", "message"),
-    [
-        pytest.param(b"1e999", "Non-finite JSON number", id="positive-overflow"),
-        pytest.param(b"-1e999", "Non-finite JSON number", id="negative-overflow"),
-        pytest.param(b"NaN", "Non-finite JSON number", id="nan"),
-        pytest.param(b'0, "intercept": 0', "Duplicate JSON field", id="duplicate-field"),
-        pytest.param(b"9" * 10_000, "Invalid JSON", id="integer-digit-limit"),
-        pytest.param(b"[" * 10_000 + b"0" + b"]" * 10_000, "Invalid JSON", id="nesting-limit"),
-    ],
-)
-def test_bound_fit_rejects_invalid_json(tmp_path, fit_bundle, token, message):
-    identity, bundle = fit_bundle
-    raw = json.dumps(bundle).encode().replace(b'"intercept": 0', b'"intercept": ' + token, 1)
-    path = "fit.json"
-    (tmp_path / path).write_bytes(raw)
-    digest = sha256(raw)
-    with pytest.raises(ValueError, match=message):
-        load_bound_fit(
-            tmp_path, path, digest, expected_binding={"path": path, "sha256": digest}, **identity
+    def mark(stage, auth):
+        path = v03_approvals.marker_name(stage, auth["sha256"])
+        return publish(
+            path,
+            {
+                "status": "started",
+                "stage": stage,
+                "identity": identity,
+                "timestamp_utc": timestamp,
+                "deployment_sha256": DIGEST,
+                "authorization": auth,
+            },
         )
 
+    def index(stage, mark_ref):
+        with_root = v03_approvals.open_root(root_path_ref, "public_output")
+        try:
+            return v03_approvals.publish_index(with_root, stage, mark_ref)
+        finally:
+            with_root.close()
+
+    mark_matrix = mark("matrix", matrix_auth)
+    matrix_env = publish("v03-matrix-environment-receipt.json", {"stage": "matrix"})
+    fit_code = {path: DIGEST for path in v03_approvals.CODE_ROOTS["fit_code_sha256"]}
+    shared = {
+        "identity": identity,
+        "historical_inputs_sha256": HISTORICAL_MANIFEST,
+        "families": {family: [{}] * count for family, count in STAGE2_FAMILY_ROWS.items()},
+    }
+    matrix_ref = publish(
+        "v03-fit-matrix.json",
+        {
+            **shared,
+            "fit_code_sha256": fit_code,
+            "environment_receipt": matrix_env,
+        },
+    )
+    inventory_ref = publish("v03-fit-row-inventory.json", shared)
+    matrix_run = index("matrix", mark_matrix)
+    build_ref = publish(
+        "v03-fit-build-receipt.json",
+        {
+            "identity": identity,
+            "environment_expectation": environment,
+            "python": python,
+            "private_build_sha256": DIGEST,
+        },
+    )
+    comparison = {path: DIGEST for path in v03_approvals.CODE_ROOTS["comparison_code_sha256"]}
+    matrix = {
+        "historical_inputs_sha256": HISTORICAL_MANIFEST,
+        "build_receipt": build_ref,
+        "environment_expectation": environment,
+        "deployment_sha256": DIGEST,
+        "fit_code_sha256": fit_code,
+        "comparison_code_sha256": comparison,
+    }
+
+    def class_a(family):
+        return {"pass": True, "checked_rows": STAGE2_FAMILY_ROWS[family], "failures": []}
+
+    common = {
+        "identity": identity,
+        "timestamp_utc": timestamp,
+        "status": "PASS",
+        "deployment_sha256": DIGEST,
+        "comparison_code_sha256": comparison,
+        "private_environment_sha256": DIGEST,
+        "matrix_run": matrix_run,
+        "matrix": matrix_ref,
+        "row_inventory": inventory_ref,
+    }
+    stage1 = publish(
+        "v03-fit-stage1-receipt.json",
+        {
+            **common,
+            "stage": 1,
+            "authorization": matrix_auth,
+            "environment_receipt": matrix_env,
+            "families": {family: class_a(family) for family in FEATURE_WIDTHS},
+        },
+    )
+    fit = {
+        "matrix_run": matrix_run,
+        "matrix": matrix_ref,
+        "row_inventory": inventory_ref,
+        "stage1_receipt": stage1,
+        "deployment_sha256": DIGEST,
+    }
+    mark_fit = mark("fit", fit_auth)
+    fit_env = publish("v03-fit-environment-receipt.json", {"stage": "fit"})
+    solved = {
+        family: (
+            EfficiencyFit(np.full(width, -0.0), np.ones(width), np.zeros(width), -0.0),
+            np.full(STAGE2_FAMILY_ROWS[family], -0.0),
+        )
+        for family, width in FEATURE_WIDTHS.items()
+    }
+    authorizations = {"matrix": (matrix, matrix_auth), "fit": (fit, fit_auth)}
+    bundle = _fit_bundle(
+        SimpleNamespace(identity=identity, authorizations=authorizations, record=fit),
+        fit_env,
+        solved,
+    )
+    difference = dict.fromkeys(("official", "reference", "absolute", "relative", "normalized"), "0")
+    stage2 = {
+        **common,
+        "stage": 2,
+        "authorization": fit_auth,
+        "stage1_receipt": stage1,
+        "environment_receipt": fit_env,
+        "epsilon": "0.000001",
+        "penalty": "1.0",
+        "families": {
+            family: {
+                "class_a": class_a(family),
+                "class_b": {
+                    **class_a(family),
+                    "maxima": dict.fromkeys("abcde", "0"),
+                    "e_worst_row": None,
+                    "diagnostics": {
+                        **dict.fromkeys(("center", "scale", "weights"), [difference] * width),
+                        "intercept": difference,
+                        "kappa_inf": "1",
+                        "residual_l2_approx": None,
+                    },
+                },
+            }
+            for family, width in FEATURE_WIDTHS.items()
+        },
+    }
+    prediction = {
+        "release_sha256": DIGEST,
+        "score_approval_sha256": DIGEST,
+        "toolchain_expectation_sha256": DIGEST,
+    }
+
+    def refresh_bundle(raw=None):
+        fits = publish("v03-fit-bundle.json", bundle if raw is None else raw)
+        (root_path / "v03-fit-run.json").unlink(missing_ok=True)
+        fit_run = index("fit", mark_fit)
+        prediction.update({"fits": fits, "fit_run": fit_run})
+        stage2.update({"fit_run": fit_run, "fits": fits})
+        refresh_stage2()
+
+    def refresh_stage2():
+        prediction["stage2_receipt"] = publish("v03-fit-stage2-receipt.json", stage2)
+
+    refresh_bundle()
+    authorizations["prediction"] = prediction, prediction_auth
+    authority = SimpleNamespace(
+        identity=identity,
+        authorizations=authorizations,
+        record=prediction,
+        authorization=prediction_auth,
+        extra={
+            "fit": dict(fit_code),
+            "comparison": dict(comparison),
+            "environment_expectation": environment,
+            "python": python,
+        },
+    )
+    forecast = {
+        "revision": REVISION,
+        "tag_object": TAG,
+        "build": native,
+        "profiles": identity["profiles"],
+        "release_sha256": DIGEST,
+        "score_approval_sha256": DIGEST,
+    }
+    return SimpleNamespace(
+        path=root_path,
+        root=root_path_ref,
+        authority=authority,
+        forecast=forecast,
+        bundle=bundle,
+        refresh_bundle=refresh_bundle,
+        refresh_stage2=refresh_stage2,
+        stage2=stage2,
+        publish=publish,
+    )
+
+
+def _verify_forecast_evidence(fixture):
+    root = v03_approvals.open_root(fixture.root, "public_output")
+    authority = fixture.authority
+    try:
+        verify_fit_identity(authority, fixture.forecast)
+
+        def read_stage(stage, digest):
+            return v03_approvals.read_run(root, stage, digest)
+
+        load_authorized_fit(root.descriptor, authority, read_stage)
+    finally:
+        root.close()
+
+
+def test_forecast_loads_producer_bundle_bytes_and_preserves_numeric_bits(authorized_fit):
+    fi = authorized_fit
+    root = v03_approvals.open_root(fi.root, "public_output")
+    try:
+        run = v03_approvals.read_run(root, "fit", fi.authority.record["fit_run"]["sha256"])
+        raw = run.outputs["v03-fit-bundle.json"]
+    finally:
+        root.close()
+    shutil.rmtree(fi.path)
+
+    fits = v03_predict.load_prediction_fits(
+        raw, fi.authority.identity, fi.authority.record["fits"]["sha256"]
+    )
+    assert set(fits) == {"gemm", "attention"}
+    for family, coefficients in fits.items():
+        assert isinstance(coefficients, EfficiencyFit)
+        assert canonical_json(coefficients.to_json()) == canonical_json(
+            fi.bundle["fits"][family]["coefficients"]
+        )
+        assert math.copysign(1.0, coefficients.intercept) == -1.0
+
+
+@pytest.mark.parametrize("change", ("sha", "tag", "wheel", "registration", "dirty_type"))
+def test_forecast_bundle_bytes_require_exact_sha_and_identity(authorized_fit, change):
+    from copy import deepcopy
+
+    raw = (authorized_fit.path / "v03-fit-bundle.json").read_bytes()
+    identity = deepcopy(authorized_fit.authority.identity)
+    digest = sha256(raw)
+    if change == "sha":
+        digest = "0" * 64
+    elif change == "tag":
+        identity["tag_object"] = "0" * 40
+    elif change == "wheel":
+        identity["build"]["wheel_sha256"] = "0" * 64
+    elif change == "registration":
+        identity["registrations"]["execution"]["sha256"] = "0" * 64
+    else:
+        identity["build"]["dirty"] = 0
+    with pytest.raises(
+        ValueError, match="SHA-256 mismatch" if change == "sha" else "authorized identity"
+    ):
+        v03_predict.load_prediction_fits(raw, identity, digest)
+
 
 @pytest.mark.parametrize(
-    "encoding",
-    ["utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"],
-)
-def test_bound_fit_rejects_non_utf8_json(tmp_path, fit_bundle, encoding):
-    identity, bundle = fit_bundle
-    raw = json.dumps(bundle).encode(encoding)
-    path = tmp_path / "fit.json"
-    path.write_bytes(raw)
-    with pytest.raises(ValueError, match="^Invalid JSON$"):
-        load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
-
-
-@pytest.mark.parametrize(
-    "invalid_utf8",
+    ("change", "message"),
     [
-        pytest.param(b"\xed\xa0\x80", id="surrogate"),
-        pytest.param(b"\xc0\xaf", id="overlong"),
-        pytest.param(b"\xe2\x82", id="truncated"),
+        ("wrong_native", "identity differs"),
+        ("missing_fit_index", "Index: missing"),
+        ("missing_matrix_index", "Index: missing"),
+        ("wrong_marker", "listed outputs differ"),
+        ("wrong_stage1", "bytes differ from the authorized reference"),
+        ("wrong_stage2", "Stage 2 receipt digest"),
+        ("missing_closure_file", "tagged bindings"),
+        ("extra_closure_file", "tagged bindings"),
+        ("wrong_closure_digest", "tagged bindings"),
+        ("wrong_comparison_digest", "tagged bindings"),
+        ("wrong_build_receipt", "metadata differs"),
+        ("wrong_build_identity", "Build receipt differs"),
+        ("wrong_stage1_identity", "Stage 1 receipt is not PASS"),
+        ("stage1_family_pass", "Stage 1 receipt family is not a complete PASS"),
+        ("stage1_family_checked_rows", "Stage 1 receipt family is not a complete PASS"),
+        ("stage1_family_failures", "Stage 1 receipt family is not a complete PASS"),
+        ("wrong_registration", "metadata differs"),
+        ("wrong_inventory", "metadata differs"),
+        ("wrong_matrix", "metadata differs"),
+        ("wrong_environment", "metadata differs"),
+        ("stage2_fail", "not PASS"),
+        ("stage2_other_index", "binding graph"),
+        ("stage2_other_stage1", "binding graph"),
+        ("wrong_stage2_path", "Stage 2 receipt path"),
     ],
 )
-def test_bound_fit_rejects_invalid_utf8_bytes(tmp_path, fit_bundle, invalid_utf8):
-    identity, bundle = fit_bundle
-    raw = json.dumps(bundle).encode().replace(b'"fixture"', b'"' + invalid_utf8 + b'"', 1)
-    path = tmp_path / "fit.json"
-    path.write_bytes(raw)
-    with pytest.raises(ValueError, match="^Invalid JSON$"):
-        load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
-
-
-@pytest.mark.parametrize(("text", "ensure_ascii"), [("\u03bb", False), ("\ud800", True)])
-def test_bound_fit_accepts_utf8_and_json_escapes(tmp_path, fit_bundle, text, ensure_ascii):
-    identity, bundle = fit_bundle
-    bundle["runtime"]["numpy"] = text
-    raw = json.dumps(bundle, ensure_ascii=ensure_ascii).encode("utf-8")
-    path = tmp_path / "fit.json"
-    path.write_bytes(raw)
-    fits = load_bound_fit(tmp_path, path.name, sha256(raw), **identity)
-    assert {family: len(fit.weights) for family, fit in fits.items()} == FEATURE_WIDTHS
+def test_forecast_rejects_unbound_fit_evidence(authorized_fit, change, message):
+    fi = authorized_fit
+    if change == "wrong_native":
+        fi.forecast["build"] = {**fi.forecast["build"], "dirty": True}
+    elif change in ("missing_fit_index", "missing_matrix_index"):
+        (fi.path / f"v03-{change.split('_')[1]}-run.json").unlink()
+    elif change == "wrong_marker":
+        next(fi.path.glob(".v03-fit-*.started.json")).write_bytes(b"{}")
+    elif change == "wrong_stage1":
+        fi.publish("v03-fit-stage1-receipt.json", {})
+    elif change == "wrong_stage2":
+        fi.publish("v03-fit-stage2-receipt.json", {})
+    elif change == "wrong_build_identity":
+        name = "v03-fit-build-receipt.json"
+        receipt = json.loads((fi.path / name).read_bytes())
+        receipt["identity"]["build"]["wheel_sha256"] = "0" * 64
+        ref = fi.publish(name, receipt)
+        fi.authority.authorizations["matrix"][0]["build_receipt"] = ref
+        fi.bundle["build_receipt"] = ref
+        fi.refresh_bundle()
+    elif change == "wrong_stage1_identity" or change.startswith("stage1_family_"):
+        name = "v03-fit-stage1-receipt.json"
+        receipt = json.loads((fi.path / name).read_bytes())
+        if change == "wrong_stage1_identity":
+            receipt["identity"]["build"]["wheel_sha256"] = "0" * 64
+        else:
+            field = change.removeprefix("stage1_family_")
+            receipt["families"]["attention"][field] = {
+                "pass": False,
+                "checked_rows": STAGE2_FAMILY_ROWS["attention"] - 1,
+                "failures": [{"rule": "A04", "row_index": 0, "field": "measured_ns"}],
+            }[field]
+        ref = fi.publish(name, receipt)
+        fi.authority.authorizations["fit"][0]["stage1_receipt"] = ref
+        fi.stage2["stage1_receipt"] = ref
+        fi.refresh_stage2()
+    elif change == "wrong_stage2_path":
+        fi.authority.record["stage2_receipt"]["path"] = "other.json"
+    elif change in ("missing_closure_file", "extra_closure_file", "wrong_closure_digest"):
+        tagged = fi.authority.extra["fit"]
+        key = next(iter(tagged))
+        if change == "missing_closure_file":
+            tagged.pop(key)
+        elif change == "extra_closure_file":
+            tagged["validation/extra.py"] = DIGEST
+        else:
+            tagged[key] = "0" * 64
+    elif change == "wrong_comparison_digest":
+        comparison = fi.authority.extra["comparison"]
+        comparison[next(iter(comparison))] = "0" * 64
+    elif change == "wrong_registration":
+        fi.bundle["identity"] = {**fi.bundle["identity"], "registrations": {}}
+        fi.refresh_bundle()
+    elif change in ("stage2_fail", "stage2_other_index", "stage2_other_stage1"):
+        if change == "stage2_fail":
+            fi.stage2["status"] = "FAIL"
+        else:
+            ref = "fit_run" if change == "stage2_other_index" else "stage1_receipt"
+            fi.stage2[ref] = {**fi.stage2[ref], "sha256": "0" * 64}
+        fi.refresh_stage2()
+    else:
+        key = change.removeprefix("wrong_")
+        key = {"inventory": "row_inventory", "environment": "environment_receipt"}.get(key, key)
+        fi.bundle[key] = {**fi.bundle[key], "sha256": "0" * 64}
+        fi.refresh_bundle()
+    with pytest.raises(ValueError, match=message):
+        _verify_forecast_evidence(fi)
 
 
 @pytest.mark.parametrize(
     "mutation",
     [
-        "training_profile",
-        "missing_approval",
-        "tag",
-        "core_revision",
-        "build",
-        "registration",
-        "feature_code",
-        "target",
-        "row_count",
-        "split",
-        "scale",
-        "width",
-        "nan",
-        "bool",
-        "train_sha",
+        "trailing_space",
+        "duplicate",
+        "utf16",
+        "overflow",
+        "target_int",
+        "int_coeff",
+        "short_target",
+        "short_vector",
+        "negative_target",
+        "zero_scale",
+        "wrong_digest",
     ],
 )
-def test_reject_forged_fit_inputs(fit_bundle, mutation):
-    identity, payload = fit_bundle
-    if mutation == "training_profile":
-        payload["training_profile_sha256"]["gb10"] = "2" * 64
-    elif mutation == "missing_approval":
-        identity["approval"] = None
-    elif mutation == "tag":
-        payload["tag_object"] = "3" * 40
-    elif mutation == "core_revision":
-        payload["core_revision"] = "4" * 40
-    elif mutation == "build":
-        payload["build"] = {"dirty": True}
-    elif mutation == "registration":
-        payload["registration"]["sha256"] = "4" * 64
-    elif mutation == "feature_code":
-        payload["feature_code_sha256"][FIT_CODE[0]] = "4" * 64
-    elif mutation == "target":
-        payload["fits"]["attention"]["target"].pop()
-    elif mutation == "row_count":
-        payload["training_inventory"]["rows"] -= 1
-    elif mutation == "split":
-        payload["sources"]["gb10-v02-gemm"]["split"] = "development"
-    elif mutation == "scale":
-        payload["fits"]["gemm"]["scale"][0] = 0
-    elif mutation == "width":
-        payload["fits"]["attention"]["center"].pop()
-    elif mutation == "nan":
-        payload["fits"]["gemm"]["weights"][0] = float("nan")
-    elif mutation == "bool":
-        payload["fits"]["gemm"]["weights"][0] = True
-    else:
-        payload["fits"]["gemm"]["training_inputs_sha256"] = "invalid"
-    raw = json.dumps(payload).encode()
+def test_fit_loader_rejects_bad_bytes_and_numeric_values(authorized_fit, mutation):
+    bundle = authorized_fit.bundle
+    entry = bundle["fits"]["gemm"]
+    coefficients = entry["coefficients"]
+    if mutation == "target_int":
+        entry["target"][0] = 0
+    if mutation == "int_coeff":
+        coefficients["center"][0] = 0
+    if mutation == "short_target":
+        entry["target"].pop()
+    if mutation == "short_vector":
+        coefficients["weights"].pop()
+    if mutation == "negative_target":
+        entry["target"][0] = -1.0
+    if mutation == "zero_scale":
+        coefficients["scale"][0] = 0.0
+    raw = canonical_json(bundle)
+    if mutation == "trailing_space":
+        raw += b" "
+    if mutation == "duplicate":
+        raw = raw.replace(b'"intercept":', b'"intercept":0.0,"intercept":', 1)
+    if mutation == "utf16":
+        raw = raw.decode().encode("utf-16")
+    if mutation == "overflow":
+        raw = raw.replace(b'"intercept":-0.0', b'"intercept":1e999', 1)
+    digest = DIGEST if mutation == "wrong_digest" else sha256(raw)
     with pytest.raises(ValueError):
-        load_fit_bundle(raw, sha256(raw), **identity)
+        load_fit_bundle(raw, digest, identity=authorized_fit.authority.identity)
 
 
-@pytest.mark.parametrize("mutation", [None, "proposed", "edit-revert", "profile-drift", "missing"])
-def test_tagged_training_registration(tmp_path, monkeypatch, mutation):
-    monkeypatch.setattr(v03_plan, "REPO_ROOT", tmp_path)
-
-    def git(*args):
-        return check_output(
-            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
-            cwd=tmp_path,
-        )
-
-    def write(path, raw):
-        destination = tmp_path / path
-        destination.parent.mkdir(exist_ok=True, parents=True)
-        destination.write_bytes(raw)
-
-    def commit(message):
-        git("add", "-A")
-        git("commit", "--quiet", "--allow-empty", "-m", message)
-        return git("rev-parse", "HEAD").decode().strip()
-
-    git("init", "--quiet", "-b", "main")
-    commit("Start fixture")
-    bindings = {}
-    for device in ("gb10", "rtx4070"):
-        path = f"profiles/{device}.json"
-        bindings[device] = {"path": path, "sha256": sha256(device.encode())}
-        write(path, device.encode())
-    for path in FIT_CODE:
-        write(path, path.encode())
-    status = b"**Status: proposed.**" if mutation == "proposed" else APPROVED_STATUS
-    record = status + b"\n" + json.dumps(bindings).encode()
-    if mutation != "missing":
-        write(TRAINING_REGISTRATION, record)
-    registered = commit("Publish training registration")
-    if mutation == "edit-revert":
-        write(TRAINING_REGISTRATION, record + b"edited")
-        commit("Edit registration")
-        write(TRAINING_REGISTRATION, record)
-        commit("Restore registration")
-    if mutation == "profile-drift":
-        write(bindings["gb10"]["path"], b"different")
-    revision = commit("Final tree fixture")
-    if mutation:
-        with pytest.raises(ValueError):
-            tagged_training_approval("main", revision, bindings)
-    else:
-        approval = tagged_training_approval("main", revision, bindings)
-        assert approval["registration"] == {
-            "commit": registered,
-            "path": TRAINING_REGISTRATION,
-            "sha256": sha256(record),
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ok",
+        "fit_check",
+        "authorization",
+        "toolchain_wheel",
+        "toolchain_dirty_zero",
+        "index",
+        "stage_authority",
+        "wrong_freeze_addition",
+    ],
+)
+def test_verified_freeze_checks_fit_in_separate_scoring_directory(
+    authorized_fit, tmp_path, monkeypatch, change
+):
+    fi = authorized_fit
+    scoring = tmp_path / "scoring"
+    freeze = {
+        **fi.forecast,
+        "timestamp_utc": "2026-12-03T10:04:00+00:00",
+        "prediction_authorization": fi.authority.authorization,
+        "fits": fi.authority.record["fits"],
+        "fit_check": fi.authority.record["stage2_receipt"],
+    }
+    freeze["toolchain"] = fi.publish(
+        "v03-prediction-toolchain-receipt.json",
+        {
+            "status": "prediction_toolchain_observed",
+            "revision": REVISION,
+            "tag_object": TAG,
+            "build": {**freeze["build"], "dirty": 0}
+            if change == "toolchain_dirty_zero"
+            else freeze["build"],
+            "authorization_sha256": fi.authority.authorization["sha256"],
+            "expectation_sha256": DIGEST,
+            "core_wheel_sha256": "9" * 64 if change == "toolchain_wheel" else DIGEST,
+        },
+    )
+    shutil.copytree(fi.path, scoring, ignore=shutil.ignore_patterns(v03_approvals.ROOT_ID))
+    if change == "fit_check":
+        freeze["fit_check"] = {**freeze["fit_check"], "sha256": "0" * 64}
+    if change == "authorization":
+        freeze["prediction_authorization"] = {
+            **freeze["prediction_authorization"],
+            "sha256": "0" * 64,
         }
-        assert approval["feature_code_sha256"] == {path: sha256(path.encode()) for path in FIT_CODE}
+    if change == "index":
+        (scoring / "v03-fit-run.json").unlink()
+    opened = {"freeze_sha256": DIGEST, "timestamp_utc": "2026-12-03T10:05:00+00:00"}
+    monkeypatch.setattr(
+        v03_score,
+        "read_published",
+        lambda main, path, status: (freeze if path == v03_score.FREEZE else opened, DIGEST),
+    )
+    monkeypatch.setattr(v03_score, "introduction", lambda main, path: sha256(path.encode())[:40])
+    monkeypatch.setattr(v03_score, "require_ancestor", lambda *_: None)
+    monkeypatch.setattr(v03_score, "require_strict_record", lambda *_: None)
+    monkeypatch.setattr(v03_score, "verify_seal_order", lambda *_: None)
+    monkeypatch.setattr(v03_score, "published_tag_revision", lambda: REVISION)
+    monkeypatch.setattr(v03_score, "verify_score_approval", lambda *_: REVISION)
+    monkeypatch.setattr(v03_score, "require_reviewed_code", lambda *_, **kw: REVISION)
+    monkeypatch.setattr(v03_score, "verify_scoring_dependencies", lambda: None)
+    monkeypatch.setattr(v03_score, "verify_prediction_profiles", lambda *_: None)
+    monkeypatch.setattr(v03_score, "require_tagged_core", lambda *_: None)
+    monkeypatch.setattr(v03_score, "git", lambda *_: TAG.encode())
+    import virtualgpu
+
+    monkeypatch.setattr(
+        virtualgpu, "_core", SimpleNamespace(build_info=lambda: freeze["build"]), raising=False
+    )
+
+    monkeypatch.setattr(v03_score, "tagged_fit_bindings", lambda *_: fi.authority.extra)
+
+    def authority_reader(checkout, main_pin, frozen_at, reader):
+        assert main_pin == "e" * 40
+        assert frozen_at == sha256(v03_score.FREEZE.encode())[:40]
+
+        def introduction(path):
+            assert path == v03_score.FREEZE
+            return "f" * 40 if change == "wrong_freeze_addition" else frozen_at
+
+        assert (
+            reader(SimpleNamespace(introduction=introduction), TAG, REVISION) == fi.authority.extra
+        )
+        cls = (
+            v03_approvals.Authority
+            if change == "stage_authority"
+            else v03_approvals.ScoringAuthority
+        )
+        return cls(v03_approvals._INTERNAL, **vars(fi.authority))
+
+    monkeypatch.setattr(v03_score, "read_scoring_authority", authority_reader)
+    shutil.rmtree(fi.path)
+    if change == "ok":
+        assert v03_score.verified_freeze("e" * 40, {}, DIGEST, scoring)[0] == freeze
+    else:
+        message = {
+            "fit_check": "freeze differs",
+            "authorization": "freeze differs",
+            "toolchain_wheel": "frozen forecast wheel",
+            "toolchain_dirty_zero": "frozen forecast wheel",
+            "index": "Index: missing",
+            "stage_authority": "requires its verified scoring authority",
+            "wrong_freeze_addition": "freeze commit differs from its published addition",
+        }[change]
+        with pytest.raises(ValueError, match=message):
+            v03_score.verified_freeze("e" * 40, {}, DIGEST, scoring)
 
 
 @pytest.fixture

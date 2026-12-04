@@ -25,6 +25,7 @@ SCORE_CODE = tuple(
         "v03_aot_identity",
         "v03_coverage",
         "v03_fits",
+        "v03_fit_closure",
         "v03_forecast",
         "v03_forecast_rows",
         "v03_geometry",

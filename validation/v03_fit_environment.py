@@ -14,19 +14,17 @@ import sysconfig
 import traceback
 from email.parser import BytesHeaderParser
 from hashlib import file_digest, sha256
-from importlib.machinery import EXTENSION_SUFFIXES
+from importlib.machinery import EXTENSION_SUFFIXES, all_suffixes
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
 if __name__ != "__main__":
     from validation.v03_approvals import (
-        CODE_ROOTS,
         Authority,
         TagAuthority,
         load_deployment,
         open_root,
         read_authority,
-        read_checkout_file,
         read_tag,
         require_standard_zip,
         write_private_evidence,
@@ -42,6 +40,7 @@ if __name__ != "__main__":
         read_private_file,
         read_regular,
     )
+    from validation.v03_fit_closure import tagged_fit_sources
 
 EXPECTATION_PATH = "validation/v03-fit-environment.json"
 PUBLIC_FAILURE = "Historical producer stopped; preserve any existing attempt evidence"
@@ -1101,37 +1100,9 @@ class _HistoricalGitEvidence:
         return self.ancestry[descendant, ancestor]
 
 
-def _tagged_fit_sources(checkout, history, revision):
-    """Derive the producer closure without reading any stage authorization."""
-    from validation.v03_dependencies import APPROVED_SITES, import_closure
-
-    root = Path(checkout)
-    candidates = set()
-    for path in ("validation", "python/virtualgpu", "microbench"):
-        for member in (root / path).rglob("*.py"):
-            relative = member.relative_to(root).as_posix()
-            entry = history.entry(revision, relative)
-            if entry is not None:
-                candidates.add(relative)
-    roots = [path.removesuffix(".py").replace("/", ".") for path in CODE_ROOTS["fit_code_sha256"]]
-    closure = import_closure(root, roots, candidates, APPROVED_SITES)
-    fit = {path: sha256(history.blob(revision, path)).hexdigest() for path in sorted(closure)}
-    if any(
-        sha256(read_checkout_file(checkout, path)).hexdigest() != digest
-        for path, digest in fit.items()
-    ):
-        raise ValueError("A producer source in the running checkout differs from the tag")
-    wheel_sources = {
-        path: sha256(history.blob(revision, path)).hexdigest()
-        for path in candidates
-        if path.startswith("python/virtualgpu/")
-    }
-    return {"fit": fit, "tagged_sources": fit | wheel_sources}
-
-
 def _tagged_source_bindings(checkout, history, revision):
     """Compare both authorized maps with the tag and the producer closure."""
-    bindings = _tagged_fit_sources(checkout, history, revision)
+    bindings = tagged_fit_sources(checkout, history, revision)
     record = read_canonical(history.blob(history.pin, _MATRIX_AUTHORIZATION))
     fit = record["fit_code_sha256"]
     comparison = record["comparison_code_sha256"]
@@ -1224,7 +1195,7 @@ def _tagged_provision_context(checkout, default_paths):
     _check_bootstrap(checkout, default_paths)
 
     def reader(history, tag_object, revision):
-        return _tagged_fit_sources(checkout, history, revision)["tagged_sources"]
+        return tagged_fit_sources(checkout, history, revision)["tagged_sources"]
 
     tag = read_tag(checkout, reader=reader)
     if type(tag) is not TagAuthority:
@@ -1438,6 +1409,20 @@ def _provisioning_arguments():
     return parser
 
 
+def _require_validation_namespace(checkout):
+    # This check runs before importing anything from the checkout.
+    validation = Path(checkout) / "validation"
+    if not stat.S_ISDIR(validation.lstat().st_mode):
+        raise ValueError("Expected a real validation directory")
+    for stem in (validation, validation / "__init__"):
+        for suffix in all_suffixes():
+            try:
+                stem.with_name(stem.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("The validation namespace is shadowed")
+
+
 def _main():
     parser = _provisioning_arguments()
     args = parser.parse_args()
@@ -1447,20 +1432,16 @@ def _main():
     default_paths = list(sys.path)
     if checkout in default_paths:
         parser.exit(1, "Unexpected fitting environment import paths\n")
-    sys.path.append(checkout)
     failure = "Fitting environment provisioning stopped"
     try:
+        _require_validation_namespace(checkout)
+        sys.path.append(checkout)
         from validation.v03_fit_environment import run_provisioning
 
         run_provisioning(checkout, default_paths, args)
     except KeyboardInterrupt:
-        sys.excepthook = lambda *_: print(failure, file=sys.stderr)
-        raise
-    except SystemExit as error:
-        parser.exit(
-            error.code if type(error.code) is int and error.code != 0 else 1, failure + "\n"
-        )
-    except Exception:
+        parser.exit(130, failure + "\n")
+    except (Exception, SystemExit):
         parser.exit(1, failure + "\n")
 
 
