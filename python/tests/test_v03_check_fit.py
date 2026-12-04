@@ -1484,24 +1484,128 @@ def test_decisions_11a_rename_into_path_modes_and_symlink_rejection(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
+_ORIG_ENTRY_GIT_PINS = (
+    entry.K15_V02_TAG_OBJECT,
+    entry.K15_V02_TAG_COMMIT,
+    entry.K15_FREEZE_AMENDMENT_INTRO,
+    entry.K15_FREEZE_AMENDMENT_BLOB,
+    entry.SCOPE_REGISTRATION_COMMIT,
+    dict(entry.HISTORICAL_OLD_PROFILE_SHAS),
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_entry_git_pins():
+    """Restore module-level Git pin constants after each test when synthetic e2e repos rebind them."""
+    try:
+        yield
+    finally:
+        (
+            entry.K15_V02_TAG_OBJECT,
+            entry.K15_V02_TAG_COMMIT,
+            entry.K15_FREEZE_AMENDMENT_INTRO,
+            entry.K15_FREEZE_AMENDMENT_BLOB,
+            entry.SCOPE_REGISTRATION_COMMIT,
+            old_prof_shas,
+        ) = _ORIG_ENTRY_GIT_PINS
+        entry.HISTORICAL_OLD_PROFILE_SHAS = dict(old_prof_shas)
+
+
 def _build_end_to_end_temp_repo(tmp_path: Path, *, raw_entry: bool = False) -> dict[str, object]:
+    """Build a self-contained non-shallow synthetic repo via git init + git archive HEAD.
+
+    Never clones REPO_ROOT, so the temporary checkout is completely independent of the
+    source repository's depth (.git/shallow in CI actions/checkout), alternates, or hooks.
+    """
+    import io
+    import tarfile
+
     repo = tmp_path / "e2e_checkout"
-    subprocess.run(
-        [REAL_GIT, "clone", "--local", "--no-hardlinks", str(REPO_ROOT), str(repo)],
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    (repo / ".git" / "config").write_bytes(SPEC_GIT_CONFIG_BYTES)
+
+    archive_proc = subprocess.run(
+        [REAL_GIT, "-C", str(REPO_ROOT), "archive", "--format=tar", "HEAD"],
         check=True,
         capture_output=True,
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         timeout=15.0,
     )
-    (repo / ".git" / "config").write_bytes(SPEC_GIT_CONFIG_BYTES)
-    _git(repo, "checkout", "-B", "main")
+    with tarfile.open(fileobj=io.BytesIO(archive_proc.stdout), mode="r:") as tf:
+        tf.extractall(repo, filter="data")
+
+    # Separate v0.2-final base, freeze amendment introduction, and scope registration into
+    # deterministic first-parent commits on main so K15 and scope-registration checks work
+    # identically whether REPO_ROOT is a full clone or a depth-1 CI shallow clone.
+    freeze_path = repo / entry.K15_FREEZE_AMENDMENT_PATH
+    freeze_orig_obj = json.loads(freeze_path.read_text(encoding="utf-8"))
+    freeze_path.unlink()
+
+    scope_path = repo / SPEC_SCOPE_REGISTRATION_PATH
+    scope_orig_bytes = scope_path.read_bytes()
+    scope_path.unlink()
+
+    gb10_old_sha = hashlib.sha256((repo / "profiles" / "gb10.json").read_bytes()).hexdigest()
+
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "synthetic v0.2-final base")
+    v02_commit = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "-a", "v0.2-final", "-m", "synthetic v0.2-final", v02_commit)
+    v02_tag_obj = _git(repo, "rev-parse", "--verify", SPEC_K15_V02_TAG_REF)
+
+    freeze_synth_obj = copy.deepcopy(freeze_orig_obj)
+    freeze_synth_obj["build"]["commit"] = v02_commit
+    freeze_synth_obj["tag_object"] = v02_tag_obj
+    freeze_synth_bytes = (json.dumps(freeze_synth_obj, indent=2, sort_keys=False) + "\n").encode(
+        "utf-8"
+    )
+    freeze_commit = _commit_file(
+        repo, entry.K15_FREEZE_AMENDMENT_PATH, freeze_synth_bytes, "add synthetic freeze amendment"
+    )
+    freeze_blob_oid = _git(repo, "rev-parse", f"HEAD:{entry.K15_FREEZE_AMENDMENT_PATH}")
+
+    scope_commit = _commit_file(
+        repo, SPEC_SCOPE_REGISTRATION_PATH, scope_orig_bytes, "add scope registration"
+    )
+
+    # Bind synthetic repo pins both in-process (restored by _restore_entry_git_pins) and in the
+    # temporary checkout's validation/v03_check_fit.py (exact-length literal replacements so line
+    # numbers and APPROVED_CHECKER_LAUNCH_SITES stay unchanged).
+    (
+        orig_v02_tag_obj,
+        orig_v02_commit,
+        orig_freeze_intro,
+        orig_freeze_blob,
+        orig_scope_commit,
+        orig_old_prof_shas,
+    ) = _ORIG_ENTRY_GIT_PINS
+    orig_gb10_old_sha = orig_old_prof_shas["profiles/gb10.json"]
+
+    entry.K15_V02_TAG_OBJECT = v02_tag_obj
+    entry.K15_V02_TAG_COMMIT = v02_commit
+    entry.K15_FREEZE_AMENDMENT_INTRO = freeze_commit
+    entry.K15_FREEZE_AMENDMENT_BLOB = freeze_blob_oid
+    entry.SCOPE_REGISTRATION_COMMIT = scope_commit
+    entry.HISTORICAL_OLD_PROFILE_SHAS = {
+        **orig_old_prof_shas,
+        "profiles/gb10.json": gb10_old_sha,
+    }
 
     # In the temporary repo copy ONLY, equip validation/v03_check_fit.py with a __main__
     # driver so __main__.__file__ == <repo>/validation/v03_check_fit.py (DECISIONS-20 §4)
     # without adding any test hook to the real production file.
     orig_entry_src = Path(entry.__file__).read_text(encoding="utf-8")
+    patched_entry_src = (
+        orig_entry_src.replace(orig_v02_tag_obj, v02_tag_obj)
+        .replace(orig_v02_commit, v02_commit)
+        .replace(orig_freeze_intro, freeze_commit)
+        .replace(orig_freeze_blob, freeze_blob_oid)
+        .replace(orig_scope_commit, scope_commit)
+        .replace(orig_gb10_old_sha, gb10_old_sha)
+    )
     if raw_entry:
-        (repo / "validation" / "v03_check_fit.py").write_text(orig_entry_src, encoding="utf-8")
+        (repo / "validation" / "v03_check_fit.py").write_text(patched_entry_src, encoding="utf-8")
     else:
         main_block = (
             'if __name__ == "__main__":\n'
@@ -1510,7 +1614,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path, *, raw_entry: bool = False) -> d
             "    except KeyboardInterrupt:\n"
             "        raise SystemExit(EXIT_INTERRUPTED) from None"
         )
-        assert main_block in orig_entry_src
+        assert main_block in patched_entry_src
         driver_tail = textwrap.dedent(
             """\
             if __name__ == "__main__":
@@ -1538,7 +1642,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path, *, raw_entry: bool = False) -> d
             """
         )
         (repo / "validation" / "v03_check_fit.py").write_text(
-            orig_entry_src.replace(main_block, driver_tail, 1),
+            patched_entry_src.replace(main_block, driver_tail, 1),
             encoding="utf-8",
         )
     shutil.copy2(Path(checker.__file__), repo / "validation" / "v03_fit_checker.py")
@@ -1658,7 +1762,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path, *, raw_entry: bool = False) -> d
         },
         "registrations": {
             "scope": {
-                "commit": SPEC_SCOPE_REGISTRATION_COMMIT,
+                "commit": scope_commit,
                 "path": SPEC_SCOPE_REGISTRATION_PATH,
                 "sha256": SPEC_SCOPE_REGISTRATION_SHA256,
             },
@@ -1706,6 +1810,9 @@ def _build_end_to_end_temp_repo(tmp_path: Path, *, raw_entry: bool = False) -> d
     return {
         "repo": repo,
         "tag_commit": tag_commit,
+        "v02_tag_obj": v02_tag_obj,
+        "v02_tag_commit": v02_commit,
+        "scope_commit": scope_commit,
         "boot_entry": repo / "validation" / "v03_check_fit.py",
         "mat_dep_path": mat_dep_path,
         "mat_dep_sha": mat_dep_sha,
@@ -1724,7 +1831,7 @@ def test_e2e_bootstrap_k15_auths_and_b5_b7_b8_counterexamples(tmp_path: Path):
 
     # 1. Offline authorization chain (matrix & fit only; prediction rejected per B-7) + K15
     with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as reader:
-        assert reader.verify_k15_v02_tag_ref() == (SPEC_K15_V02_TAG_OBJECT, SPEC_K15_V02_TAG_COMMIT)
+        assert reader.verify_k15_v02_tag_ref() == (ctx["v02_tag_obj"], ctx["v02_tag_commit"])
         auths = entry.load_verified_authorizations(reader, up_to_stage="fit")
         assert set(auths.keys()) == {"matrix", "fit"}
         with pytest.raises(entry.CheckError, match="only 'matrix' or 'fit'"):
@@ -1986,7 +2093,7 @@ def _sample_identity() -> dict:
         },
         "registrations": {
             "scope": {
-                "commit": SPEC_SCOPE_REGISTRATION_COMMIT,
+                "commit": entry.SCOPE_REGISTRATION_COMMIT,
                 "path": SPEC_SCOPE_REGISTRATION_PATH,
                 "sha256": SPEC_SCOPE_REGISTRATION_SHA256,
             },
