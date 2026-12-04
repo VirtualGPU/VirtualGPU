@@ -4639,10 +4639,10 @@ def verify_build_receipt(
     if not _is_strictly_under(archive_path, build_root):
         raise CheckError("build_receipt: formal_wheel.archive must lie inside input_roots.build")
     _, actual_wheel_sha = read_regular_bytes(archive_path, role="formal_wheel.archive")
-    if actual_wheel_sha != formal_wheel["sha256"]:
-        raise CheckError("build_receipt: formal_wheel archive SHA-256 mismatch")
-    if formal_wheel["sha256"] != expected_identity["build"]["wheel_sha256"]:
-        raise CheckError("build_receipt: formal_wheel SHA-256 disagrees with identity.build.wheel_sha256")
+    if actual_wheel_sha != expected_identity["build"]["wheel_sha256"]:
+        raise CheckError(
+            "build_receipt: formal_wheel archive SHA-256 disagrees with identity.build.wheel_sha256"
+        )
 
     return br_obj, br_sha
 

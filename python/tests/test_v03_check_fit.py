@@ -7940,18 +7940,33 @@ def _build_stage1_synthetic_env(tmp_path: Path) -> dict[str, object]:
             "numpy_wheel": str(tmp_path / "numpy.whl"),
             "numpy_root": str(tmp_path / "numpy_root"),
             "formal_wheel": {
+                "distribution": "virtualgpu",
+                "version": "0.3.0",
                 "archive": str(wheel_path),
-                "sha256": wheel_sha,
                 "root": str(tmp_path / "formal_root"),
-                "modules": {},
+                "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
             },
             "dependency_wheels": [],
             "libraries": {k: str(tmp_path / f"{k}.so") for k in env_exp["libraries"]},
             "standard_library": {"roots": ["/usr/lib/python3.12"]},
-            "import_paths": ["/usr/lib/python3.12", str(tmp_path / "checkout")],
+            "import_paths": [
+                "/usr/lib/python3.12",
+                str(tmp_path / "numpy_root"),
+                str(tmp_path / "formal_root"),
+                str(tmp_path / "checkout"),
+            ],
             "expectation": str(tmp_path / "v03-fit-private-runtime.json"),
             "runtime_expectation_sha256": runtime_exp_sha,
         },
+    }
+    dep_file = tmp_path / "deployments" / "v03-matrix-deployment.json"
+    dep_sha = _write_canonical(dep_file, deployment)
+    matrix_auth["deployment_sha256"] = dep_sha
+    matrix_auth_sha = hashlib.sha256(_canon_json(matrix_auth)).hexdigest()
+    matrix_auth_ref = {
+        "path": entry.AUTH_PATHS["matrix"],
+        "commit": "f" * 40,
+        "sha256": matrix_auth_sha,
     }
 
     env_rec = {
@@ -8032,11 +8047,11 @@ def _build_stage1_synthetic_env(tmp_path: Path) -> dict[str, object]:
         "architecture": "x86_64",
     }
 
-    pub_dir = entry.VerifiedDirectory(
-        str(pub_root), expected_purpose="public_output", expected_root_id_sha256=pub_id_sha
-    )
-    priv_dir = entry.VerifiedDirectory(
-        str(priv_root), expected_purpose="private_evidence", expected_root_id_sha256=priv_id_sha
+    verified_dep, pub_dir, priv_dir = entry.load_verified_checker_deployment(
+        str(dep_file),
+        expected_stage="matrix",
+        expected_deployment_sha256=dep_sha,
+        expected_checkout=str(tmp_path / "checkout"),
     )
     ctx = {
         "checkout": str(tmp_path / "checkout"),
@@ -8046,7 +8061,7 @@ def _build_stage1_synthetic_env(tmp_path: Path) -> dict[str, object]:
         "git_pin": env_exp["git"],
         "env_expectation": env_exp,
         "authorizations": {"matrix": (matrix_auth, matrix_auth_ref)},
-        "deployment": deployment,
+        "deployment": verified_dep,
         "public_dir": pub_dir,
         "private_dir": priv_dir,
         "checker_environment": checker_env,
@@ -8452,13 +8467,14 @@ def _make_stage2_synthetic_env(
     fit_priv_root.mkdir(parents=True)
     fit_priv_id = {"schema": "v03-root-id-v1", "purpose": "private_evidence", "nonce": "c" * 32}
     fit_priv_id_sha = _write_canonical(fit_priv_root / ".v03-root-id.json", fit_priv_id)
-    fit_dep_sha = "b" * 64
     fit_dep = copy.deepcopy(s1["deployment"])
     fit_dep["stage"] = "fit"
     fit_dep["private_evidence_root"] = {
         "path": str(fit_priv_root),
         "root_id_sha256": fit_priv_id_sha,
     }
+    fit_dep_file = tmp_path / "deployments" / "v03-fit-deployment.json"
+    fit_dep_sha = _write_canonical(fit_dep_file, fit_dep)
 
     identity = entry.extract_identity_from_auth(s1["matrix_auth"])
     fit_auth = {
@@ -8542,17 +8558,20 @@ def _make_stage2_synthetic_env(
     _write_canonical(pub_root / "v03-fit-run.json", fit_run_obj)
 
     ctx1["private_dir"].close()
-    fit_priv_dir = entry.VerifiedDirectory(
-        str(fit_priv_root),
-        expected_purpose="private_evidence",
-        expected_root_id_sha256=fit_priv_id_sha,
+    ctx1["public_dir"].close()
+    verified_fit_dep, fit_pub_dir, fit_priv_dir = entry.load_verified_checker_deployment(
+        str(fit_dep_file),
+        expected_stage="fit",
+        expected_deployment_sha256=fit_dep_sha,
+        expected_checkout=str(tmp_path / "checkout"),
     )
     ctx2 = dict(ctx1)
     ctx2["authorizations"] = {
         "matrix": (s1["matrix_auth"], s1["matrix_auth_ref"]),
         "fit": (fit_auth, fit_auth_ref),
     }
-    ctx2["deployment"] = fit_dep
+    ctx2["deployment"] = verified_fit_dep
+    ctx2["public_dir"] = fit_pub_dir
     ctx2["private_dir"] = fit_priv_dir
     return {
         "ctx": ctx2,
@@ -9195,3 +9214,150 @@ def test_p2_decisions36_output_boundary_wheel_root_and_cli_strictness(
     finally:
         ctx["private_dir"].close()
         ctx["public_dir"].close()
+
+
+def test_p2_b2_build_receipt_guards_and_bootstrap_to_comparison_e2e(tmp_path: Path):
+    # 1. Exhaustive negative guards on verify_build_receipt (kills all 7 mutation sites)
+    env = _build_stage1_synthetic_env(tmp_path / "br_guards")
+    ctx = env["ctx"]  # type: ignore[assignment]
+    pub_root: Path = env["pub_root"]  # type: ignore[assignment]
+    orig_br = json.loads((pub_root / entry.BUILD_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+    try:
+        assert "sha256" not in ctx["deployment"]["runtime"]["formal_wheel"]
+        br_obj, _ = entry.verify_build_receipt(
+            ctx["public_dir"],
+            matrix_auth=env["matrix_auth"],
+            env_expectation=env["env_exp"],
+            deployment=ctx["deployment"],
+        )
+        assert br_obj == orig_br
+
+        def _check_bad_br(mutator, pat):
+            bad_br = copy.deepcopy(orig_br)
+            mutator(bad_br)
+            bad_sha = _write_canonical(pub_root / entry.BUILD_RECEIPT_FILENAME, bad_br)
+            bad_auth = copy.deepcopy(env["matrix_auth"])
+            bad_auth["build_receipt"] = {"path": entry.BUILD_RECEIPT_FILENAME, "sha256": bad_sha}
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.verify_build_receipt(
+                    ctx["public_dir"],
+                    matrix_auth=bad_auth,
+                    env_expectation=env["env_exp"],
+                    deployment=ctx["deployment"],
+                )
+
+        _check_bad_br(
+            lambda b: b.__setitem__("extra", 1),
+            "object keys do not match exact schema",
+        )
+        _check_bad_br(
+            lambda b: (
+                b["identity"].__setitem__("revision", "0" * 40),
+                b["identity"]["build"].__setitem__("commit", "0" * 40),
+            ),
+            "disagrees with matrix authorization identity",
+        )
+        _check_bad_br(
+            lambda b: b["environment_expectation"].__setitem__("sha256", "0" * 64),
+            "environment_expectation: disagrees with matrix authorization",
+        )
+        _check_bad_br(
+            lambda b: b["python"].__setitem__("version", "3.11.0"),
+            "python: disagrees with tagged environment expectation",
+        )
+        _check_bad_br(
+            lambda b: b.__setitem__("private_build_sha256", "not-a-sha"),
+            "private_build_sha256: invalid SHA-256",
+        )
+
+        # Restore valid build receipt and test wheel archive SHA mismatch vs identity.build.wheel_sha256
+        _write_canonical(pub_root / entry.BUILD_RECEIPT_FILENAME, orig_br)
+        wheel_path = Path(ctx["deployment"]["runtime"]["formal_wheel"]["archive"])
+        wheel_path.write_bytes(b"tampered-wheel-bytes")
+        with pytest.raises(entry.CheckError, match="disagrees with identity.build.wheel_sha256"):
+            entry.verify_build_receipt(
+                ctx["public_dir"],
+                matrix_auth=env["matrix_auth"],
+                env_expectation=env["env_exp"],
+                deployment=ctx["deployment"],
+            )
+    finally:
+        ctx["private_dir"].close()
+        ctx["public_dir"].close()
+
+    # 2. Real -I -S -B end-to-end: bootstrap_checker_context -> verify_build_receipt (no KeyError)
+    e2e = _build_end_to_end_temp_repo(tmp_path / "e2e_b2", raw_entry=True)
+    repo: Path = e2e["repo"]  # type: ignore[assignment]
+    mat_dep_path: Path = e2e["mat_dep_path"]  # type: ignore[assignment]
+    mat_dep_obj: dict[str, object] = e2e["mat_dep_obj"]  # type: ignore[assignment]
+    matrix_auth: dict[str, object] = e2e["matrix_auth"]  # type: ignore[assignment]
+    pub_out = Path(mat_dep_obj["output_root"]["path"])  # type: ignore[index]
+
+    wheel_archive = Path(mat_dep_obj["runtime"]["formal_wheel"]["archive"])  # type: ignore[index]
+    wheel_archive.parent.mkdir(parents=True, exist_ok=True)
+    wheel_bytes = b"e2e-formal-wheel-bytes"
+    wheel_archive.write_bytes(wheel_bytes)
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+
+    env_exp_obj = json.loads(
+        (repo / "validation" / "v03-fit-environment.json").read_text(encoding="utf-8")
+    )
+    real_br_obj = {
+        "identity": entry.extract_identity_from_auth(matrix_auth),
+        "environment_expectation": matrix_auth["environment_expectation"],
+        "python": env_exp_obj["python"],
+        "private_build_sha256": "5" * 64,
+    }
+    real_br_sha = _write_canonical(pub_out / entry.BUILD_RECEIPT_FILENAME, real_br_obj)
+
+    probe = tmp_path / "e2e_b2_probe.py"
+    probe.write_text(
+        "\n".join(
+            [
+                "import hashlib, importlib.util, pathlib, sys",
+                f"spec = importlib.util.spec_from_file_location('v03_check_fit_b2', {str(repo / 'validation' / 'v03_check_fit.py')!r})",
+                "mod = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(mod)",
+                "sys.modules['__main__'] = mod",
+                "_, def_sp = mod.prepare_entry_sys_path()",
+                f"ctx = mod.bootstrap_checker_context(stage='matrix', deployment_path={str(mat_dep_path)!r}, default_sys_path=def_sp)",
+                "try:",
+                "    assert 'sha256' not in ctx['deployment']['runtime']['formal_wheel']",
+                "    m_auth, _ = ctx['authorizations']['matrix']",
+                f"    m_auth = dict(m_auth, build_receipt={{'path': 'v03-fit-build-receipt.json', 'sha256': {real_br_sha!r}}})",
+                "    m_auth['build'] = dict(m_auth['build'])",
+                "    try:",
+                "        mod.verify_build_receipt(ctx['public_dir'], matrix_auth=m_auth, env_expectation=ctx['env_expectation'], deployment=ctx['deployment'])",
+                "        raise AssertionError('expected CheckError on wheel SHA mismatch')",
+                "    except mod.CheckError as exc:",
+                "        assert 'identity.build.wheel_sha256' in str(exc), str(exc)",
+                f"    m_auth['build']['wheel_sha256'] = {wheel_sha!r}",
+                "    br2 = {",
+                "        'identity': mod.extract_identity_from_auth(m_auth),",
+                "        'environment_expectation': m_auth['environment_expectation'],",
+                "        'python': ctx['env_expectation']['python'],",
+                "        'private_build_sha256': '5' * 64,",
+                "    }",
+                "    raw2 = mod.canonical_json_bytes(br2)",
+                f"    pathlib.Path({str(pub_out / entry.BUILD_RECEIPT_FILENAME)!r}).write_bytes(raw2)",
+                "    m_auth['build_receipt'] = {'path': 'v03-fit-build-receipt.json', 'sha256': hashlib.sha256(raw2).hexdigest()}",
+                "    got_br, _ = mod.verify_build_receipt(ctx['public_dir'], matrix_auth=m_auth, env_expectation=ctx['env_expectation'], deployment=ctx['deployment'])",
+                "    assert got_br == br2",
+                "    print('B2_E2E_OK')",
+                "finally:",
+                "    ctx['private_dir'].close()",
+                "    ctx['public_dir'].close()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(probe)],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "B2_E2E_OK"
