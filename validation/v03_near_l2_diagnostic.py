@@ -1,16 +1,31 @@
 """Core reader, artifact builder, and formal CLI entry for pre-opening GB10 near-L2 geometry."""
 
-import argparse
-import base64
-import hashlib
-import os
-import platform
-import re
-import sys
-import sysconfig
-import typing as _STDLIB_TYPING
-from datetime import datetime, timedelta
-from pathlib import Path, PurePosixPath
+import _signal
+import posix
+
+
+def _early_sigint_handler(_signum, _frame):
+    posix._exit(130)
+
+
+if __name__ == "__main__":
+    _signal.signal(_signal.SIGINT, _early_sigint_handler)
+
+import argparse  # noqa: E402
+import base64  # noqa: E402
+import fcntl  # noqa: E402
+import hashlib  # noqa: E402
+import importlib.machinery  # noqa: E402
+import os  # noqa: E402
+import platform  # noqa: E402
+import re  # noqa: E402
+import signal  # noqa: E402
+import stat  # noqa: E402
+import sys  # noqa: E402
+import sysconfig  # noqa: E402
+import typing as _STDLIB_TYPING  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
+from pathlib import Path, PurePosixPath  # noqa: E402
 
 _STDLIB_TYPING_REFS = (
     _STDLIB_TYPING,
@@ -84,6 +99,9 @@ if __name__ != "__main__":
     )
     from validation.v03_toolchain import (
         check_wheel_path_and_root_disjointness as _check_wheel_path_and_root_disjointness,
+    )
+    from validation.v03_toolchain import (
+        check_wheel_paths_outside_checkout as _check_wheel_paths_outside_checkout,
     )
     from validation.v03_toolchain import (
         is_valid_pep508_distribution_name as _is_valid_pep508_distribution_name,
@@ -227,7 +245,7 @@ def _step(rule, fn):
         return fn()
     except GeometryRuleError:
         raise
-    except Exception:
+    except (Exception, SystemExit):
         raise GeometryRuleError(rule) from None
 
 
@@ -488,6 +506,7 @@ def _load_post_auth_modules():
             "_is_valid_pep508_distribution_name": v03_toolchain.is_valid_pep508_distribution_name,
             "_path_is_equal_or_inside": v03_toolchain.path_is_equal_or_inside,
             "_check_wheel_path_and_root_disjointness": v03_toolchain.check_wheel_path_and_root_disjointness,
+            "_check_wheel_paths_outside_checkout": v03_toolchain.check_wheel_paths_outside_checkout,
             "_require_no_validation_package_members": v03_toolchain.require_no_validation_package_members,
             "_verify_standard_library_roots": v03_toolchain.verify_standard_library_roots,
             "_verify_reviewed_sources": v03_toolchain.verify_reviewed_sources,
@@ -533,7 +552,23 @@ def _checked_core_wheel_modules(rows):
     return tuple((row[0], row[1]) for row in rows)
 
 
+_FIT_LIBRARY_ROLE_RE = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)
 _RESERVED_DEPENDENCY_DISTRIBUTIONS = frozenset({"numpy", "virtualgpu"})
+_REQUIRED_FIT_LIBRARY_ROLES = frozenset({"libm", "numpy_core", "numpy_linalg", "openblas"})
+
+
+def _validate_fit_wheel_member(member):
+    """Validate a tagged fit-environment wheel member path matching producer _wheel_member (DECISIONS-34 & 38)."""
+    if type(member) is not str:
+        raise ValueError("Noncanonical wheel member")
+    _toolchain_member_name(member)
+    top = PurePosixPath(member).parts[0]
+    top_base = top.partition(".")[0]
+    if top == "validation" or top_base == "validation":
+        raise ValueError("Fit environment wheel member may not shadow repository validation")
+    if top_base in ("sitecustomize", "usercustomize"):
+        raise ValueError("Fit environment wheel member names a startup module")
+    return member
 
 
 def _load_fit_dependency_wheel_pins(raw, expected_sha256):
@@ -548,6 +583,34 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
     record = _read_canonical(raw)
     if type(record) is not dict or set(record) != FIT_ENVIRONMENT_KEYS:
         raise ValueError("Fit environment expectation has unexpected keys")
+    libraries = record["libraries"]
+    if (
+        type(libraries) is not dict
+        or not (_REQUIRED_FIT_LIBRARY_ROLES <= libraries.keys())
+        or type(libraries["libm"]) is not str
+        or _DIGEST_RE.fullmatch(libraries["libm"]) is None
+    ):
+        raise ValueError(
+            "Fit environment expectation libraries must declare libm, numpy_core, numpy_linalg, and openblas"
+        )
+    for role_name, pin in libraries.items():
+        if type(role_name) is not str or _FIT_LIBRARY_ROLE_RE.fullmatch(role_name) is None:
+            raise ValueError(
+                f"Fit environment expectation library role name is invalid: {role_name!r}"
+            )
+        if role_name == "libm":
+            continue
+        if (
+            type(pin) is not dict
+            or set(pin) != {"distribution", "member", "sha256"}
+            or pin["distribution"] != "numpy"
+            or type(pin["member"]) is not str
+            or not pin["member"]
+            or type(pin["sha256"]) is not str
+            or _DIGEST_RE.fullmatch(pin["sha256"]) is None
+        ):
+            raise ValueError(f"Fit environment expectation library role is invalid: {role_name}")
+        _validate_fit_wheel_member(pin["member"])
     dep_pins = record["dependency_wheels"]
     if type(dep_pins) is not list:
         raise ValueError("Fit environment expectation dependency_wheels must be a list")
@@ -601,7 +664,7 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
                 or _DIGEST_RE.fullmatch(role["sha256"]) is None
             ):
                 raise ValueError("Dependency wheel role has invalid fields")
-            _toolchain_member_name(role["member"])
+            _validate_fit_wheel_member(role["member"])
             if role["member"] in seen_members:
                 raise ValueError("Dependency wheel roles must have unique members")
             seen_members.add(role["member"])
@@ -642,6 +705,13 @@ def _verify_geometry_wheel_path_relations(core_wheel, private_deps):
         wheel_roots.append(root)
 
     _check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots)
+
+
+def _verify_geometry_wheel_paths_outside_checkout(core_wheel, private_deps, checkout):
+    """Enforce DECISIONS-36 item 2 on all geometry wheel archives and roots BEFORE any wheel I/O."""
+    wheel_paths = [core_wheel["archive"], *(entry["wheel"] for entry in private_deps)]
+    wheel_roots = [core_wheel["root"], *(entry["root"] for entry in private_deps)]
+    _check_wheel_paths_outside_checkout(checkout, wheel_paths, wheel_roots)
 
 
 def _verify_dependency_wheel_metadata(private_deps, pinned_by_dist, core_root, checkout):
@@ -688,6 +758,7 @@ def _verify_dependency_wheel_metadata(private_deps, pinned_by_dist, core_root, c
     if seen_roots != sorted(set(seen_roots)):
         raise ValueError("GeometryEnvironment dependency_wheels must be unique and sorted by root")
     _check_wheel_path_and_root_disjointness(seen_wheels, [core_root, *seen_roots])
+    _check_wheel_paths_outside_checkout(checkout, seen_wheels, [core_root, *seen_roots])
     if seen_dists != set(pinned_by_dist):
         raise ValueError(
             "GeometryEnvironment dependency_wheels distribution set differs from the tagged pin set"
@@ -1165,6 +1236,7 @@ def publish_geometry_artifact(root, artifact, filename=None):
     if filename is None:
         filename = GEOMETRY_ARTIFACT_NAME
     raw = canonical_json(artifact)
+    read_canonical(raw)
     root.recheck()
     publish_exclusive(root.descriptor, filename, raw)
     return {"path": filename, "sha256": sha256(raw)}
@@ -1354,6 +1426,57 @@ def _parse_tagged_plan_and_profile(authority):
     return release, parsed_inputs, score_code_commit, profile_raw.decode("utf-8"), profile_sha
 
 
+_PRE_AUTH_REPO_MODULE_NAMES = (
+    "holdout",
+    "v03_approvals",
+    "v03_artifacts",
+    "v03_near_l2_diagnostic",
+    "v03_score_code",
+)
+
+
+def _reject_validation_shadowing(checkout):
+    """DECISIONS-33 & DECISIONS-33A: refuse validation and pre-auth repo module shadowing via lstat."""
+    checkout_stat = os.lstat(checkout)
+    if not stat.S_ISDIR(checkout_stat.st_mode):
+        raise ValueError("Checkout root must be a real directory")
+    validation_dir = os.path.join(checkout, "validation")
+    validation_stat = os.lstat(validation_dir)
+    if not stat.S_ISDIR(validation_stat.st_mode):
+        raise ValueError("Checkout validation directory must be a real directory")
+    suffixes = tuple(importlib.machinery.all_suffixes())
+    for suffix in suffixes:
+        for candidate in (
+            os.path.join(checkout, f"validation{suffix}"),
+            os.path.join(validation_dir, f"__init__{suffix}"),
+        ):
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            raise ValueError("Checkout contains a validation package shadowing entry")
+    # DECISIONS-33A item 1: every pre-authorization repository module must exist solely as a
+    # regular <name>.py file with no same-name directory/entry or other import suffix.
+    for mod_name in _PRE_AUTH_REPO_MODULE_NAMES:
+        py_path = os.path.join(validation_dir, f"{mod_name}.py")
+        py_stat = os.lstat(py_path)
+        if not stat.S_ISREG(py_stat.st_mode):
+            raise ValueError("Pre-authorization repository module is not a regular file")
+        for forbidden in (
+            os.path.join(validation_dir, mod_name),
+            *(
+                os.path.join(validation_dir, f"{mod_name}{suffix}")
+                for suffix in suffixes
+                if suffix != ".py"
+            ),
+        ):
+            try:
+                os.lstat(forbidden)
+            except FileNotFoundError:
+                continue
+            raise ValueError("Checkout contains a pre-authorization module shadowing entry")
+
+
 def run_formal_geometry(deployment_path, *, entry_file=__file__):
     """Execute the full formal geometry workflow with strict pre-/post-marker ordering."""
 
@@ -1369,6 +1492,7 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
         default_sys_path = list(sys.path)
         if checkout in default_sys_path:
             raise ValueError("Checkout root must not appear in default sys.path before bootstrap")
+        _reject_validation_shadowing(checkout)
         sys.path.append(checkout)
         from validation import v03_approvals, v03_artifacts
 
@@ -1459,9 +1583,10 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 raise ValueError(f"Missing tagged blob: {path}")
             return tag_blobs[path]
 
-        # Complete all zero-I/O metadata checks (DECISIONS-29C paths/roots + DECISIONS-29D names)
+        # Complete all zero-I/O metadata checks (DECISIONS-29C/29D/36)
         # BEFORE opening the core wheel or any dependency wheel.
         _verify_geometry_wheel_path_relations(core_wheel, dep_wheels)
+        _verify_geometry_wheel_paths_outside_checkout(core_wheel, dep_wheels, checkout)
         _verify_dependency_wheel_metadata(dep_wheels, dep_pins, core_wheel["root"], checkout)
 
         # Verify core wheel and all dependency wheels (RECORD, tags, native roles, DECISIONS-17B #2)
@@ -1654,6 +1779,58 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
         return {"marker": marker, "artifact": artifact_ref, "index": index_ref}
 
 
+_PUBLIC_STDERR_FD = None
+
+
+def _write_public_stderr(message):
+    """Write one fixed public diagnostic line to the saved original stderr fd (or sys.stderr)."""
+    raw = message.encode("utf-8")
+    if _PUBLIC_STDERR_FD is not None:
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(_PUBLIC_STDERR_FD, view) :]
+        return
+    sys.stderr.write(message)
+    sys.stderr.flush()
+
+
+def _install_output_boundary():
+    """DECISIONS-36 item 4 & DECISIONS-36A item 1: save stderr >= 3 via F_DUPFD_CLOEXEC, redirect fd 1/2 to devnull."""
+    global _PUBLIC_STDERR_FD
+    if _PUBLIC_STDERR_FD is not None:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+    saved = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            if devnull != 1:
+                os.dup2(devnull, 1)
+            if devnull != 2:
+                os.dup2(devnull, 2)
+        finally:
+            if devnull not in (1, 2):
+                os.close(devnull)
+    except BaseException:
+        os.close(saved)
+        raise
+    _PUBLIC_STDERR_FD = saved
+
+
+class _OnceStoreAction(argparse.Action):
+    """DECISIONS-36 item 3: accept each CLI option at most once; reject repeats as usage."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise GeometryRuleError("usage")
+        setattr(namespace, self.dest, values)
+
+
 class _SilentArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that never writes usage, program name, or details to stdout/stderr."""
 
@@ -1670,39 +1847,34 @@ class _SilentArgumentParser(argparse.ArgumentParser):
         pass
 
 
-def _normalize_interrupt_exit_code(code):
-    return code if type(code) is int and 1 <= code <= 255 else 1
-
-
 def main(argv=None):
-    """CLI entry point: emits only fixed public failure text to stderr, never tracebacks or payloads."""
-    parser = _SilentArgumentParser(add_help=False)
-    parser.add_argument("--deployment", required=True)
+    """CLI entry point: restores default SIGINT, redirects fd 1/2 to /dev/null, writes fixed stderr."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    _install_output_boundary()
+    parser = _SilentArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--deployment", required=True, action=_OnceStoreAction, default=None)
     try:
         args = parser.parse_args(argv)
     except GeometryRuleError as error:
-        sys.stderr.write(f"{error}\n")
+        _write_public_stderr(f"{error}\n")
         return 2
-    except Exception:
-        sys.stderr.write("Formal geometry failed: usage\n")
+    except (Exception, SystemExit):
+        _write_public_stderr("Formal geometry failed: usage\n")
         return 2
 
     try:
         run_formal_geometry(args.deployment, entry_file=__file__)
     except GeometryRuleError as error:
-        sys.stderr.write(f"{error}\n")
+        _write_public_stderr(f"{error}\n")
         return 1
-    except Exception:
-        sys.stderr.write("Formal geometry failed: unexpected\n")
+    except (Exception, SystemExit):
+        _write_public_stderr("Formal geometry failed: unexpected\n")
         return 1
     except KeyboardInterrupt:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         return 130
-    except SystemExit as exc:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
-        return _normalize_interrupt_exit_code(exc.code)
     except BaseException:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         return 1
     return 0
 
@@ -1711,12 +1883,12 @@ if __name__ == "__main__":
     try:
         _exit_code = main()
     except KeyboardInterrupt:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         _exit_code = 130
-    except SystemExit as _exc:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
-        _exit_code = _normalize_interrupt_exit_code(_exc.code)
+    except SystemExit:
+        _write_public_stderr("Formal geometry failed: unexpected\n")
+        _exit_code = 1
     except BaseException:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         _exit_code = 1
     raise SystemExit(_exit_code)
