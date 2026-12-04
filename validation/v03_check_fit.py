@@ -6535,65 +6535,122 @@ def _write_private_failure_once(
         return
 
 
-def _write_public_error(message: str) -> None:
-    """Write a single fixed public error line to stderr, ignoring closed or broken stderr."""
+def _redirect_stdio_to_devnull() -> tuple[int | None, bool]:
+    """Save original stderr fd and redirect fd 1 & 2 to os.devnull (DECISIONS-36 §4)."""
+    saved_stderr_fd: int | None = None
+    try:
+        saved_stderr_fd = os.dup(2)
+    except OSError:
+        saved_stderr_fd = None
+
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return saved_stderr_fd, True
+    try:
+        for target_fd in (1, 2):
+            try:
+                os.dup2(devnull_fd, target_fd)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(devnull_fd)
+        except OSError:
+            pass
+    return saved_stderr_fd, True
+
+
+def _write_public_error(
+    message: str,
+    *,
+    stderr_fd: int | None = None,
+    use_saved_fd: bool = False,
+) -> None:
+    """Write a single fixed public error line to saved stderr fd (or sys.stderr), ignoring errors."""
+    line_bytes = f"{message}\n".encode("utf-8")
+    if use_saved_fd:
+        if stderr_fd is None:
+            return
+        try:
+            os.write(stderr_fd, line_bytes)
+        except OSError:
+            pass
+        return
+
     stream = sys.stderr
     if stream is None:
         return
-    line = f"{message}\n"
     try:
         fd = stream.fileno()
     except (AttributeError, OSError, ValueError):
         try:
-            stream.write(line)
+            stream.write(f"{message}\n")
             stream.flush()
         except (OSError, ValueError):
             pass
         return
     try:
-        os.write(fd, line.encode("utf-8"))
+        os.write(fd, line_bytes)
     except OSError:
         pass
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, redirect_stdio: bool | None = None) -> int:
     """Formal CLI entry point for ``python -I -S -B <checkout>/validation/v03_check_fit.py``."""
-    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
-    try:
-        subcommand, stage, deployment_path = parse_cli_args(raw_argv)
-    except CheckError:
-        _write_public_error(PUBLIC_ERR_INVALID_ARGS)
-        return EXIT_ERROR
+    do_redirect = (argv is None) if redirect_stdio is None else bool(redirect_stdio)
+    saved_stderr_fd: int | None = None
+    use_saved_fd = False
+    if do_redirect:
+        saved_stderr_fd, use_saved_fd = _redirect_stdio_to_devnull()
 
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     ctx: dict[str, Any] | None = None
     try:
-        _, default_sys_path = prepare_entry_sys_path()
-        ctx = bootstrap_checker_context(
-            stage=stage,
-            deployment_path=deployment_path,
-            default_sys_path=default_sys_path,
-        )
-        return _run_stage_comparison(subcommand, ctx)
-    except KeyboardInterrupt:
-        raise
-    except (Exception, SystemExit) as exc:
-        if ctx is not None:
-            priv_dir = ctx.get("private_dir")
-            if isinstance(priv_dir, VerifiedDirectory):
-                _write_private_failure_once(
-                    priv_dir,
-                    stage_label=subcommand,
-                    public_reason=PUBLIC_ERR_CHECK_FAILED,
-                    exc=exc,
-                )
-        _write_public_error(PUBLIC_ERR_CHECK_FAILED)
-        return EXIT_ERROR
+        try:
+            subcommand, stage, deployment_path = parse_cli_args(raw_argv)
+        except CheckError:
+            _write_public_error(
+                PUBLIC_ERR_INVALID_ARGS, stderr_fd=saved_stderr_fd, use_saved_fd=use_saved_fd
+            )
+            return EXIT_ERROR
+
+        try:
+            _, default_sys_path = prepare_entry_sys_path()
+            ctx = bootstrap_checker_context(
+                stage=stage,
+                deployment_path=deployment_path,
+                default_sys_path=default_sys_path,
+            )
+            return _run_stage_comparison(subcommand, ctx)
+        except KeyboardInterrupt:
+            raise
+        except (Exception, SystemExit) as exc:
+            if ctx is not None:
+                priv_dir = ctx.get("private_dir")
+                if isinstance(priv_dir, VerifiedDirectory):
+                    _write_private_failure_once(
+                        priv_dir,
+                        stage_label=subcommand,
+                        public_reason=PUBLIC_ERR_CHECK_FAILED,
+                        exc=exc,
+                    )
+            _write_public_error(
+                PUBLIC_ERR_CHECK_FAILED, stderr_fd=saved_stderr_fd, use_saved_fd=use_saved_fd
+            )
+            return EXIT_ERROR
+        finally:
+            if ctx is not None:
+                for key in ("private_dir", "public_dir"):
+                    handle = ctx.get(key)
+                    if handle is not None:
+                        handle.close()
     finally:
-        if ctx is not None:
-            for key in ("private_dir", "public_dir"):
-                handle = ctx.get(key)
-                if handle is not None:
-                    handle.close()
+        if saved_stderr_fd is not None:
+            try:
+                os.close(saved_stderr_fd)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

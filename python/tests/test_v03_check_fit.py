@@ -9022,3 +9022,176 @@ def test_p2_b1_b2_b3_b4_review_fixes(tmp_path: Path):
     assert proc_b4.returncode == 130
     assert proc_b4.stdout == ""
     assert proc_b4.stderr == ""
+
+
+def test_p2_decisions36_output_boundary_wheel_root_and_cli_strictness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    entry_file = Path(entry.__file__).resolve()
+    checker_file = entry_file.parent / "v03_fit_checker.py"
+
+    # 1. DECISIONS-36 §3 & §5: abbreviated option (--dep) and repeated --deployment refused in real -I -S -B
+    for bad_cli in (
+        ["stage1", "--dep", "/opt/v03/v03-matrix-deployment.json"],
+        [
+            "stage1",
+            "--deployment",
+            "/opt/v03/v03-matrix-deployment.json",
+            "--deployment",
+            "/opt/v03/v03-matrix-deployment.json",
+        ],
+    ):
+        proc_cli = subprocess.run(
+            [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(entry_file), *bad_cli],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_cli.returncode == 2
+        assert proc_cli.stdout == ""
+        assert proc_cli.stderr == f"{entry.PUBLIC_ERR_INVALID_ARGS}\n"
+
+    # 2. DECISIONS-36 §4 & §5: import-time print() and os.write(1/2, ...) leave zero trace on terminal
+    chatter_co = tmp_path / "chatter_checkout"
+    (chatter_co / "validation").mkdir(parents=True)
+    shutil.copy2(entry_file, chatter_co / "validation" / "v03_check_fit.py")
+    chatter_banner = (
+        "import os as _os, sys as _sys\n"
+        "print('IMPORT_CHATTER_STDOUT', flush=True)\n"
+        "print('IMPORT_CHATTER_STDERR', file=_sys.stderr, flush=True)\n"
+        "_os.write(1, b'IMPORT_RAW_FD1\\n')\n"
+        "_os.write(2, b'IMPORT_RAW_FD2\\n')\n"
+    )
+    (chatter_co / "validation" / "v03_fit_checker.py").write_text(
+        chatter_banner + checker_file.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    proc_chat = subprocess.run(
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            str(chatter_co / "validation" / "v03_check_fit.py"),
+            "stage1",
+            "--deployment",
+            str(tmp_path / "v03-matrix-deployment.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_chat.returncode == 2
+    assert proc_chat.stdout == ""
+    assert proc_chat.stderr == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    for leak in (
+        "IMPORT_CHATTER_STDOUT",
+        "IMPORT_CHATTER_STDERR",
+        "IMPORT_RAW_FD1",
+        "IMPORT_RAW_FD2",
+    ):
+        assert leak not in proc_chat.stdout
+        assert leak not in proc_chat.stderr
+
+    # 3. DECISIONS-36 §2 & §5: wheel archive/root inside checkout refused lexically with zero wheel opens
+    env = _build_stage1_synthetic_env(tmp_path / "wheel_in_co")
+    ctx = env["ctx"]  # type: ignore[assignment]
+    try:
+        checkout_str = ctx["checkout"]
+        wheel_inside_cases = (
+            (
+                "numpy_wheel",
+                lambda d: d["runtime"].__setitem__("numpy_wheel", f"{checkout_str}/np.whl"),
+            ),
+            (
+                "numpy_root",
+                lambda d: d["runtime"].__setitem__("numpy_root", f"{checkout_str}/np_root"),
+            ),
+            (
+                "formal_wheel.archive",
+                lambda d: d["runtime"]["formal_wheel"].__setitem__(
+                    "archive", f"{checkout_str}/fw.whl"
+                ),
+            ),
+            (
+                "formal_wheel.root",
+                lambda d: d["runtime"]["formal_wheel"].__setitem__(
+                    "root", f"{checkout_str}/fw_root"
+                ),
+            ),
+            (
+                "dependency_wheels[0].wheel",
+                lambda d: d["runtime"].__setitem__(
+                    "dependency_wheels",
+                    [
+                        {
+                            "distribution": "attrs",
+                            "wheel": f"{checkout_str}/a.whl",
+                            "root": str(tmp_path / "dep_ok"),
+                        }
+                    ],
+                ),
+            ),
+            (
+                "dependency_wheels[0].root",
+                lambda d: d["runtime"].__setitem__(
+                    "dependency_wheels",
+                    [
+                        {
+                            "distribution": "attrs",
+                            "wheel": str(tmp_path / "a_ok.whl"),
+                            "root": f"{checkout_str}/dep_in",
+                        }
+                    ],
+                ),
+            ),
+        )
+        orig_os_open = os.open
+        for field_name, mutator in wheel_inside_cases:
+            dep_obj = copy.deepcopy(env["deployment"])
+            dep_obj["runtime"]["formal_wheel"] = {
+                "distribution": "virtualgpu",
+                "version": "0.3.0",
+                "archive": dep_obj["runtime"]["formal_wheel"]["archive"],
+                "root": dep_obj["runtime"]["formal_wheel"]["root"],
+                "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
+            }
+            mutator(dep_obj)
+            dep_obj["runtime"]["import_paths"] = [
+                "/usr/lib/python3.12",
+                dep_obj["runtime"]["numpy_root"],
+                dep_obj["runtime"]["formal_wheel"]["root"],
+                *[dw["root"] for dw in dep_obj["runtime"]["dependency_wheels"]],
+                checkout_str,
+            ]
+            dep_file = (
+                tmp_path
+                / "wheel_in_co"
+                / f"case_{field_name.replace('.', '_').replace('[', '_').replace(']', '_')}"
+                / "v03-matrix-deployment.json"
+            )
+            dep_sha = _write_canonical(dep_file, dep_obj)
+
+            opened_paths: list[str] = []
+
+            def _tracking_open(path, *args, _log=opened_paths, **kwargs):
+                _log.append(str(path))
+                return orig_os_open(path, *args, **kwargs)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(os, "open", _tracking_open)
+                with pytest.raises(entry.CheckError, match="must be outside checkout"):
+                    entry.load_verified_checker_deployment(
+                        str(dep_file),
+                        expected_stage="matrix",
+                        expected_deployment_sha256=dep_sha,
+                        expected_checkout=checkout_str,
+                    )
+            assert not any(
+                tok in p
+                for p in opened_paths
+                for tok in ("np.whl", "np_root", "fw.whl", "fw_root", "a.whl", "dep_in")
+            ), (field_name, opened_paths)
+    finally:
+        ctx["private_dir"].close()
+        ctx["public_dir"].close()
