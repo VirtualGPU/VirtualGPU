@@ -9730,15 +9730,9 @@ def _build_synthetic_9source_env(
                     excl_cfgs = all_ir[:5]
                     elig_cfgs = all_ir[5:]
                 else:
-                    # AD: 8 cases, 188 ok (4 cases*24 + 4 cases*23 = 188) + 40 launch_failed (5/case) = 228
-                    n_ok = 24 if c_idx < 4 else 23
-                    all_ad = [
-                        f"m{bm}n{bn}-w{w}-s{s}"
-                        for bm in (64, 128)
-                        for bn in (32, 64, 128)
-                        for w in (4, 8)
-                        for s in (2, 3, 4)
-                    ][: n_ok + 5]
+                    # AD: use exact per-case config_ids declared in SHA-bound validation/attention-suite.json
+                    # (8 cases summing to 228 configs: 5 excluded/case = 40 launch_failed, 188 ok -> 376 rows)
+                    all_ad = sorted(suite_cases_by_id[cid]["config_ids"])
                     excl_cfgs = all_ad[:5]
                     elig_cfgs = all_ad[5:]
 
@@ -13749,7 +13743,7 @@ def test_p2_b1_reconstruct_reference_all_57_rejection_points_and_n3(
                 return
 
     with pytest.raises(entry.CheckError, match=r"expected 40 launch_failed configs"):
-        _run_with_all_3_mut("rtx4070-attention-development", _drop_one_excl)
+        _run_with_all_3_mut("rtx4070-attention-holdout", _drop_one_excl)
 
     # C281: K05 Phase 2 UUID pool check invoked (put 1 mismatched UUID -> 53 vs 1 rejected)
     with pytest.raises(entry.CheckError, match=r"k05\.uuid: unequal truthy GPU UUIDs"):
@@ -14618,3 +14612,47 @@ def test_decisions42_builder_parity_medians_and_unknown_cache(
     _sync_report(cloned_m2c_warm, m2_c_slots[0], obj_m2c)
     with pytest.raises(entry.CheckError, match=r"unexpected cache regime 'warm'"):
         entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_m2c_warm)
+
+    # Item 5 (DECISIONS-42 §5): Phase 4 development attention per-case config census from attention-suite.json
+    # Counterexample: suite declares {ok..., failed-key}, all 3 reports supply {ok..., extra-key: launch_failed}
+    # (40 excluded / 376 retained counts unchanged, yet MUST be rejected)
+    ad_cid = sorted(base_plan["source_cases"]["rtx4070-attention-development"].keys())[0]
+    ad_slots = base_plan["report_slots"][("rtx4070-attention-development", ad_cid, "warm")]
+    ad_rep0 = json.loads(base_loaded["contents"][ad_slots[0]].decode("utf-8"))  # type: ignore[index]
+    failed_key = next(
+        k for k, v in ad_rep0["configs"].items() if v.get("status") == "launch_failed"
+    )
+
+    cloned_ad_sub = _clone_loaded()
+    for rel in ad_slots:
+        obj = json.loads(cloned_ad_sub["contents"][rel].decode("utf-8"))  # type: ignore[index]
+        del obj["configs"][failed_key]
+        obj["configs"]["extra-undeclared-cfg"] = {"status": "launch_failed"}
+        _sync_report(cloned_ad_sub, rel, obj)
+    with pytest.raises(
+        entry.CheckError,
+        match=r"k08\.ad\..*report configs keys disagree with attention-suite config_ids",
+    ):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_ad_sub)
+
+    # Also reject adding an extra undeclared launch_failed key alongside all declared keys
+    cloned_ad_extra = _clone_loaded()
+    obj_ad1 = json.loads(cloned_ad_extra["contents"][ad_slots[0]].decode("utf-8"))  # type: ignore[index]
+    obj_ad1["configs"]["extra-undeclared-cfg"] = {"status": "launch_failed"}
+    _sync_report(cloned_ad_extra, ad_slots[0], obj_ad1)
+    with pytest.raises(
+        entry.CheckError,
+        match=r"k08\.ad\..*report configs keys disagree with attention-suite config_ids",
+    ):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_ad_extra)
+
+    # Also reject suite declaring an unknown config_id not in attention-suite.json["configs"]
+    ge_bad_suite_cfg = copy.deepcopy(base_git_ev)
+    for cobj in ge_bad_suite_cfg["plans"]["attention-suite"]["cases"]:  # type: ignore[index]
+        if cobj["case_id"] == ad_cid:
+            cobj["config_ids"] = [*cobj["config_ids"], "not-in-suite-configs"]
+            break
+    with pytest.raises(
+        entry.CheckError, match=r"k08\.ad\..*invalid declared config_ids in attention-suite"
+    ):
+        entry.reconstruct_reference_from_verified_inputs(ge_bad_suite_cfg, base_loaded)

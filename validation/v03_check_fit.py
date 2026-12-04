@@ -6028,12 +6028,17 @@ def reconstruct_reference_from_verified_inputs(
     ir_device_uuids: dict[str, str] = {}
     seen_old_keys: dict[str, set[tuple[str, str, str, str]]] = {"gemm": set(), "attention": set()}
 
-    # Pre-index attention suite cases by case_id for AD & RA
+    # Pre-index attention suite cases & declared configs by id for AD & RA
     attn_suite = plans["attention-suite"]
     suite_cases_by_id: dict[str, dict[str, Any]] = {}
     for cobj in attn_suite.get("cases", []):
         if type(cobj) is dict and type(cobj.get("case_id")) is str:
             suite_cases_by_id[cobj["case_id"]] = cobj
+    suite_cfg_ids: set[str] = {
+        cobj["config_id"]
+        for cobj in attn_suite.get("configs", [])
+        if type(cobj) is dict and type(cobj.get("config_id")) is str
+    }
 
     v02_attn_plan = plans["v02-attention-holdout"]
     rtx_attn_dev = v02_attn_plan.get("devices", {}).get("rtx4070")
@@ -6392,10 +6397,28 @@ def reconstruct_reference_from_verified_inputs(
                     raise CheckError(f"historical.{src}.{cid}: missing configs mapping")
                 all_cfg_ids = set().union(*(rc.keys() for rc in rep_cfgs))
                 if fam == "attention":
+                    if src == "rtx4070-attention-development":
+                        # DECISIONS-42 §5: AD per-case config census comes from SHA-bound attention-suite.json
+                        raw_decl = suite_cases_by_id[cid].get("config_ids")
+                        if (
+                            type(raw_decl) is not list
+                            or not raw_decl
+                            or not all(type(x) is str and x in suite_cfg_ids for x in raw_decl)
+                            or len(set(raw_decl)) != len(raw_decl)
+                        ):
+                            raise CheckError(f"k08.ad.{cid}: invalid declared config_ids in attention-suite")
+                        expected_attn_cfgs = set(raw_decl)
+                        for s_idx, rc in enumerate(rep_cfgs, start=1):
+                            if set(rc.keys()) != expected_attn_cfgs:
+                                raise CheckError(
+                                    f"k08.ad.{cid}.s{s_idx}: report configs keys disagree with attention-suite config_ids"
+                                )
+                    else:
+                        expected_attn_cfgs = all_cfg_ids
                     # Per-case reconciliation via reconcile_attention_launch_failed (N4); cohort total checked below
                     case_elig, case_excl = reconcile_attention_launch_failed(
                         rep_cfgs,
-                        expected_configs=all_cfg_ids,
+                        expected_configs=expected_attn_cfgs,
                         expected_excluded=None,
                     )
                     attn_excluded_total += len(case_excl)
