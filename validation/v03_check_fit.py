@@ -3632,6 +3632,7 @@ def load_verified_checker_deployment(
         frozenset({"historical_inputs", "historical_ir", "build"}),
         label=f"deployment.{expected_stage}.input_roots",
     )
+    input_root_items: list[tuple[str, str]] = []
     for role_name in ("historical_inputs", "historical_ir", "build"):
         sr = _validate_source_root(in_roots[role_name], label=f"deployment.input_roots.{role_name}")
         if _paths_overlap(sr["path"], expected_checkout):
@@ -3640,6 +3641,12 @@ def load_verified_checker_deployment(
             raise CheckError(f"deployment.input_roots.{role_name}: must not overlap output_root")
         if _paths_overlap(sr["path"], priv_id["path"]):
             raise CheckError(f"deployment.input_roots.{role_name}: must not overlap private_evidence_root")
+        for prev_role, prev_path in input_root_items:
+            if _paths_overlap(sr["path"], prev_path):
+                raise CheckError(
+                    f"deployment.input_roots.{role_name}: must not overlap input_roots.{prev_role}"
+                )
+        input_root_items.append((role_name, sr["path"]))
 
     rt = _validate_fit_runtime_paths(rec["runtime"], label=f"deployment.{expected_stage}.runtime")
 

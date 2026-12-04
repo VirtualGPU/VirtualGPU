@@ -7285,3 +7285,143 @@ def test_decisions32_pep508_names_and_required_library_roles(
         ]
         with pytest.raises(entry.CheckError, match="invalid PEP 508 distribution name"):
             entry._validate_fit_runtime_paths(br, label="rt")
+
+
+def test_decisions32a_input_roots_pairwise_disjointness(tmp_path: Path) -> None:
+    """DECISIONS-32A item 1: pairwise bidirectional lexical disjointness across stage input_roots."""
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    priv = tmp_path / "priv"
+    priv.mkdir()
+    pub_rid = _write_canonical(
+        pub / SPEC_ROOT_ID_FILENAME,
+        {"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "a" * 32},
+    )
+    priv_rid = _write_canonical(
+        priv / SPEC_ROOT_ID_FILENAME,
+        {"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "private_evidence", "nonce": "b" * 32},
+    )
+    checkout = str(tmp_path / "checkout")
+
+    def _make_dep(stage_name: str, hist_in: str, hist_ir: str, build_r: str) -> tuple[Path, str]:
+        dep_obj = {
+            "stage": stage_name,
+            "nonce": "c" * 32,
+            "output_root": {"path": str(pub), "root_id_sha256": pub_rid},
+            "private_evidence_root": {"path": str(priv), "root_id_sha256": priv_rid},
+            "checkout": checkout,
+            "input_roots": {
+                "historical_inputs": {"path": hist_in},
+                "historical_ir": {"path": hist_ir},
+                "build": {"path": build_r},
+            },
+            "runtime": {
+                "interpreter": NO_SYMLINK_PYTHON,
+                "numpy_wheel": f"{build_r}/numpy.whl",
+                "numpy_root": str(tmp_path / "np_root"),
+                "formal_wheel": {
+                    "distribution": "virtualgpu",
+                    "version": "0.3.0",
+                    "archive": f"{build_r}/virtualgpu-0.3.0.whl",
+                    "root": str(tmp_path / "fw_root"),
+                    "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
+                },
+                "dependency_wheels": [],
+                "libraries": _spec_dep_libraries(),
+                "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
+                "import_paths": [
+                    *NO_SYMLINK_PROBE["sys_path"],
+                    str(tmp_path / "np_root"),
+                    str(tmp_path / "fw_root"),
+                    checkout,
+                ],
+                "expectation": str(tmp_path / SPEC_PRIVATE_RUNTIME_FILENAME),
+                "runtime_expectation_sha256": "4" * 64,
+            },
+        }
+        dep_p = tmp_path / f"dep_{stage_name}" / f"v03-{stage_name}-deployment.json"
+        dep_sha = _write_canonical(dep_p, dep_obj)
+        return dep_p, dep_sha
+
+    # Positive: sibling names sharing a string prefix (/in, /in2, /in20) are disjoint
+    for stage_name in ("matrix", "fit"):
+        dp, dsha = _make_dep(stage_name, "/tmp/d32a/in", "/tmp/d32a/in2", "/tmp/d32a/in20")
+        rec, out_dir, priv_dir = entry.load_verified_checker_deployment(
+            str(dp),
+            expected_stage=stage_name,
+            expected_deployment_sha256=dsha,
+            expected_checkout=checkout,
+        )
+        assert rec["stage"] == stage_name
+        assert rec["input_roots"]["build"]["path"] == "/tmp/d32a/in20"
+        out_dir.close()
+        priv_dir.close()
+
+    # Negative: all 3 pairs x 3 overlap relations (equal, A inside B, B inside A) x both stages,
+    # decided lexically BEFORE opening any root (using nonexistent output_root/private_evidence_root).
+    bad_cases = (
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/a",
+            "/tmp/d32a/c",
+            "input_roots.historical_ir: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/a/sub",
+            "/tmp/d32a/c",
+            "input_roots.historical_ir: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a/sub",
+            "/tmp/d32a/a",
+            "/tmp/d32a/c",
+            "input_roots.historical_ir: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/a",
+            "input_roots.build: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/a/sub",
+            "input_roots.build: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a/sub",
+            "/tmp/d32a/b",
+            "/tmp/d32a/a",
+            "input_roots.build: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/b",
+            "input_roots.build: must not overlap input_roots.historical_ir",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/b/sub",
+            "input_roots.build: must not overlap input_roots.historical_ir",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b/sub",
+            "/tmp/d32a/b",
+            "input_roots.build: must not overlap input_roots.historical_ir",
+        ),
+    )
+    for stage_name in ("matrix", "fit"):
+        for hist_in, hist_ir, build_r, expected_msg in bad_cases:
+            dp, dsha = _make_dep(stage_name, hist_in, hist_ir, build_r)
+            with pytest.raises(entry.CheckError, match=expected_msg):
+                entry.load_verified_checker_deployment(
+                    str(dp),
+                    expected_stage=stage_name,
+                    expected_deployment_sha256=dsha,
+                    expected_checkout=checkout,
+                )
