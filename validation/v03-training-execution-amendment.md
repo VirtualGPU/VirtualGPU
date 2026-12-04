@@ -1,6 +1,6 @@
-# Proposed v0.3 numerical and fitting execution rules
+# v0.3 numerical and fitting execution rules
 
-**Status: proposed.** Both project owners must approve the new rules
+**Status: approved.** Both project owners approved these rules
 before merge. The [training profile and freeze order amendment](v03-training-profile-amendment.md)
 already establishes the profile pair, permitted uses and order. This
 proposal specifies how to build, check and bind the historical fits within
@@ -9,7 +9,9 @@ open labels or score. Technical review and stage authorization are
 separate from approval of this registration. This text records the
 [four decisions confirmed on November 30, 2026](https://github.com/VirtualGPU/VirtualGPU/pull/96#issuecomment-7284436128)
 and the [December 3 choice for failure reasons](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7385333998).
-Approval of the complete registration is pending.
+Both owners approved the complete registration:
+[LukeGus](https://github.com/VirtualGPU/VirtualGPU/pull/96#pullrequestreview-6191752815)
+and ZacharyZcR (link pending).
 
 Introduce this file once on the first-parent history of main using
 the path-state rule below and keep its bytes unchanged after merge.
@@ -652,8 +654,8 @@ information that may appear even with those paths.
 
 ## Decisions for reviewers and owners
 
-The following are unapproved proposals. Eight items receive approval
-in their code PRs: forecast toolchain expectations and receipts,
+Both owners approved every item below. Eight items are delegated
+and receive their own approval in their code PRs: forecast toolchain expectations and receipts,
 official IR indexing, geometry runtime and availability, additional
 native roles, geometry expectation scope, freeze publication,
 sensitivity report publication and the designated scoring directory.
@@ -663,81 +665,81 @@ bytes. Each relevant PR must be reviewed and explicitly approved
 before its registered deadline. This list records their scope without
 registering an unreviewed schema, toolchain, environment or implementation.
 
-- [ ] **Historical sources and row order.** Approve the nine-source
+- [x] **Historical sources and row order.** Approve the nine-source
   plan, source and family censuses, effective numbered reports,
   original splits, row and inventory formats and the recheck of both
   families before either solve.
-- [ ] **Historical reader scope.** Approve the retained checks and
+- [x] **Historical reader scope.** Approve the retained checks and
   documented omissions above. The proposal keeps registered old
   comparisons where their evidence is available and does not replace
   a missing artifact with a purported equivalent.
-- [ ] **Phase 2 UUID.** Approve the separate order-independent rule
+- [x] **Phase 2 UUID.** Approve the separate order-independent rule
   and its possible rejection of populations accepted in the historical
   order. Apply it after strict parsing with no diagnostic input.
-- [ ] **Fit and checker closure and input proof.** Approve the safe
+- [x] **Fit and checker closure and input proof.** Approve the safe
   reads, strict parsing, read-only Git and module/wheel binding rules.
   The fit, checker and forecast/scorer PRs must pin actual closures
   and verify the final entry behavior.
-- [ ] **Positive producer scale.** Approve finite, positive std before
+- [x] **Positive producer scale.** Approve finite, positive std before
   normalization, with no zero-to-one replacement. Require exact
   coefficient equivalence on eligible synthetic inputs and recognize
   the Decimal reference may keep a positive scale when binary64
   underflows. Apply the write-once failure and recovery rules.
-- [ ] **Comparison and receipt precision.** Approve Class A, each
+- [x] **Comparison and receipt precision.** Approve Class A, each
   Class B measure and epsilon, decimal-string results, typed public
   failures and complete PASS or FAIL evidence after valid comparison.
-- [ ] **Numerical environment observations.** Approve producer and
+- [x] **Numerical environment observations.** Approve producer and
   checker scopes, tagged pins, library role checks, OpenBLAS worker
   check, OMP environment check and the documented gaps.
-- [ ] **Shared producer runtime expectation.** Approve a single
+- [x] **Shared producer runtime expectation.** Approve a single
   private standard for matrix and fit, the controlled observation
   command, and the separate checker with no NumPy or BLAS.
-- [ ] **Build provisioning and evidence.** Approve the private build
+- [x] **Build provisioning and evidence.** Approve the private build
   record and limited build-receipt path operands. The fit/build PR
   must bind the exact build procedure and tools and obtain independent
   evidence review before matrix authorization.
-- [ ] **Public provenance limits.** Approve the minimal public
+- [x] **Public provenance limits.** Approve the minimal public
   projections. Confirm which file digests may disclose package or
   patch identities, and accept the limits of nonce-bound private
   evidence. Review prediction toolchain fields in its code PR.
-- [ ] **Stage authority and publications.** Approve the three
+- [x] **Stage authority and publications.** Approve the three
   add-only authorities, PASS dependencies, shared identity, private
   deployment bindings and completion indexes. Review prediction and
   geometry edges in their implementation PRs.
-- [ ] **Root and attempt limits.** Approve the shared output path,
+- [x] **Root and attempt limits.** Approve the shared output path,
   raw private path checks and output identity file, and accept the
   limits on detecting copies, deletions and separate runs. Approval
   of these limits is separate from the one-attempt policy.
-- [ ] **Canonical artifacts.** Approve new fit/checker bytes here.
+- [x] **Canonical artifacts.** Approve new fit/checker bytes here.
   Forecast/scorer and near-L2 PRs must approve exact new forecast,
   geometry, index, marker, freeze and formal score/control formats and
   check shared publisher callers. Preserve existing artifact bytes,
   scorer inputs, and the registered private scoring marker.
-- [ ] **Forecast toolchain expectation and receipts.** In the
+- [x] **Forecast toolchain expectation and receipts.** In the
   forecast/scorer PR approve tagged public pins, authorized private
   deployed paths and observations, and a public receipt of the
   boundary checks. Fix locale/timezone and review interpreter, source,
   standard library, native roles, assembler and exact dependencies.
-- [ ] **Official IR indexing.** In the forecast/scorer and near-L2 PRs,
+- [x] **Official IR indexing.** In the forecast/scorer and near-L2 PRs,
   use the official archive as the IR index. Verify every referenced
   hash and reject any unreferenced IR. Preserve the registered
   IR byte-format exception and allow deduplication only within the
   same run.
-- [ ] **Geometry runtime and availability.** In the near-L2 PR
+- [x] **Geometry runtime and availability.** In the near-L2 PR
   independently derive ordered standard-library locations, check
   raw lists and no-follow roots, validate the approved interpreter
   and wheel and match the registered candidate-availability rules.
-- [ ] **Failure reason publication.** The
+- [x] **Failure reason publication.** The
   [AOT failure amendment](v03-aot-failure-amendment.md) remains in
   force. Confirm the selected verbatim policy, neutral deployment
   paths and the required manual review. Review the policy and test
   reason handling across forecast, controls, geometry, freeze and
   score before score approval. Verify the actual neutral paths
   before formal prediction. Review every reason before publishing.
-- [ ] **Additional native roles.** The forecast/scorer and near-L2
+- [x] **Additional native roles.** The forecast/scorer and near-L2
   PRs must explicitly review any native role beyond the interpreter.
   Unreviewed loaded libraries provide no grounds for an exception.
-- [ ] **Bootstrap and Git.** Approve the owner manual trust check,
+- [x] **Bootstrap and Git.** Approve the owner manual trust check,
   paired Git pin, dedicated clone and exact config, rejection of
   common-directory or gitdir redirection and symlinked repository metadata,
   graph and first-parent checks, and absence of all three authorization
@@ -748,26 +750,26 @@ registering an unreviewed schema, toolchain, environment or implementation.
   producer HTTPS check and offline checkers.
   Exact limits and commands must be reviewed and tested in the
   implementation PRs.
-- [ ] **Standard-library and import path derivation.** Approve the
+- [x] **Standard-library and import path derivation.** Approve the
   ordered observed lists, boundary checks and absent-only ZIP policy.
   Forecast and geometry PRs must test the actual runtime paths.
-- [ ] **Runtime record equality.** Approve the public runtime
+- [x] **Runtime record equality.** Approve the public runtime
   expectation SHA in both producer receipts, its pre-fit equality
   gate and the later checker and freeze checks.
-- [ ] **Wheel member admission.** Approve role-to-member bindings,
+- [x] **Wheel member admission.** Approve role-to-member bindings,
   actual dependency wheels and no new member exceptions. Review
   real loading and full wheel checks before score approval.
-- [ ] **Geometry expectation scope.** The near-L2 PR must approve
+- [x] **Geometry expectation scope.** The near-L2 PR must approve
   reusing the forecast expectation's interpreter, startup flags
   and fixed environment values. Geometry loads the checked core
   wheel without prediction-only dependencies such as Triton,
   NumPy or the assembler.
-- [ ] **Freeze publication.** The forecast/scorer PR must approve its
+- [x] **Freeze publication.** The forecast/scorer PR must approve its
   exact new field set and canonical draft, using the two deployments
   bound by prediction authorization. New exact-key validation belongs
   outside the registered scorer. Keep its current CLI, tolerance of
   extra freeze keys, and opening checks.
-- [ ] **Sensitivity report publication.** The forecast/scorer PR
+- [x] **Sensitivity report publication.** The forecast/scorer PR
   must approve the prediction-only report that uses only the freeze
   draft and its official and sensitivity archives. Publish both in
   one freeze PR and list the exact report SHA in its body and next
@@ -776,13 +778,13 @@ registering an unreviewed schema, toolchain, environment or implementation.
   release change. Preserve the
   [registered sensitivity scope](v03-rtx4070-freeze-use-amendment.md)
   and its spill disclosure.
-- [ ] **Designated scoring directory.** The forecast/scorer PR
+- [x] **Designated scoring directory.** The forecast/scorer PR
   must approve one privately fixed directory per freeze after
   authorized opening, populated with byte-identical bound files
   at their registered relative paths and authorized mode-zero
   reports. Keep the existing marker and output behavior. Owners
   enforce the rule against scoring again from a copied directory.
-- [ ] **New matrix value representation.** Approve recomputed
+- [x] **New matrix value representation.** Approve recomputed
   values only, preserving exact float types and signed zero, with
   the old indexes used solely for verification. Both owners must
   approve the final rule before this file can merge.
