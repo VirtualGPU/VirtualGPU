@@ -698,6 +698,32 @@ def test_main_is_pinned_once_and_the_remote_must_exist(cloned):
         strict(cloned).pin_published_main()
 
 
+def test_adopted_main_pin_cannot_be_pinned_again(cloned, monkeypatch):
+    git = strict(cloned)
+    pin = cloned.git("rev-parse", "HEAD").strip()
+    run = git._run
+
+    def local_only(*arguments):
+        assert arguments[0] != "ls-remote"
+        return run(*arguments)
+
+    monkeypatch.setattr(git, "_run", local_only)
+    assert git.adopt_main_pin(pin) == git.history().pin == pin
+    with pytest.raises(approvals.AuthorityError, match="pinned once"):
+        git.pin_published_main()
+    with pytest.raises(approvals.AuthorityError, match="failed and cannot be used again"):
+        git.history()
+
+
+@pytest.mark.parametrize("expected", ("0" * 40, "bad pin"))
+def test_adopt_main_pin_refusal_invalidates_the_reader(cloned, expected):
+    git = strict(cloned)
+    with pytest.raises(approvals.AuthorityError, match="verified scoring main pin changed"):
+        git.adopt_main_pin(expected)
+    with pytest.raises(approvals.AuthorityError, match="failed and cannot be used again"):
+        git.head()
+
+
 def replace_checkout(repository):
     """Put a copy with new directories at the admitted checkout path."""
     moved = repository.clone.parent / "moved-checkout"
@@ -6078,7 +6104,18 @@ def test_authority_module_source_imports_no_plan_or_third_party_module():
     }
 
 
-@pytest.mark.parametrize("change", ("ok", "wrong-pin", "same-commit", "earlier-freeze"))
+@pytest.mark.parametrize(
+    "change",
+    (
+        "ok",
+        "wrong-pin",
+        "same-commit",
+        "earlier-freeze",
+        "absent-freeze",
+        "malformed-pin",
+        "malformed-freeze",
+    ),
+)
 def test_scoring_authority_reuses_the_verified_main_and_requires_pre_freeze_approval(
     chain, monkeypatch, change
 ):
@@ -6098,6 +6135,14 @@ def test_scoring_authority_reuses_the_verified_main_and_requires_pre_freeze_appr
         frozen_at = chain.commits["fit"]
     elif change == "wrong-pin":
         pin = chain.commits["prediction"]
+    elif change == "absent-freeze":
+        frozen_at = "0" * 40
+    elif change == "malformed-pin":
+        pin = "main"
+    elif change == "malformed-freeze":
+        frozen_at = ""
+    elif change != "ok":
+        pytest.fail(f"Unknown case: {change}")
 
     def read():
         return approvals.read_scoring_authority(
@@ -6108,7 +6153,66 @@ def test_scoring_authority_reuses_the_verified_main_and_requires_pre_freeze_appr
         result = read()
         assert result.pin == pin and result.extra == b"fixture\n"
         assert result.authorization["commit"] == chain.commits["prediction"]
+        assert type(result) is approvals.ScoringAuthority
+        assert not isinstance(result, approvals.Authority | approvals.TagAuthority)
+        assert result.deployment_sha256 is None
+        assert unchangeable(result, read(), approvals.Authority) > 0
+        assert result.extra is not None
+
+        from validation import v03_fit_environment as producer
+
+        monkeypatch.setattr(producer, "_check_bootstrap", lambda *_: None)
+        monkeypatch.setattr(producer, "read_authority", lambda *args, **kw: result)
+        monkeypatch.setattr(
+            producer,
+            "load_deployment",
+            lambda *_: pytest.fail("Scoring authority read a deployment"),
+        )
+        with pytest.raises(ValueError, match="requires a stage authority"):
+            producer.run_producer(checkout, "fit", "unused", [])
     else:
-        message = "scoring main pin changed" if change == "wrong-pin" else "Git order"
+        message = {
+            "wrong-pin": "verified scoring main pin changed",
+            "same-commit": r"validation/v03-approvals/prediction\.json: required Git order",
+            "earlier-freeze": r"validation/v03-approvals/prediction\.json: required Git order",
+            "absent-freeze": "absent from pinned main history",
+            "malformed-pin": "requires its verified main pin and freeze commit",
+            "malformed-freeze": "requires its verified main pin and freeze commit",
+        }[change]
         with pytest.raises(approvals.AuthorityError, match=message):
             read()
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit"))
+def test_scoring_run_is_digest_bound_without_root_identity(public_root, tmp_path, stage):
+    root, directory = public_root
+    marker = approvals.reserve_marker(root, stage, IDENTITY, SHA, authorization(stage))
+    write_outputs(directory, stage)
+    reference = approvals.publish_index(root, stage, marker)
+    scoring = tmp_path / "scoring"
+    shutil.copytree(directory, scoring, ignore=shutil.ignore_patterns(approvals.ROOT_ID))
+    descriptor = approvals.open_directory(str(scoring))
+    try:
+        run = approvals.read_scoring_run(descriptor, stage, reference["sha256"])
+        assert run.root is None and run.reference == reference
+        assert run.outputs == {
+            name: canonical_json({"fixture": name}) for name in approvals.STAGE_OUTPUTS[stage]
+        }
+        with pytest.raises(approvals.AuthorityError, match="bytes differ from the bound digest"):
+            approvals.read_scoring_run(descriptor, stage, "0" * 64)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("directory", [None, "3", b"3", False, 3.0])
+def test_scoring_run_rejects_noninteger_descriptors(directory):
+    with pytest.raises(approvals.AuthorityError, match="expected an integer directory descriptor"):
+        approvals.read_scoring_run(directory, "fit", SHA)
+
+
+def test_scoring_run_rejects_other_stages_and_missing_sha(public_root):
+    root, _ = public_root
+    with pytest.raises(approvals.AuthorityError, match="expected a bound matrix or fit run"):
+        approvals.read_scoring_run(root.descriptor, "geometry", SHA)
+    with pytest.raises(approvals.AuthorityError, match="expected a bound matrix or fit run"):
+        approvals.read_scoring_run(root.descriptor, "fit")

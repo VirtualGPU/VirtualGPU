@@ -444,7 +444,18 @@ def test_fit_loader_rejects_bad_bytes_and_numeric_values(authorized_fit, mutatio
         load_fit_bundle(raw, digest, identity=authorized_fit.authority.identity)
 
 
-@pytest.mark.parametrize("change", ["ok", "fit_check", "authorization", "toolchain_wheel", "index"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ok",
+        "fit_check",
+        "authorization",
+        "toolchain_wheel",
+        "index",
+        "stage_authority",
+        "wrong_freeze_addition",
+    ],
+)
 def test_verified_freeze_checks_fit_in_separate_scoring_directory(
     authorized_fit, tmp_path, monkeypatch, change
 ):
@@ -502,11 +513,25 @@ def test_verified_freeze_checks_fit_in_separate_scoring_directory(
         virtualgpu, "_core", SimpleNamespace(build_info=lambda: freeze["build"]), raising=False
     )
 
+    monkeypatch.setattr(v03_score, "tagged_fit_bindings", lambda *_: fi.authority.extra)
+
     def authority_reader(checkout, main_pin, frozen_at, reader):
         assert main_pin == "e" * 40
         assert frozen_at == sha256(v03_score.FREEZE.encode())[:40]
-        assert reader.func is v03_score.tagged_fit_bindings
-        return fi.authority
+
+        def introduction(path):
+            assert path == v03_score.FREEZE
+            return "f" * 40 if change == "wrong_freeze_addition" else frozen_at
+
+        assert (
+            reader(SimpleNamespace(introduction=introduction), TAG, REVISION) == fi.authority.extra
+        )
+        cls = (
+            v03_approvals.Authority
+            if change == "stage_authority"
+            else v03_approvals.ScoringAuthority
+        )
+        return cls(v03_approvals._INTERNAL, **vars(fi.authority))
 
     monkeypatch.setattr(v03_score, "read_scoring_authority", authority_reader)
     shutil.rmtree(fi.path)
@@ -518,6 +543,8 @@ def test_verified_freeze_checks_fit_in_separate_scoring_directory(
             "authorization": "freeze differs",
             "toolchain_wheel": "frozen forecast wheel",
             "index": "Index: missing",
+            "stage_authority": "requires its verified scoring authority",
+            "wrong_freeze_addition": "freeze commit differs from its published addition",
         }[change]
         with pytest.raises(ValueError, match=message):
             v03_score.verified_freeze("e" * 40, {}, DIGEST, scoring)

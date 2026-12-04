@@ -16,7 +16,11 @@ from validation.v02_score import (
     utc,
     verify_reports,
 )
-from validation.v03_approvals import read_scoring_authority, read_scoring_run
+from validation.v03_approvals import (
+    ScoringAuthority,
+    read_scoring_authority,
+    read_scoring_run,
+)
 from validation.v03_archives import verify_archives
 from validation.v03_artifacts import (
     Releases,
@@ -231,9 +235,15 @@ def verified_freeze(main, release, release_sha, root):
     tag_object = git("rev-parse", f"refs/tags/{TAG}").decode().strip()
     if freeze.get("tag_object") != tag_object or freeze.get("build") != build:
         raise ValueError("The freeze must bind the published tag object and formal build")
-    authority = read_scoring_authority(
-        str(REPO_ROOT), main, frozen_at, partial(tagged_fit_bindings, str(REPO_ROOT))
-    )
+
+    def read_fit_bindings(history, tag_object, revision):
+        if history.introduction(FREEZE) != frozen_at:
+            raise ValueError("The scoring freeze commit differs from its published addition")
+        return tagged_fit_bindings(str(REPO_ROOT), history, tag_object, revision)
+
+    authority = read_scoring_authority(str(REPO_ROOT), main, frozen_at, read_fit_bindings)
+    if type(authority) is not ScoringAuthority:
+        raise ValueError("Scoring requires its verified scoring authority")
     verify_fit_identity(authority, freeze)
     verify_frozen_fit(authority, freeze)
     with Releases(lambda: ValueError("Scoring evidence directory could not be closed")) as held:
