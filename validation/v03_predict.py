@@ -2,11 +2,10 @@
 
 from validation.provenance import REPO_ROOT, require_formal_build
 from validation.v02_inputs import TARGETS
-from validation.v03_approvals import read_run
 from validation.v03_archives import verify_archives
 from validation.v03_artifacts import publish_result
 from validation.v03_dependencies import APPROVED_SITES, import_closure
-from validation.v03_fits import load_authorized_fit, verify_fit_identity
+from validation.v03_fits import load_fit_bundle
 from validation.v03_forecast_rows import assemble_case_rows
 from validation.v03_method_predictions import method_prediction
 from validation.v03_plan import SCORE_CODE, git, read_published, require_reviewed_code
@@ -64,22 +63,13 @@ def verify_prediction_checkout(main, release, release_sha, core):
     }
 
 
-def load_prediction_fits(root, authority, identity, *, wheel_sha256):
-    """Load the authorized fit after the formal forecast wheel check.
-
-    Read the forecast authority with the tagged_fit_bindings history callback
-    before invoking this loader.
-    """
+def load_prediction_fits(bundle_raw, identity, fit_sha256):
+    """Decode the fit run's bundle bytes using the authorized Identity and SHA-256."""
     import numpy as np
 
     from validation.neusight import EfficiencyFit
 
-    verify_fit_identity(authority, identity)
-    if wheel_sha256 != authority.identity["build"]["wheel_sha256"]:
-        raise ValueError("The forecast wheel differs from the fit authorization")
-    bundle = load_authorized_fit(
-        root.descriptor, authority, lambda stage, digest: read_run(root, stage, digest)
-    )
+    bundle = load_fit_bundle(bundle_raw, fit_sha256, identity=identity)
     fits = {}
     for family, entry in bundle["fits"].items():
         coefficients = entry["coefficients"]
@@ -89,7 +79,7 @@ def load_prediction_fits(root, authority, identity, *, wheel_sha256):
             np.asarray(coefficients["weights"], dtype=float),
             float(coefficients["intercept"]),
         )
-    return {**identity, "fits": authority.record["fits"]}, fits
+    return fits
 
 
 def archive_identity(identity):

@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from validation.holdout import sha256
 from validation.v03_approvals import AuthorityError, require_bound_run, require_stage_timestamp
-from validation.v03_artifacts import read_canonical, read_regular
+from validation.v03_artifacts import canonical_json, read_canonical, read_regular
 
 FAMILIES = ("gemm", "attention")
 CACHES = ("warm", "cold")
@@ -245,10 +245,10 @@ def _verify_stage2_family_pass(family, entry, epsilon_dec):
         )
 
 
-def load_fit_bundle(raw, digest):
-    """Validate canonical bundle bytes and the frozen numeric schema."""
+def load_fit_bundle(raw, digest, *, identity):
+    """Validate the exact authorized bundle bytes, identity and numeric schema."""
     _require_digest(digest, "Fit bundle")
-    if sha256(raw) != digest:
+    if type(raw) is not bytes or sha256(raw) != digest:
         raise AuthorityError("Fit bundle SHA-256 mismatch")
     try:
         bundle = read_canonical(raw)
@@ -256,6 +256,8 @@ def load_fit_bundle(raw, digest):
         raise AuthorityError("Fit bundle is not canonical JSON") from None
     if type(bundle) is not dict or set(bundle) != FIT_BUNDLE_KEYS:
         raise AuthorityError("Fit bundle has unexpected fields")
+    if canonical_json(bundle["identity"]) != canonical_json(identity):
+        raise AuthorityError("Fit bundle metadata differs from the authorized identity")
     _verify_fit_bundle_sources(bundle["sources"])
     _verify_fit_bundle_settings(bundle["settings"])
     if type(bundle["fits"]) is not dict or set(bundle["fits"]) != set(FAMILIES):
@@ -450,9 +452,9 @@ def verify_fit_prerequisites(directory, authority, read_stage_run):
     if FIT_BUNDLE_NAME not in fit_run.outputs:
         raise AuthorityError("Fit run is missing the fit bundle")
     bundle_raw = fit_run.outputs[FIT_BUNDLE_NAME]
-    if pred_record["fits"] != {"path": FIT_BUNDLE_NAME, "sha256": sha256(bundle_raw)}:
-        raise AuthorityError("Fit bundle digest differs from the prediction authorization")
-    bundle = load_fit_bundle(bundle_raw, pred_record["fits"]["sha256"])
+    if pred_record["fits"]["path"] != FIT_BUNDLE_NAME:
+        raise AuthorityError("Fit bundle path differs from the prediction authorization")
+    bundle = load_fit_bundle(bundle_raw, pred_record["fits"]["sha256"], identity=identity)
     fit_env_refs = [
         entry
         for entry in fit_run.index["artifacts"]
@@ -463,8 +465,7 @@ def verify_fit_prerequisites(directory, authority, read_stage_run):
     fit_env_ref = fit_env_refs[0]
 
     if (
-        bundle["identity"] != identity
-        or bundle["historical_inputs_sha256"] != matrix_record["historical_inputs_sha256"]
+        bundle["historical_inputs_sha256"] != matrix_record["historical_inputs_sha256"]
         or bundle["fit_code_sha256"] != matrix_record["fit_code_sha256"]
         or bundle["matrix"] != fit_record["matrix"]
         or bundle["row_inventory"] != fit_record["row_inventory"]

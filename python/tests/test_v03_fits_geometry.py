@@ -13,7 +13,13 @@ from validation.holdout import sha256
 from validation.neusight import EfficiencyFit
 from validation.v03_artifacts import canonical_json
 from validation.v03_fit_historical import _fit_bundle
-from validation.v03_fits import HISTORICAL_MANIFEST, STAGE2_FAMILY_ROWS, load_fit_bundle
+from validation.v03_fits import (
+    HISTORICAL_MANIFEST,
+    STAGE2_FAMILY_ROWS,
+    load_authorized_fit,
+    load_fit_bundle,
+    verify_fit_identity,
+)
 from validation.v03_fits import STAGE2_FEATURE_WIDTH as FEATURE_WIDTHS
 from validation.v03_geometry import (
     DIAGNOSTIC_SOURCES,
@@ -246,30 +252,68 @@ def authorized_fit(tmp_path):
     )
 
 
-def _forecast(fixture, wheel=DIGEST):
+def _verify_forecast_evidence(fixture):
     root = v03_approvals.open_root(fixture.root, "public_output")
+    authority = fixture.authority
     try:
-        return v03_predict.load_prediction_fits(
-            root, fixture.authority, fixture.forecast, wheel_sha256=wheel
-        )
+        verify_fit_identity(authority, fixture.forecast)
+
+        def read_stage(stage, digest):
+            return v03_approvals.read_run(root, stage, digest)
+
+        load_authorized_fit(root.descriptor, authority, read_stage)
     finally:
         root.close()
 
 
-def test_forecast_loads_producer_bundle_and_preserves_numeric_bits(authorized_fit):
-    identity, fits = _forecast(authorized_fit)
-    assert identity["fits"] == authorized_fit.authority.record["fits"]
+def test_forecast_loads_producer_bundle_bytes_and_preserves_numeric_bits(authorized_fit):
+    fi = authorized_fit
+    root = v03_approvals.open_root(fi.root, "public_output")
+    try:
+        run = v03_approvals.read_run(root, "fit", fi.authority.record["fit_run"]["sha256"])
+        raw = run.outputs["v03-fit-bundle.json"]
+    finally:
+        root.close()
+    shutil.rmtree(fi.path)
+
+    fits = v03_predict.load_prediction_fits(
+        raw, fi.authority.identity, fi.authority.record["fits"]["sha256"]
+    )
+    assert set(fits) == {"gemm", "attention"}
     for family, coefficients in fits.items():
+        assert isinstance(coefficients, EfficiencyFit)
         assert canonical_json(coefficients.to_json()) == canonical_json(
-            authorized_fit.bundle["fits"][family]["coefficients"]
+            fi.bundle["fits"][family]["coefficients"]
         )
         assert math.copysign(1.0, coefficients.intercept) == -1.0
+
+
+@pytest.mark.parametrize("change", ("sha", "tag", "wheel", "registration", "dirty_type"))
+def test_forecast_bundle_bytes_require_exact_sha_and_identity(authorized_fit, change):
+    from copy import deepcopy
+
+    raw = (authorized_fit.path / "v03-fit-bundle.json").read_bytes()
+    identity = deepcopy(authorized_fit.authority.identity)
+    digest = sha256(raw)
+    if change == "sha":
+        digest = "0" * 64
+    elif change == "tag":
+        identity["tag_object"] = "0" * 40
+    elif change == "wheel":
+        identity["build"]["wheel_sha256"] = "0" * 64
+    elif change == "registration":
+        identity["registrations"]["execution"]["sha256"] = "0" * 64
+    else:
+        identity["build"]["dirty"] = 0
+    with pytest.raises(
+        ValueError, match="SHA-256 mismatch" if change == "sha" else "authorized identity"
+    ):
+        v03_predict.load_prediction_fits(raw, identity, digest)
 
 
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ("wrong_wheel", "forecast wheel"),
         ("wrong_native", "identity differs"),
         ("missing_fit_index", "Index: missing"),
         ("missing_matrix_index", "Index: missing"),
@@ -295,10 +339,7 @@ def test_forecast_loads_producer_bundle_and_preserves_numeric_bits(authorized_fi
 )
 def test_forecast_rejects_unbound_fit_evidence(authorized_fit, change, message):
     fi = authorized_fit
-    wheel = DIGEST
-    if change == "wrong_wheel":
-        wheel = "9" * 64
-    elif change == "wrong_native":
+    if change == "wrong_native":
         fi.forecast["build"] = {**fi.forecast["build"], "dirty": True}
     elif change in ("missing_fit_index", "missing_matrix_index"):
         (fi.path / f"v03-{change.split('_')[1]}-run.json").unlink()
@@ -354,7 +395,7 @@ def test_forecast_rejects_unbound_fit_evidence(authorized_fit, change, message):
         fi.bundle[key] = {**fi.bundle[key], "sha256": "0" * 64}
         fi.refresh_bundle()
     with pytest.raises(ValueError, match=message):
-        _forecast(fi, wheel)
+        _verify_forecast_evidence(fi)
 
 
 @pytest.mark.parametrize(
@@ -400,7 +441,7 @@ def test_fit_loader_rejects_bad_bytes_and_numeric_values(authorized_fit, mutatio
         raw = raw.replace(b'"intercept":-0.0', b'"intercept":1e999', 1)
     digest = DIGEST if mutation == "wrong_digest" else sha256(raw)
     with pytest.raises(ValueError):
-        load_fit_bundle(raw, digest)
+        load_fit_bundle(raw, digest, identity=authorized_fit.authority.identity)
 
 
 @pytest.mark.parametrize("change", ["ok", "fit_check", "authorization", "toolchain_wheel", "index"])
