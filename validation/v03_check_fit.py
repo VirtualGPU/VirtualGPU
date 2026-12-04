@@ -58,7 +58,12 @@ import sys
 import sysconfig
 from typing import Any, Callable
 
-from validation import v03_fit_checker as checker
+
+def _get_fit_checker() -> Any:
+    """Lazily import validation.v03_fit_checker after stdlib-only bootstrap appends checkout."""
+    from validation import v03_fit_checker as _checker
+
+    return _checker
 
 
 class CheckError(ValueError):
@@ -428,7 +433,7 @@ def parse_strict_json_bytes(
         if raw != canon:
             raise CheckError(f"{role}: non-canonical JSON bytes")
         try:
-            checker.verify_json_float_roundtrip(obj)
+            _get_fit_checker().verify_json_float_roundtrip(obj)
         except RecursionError as exc:
             raise CheckError(f"{role}: JSON nesting depth exceeded during canonical verification") from exc
         except ValueError as exc:
@@ -711,7 +716,7 @@ def publish_canonical_json_once(
 
     raw = canonical_json_bytes(payload)
     try:
-        checker.verify_json_float_roundtrip(payload)
+        _get_fit_checker().verify_json_float_roundtrip(payload)
     except (ValueError, RecursionError) as exc:
         raise CheckError(f"{role}: payload failed float round-trip check") from exc
     digest = hashlib.sha256(raw).hexdigest()
@@ -3731,8 +3736,9 @@ def bootstrap_checker_context(
     running_checkout = module_file[:-len(suffix)]
     validate_private_abs_path(running_checkout, label="bootstrap.running_checkout")
 
-    verify_preauth_loaded_modules(running_checkout)
     verify_default_sys_path(default_sys_path, expected_checkout=running_checkout)
+    _get_fit_checker()
+    verify_preauth_loaded_modules(running_checkout)
 
     # Step 3: read initially untrusted bootstrap expectation and extract only 'git'
     env_path = f"{running_checkout}/validation/v03-fit-environment.json"
@@ -4230,7 +4236,7 @@ def validate_stage2_receipt(obj: Any) -> dict[str, Any]:
 
 def validate_entry_rows(rows: Any, *, family: Any, label: str) -> list[str]:
     """Standalone entry-level checks: family/source/device/split, sample_count == 30, launch_ns >= 0.0."""
-    if type(family) is not str or family not in checker.ALLOWED_FAMILIES:
+    if type(family) is not str or family not in _get_fit_checker().ALLOWED_FAMILIES:
         return [f"{label}: invalid family"]
     if type(rows) is not list or len(rows) == 0:
         return [f"{label}: expected non-empty list"]
@@ -4291,3 +4297,105 @@ def attach_stage2_targets(stage1_rows: Any, targets: Any) -> list[dict[str, Any]
             raise CheckError(f"Candidate target[{idx}] must be a finite nonnegative float")
         row["target"] = tval
     return out
+
+
+# ---------------------------------------------------------------------------
+# Formal -I -S -B file entry, stdlib-only bootstrap & CLI (DECISIONS-17A/28)
+# ---------------------------------------------------------------------------
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_ERROR = 2
+EXIT_INTERRUPTED = 130
+
+PUBLIC_ERR_INVALID_ARGS = "v03_check_fit: invalid arguments"
+PUBLIC_ERR_CHECK_FAILED = "v03_check_fit: check failed"
+PUBLIC_ERR_COMPARISON_FAIL = "v03_check_fit: comparison failed"
+
+SUBCOMMAND_SPECS: dict[str, tuple[str, str]] = {
+    "stage1": ("matrix", "v03-matrix-deployment.json"),
+    "stage2": ("fit", "v03-fit-deployment.json"),
+}
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str, str, str]:
+    """Parse strict CLI arguments: ``<stage1|stage2> --deployment <fixed-deployment-path>``."""
+    if type(argv) is not list or len(argv) != 3:
+        raise CheckError("cli: expected <stage1|stage2> --deployment <path>")
+    subcommand, flag, deployment_path = argv
+    if type(subcommand) is not str or subcommand not in SUBCOMMAND_SPECS:
+        raise CheckError("cli: unknown subcommand")
+    if type(flag) is not str or flag != "--deployment":
+        raise CheckError("cli: expected --deployment flag")
+    stage, expected_filename = SUBCOMMAND_SPECS[subcommand]
+    parts = validate_private_abs_path(deployment_path, label="cli.deployment")
+    if parts[-1] != expected_filename:
+        raise CheckError(f"cli.deployment: filename must be {expected_filename}")
+    return subcommand, stage, deployment_path
+
+
+def _resolve_running_checkout() -> str:
+    """Derive and lexically validate checkout root from ``__file__``."""
+    module_file = __file__
+    validate_private_abs_path(module_file, label="bootstrap.module_file")
+    suffix = f"/{CHECKER_ENTRY_REL_PATH}"
+    if not module_file.endswith(suffix) or len(module_file) <= len(suffix):
+        raise CheckError("bootstrap.module_file: must reside at <checkout>/validation/v03_check_fit.py")
+    return module_file[:-len(suffix)]
+
+
+def prepare_entry_sys_path() -> tuple[str, list[str]]:
+    """Record -I -S -B default sys.path, append checkout last, then load pre-authorized checker module."""
+    verify_isolated_startup_flags()
+    verify_no_forbidden_preauth_modules()
+    running_checkout = _resolve_running_checkout()
+    default_sys_path = list(sys.path)
+    verify_default_sys_path(default_sys_path)
+    if running_checkout in default_sys_path:
+        raise CheckError("import_paths.default_sys_path: must not contain checkout")
+    sys.path.append(running_checkout)
+    _get_fit_checker()
+    return running_checkout, default_sys_path
+
+
+def _run_stage_comparison(subcommand: str, ctx: dict[str, Any]) -> int:
+    """Dispatch verified stage context to comparison logic (enabled in Stage 1/2 commits)."""
+    raise CheckError(f"entry: {subcommand} comparison not yet enabled")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Formal CLI entry point for ``python -I -S -B <checkout>/validation/v03_check_fit.py``."""
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    try:
+        subcommand, stage, deployment_path = parse_cli_args(raw_argv)
+    except CheckError:
+        sys.stderr.write(f"{PUBLIC_ERR_INVALID_ARGS}\n")
+        return EXIT_ERROR
+
+    ctx: dict[str, Any] | None = None
+    try:
+        _, default_sys_path = prepare_entry_sys_path()
+        ctx = bootstrap_checker_context(
+            stage=stage,
+            deployment_path=deployment_path,
+            default_sys_path=default_sys_path,
+        )
+        return _run_stage_comparison(subcommand, ctx)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        sys.stderr.write(f"{PUBLIC_ERR_CHECK_FAILED}\n")
+        return EXIT_ERROR
+    finally:
+        if ctx is not None:
+            for key in ("private_dir", "public_dir"):
+                handle = ctx.get(key)
+                if handle is not None:
+                    handle.close()
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(EXIT_INTERRUPTED) from None

@@ -314,12 +314,12 @@ def test_static_isolation_and_no_bypass_hooks():
             exc_text = ast.unparse(node.type)
             assert "BaseException" not in exc_text
             if "Exception" in exc_text:
-                # DECISIONS-23 A4: only _run_cleanup_steps_preserving_interrupts may catch Exception
+                # DECISIONS-23 A4 & 19B §3: only cleanup helper and CLI main may catch Exception
                 fn_nodes = [
                     n
                     for n in ast.walk(tree)
                     if isinstance(n, ast.FunctionDef)
-                    and n.name == "_run_cleanup_steps_preserving_interrupts"
+                    and n.name in {"_run_cleanup_steps_preserving_interrupts", "main"}
                     and n.lineno <= node.lineno <= (n.end_lineno or n.lineno)
                 ]
                 assert len(fn_nodes) == 1, (
@@ -1479,7 +1479,7 @@ def test_decisions_11a_rename_into_path_modes_and_symlink_rejection(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
-def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
+def _build_end_to_end_temp_repo(tmp_path: Path, *, raw_entry: bool = False) -> dict[str, object]:
     repo = tmp_path / "e2e_checkout"
     subprocess.run(
         [REAL_GIT, "clone", "--local", "--no-hardlinks", str(REPO_ROOT), str(repo)],
@@ -1495,45 +1495,47 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
     # driver so __main__.__file__ == <repo>/validation/v03_check_fit.py (DECISIONS-20 §4)
     # without adding any test hook to the real production file.
     orig_entry_src = Path(entry.__file__).read_text(encoding="utf-8")
-    hook_import = (
-        "_TEST_DEFAULT_SYS_PATH = list(sys.path)\n"
-        'if __name__ == "__main__":\n'
-        "    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
-        "from validation import v03_fit_checker as checker"
-    )
-    assert "from validation import v03_fit_checker as checker" in orig_entry_src
-    driver_tail = textwrap.dedent(
-        """
-
-        if __name__ == "__main__":
-            if len(sys.argv) >= 3 and sys.argv[2] == "--pollute-validation-ns":
-                sys.modules["validation"].__path__.append(sys.argv[3])
-            if len(sys.argv) >= 3 and sys.argv[2] == "--prepend-checkout":
-                _co = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                sys.path[:] = [_co, *_TEST_DEFAULT_SYS_PATH]
-            _res = bootstrap_checker_context(
-                stage="matrix",
-                deployment_path=sys.argv[1],
-                default_sys_path=_TEST_DEFAULT_SYS_PATH,
-            )
-            _out = {
-                "checkout": _res["checkout"],
-                "verified": sorted(_res["verified_modules"].keys()),
-                "loaded": sorted(sys.modules.keys()),
-                "arch": _res["checker_environment"]["architecture"],
-                "checker_sys_path": _res["checker_sys_path"],
-                "json_file": json.__file__,
-            }
-            _res["private_dir"].close()
-            _res["public_dir"].close()
-            print(json.dumps(_out))
-        """
-    )
-    (repo / "validation" / "v03_check_fit.py").write_text(
-        orig_entry_src.replace("from validation import v03_fit_checker as checker", hook_import, 1)
-        + driver_tail,
-        encoding="utf-8",
-    )
+    if raw_entry:
+        (repo / "validation" / "v03_check_fit.py").write_text(orig_entry_src, encoding="utf-8")
+    else:
+        main_block = (
+            'if __name__ == "__main__":\n'
+            "    try:\n"
+            "        raise SystemExit(main())\n"
+            "    except KeyboardInterrupt:\n"
+            "        raise SystemExit(EXIT_INTERRUPTED) from None"
+        )
+        assert main_block in orig_entry_src
+        driver_tail = textwrap.dedent(
+            """\
+            if __name__ == "__main__":
+                _co, _def_sys_path = prepare_entry_sys_path()
+                if len(sys.argv) >= 3 and sys.argv[2] == "--pollute-validation-ns":
+                    sys.modules["validation"].__path__.append(sys.argv[3])
+                if len(sys.argv) >= 3 and sys.argv[2] == "--prepend-checkout":
+                    sys.path[:] = [_co, *_def_sys_path]
+                _res = bootstrap_checker_context(
+                    stage="matrix",
+                    deployment_path=sys.argv[1],
+                    default_sys_path=_def_sys_path,
+                )
+                _out = {
+                    "checkout": _res["checkout"],
+                    "verified": sorted(_res["verified_modules"].keys()),
+                    "loaded": sorted(sys.modules.keys()),
+                    "arch": _res["checker_environment"]["architecture"],
+                    "checker_sys_path": _res["checker_sys_path"],
+                    "json_file": json.__file__,
+                }
+                _res["private_dir"].close()
+                _res["public_dir"].close()
+                print(json.dumps(_out))
+            """
+        )
+        (repo / "validation" / "v03_check_fit.py").write_text(
+            orig_entry_src.replace(main_block, driver_tail, 1),
+            encoding="utf-8",
+        )
     shutil.copy2(Path(checker.__file__), repo / "validation" / "v03_fit_checker.py")
 
     # Ensure all 3 fitting roots exist in this synthetic checkout (v03_fit_environment.py may be unmerged)
@@ -7425,3 +7427,344 @@ def test_decisions32a_input_roots_pairwise_disjointness(tmp_path: Path) -> None:
                     expected_deployment_sha256=dsha,
                     expected_checkout=checkout,
                 )
+
+
+def test_p2_c1_cli_args_and_fixed_error_output(capsys: pytest.CaptureFixture[str]):
+    assert entry.parse_cli_args(
+        ["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"]
+    ) == ("stage1", "matrix", "/opt/v03/v03-matrix-deployment.json")
+    assert entry.parse_cli_args(["stage2", "--deployment", "/opt/v03/v03-fit-deployment.json"]) == (
+        "stage2",
+        "fit",
+        "/opt/v03/v03-fit-deployment.json",
+    )
+
+    bad_argvs = [
+        [],
+        ["stage1"],
+        ["stage1", "--deployment"],
+        ["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json", "--extra"],
+        [
+            "stage1",
+            "--deployment",
+            "/opt/v03/v03-matrix-deployment.json",
+            "--output-root",
+            "/tmp/out",
+        ],
+        ["--help"],
+        ["stage1", "--help"],
+        ["stage3", "--deployment", "/opt/v03/v03-matrix-deployment.json"],
+        ["stage1", "--dep", "/opt/v03/v03-matrix-deployment.json"],
+        ["stage1", "--deployment=/opt/v03/v03-matrix-deployment.json"],
+        ["stage1", "--deployment", "relative/v03-matrix-deployment.json"],
+        ["stage1", "--deployment", "/opt/v03/../v03-matrix-deployment.json"],
+        ["stage1", "--deployment", "/opt/v03/v03-fit-deployment.json"],
+        ["stage2", "--deployment", "/opt/v03/v03-matrix-deployment.json"],
+        ["stage1", "--deployment", "/opt/v03/other.json"],
+        [123, "--deployment", "/opt/v03/v03-matrix-deployment.json"],
+        ["stage1", 123, "/opt/v03/v03-matrix-deployment.json"],
+    ]
+    for bad in bad_argvs:
+        with pytest.raises(entry.CheckError):
+            entry.parse_cli_args(bad)  # type: ignore[arg-type]
+
+    secret_path = "/secret/private/v03-wrong-deployment.json"
+    rc = entry.main(["stage1", "--deployment", secret_path])
+    captured = capsys.readouterr()
+    assert rc == entry.EXIT_ERROR
+    assert captured.out == ""
+    assert captured.err == f"{entry.PUBLIC_ERR_INVALID_ARGS}\n"
+    assert secret_path not in captured.err
+
+
+def test_p2_c1_prepare_entry_sys_path_and_main_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(entry, "__file__", "relative/validation/v03_check_fit.py")
+    with pytest.raises(entry.CheckError, match="non-canonical absolute path"):
+        entry._resolve_running_checkout()
+
+    monkeypatch.setattr(entry, "__file__", "/tmp/not-the-right-name.py")
+    with pytest.raises(entry.CheckError, match="must reside at"):
+        entry._resolve_running_checkout()
+
+    fake_checkout = "/tmp/fake-checkout-root"
+    monkeypatch.setattr(entry, "__file__", f"{fake_checkout}/validation/v03_check_fit.py")
+    assert entry._resolve_running_checkout() == fake_checkout
+
+    # Verify prepare_entry_sys_path calls isolated-flags, forbidden-module, and default_sys_path guards
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            entry,
+            "verify_isolated_startup_flags",
+            lambda: (_ for _ in ()).throw(entry.CheckError("sentinel_flags")),
+        )
+        with pytest.raises(entry.CheckError, match="sentinel_flags"):
+            entry.prepare_entry_sys_path()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "verify_isolated_startup_flags", lambda: None)
+        mp.setattr(
+            entry,
+            "verify_no_forbidden_preauth_modules",
+            lambda: (_ for _ in ()).throw(entry.CheckError("sentinel_forbidden")),
+        )
+        with pytest.raises(entry.CheckError, match="sentinel_forbidden"):
+            entry.prepare_entry_sys_path()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "verify_isolated_startup_flags", lambda: None)
+        mp.setattr(entry, "verify_no_forbidden_preauth_modules", lambda: None)
+        mp.setattr(
+            entry,
+            "verify_default_sys_path",
+            lambda _p, **_kw: (_ for _ in ()).throw(entry.CheckError("sentinel_default_sp")),
+        )
+        with pytest.raises(entry.CheckError, match="sentinel_default_sp"):
+            entry.prepare_entry_sys_path()
+
+    monkeypatch.setattr(entry, "verify_isolated_startup_flags", lambda: None)
+    monkeypatch.setattr(entry, "verify_no_forbidden_preauth_modules", lambda: None)
+    monkeypatch.setattr(entry, "verify_default_sys_path", lambda p, **_kw: list(p))
+    monkeypatch.setattr(entry, "_get_fit_checker", lambda: object())
+
+    monkeypatch.setattr(sys, "path", ["/usr/lib/python3.12", fake_checkout])
+    with pytest.raises(entry.CheckError, match="must not contain checkout"):
+        entry.prepare_entry_sys_path()
+
+    monkeypatch.setattr(sys, "path", ["/usr/lib/python3.12", "/usr/lib/python3.12/lib-dynload"])
+    got_checkout, got_default = entry.prepare_entry_sys_path()
+    assert got_checkout == fake_checkout
+    assert got_default == ["/usr/lib/python3.12", "/usr/lib/python3.12/lib-dynload"]
+    assert sys.path == ["/usr/lib/python3.12", "/usr/lib/python3.12/lib-dynload", fake_checkout]
+
+    class _FakeDir:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _run_main_with(behavior):
+        pub = _FakeDir()
+        priv = _FakeDir()
+        monkeypatch.setattr(
+            entry,
+            "prepare_entry_sys_path",
+            lambda: (fake_checkout, ["/usr/lib/python3.12"]),
+        )
+        monkeypatch.setattr(
+            entry,
+            "bootstrap_checker_context",
+            lambda **_kw: {"public_dir": pub, "private_dir": priv},
+        )
+        monkeypatch.setattr(entry, "_run_stage_comparison", behavior)
+        return pub, priv
+
+    pub, priv = _run_main_with(lambda sub, _ctx: entry.EXIT_PASS if sub == "stage1" else 99)
+    assert entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"]) == 0
+    assert pub.closed and priv.closed
+    assert capsys.readouterr() == ("", "")
+
+    pub, priv = _run_main_with(lambda _sub, _ctx: entry.EXIT_FAIL)
+    assert entry.main(["stage2", "--deployment", "/opt/v03/v03-fit-deployment.json"]) == 1
+    assert pub.closed and priv.closed
+
+    def _boom(_sub, _ctx):
+        raise RuntimeError("/secret/internal/path leaked detail")
+
+    pub, priv = _run_main_with(_boom)
+    rc = entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    cap = capsys.readouterr()
+    assert rc == entry.EXIT_ERROR
+    assert pub.closed and priv.closed
+    assert cap.out == ""
+    assert cap.err == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    assert "/secret/internal/path" not in cap.err
+
+    def _kb(_sub, _ctx):
+        raise KeyboardInterrupt()
+
+    pub, priv = _run_main_with(_kb)
+    with pytest.raises(KeyboardInterrupt):
+        entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    assert pub.closed and priv.closed
+
+    def _sysexit(_sub, _ctx):
+        raise SystemExit(7)
+
+    pub, priv = _run_main_with(_sysexit)
+    with pytest.raises(SystemExit) as exc_info:
+        entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+    assert exc_info.value.code == 7
+    assert pub.closed and priv.closed
+
+
+def test_p2_c1_real_isolated_file_entry_and_shadowing_guard(tmp_path: Path):
+    entry_file = Path(entry.__file__).resolve()
+    for py_exe in (sys.executable, "/usr/bin/python3"):
+        proc = subprocess.run(
+            [py_exe, "-I", "-S", "-B", str(entry_file), "stage1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == entry.EXIT_ERROR
+        assert proc.stdout == ""
+        assert proc.stderr == f"{entry.PUBLIC_ERR_INVALID_ARGS}\n"
+        assert "ModuleNotFoundError" not in proc.stderr
+
+    # DECISIONS-17A: shadow stdlib files in checkout must NOT be loaded before or after append
+    shadow_checkout = tmp_path / "shadow_checkout"
+    (shadow_checkout / "validation").mkdir(parents=True)
+    shutil.copy2(entry_file, shadow_checkout / "validation" / "v03_check_fit.py")
+    shutil.copy2(
+        entry_file.parent / "v03_fit_checker.py",
+        shadow_checkout / "validation" / "v03_fit_checker.py",
+    )
+    for mod_name in ("json", "hashlib", "os", "decimal"):
+        (shadow_checkout / f"{mod_name}.py").write_text(
+            f'raise RuntimeError("SHADOWED:{mod_name}")\n', encoding="utf-8"
+        )
+
+    proc_shadow = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-B",
+            str(shadow_checkout / "validation" / "v03_check_fit.py"),
+            "stage1",
+            "--deployment",
+            str(tmp_path / "v03-matrix-deployment.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_shadow.returncode == entry.EXIT_ERROR
+    assert proc_shadow.stdout == ""
+    assert proc_shadow.stderr == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    assert "SHADOWED" not in proc_shadow.stderr
+
+    # Verify prepare_entry_sys_path inside real -I -S -B subprocess with shadow files
+    probe_script = tmp_path / "probe_entry.py"
+    probe_script.write_text(
+        "\n".join(
+            [
+                "import importlib.util, json, sys",
+                f"spec = importlib.util.spec_from_file_location('v03_check_fit_probe', {str(shadow_checkout / 'validation' / 'v03_check_fit.py')!r})",
+                "mod = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(mod)",
+                "sys.modules['__main__'] = mod",
+                "checkout, def_path = mod.prepare_entry_sys_path()",
+                "assert checkout == " + repr(str(shadow_checkout)),
+                "assert list(sys.path) == [*def_path, checkout]",
+                "assert not sys.modules['json'].__file__.startswith(checkout)",
+                "assert not sys.modules['hashlib'].__file__.startswith(checkout)",
+                "assert 'validation.v03_fit_checker' in sys.modules",
+                "for forbid in ('numpy', 'virtualgpu', 'validation.v03_approvals', 'validation.v03_artifacts', 'validation.v03_plan'):",
+                "    assert forbid not in sys.modules, forbid",
+                "print('OK')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc_probe = subprocess.run(
+        ["/usr/bin/python3", "-I", "-S", "-B", str(probe_script)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_probe.returncode == 0, proc_probe.stderr
+    assert proc_probe.stdout.strip() == "OK"
+
+    # End-to-end real -I -S -B file entry against verified repo, authorizations & deployment
+    ctx = _build_end_to_end_temp_repo(tmp_path, raw_entry=True)
+    repo: Path = ctx["repo"]  # type: ignore[assignment]
+    mat_dep_path: Path = ctx["mat_dep_path"]  # type: ignore[assignment]
+    proc_e2e = subprocess.run(
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            str(repo / "validation" / "v03_check_fit.py"),
+            "stage1",
+            "--deployment",
+            str(mat_dep_path),
+        ],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        check=False,
+    )
+    assert proc_e2e.returncode == entry.EXIT_ERROR
+    assert proc_e2e.stdout == ""
+    assert proc_e2e.stderr == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+    assert str(mat_dep_path) not in proc_e2e.stderr
+
+    # Verify full bootstrap succeeds cleanly in real -I -S -B before _run_stage_comparison
+    e2e_probe = tmp_path / "e2e_bootstrap_probe.py"
+    e2e_probe.write_text(
+        "\n".join(
+            [
+                "import importlib.util, sys",
+                f"spec = importlib.util.spec_from_file_location('v03_check_fit_e2e', {str(repo / 'validation' / 'v03_check_fit.py')!r})",
+                "mod = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(mod)",
+                "sys.modules['__main__'] = mod",
+                "seen = []",
+                "def _hook(sub, ctx):",
+                "    seen.append((sub, ctx['checkout'], set(ctx['verified_modules'].keys())))",
+                "    return mod.EXIT_PASS",
+                "mod._run_stage_comparison = _hook",
+                f"rc = mod.main(['stage1', '--deployment', {str(mat_dep_path)!r}])",
+                "assert rc == 0, rc",
+                f"assert seen == [('stage1', {str(repo)!r}, {{'validation/v03_check_fit.py', 'validation/v03_fit_checker.py'}})], seen",
+                "print('BOOTSTRAP_OK')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc_boot = subprocess.run(
+        [NO_SYMLINK_PYTHON, "-I", "-S", "-B", str(e2e_probe)],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        check=False,
+    )
+    assert proc_boot.returncode == 0, proc_boot.stderr
+    assert proc_boot.stdout.strip() == "BOOTSTRAP_OK"
+
+    # __main__ KeyboardInterrupt exits 130
+    kb_probe = tmp_path / "kb_probe.py"
+    kb_probe.write_text(
+        "\n".join(
+            [
+                "import importlib.util, sys",
+                f"spec = importlib.util.spec_from_file_location('v03_check_fit_mod', {str(entry_file)!r})",
+                "mod = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(mod)",
+                "def _raise_kb(*_a, **_kw): raise KeyboardInterrupt()",
+                "mod.prepare_entry_sys_path = _raise_kb",
+                "try:",
+                "    raise SystemExit(mod.main(['stage1', '--deployment', '/opt/v03/v03-matrix-deployment.json']))",
+                "except KeyboardInterrupt:",
+                "    raise SystemExit(mod.EXIT_INTERRUPTED) from None",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc_kb = subprocess.run(
+        ["/usr/bin/python3", "-I", "-S", "-B", str(kb_probe)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_kb.returncode == entry.EXIT_INTERRUPTED
+    assert proc_kb.stdout == ""
+    assert proc_kb.stderr == ""
