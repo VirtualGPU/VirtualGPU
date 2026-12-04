@@ -31,17 +31,36 @@ DECISIONS-11/11A, and DECISIONS-16):
   - Strict v10 Stage 1 and Stage 2 receipt schema validators (shape/semantic
     checks only; does not replace full comparison or v9 cross-checks)
 
-Formal Stage 1/2 comparison entry points and historical source R/K & R04/R05
-checks are intentionally NOT exposed in Part 1.
+Formal Stage 1/2 comparison entry points follow SCHEMAS-v10, DECISIONS-17A/19B/28/29/33:
+  - Exit codes: 0 = PASS receipt published; 1 = FAIL receipt published (only indicates
+    comparison failure when the comparison receipt has been published); 2 = CLI, bootstrap,
+    input-gate, environment, or implementation-conflict error (no receipt published);
+    130 = KeyboardInterrupt.
+  - Limitation: SIGINT arriving during CPython startup, at module line 0, or during
+    ``from __future__ import annotations`` before ``_signal.signal`` installs cannot be
+    intercepted in Python and may emit a single-line ``KeyboardInterrupt`` (no path).
 """
 
 from __future__ import annotations
 
+import _signal
+import posix
+
+
+def _early_sigint_handler(_signum: int, _frame: object) -> None:
+    posix._exit(130)
+
+
+if __name__ == "__main__":
+    _signal.signal(_signal.SIGINT, _early_sigint_handler)
+
 import _imp
+import ast
 from collections import deque
 import copy
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow as DecOverflow, ROUND_HALF_EVEN, localcontext
+import fcntl
 import hashlib
 import importlib.machinery
 import json
@@ -53,12 +72,20 @@ import secrets
 import selectors
 import signal
 import stat
+import statistics
+import struct
 import subprocess
 import sys
 import sysconfig
+import traceback
 from typing import Any, Callable
 
-from validation import v03_fit_checker as checker
+
+def _get_fit_checker() -> Any:
+    """Lazily import validation.v03_fit_checker after stdlib-only bootstrap appends checkout."""
+    from validation import v03_fit_checker as _checker
+
+    return _checker
 
 
 class CheckError(ValueError):
@@ -428,7 +455,7 @@ def parse_strict_json_bytes(
         if raw != canon:
             raise CheckError(f"{role}: non-canonical JSON bytes")
         try:
-            checker.verify_json_float_roundtrip(obj)
+            _get_fit_checker().verify_json_float_roundtrip(obj)
         except RecursionError as exc:
             raise CheckError(f"{role}: JSON nesting depth exceeded during canonical verification") from exc
         except ValueError as exc:
@@ -681,7 +708,7 @@ class VerifiedDirectory:
             except OSError:
                 pass
 
-    def __enter__(self) -> VerifiedDirectory:
+    def __enter__(self) -> "VerifiedDirectory":
         return self
 
     def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
@@ -711,7 +738,7 @@ def publish_canonical_json_once(
 
     raw = canonical_json_bytes(payload)
     try:
-        checker.verify_json_float_roundtrip(payload)
+        _get_fit_checker().verify_json_float_roundtrip(payload)
     except (ValueError, RecursionError) as exc:
         raise CheckError(f"{role}: payload failed float round-trip check") from exc
     digest = hashlib.sha256(raw).hexdigest()
@@ -2546,7 +2573,7 @@ class _CatFileBatch:
                 notes=self._cleanup_notes,
             )
 
-    def __enter__(self) -> _CatFileBatch:
+    def __enter__(self) -> "_CatFileBatch":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
@@ -3091,7 +3118,7 @@ class StrictOfflineGitReader:
             else:
                 self._release_dir_fds()
 
-    def __enter__(self) -> StrictOfflineGitReader:
+    def __enter__(self) -> "StrictOfflineGitReader":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
@@ -3764,8 +3791,10 @@ def bootstrap_checker_context(
     running_checkout = module_file[:-len(suffix)]
     validate_private_abs_path(running_checkout, label="bootstrap.running_checkout")
 
-    verify_preauth_loaded_modules(running_checkout)
     verify_default_sys_path(default_sys_path, expected_checkout=running_checkout)
+    _verify_no_validation_shadowing(running_checkout)
+    _get_fit_checker()
+    verify_preauth_loaded_modules(running_checkout)
 
     # Step 3: read initially untrusted bootstrap expectation and extract only 'git'
     env_path = f"{running_checkout}/validation/v03-fit-environment.json"
@@ -3845,12 +3874,18 @@ def bootstrap_checker_context(
         "checkout": running_checkout,
         "main_pin": main_pin,
         "head_commit": head_commit,
+        "tag_commit": tag_commit,
+        "git_pin": git_pin,
+        "env_expectation": env_obj,
         "authorizations": auths,
         "deployment": deployment,
         "public_dir": public_dir,
         "private_dir": private_dir,
         "checker_environment": checker_env,
+        "default_sys_path": list(default_sys_path),
+        "stdlib_roots": stdlib_roots,
         "checker_sys_path": checker_sys_path,
+        "tag_blobs": tag_blobs,
         "verified_modules": verified_modules,
     }
 
@@ -4263,7 +4298,7 @@ def validate_stage2_receipt(obj: Any) -> dict[str, Any]:
 
 def validate_entry_rows(rows: Any, *, family: Any, label: str) -> list[str]:
     """Standalone entry-level checks: family/source/device/split, sample_count == 30, launch_ns >= 0.0."""
-    if type(family) is not str or family not in checker.ALLOWED_FAMILIES:
+    if type(family) is not str or family not in _get_fit_checker().ALLOWED_FAMILIES:
         return [f"{label}: invalid family"]
     if type(rows) is not list or len(rows) == 0:
         return [f"{label}: expected non-empty list"]
@@ -4324,3 +4359,3578 @@ def attach_stage2_targets(stage1_rows: Any, targets: Any) -> list[dict[str, Any]
             raise CheckError(f"Candidate target[{idx}] must be a finite nonnegative float")
         row["target"] = tval
     return out
+
+
+# ---------------------------------------------------------------------------
+# Formal -I -S -B file entry, stdlib-only bootstrap & CLI (DECISIONS-17A/28)
+# ---------------------------------------------------------------------------
+
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_ERROR = 2
+EXIT_INTERRUPTED = 130
+
+PUBLIC_ERR_INVALID_ARGS = "v03_check_fit: invalid arguments"
+PUBLIC_ERR_CHECK_FAILED = "v03_check_fit: check failed"
+PUBLIC_ERR_COMPARISON_FAIL = "v03_check_fit: comparison failed"
+
+SUBCOMMAND_SPECS: dict[str, tuple[str, str]] = {
+    "stage1": ("matrix", "v03-matrix-deployment.json"),
+    "stage2": ("fit", "v03-fit-deployment.json"),
+}
+
+FAILURE_EVIDENCE_FILENAMES: dict[str, str] = {
+    "stage1": "v03-fit-stage1-failure.json",
+    "stage2": "v03-fit-stage2-failure.json",
+}
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str, str, str]:
+    """Parse strict CLI arguments: ``<stage1|stage2> --deployment <fixed-deployment-path>``."""
+    if type(argv) is not list or len(argv) != 3:
+        raise CheckError("cli: expected <stage1|stage2> --deployment <path>")
+    subcommand, flag, deployment_path = argv
+    if type(subcommand) is not str or subcommand not in SUBCOMMAND_SPECS:
+        raise CheckError("cli: unknown subcommand")
+    if type(flag) is not str or flag != "--deployment":
+        raise CheckError("cli: expected --deployment flag")
+    stage, expected_filename = SUBCOMMAND_SPECS[subcommand]
+    parts = validate_private_abs_path(deployment_path, label="cli.deployment")
+    if parts[-1] != expected_filename:
+        raise CheckError(f"cli.deployment: filename must be {expected_filename}")
+    return subcommand, stage, deployment_path
+
+
+def _resolve_running_checkout() -> str:
+    """Derive and lexically validate checkout root from ``__file__``."""
+    module_file = __file__
+    validate_private_abs_path(module_file, label="bootstrap.module_file")
+    suffix = f"/{CHECKER_ENTRY_REL_PATH}"
+    if not module_file.endswith(suffix) or len(module_file) <= len(suffix):
+        raise CheckError("bootstrap.module_file: must reside at <checkout>/validation/v03_check_fit.py")
+    return module_file[:-len(suffix)]
+
+
+PREAUTH_VALIDATION_MODULES: tuple[str, ...] = ("v03_fit_checker",)
+
+
+def _verify_no_validation_shadowing(checkout: str) -> None:
+    """Refuse validation.* / validation/__init__.* and pre-auth module shadowing (DECISIONS-33 & 33A)."""
+    co_parts = validate_private_abs_path(checkout, label="bootstrap.checkout")
+    suffixes = importlib.machinery.all_suffixes()
+    co_fd, _ = _open_dir_nofollow_parts(co_parts)
+    val_fd: int | None = None
+    try:
+        for suf in suffixes:
+            cand = f"validation{suf}"
+            try:
+                os.lstat(cand, dir_fd=co_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: lstat failed for {cand}") from exc
+            else:
+                raise CheckError(f"bootstrap.validation: shadowing entry at checkout root rejected: {cand}")
+
+        try:
+            st = os.lstat("validation", dir_fd=co_fd)
+        except OSError as exc:
+            raise CheckError("bootstrap.validation: checkout/validation directory missing") from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise CheckError("bootstrap.validation: checkout/validation must be a real directory")
+        try:
+            val_fd = os.open("validation", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=co_fd)
+        except OSError as exc:
+            raise CheckError("bootstrap.validation: checkout/validation failed no-follow open") from exc
+
+        for suf in suffixes:
+            cand_init = f"__init__{suf}"
+            try:
+                os.lstat(cand_init, dir_fd=val_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: lstat failed for validation/{cand_init}") from exc
+            else:
+                raise CheckError(
+                    f"bootstrap.validation: shadowing validation/__init__ rejected: {cand_init}"
+                )
+
+        # DECISIONS-33A §1: each pre-authorization repo module must be a single regular <name>.py
+        # with no same-name directory/entry or other import suffix (<name>.pyc, <name>.so, ...).
+        for mod_stem in PREAUTH_VALIDATION_MODULES:
+            py_name = f"{mod_stem}.py"
+            try:
+                py_st = os.lstat(py_name, dir_fd=val_fd)
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: missing pre-auth module validation/{py_name}") from exc
+            if not stat.S_ISREG(py_st.st_mode):
+                raise CheckError(
+                    f"bootstrap.validation: pre-auth module validation/{py_name} must be a regular file"
+                )
+            try:
+                os.lstat(mod_stem, dir_fd=val_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: lstat failed for validation/{mod_stem}") from exc
+            else:
+                raise CheckError(
+                    f"bootstrap.validation: shadowing directory/entry validation/{mod_stem} rejected"
+                )
+            for suf in suffixes:
+                if suf == ".py":
+                    continue
+                alt = f"{mod_stem}{suf}"
+                try:
+                    os.lstat(alt, dir_fd=val_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise CheckError(f"bootstrap.validation: lstat failed for validation/{alt}") from exc
+                else:
+                    raise CheckError(
+                        f"bootstrap.validation: shadowing pre-auth module file validation/{alt} rejected"
+                    )
+    finally:
+        if val_fd is not None:
+            try:
+                os.close(val_fd)
+            except OSError:
+                pass
+        try:
+            os.close(co_fd)
+        except OSError:
+            pass
+
+
+def prepare_entry_sys_path() -> tuple[str, list[str]]:
+    """Record -I -S -B default sys.path, verify no validation shadowing, append checkout last, then load checker."""
+    verify_isolated_startup_flags()
+    verify_no_forbidden_preauth_modules()
+    running_checkout = _resolve_running_checkout()
+    default_sys_path = list(sys.path)
+    verify_default_sys_path(default_sys_path)
+    if running_checkout in default_sys_path:
+        raise CheckError("import_paths.default_sys_path: must not contain checkout")
+    _verify_no_validation_shadowing(running_checkout)
+    sys.path.append(running_checkout)
+    _get_fit_checker()
+    return running_checkout, default_sys_path
+
+
+def _run_stage_comparison(subcommand: str, ctx: dict[str, Any]) -> int:
+    """Dispatch verified stage context to comparison logic."""
+    if subcommand == "stage1":
+        return evaluate_and_publish_stage1(ctx)
+    if subcommand == "stage2":
+        return evaluate_and_publish_stage2(ctx)
+    raise CheckError(f"entry: unknown subcommand {subcommand!r}")
+
+
+# ---------------------------------------------------------------------------
+# §3, §5, §6, §8 Producer artifact verification, historical checks & Stage 1
+# ---------------------------------------------------------------------------
+
+SOURCE_EXPECTED_COUNTS: dict[str, int] = {
+    "gb10-phase2-primary": 510,
+    "gb10-phase2-secondary": 648,
+    "gb10-v02-gemm": 648,
+    "rtx4070-m2-development": 510,
+    "rtx4070-phase1-workload": 648,
+    "rtx4070-v02-gemm": 648,
+    "gb10-v02-attention": 376,
+    "rtx4070-attention-development": 376,
+    "rtx4070-attention-holdout": 376,
+}
+
+STAGE_RUN_FILENAMES: dict[str, str] = {
+    "matrix": "v03-matrix-run.json",
+    "fit": "v03-fit-run.json",
+}
+
+STAGE_FIXED_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "matrix": (
+        "v03-fit-matrix.json",
+        "v03-fit-row-inventory.json",
+        "v03-matrix-environment-receipt.json",
+    ),
+    "fit": (
+        "v03-fit-bundle.json",
+        "v03-fit-environment-receipt.json",
+    ),
+}
+
+BUILD_RECEIPT_FILENAME = "v03-fit-build-receipt.json"
+STAGE1_RECEIPT_FILENAME = "v03-fit-stage1-receipt.json"
+STAGE2_RECEIPT_FILENAME = "v03-fit-stage2-receipt.json"
+STAGE1_PRIVATE_ENV_FILENAME = "v03-fit-stage1-private-environment.json"
+STAGE2_PRIVATE_ENV_FILENAME = "v03-fit-stage2-private-environment.json"
+
+IR_INDEX_PATH = "docs/results/analysis/v0.3-r1-speed-ir-sha256.tsv"
+IR_INDEX_SHA256 = "0e035af50243427b72bc74af85efe9061854f20928c52bef6c465dc0beadb264"
+IR_EXPECTED_COUNT = 1104
+
+HISTORICAL_AUXILIARY_NAMES: frozenset[str] = frozenset(
+    {
+        "build_list.py",
+        "copy-log.json",
+        "copy_reports.py",
+        "report-list.json",
+        "index/attention-training-inputs.json",
+        "index/fit_historical.py",
+        "index/gemm-training-inputs.json",
+    }
+)
+HISTORICAL_REPORT_COUNT = 261
+HISTORICAL_MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\s]+)$")
+
+HISTORICAL_OLD_INDEX_SHAS: dict[str, str] = {
+    "index/gemm-training-inputs.json": "c7924ebec9810b5e112e5df6d76cde48126f175d7905295734db152e2a5323ca",
+    "index/attention-training-inputs.json": "7940bd244e576fd0efe24aee96659e0bc7c8d47e83efa603aa4f3fc6bb3ec819",
+    "index/fit_historical.py": "5e59841dc99116f0109e233cf2c67f3d53e8204ffc14ffb961b33a6b9153f65e",
+}
+HISTORICAL_OLD_PROFILE_SHAS: dict[str, str] = {
+    "profiles/gb10.json": "6f4c9340e206cc60d05e7557a5acdffd2610e6778ac360ccc22faeb61bc542a1",
+    "profiles/rtx4070.json": "3bb13b7307eabb803465a05cbcd939b78a6252bb2c54f3dc761c069ac2a8ed91",
+}
+HISTORICAL_BUILDER_SHAS: dict[str, str] = {
+    "validation/baseline.py": "ba1cc7d6e1798bfdfd66158b3a1c41f0414ba5dd474b05f677fc0862fbbd8766",
+    "validation/neusight.py": "b1fc317d0357accc103bcf2bbe2b2463f08ecdccf89a91cdbfb3032c7b4e814b",
+    "validation/attention_baseline.py": "219805284419f7947da074374872b5a3cadea0827f41032e16fa7499aa7fddd9",
+}
+RG_RETRY_REPORT_REL = (
+    "reports/results/v02-rtx4070/retry-prefill-1536-session-2/gemm/sealed/"
+    "v02-rtx4070-prefill-1536-session-2.json"
+)
+RG_RETRY_REPORT_SHA256 = "d2670a0c060f85ea6808acbece7c50c2c411bcb15aa19ebdb8b01dec763efc22"
+K05_FROZEN_REVISION = "129a6f55d3dcbf5c261a8397296400f91f291fe1"
+K06_PREDICTION_ARCHIVE_SHA256 = "8d1744a806d7b45a1e2e4b86dd74a43dce3c9eca599ca3ee43a808ffc172b635"
+K06_HARNESS_COMMITS: frozenset[str] = frozenset(
+    {
+        "d42128eea58ba09d831deb6e62861b59de122bbb",
+        "42689c8f9e2a6514eab1a9e23806597bafd3a6c2",
+        "fd5c94740f7479356aa4e7e1ea8e3570c19fe1f8",
+    }
+)
+K15_FREEZE_AMENDMENT_PATH = "validation/v02-freeze-amendment.json"
+K15_FREEZE_AMENDMENT_BLOB = "f655ed69fc8b01d42d1e1b02773b55a33ca76b74"
+K15_FREEZE_AMENDMENT_INTRO = "6d007ac5074c79e7bdf8b6ee1e988867d38943c8"
+
+_OLD_INDEX_TOP_KEYS = frozenset(
+    {"features_sha256", "profile_sha256", "historical_file_sha256", "rows"}
+)
+_OLD_INDEX_ROW_KEYS = frozenset(
+    {
+        "source",
+        "device",
+        "original_split",
+        "case_id",
+        "config_id",
+        "cache",
+        "split",
+        "sample_count",
+        "measured_ns",
+        "tile",
+    }
+)
+_OLD_INDEX_TILE_KEYS = frozenset({"values", "wave_floor_ns", "waves", "launch_ns"})
+_MATRIX_ROW_KEYS = frozenset(
+    {
+        "source",
+        "device",
+        "original_split",
+        "case_id",
+        "config_id",
+        "cache",
+        "sample_count",
+        "measured_ns",
+        "tile",
+    }
+)
+_INVENTORY_ROW_KEYS = frozenset({"source", "case_id", "config_id", "cache", "report_sha256"})
+_TILE_KEYS = frozenset({"values", "wave_floor_ns", "waves", "launch_ns"})
+
+
+def _float_bits(value: float) -> bytes:
+    return struct.pack("!d", value)
+
+
+def _utc_now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _read_verified_public_json(
+    public_dir: VerifiedDirectory,
+    filename: str,
+    *,
+    expected_sha256: str | None = None,
+    role: str,
+) -> tuple[dict[str, Any], str, bytes]:
+    """Read and strictly validate a canonical JSON file from a held VerifiedDirectory."""
+    raw, actual_sha = public_dir.read_regular_file(filename, role=role)
+    if expected_sha256 is not None and actual_sha != expected_sha256:
+        raise CheckError(f"{role}: SHA-256 mismatch against bound reference")
+    obj, parsed_sha = parse_strict_json_bytes(raw, role=role, require_canonical=True)
+    if parsed_sha != actual_sha or type(obj) is not dict:
+        raise CheckError(f"{role}: expected canonical JSON object")
+    return obj, actual_sha, raw
+
+
+def verify_build_receipt(
+    public_dir: VerifiedDirectory,
+    *,
+    matrix_auth: dict[str, Any],
+    env_expectation: dict[str, Any],
+    deployment: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Verify public v03-fit-build-receipt.json and formal wheel archive SHA under input_roots.build."""
+    br_ref = validate_ref(
+        matrix_auth["build_receipt"],
+        expected_path=BUILD_RECEIPT_FILENAME,
+        label="matrix_auth.build_receipt",
+    )
+    br_obj, br_sha, _ = _read_verified_public_json(
+        public_dir,
+        BUILD_RECEIPT_FILENAME,
+        expected_sha256=br_ref["sha256"],
+        role="build_receipt",
+    )
+    _require_exact_keys(
+        br_obj,
+        frozenset({"identity", "environment_expectation", "python", "private_build_sha256"}),
+        label="build_receipt",
+    )
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if validate_identity(br_obj["identity"], label="build_receipt.identity") != expected_identity:
+        raise CheckError("build_receipt.identity: disagrees with matrix authorization identity")
+    env_ref = validate_ref(
+        br_obj["environment_expectation"],
+        expected_path=matrix_auth["environment_expectation"]["path"],
+        label="build_receipt.environment_expectation",
+    )
+    if env_ref != matrix_auth["environment_expectation"]:
+        raise CheckError("build_receipt.environment_expectation: disagrees with matrix authorization")
+    if br_obj["python"] != env_expectation["python"]:
+        raise CheckError("build_receipt.python: disagrees with tagged environment expectation")
+    if not is_sha256_hex(br_obj["private_build_sha256"]):
+        raise CheckError("build_receipt.private_build_sha256: invalid SHA-256")
+
+    formal_wheel = deployment["runtime"]["formal_wheel"]
+    build_root = deployment["input_roots"]["build"]["path"]
+    archive_path = formal_wheel["archive"]
+    if not _is_strictly_under(archive_path, build_root):
+        raise CheckError("build_receipt: formal_wheel.archive must lie inside input_roots.build")
+    _, actual_wheel_sha = read_regular_bytes(archive_path, role="formal_wheel.archive")
+    if actual_wheel_sha != expected_identity["build"]["wheel_sha256"]:
+        raise CheckError(
+            "build_receipt: formal_wheel archive SHA-256 disagrees with identity.build.wheel_sha256"
+        )
+
+    return br_obj, br_sha
+
+
+def validate_producer_environment_receipt(
+    obj: Any,
+    *,
+    expected_stage: str,
+    matrix_auth: dict[str, Any],
+    env_expectation: dict[str, Any],
+    deployment: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate public v03-{matrix,fit}-environment-receipt.json against tag expectation and deployment."""
+    if expected_stage not in ("matrix", "fit"):
+        raise CheckError("producer_environment_receipt: stage must be 'matrix' or 'fit'")
+    label = f"{expected_stage}_environment_receipt"
+    rec = _require_exact_keys(
+        obj,
+        frozenset(
+            {
+                "stage",
+                "expectation",
+                "python",
+                "numpy",
+                "libraries",
+                "openblas_version",
+                "threads",
+                "runtime_expectation_sha256",
+                "private_environment_sha256",
+            }
+        ),
+        label=label,
+    )
+    if rec["stage"] != expected_stage:
+        raise CheckError(f"{label}.stage: expected {expected_stage!r}")
+    if validate_ref(rec["expectation"], label=f"{label}.expectation") != matrix_auth["environment_expectation"]:
+        raise CheckError(f"{label}.expectation: disagrees with matrix authorization")
+    if rec["python"] != env_expectation["python"]:
+        raise CheckError(f"{label}.python: disagrees with tagged expectation")
+    if rec["numpy"] != env_expectation["numpy"]:
+        raise CheckError(f"{label}.numpy: disagrees with tagged expectation")
+    if rec["openblas_version"] != env_expectation["openblas_version"]:
+        raise CheckError(f"{label}.openblas_version: disagrees with tagged expectation")
+    if rec["threads"] != env_expectation["threads"]:
+        raise CheckError(f"{label}.threads: disagrees with tagged expectation")
+
+    libs = rec["libraries"]
+    exp_libs = env_expectation["libraries"]
+    if type(libs) is not dict or set(libs.keys()) != set(exp_libs.keys()):
+        raise CheckError(f"{label}.libraries: role set disagrees with tagged expectation")
+    for role_name, role_spec in exp_libs.items():
+        expected_sha = role_spec if role_name == "libm" else role_spec["sha256"]
+        if libs[role_name] != expected_sha:
+            raise CheckError(f"{label}.libraries.{role_name}: SHA-256 disagrees with tagged expectation")
+
+    if rec["runtime_expectation_sha256"] != deployment["runtime"]["runtime_expectation_sha256"]:
+        raise CheckError(f"{label}.runtime_expectation_sha256: disagrees with deployment")
+    if not is_sha256_hex(rec["private_environment_sha256"]):
+        raise CheckError(f"{label}.private_environment_sha256: invalid SHA-256")
+    return rec
+
+
+def load_and_verify_producer_run(
+    public_dir: VerifiedDirectory,
+    *,
+    expected_stage: str,
+    expected_auth: dict[str, Any],
+    expected_auth_ref: dict[str, str],
+    expected_deployment_sha256: str,
+    expected_run_sha256: str | None = None,
+) -> tuple[dict[str, Any], str, dict[str, str]]:
+    """Load and verify v03-{matrix,fit}-run.json and its bound started marker."""
+    if expected_stage not in STAGE_RUN_FILENAMES:
+        raise CheckError("producer_run: stage must be 'matrix' or 'fit'")
+    run_filename = STAGE_RUN_FILENAMES[expected_stage]
+    label = f"{expected_stage}_run"
+    run_obj, run_sha, _ = _read_verified_public_json(
+        public_dir,
+        run_filename,
+        expected_sha256=expected_run_sha256,
+        role=label,
+    )
+    _require_exact_keys(
+        run_obj,
+        frozenset(
+            {
+                "status",
+                "stage",
+                "timestamp_utc",
+                "identity",
+                "authorization",
+                "deployment_sha256",
+                "artifacts",
+            }
+        ),
+        label=label,
+    )
+    if run_obj["status"] != "complete":
+        raise CheckError(f"{label}.status: expected 'complete'")
+    if run_obj["stage"] != expected_stage:
+        raise CheckError(f"{label}.stage: expected {expected_stage!r}")
+    if not is_valid_utc(run_obj["timestamp_utc"]):
+        raise CheckError(f"{label}.timestamp_utc: invalid UTC timestamp")
+
+    expected_identity = extract_identity_from_auth(expected_auth)
+    if validate_identity(run_obj["identity"], label=f"{label}.identity") != expected_identity:
+        raise CheckError(f"{label}.identity: disagrees with authorization")
+    auth_ref = validate_authorization_ref(
+        run_obj["authorization"],
+        expected_path=AUTH_PATHS[expected_stage],
+        label=f"{label}.authorization",
+    )
+    if auth_ref != expected_auth_ref:
+        raise CheckError(f"{label}.authorization: disagrees with verified authorization")
+    if run_obj["deployment_sha256"] != expected_deployment_sha256:
+        raise CheckError(f"{label}.deployment_sha256: disagrees with authorization")
+
+    artifacts = run_obj["artifacts"]
+    if type(artifacts) is not list or not artifacts:
+        raise CheckError(f"{label}.artifacts: expected non-empty list")
+    marker_name = f".v03-{expected_stage}-{expected_auth_ref['sha256']}.started.json"
+    expected_paths = sorted([marker_name, *STAGE_FIXED_OUTPUTS[expected_stage]])
+    artifact_map: dict[str, str] = {}
+    actual_paths: list[str] = []
+    for item in artifacts:
+        ref = validate_ref(item, label=f"{label}.artifacts")
+        if ref["path"] in artifact_map:
+            raise CheckError(f"{label}.artifacts: duplicate artifact path")
+        artifact_map[ref["path"]] = ref["sha256"]
+        actual_paths.append(ref["path"])
+    if actual_paths != expected_paths:
+        raise CheckError(f"{label}.artifacts: paths must be sorted and match stage outputs + marker")
+
+    # Verify the bound started marker file
+    marker_obj, _, _ = _read_verified_public_json(
+        public_dir,
+        marker_name,
+        expected_sha256=artifact_map[marker_name],
+        role=f"{label}.marker",
+    )
+    _require_exact_keys(
+        marker_obj,
+        frozenset(
+            {"status", "stage", "timestamp_utc", "identity", "authorization", "deployment_sha256"}
+        ),
+        label=f"{label}.marker",
+    )
+    if marker_obj["status"] != "started":
+        raise CheckError(f"{label}.marker.status: expected 'started'")
+    if marker_obj["stage"] != expected_stage:
+        raise CheckError(f"{label}.marker.stage: expected {expected_stage!r}")
+    if not is_valid_utc(marker_obj["timestamp_utc"]):
+        raise CheckError(f"{label}.marker.timestamp_utc: invalid UTC timestamp")
+    if validate_identity(marker_obj["identity"], label=f"{label}.marker.identity") != expected_identity:
+        raise CheckError(f"{label}.marker.identity: disagrees with authorization")
+    if (
+        validate_authorization_ref(
+            marker_obj["authorization"],
+            expected_path=AUTH_PATHS[expected_stage],
+            label=f"{label}.marker.authorization",
+        )
+        != expected_auth_ref
+    ):
+        raise CheckError(f"{label}.marker.authorization: disagrees with authorization")
+    if marker_obj["deployment_sha256"] != expected_deployment_sha256:
+        raise CheckError(f"{label}.marker.deployment_sha256: disagrees with authorization")
+
+    return run_obj, run_sha, artifact_map
+
+
+def _validate_matrix_family_rows(rows: Any, *, family: str) -> list[tuple[str, str, str, str]]:
+    """Strict input-gate validation for one family's MatrixRow[] (no target allowed)."""
+    if type(rows) is not list or len(rows) != FAMILY_ROW_COUNTS[family]:
+        raise CheckError(f"matrix.families.{family}: expected {FAMILY_ROW_COUNTS[family]} rows")
+    width = FAMILY_FEATURE_WIDTH[family]
+    source_counts: dict[str, int] = {}
+    keys: list[tuple[str, str, str, str]] = []
+    prev_key: tuple[str, str, str, str] | None = None
+
+    for idx, row in enumerate(rows):
+        rec = _require_exact_keys(row, _MATRIX_ROW_KEYS, label=f"matrix.{family}[{idx}]")
+        src = rec["source"]
+        if type(src) is not str or src not in SOURCE_EXPECTED_META:
+            raise CheckError(f"matrix.{family}[{idx}].source: invalid source")
+        exp_fam, exp_dev, exp_spl = SOURCE_EXPECTED_META[src]
+        if exp_fam != family:
+            raise CheckError(f"matrix.{family}[{idx}].source: source does not belong to {family}")
+        if rec["device"] != exp_dev:
+            raise CheckError(f"matrix.{family}[{idx}].device: mismatch for source")
+        if rec["original_split"] != exp_spl:
+            raise CheckError(f"matrix.{family}[{idx}].original_split: mismatch for source")
+
+        cid = rec["case_id"]
+        cfg = rec["config_id"]
+        cache = rec["cache"]
+        if type(cid) is not str or not cid:
+            raise CheckError(f"matrix.{family}[{idx}].case_id: expected non-empty str")
+        if type(cfg) is not str or not cfg:
+            raise CheckError(f"matrix.{family}[{idx}].config_id: expected non-empty str")
+        if type(cache) is not str or cache not in ("cold", "warm"):
+            raise CheckError(f"matrix.{family}[{idx}].cache: expected 'cold' or 'warm'")
+
+        key = (src, cid, cfg, cache)
+        if prev_key is not None and key <= prev_key:
+            raise CheckError(f"matrix.{family}[{idx}]: keys must be strictly increasing without duplicates")
+        prev_key = key
+        keys.append(key)
+        source_counts[src] = source_counts.get(src, 0) + 1
+
+        if not is_exact_int(rec["sample_count"]) or rec["sample_count"] != FORMAL_SAMPLE_COUNT:
+            raise CheckError(f"matrix.{family}[{idx}].sample_count: expected int == {FORMAL_SAMPLE_COUNT}")
+        if not is_finite_float(rec["measured_ns"]) or rec["measured_ns"] <= 0.0:
+            raise CheckError(f"matrix.{family}[{idx}].measured_ns: expected positive finite float")
+
+        tile = _require_exact_keys(rec["tile"], _TILE_KEYS, label=f"matrix.{family}[{idx}].tile")
+        vals = tile["values"]
+        if type(vals) is not list or len(vals) != width:
+            raise CheckError(f"matrix.{family}[{idx}].tile.values: expected list of {width} floats")
+        for v in vals:
+            if not is_finite_float(v):
+                raise CheckError(f"matrix.{family}[{idx}].tile.values: expected finite float")
+        if not is_finite_float(tile["wave_floor_ns"]) or tile["wave_floor_ns"] <= 0.0:
+            raise CheckError(f"matrix.{family}[{idx}].tile.wave_floor_ns: expected positive finite float")
+        if not is_exact_int(tile["waves"]) or tile["waves"] <= 0:
+            raise CheckError(f"matrix.{family}[{idx}].tile.waves: expected positive int")
+        if not is_finite_float(tile["launch_ns"]) or tile["launch_ns"] < 0.0:
+            raise CheckError(f"matrix.{family}[{idx}].tile.launch_ns: expected nonnegative finite float")
+
+    expected_sources = {
+        s: c for s, c in SOURCE_EXPECTED_COUNTS.items() if SOURCE_EXPECTED_META[s][0] == family
+    }
+    if source_counts != expected_sources:
+        raise CheckError(f"matrix.families.{family}: per-source row counts disagree with registered census")
+    return keys
+
+
+def _validate_inventory_family_rows(rows: Any, *, family: str) -> list[tuple[str, str, str, str]]:
+    """Strict input-gate validation for one family's InventoryRow[] (no device/split/family)."""
+    if type(rows) is not list or len(rows) != FAMILY_ROW_COUNTS[family]:
+        raise CheckError(f"row_inventory.families.{family}: expected {FAMILY_ROW_COUNTS[family]} rows")
+    keys: list[tuple[str, str, str, str]] = []
+    prev_key: tuple[str, str, str, str] | None = None
+    for idx, row in enumerate(rows):
+        rec = _require_exact_keys(row, _INVENTORY_ROW_KEYS, label=f"row_inventory.{family}[{idx}]")
+        src = rec["source"]
+        if type(src) is not str or src not in SOURCE_EXPECTED_META or SOURCE_EXPECTED_META[src][0] != family:
+            raise CheckError(f"row_inventory.{family}[{idx}].source: invalid source for {family}")
+        cid = rec["case_id"]
+        cfg = rec["config_id"]
+        cache = rec["cache"]
+        if type(cid) is not str or not cid:
+            raise CheckError(f"row_inventory.{family}[{idx}].case_id: expected non-empty str")
+        if type(cfg) is not str or not cfg:
+            raise CheckError(f"row_inventory.{family}[{idx}].config_id: expected non-empty str")
+        if type(cache) is not str or cache not in ("cold", "warm"):
+            raise CheckError(f"row_inventory.{family}[{idx}].cache: expected 'cold' or 'warm'")
+        rshas = rec["report_sha256"]
+        if type(rshas) is not list or len(rshas) != 3 or not all(is_sha256_hex(h) for h in rshas):
+            raise CheckError(f"row_inventory.{family}[{idx}].report_sha256: expected list of 3 SHA-256 hex strings")
+        key = (src, cid, cfg, cache)
+        if prev_key is not None and key <= prev_key:
+            raise CheckError(
+                f"row_inventory.{family}[{idx}]: keys must be strictly increasing without duplicates"
+            )
+        prev_key = key
+        keys.append(key)
+    return keys
+
+
+def validate_official_matrix_and_inventory(
+    matrix_obj: Any,
+    inventory_obj: Any,
+    *,
+    matrix_auth: dict[str, Any],
+    expected_env_receipt_ref: dict[str, str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate official v03-fit-matrix.json and v03-fit-row-inventory.json input gates (§3 & §6)."""
+    mat = _require_exact_keys(
+        matrix_obj,
+        frozenset(
+            {
+                "identity",
+                "historical_inputs_sha256",
+                "fit_code_sha256",
+                "environment_receipt",
+                "families",
+            }
+        ),
+        label="matrix",
+    )
+    inv = _require_exact_keys(
+        inventory_obj,
+        frozenset({"identity", "historical_inputs_sha256", "families"}),
+        label="row_inventory",
+    )
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if validate_identity(mat["identity"], label="matrix.identity") != expected_identity:
+        raise CheckError("matrix.identity: disagrees with matrix authorization")
+    if validate_identity(inv["identity"], label="row_inventory.identity") != expected_identity:
+        raise CheckError("row_inventory.identity: disagrees with matrix authorization")
+    if mat["historical_inputs_sha256"] != HISTORICAL_INPUTS_SHA256:
+        raise CheckError("matrix.historical_inputs_sha256: mismatch")
+    if inv["historical_inputs_sha256"] != HISTORICAL_INPUTS_SHA256:
+        raise CheckError("row_inventory.historical_inputs_sha256: mismatch")
+    if mat["fit_code_sha256"] != matrix_auth["fit_code_sha256"]:
+        raise CheckError("matrix.fit_code_sha256: disagrees with matrix authorization")
+    if validate_ref(mat["environment_receipt"], label="matrix.environment_receipt") != expected_env_receipt_ref:
+        raise CheckError("matrix.environment_receipt: disagrees with matrix environment receipt")
+
+    mat_fams = _require_exact_keys(mat["families"], frozenset(EXPECTED_FAMILIES), label="matrix.families")
+    inv_fams = _require_exact_keys(
+        inv["families"], frozenset(EXPECTED_FAMILIES), label="row_inventory.families"
+    )
+    for fam in EXPECTED_FAMILIES:
+        m_keys = _validate_matrix_family_rows(mat_fams[fam], family=fam)
+        i_keys = _validate_inventory_family_rows(inv_fams[fam], family=fam)
+        if m_keys != i_keys:
+            raise CheckError(f"official.{fam}: matrix and row_inventory ordered keys disagree")
+
+    return mat, inv
+
+
+def load_and_verify_official_matrix_and_inventory(
+    public_dir: VerifiedDirectory,
+    *,
+    matrix_auth: dict[str, Any],
+    matrix_run_artifacts: dict[str, str],
+    expected_env_receipt_ref: dict[str, str],
+    expected_matrix_ref: dict[str, str] | None = None,
+    expected_inventory_ref: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], str, dict[str, Any], str]:
+    """Load official matrix and row inventory from public_dir and apply full input gates."""
+    mat_sha_exp = matrix_run_artifacts["v03-fit-matrix.json"]
+    inv_sha_exp = matrix_run_artifacts["v03-fit-row-inventory.json"]
+    if expected_matrix_ref is not None:
+        if expected_matrix_ref["path"] != "v03-fit-matrix.json" or expected_matrix_ref["sha256"] != mat_sha_exp:
+            raise CheckError("matrix: reference disagrees with matrix_run artifacts")
+    if expected_inventory_ref is not None:
+        if (
+            expected_inventory_ref["path"] != "v03-fit-row-inventory.json"
+            or expected_inventory_ref["sha256"] != inv_sha_exp
+        ):
+            raise CheckError("row_inventory: reference disagrees with matrix_run artifacts")
+    mat_obj, mat_sha, _ = _read_verified_public_json(
+        public_dir, "v03-fit-matrix.json", expected_sha256=mat_sha_exp, role="matrix"
+    )
+    inv_obj, inv_sha, _ = _read_verified_public_json(
+        public_dir, "v03-fit-row-inventory.json", expected_sha256=inv_sha_exp, role="row_inventory"
+    )
+    validate_official_matrix_and_inventory(
+        mat_obj,
+        inv_obj,
+        matrix_auth=matrix_auth,
+        expected_env_receipt_ref=expected_env_receipt_ref,
+    )
+    return mat_obj, mat_sha, inv_obj, inv_sha
+
+
+# ---------------------------------------------------------------------------
+# Independent historical input verification primitives (§3, DECISIONS-21 §1, OLD-INDEX-SCHEMA)
+# ---------------------------------------------------------------------------
+
+
+def _validate_historical_rel_path(value: Any) -> tuple[str, ...]:
+    parts = validate_repo_relative_path(value, label="historical_input")
+    for part in parts:
+        cf = part.casefold()
+        if "v03" in cf or "v0.3" in cf:
+            raise CheckError("historical_input: unapproved v0.3 path rejected")
+    return parts
+
+
+def verify_historical_manifest_and_files(
+    hist_root: str,
+    *,
+    expected_report_paths: frozenset[str] | set[str],
+) -> dict[str, bytes]:
+    """Verify SHA256SUMS digest, exact 261+7 planned names, and no-follow SHA-256 of every member."""
+    root_parts = validate_private_abs_path(hist_root, label="historical_inputs.root")
+    manifest_raw, manifest_sha = read_regular_bytes(f"{hist_root}/SHA256SUMS", role="historical_inputs.manifest")
+    if manifest_sha != HISTORICAL_INPUTS_SHA256:
+        raise CheckError("historical_inputs.manifest: SHA-256 mismatch")
+    try:
+        manifest_text = manifest_raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise CheckError("historical_inputs.manifest: non-ASCII content rejected") from exc
+
+    files: dict[str, str] = {}
+    reports: set[str] = set()
+    for line in manifest_text.splitlines():
+        m = HISTORICAL_MANIFEST_LINE_RE.fullmatch(line)
+        if m is None:
+            raise CheckError("historical_inputs.manifest: malformed line")
+        digest, rel = m.groups()
+        parts = _validate_historical_rel_path(rel)
+        if rel in files:
+            raise CheckError(f"historical_inputs.manifest: duplicate entry {rel}")
+        if parts[0] == "reports":
+            if len(parts) < 3 or parts[1] != "results" or not parts[-1].endswith(".json"):
+                raise CheckError(f"historical_inputs.manifest: invalid report path {rel}")
+            reports.add(rel)
+        files[rel] = digest
+
+    expected_all = set(expected_report_paths) | set(HISTORICAL_AUXILIARY_NAMES)
+    if len(expected_report_paths) != HISTORICAL_REPORT_COUNT:
+        raise CheckError("historical_inputs: planned report count must equal 261")
+    if reports != set(expected_report_paths) or set(files.keys()) != expected_all:
+        raise CheckError("historical_inputs.manifest: member set disagrees with independent plan")
+
+    # Verify reports/ tree has no symlink and no extra/missing regular files
+    root_fd, _ = _open_dir_nofollow_parts(root_parts)
+    try:
+        reports_fd = os.open("reports", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    except OSError as exc:
+        os.close(root_fd)
+        raise CheckError("historical_inputs: reports directory invalid or symlink") from exc
+    os.close(root_fd)
+
+    discovered_reports: set[str] = set()
+    stack: list[tuple[int, str]] = [(reports_fd, "reports")]
+    try:
+        while stack:
+            cur_fd, cur_rel = stack.pop()
+            try:
+                for entry_name in os.listdir(cur_fd):
+                    child_rel = f"{cur_rel}/{entry_name}"
+                    _validate_historical_rel_path(child_rel)
+                    st = os.lstat(entry_name, dir_fd=cur_fd)
+                    if stat.S_ISDIR(st.st_mode):
+                        sub_fd = os.open(entry_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                        stack.append((sub_fd, child_rel))
+                    elif stat.S_ISREG(st.st_mode):
+                        discovered_reports.add(child_rel)
+                    else:
+                        raise CheckError(f"historical_inputs: non-regular entry in reports: {child_rel}")
+            finally:
+                os.close(cur_fd)
+    finally:
+        for rem_fd, _ in stack:
+            try:
+                os.close(rem_fd)
+            except OSError:
+                pass
+
+    if discovered_reports != reports:
+        raise CheckError("historical_inputs: extra or missing files under reports/")
+
+    contents: dict[str, bytes] = {}
+    for rel, exp_digest in files.items():
+        raw, actual_digest = read_regular_bytes(f"{hist_root}/{rel}", role=f"historical_inputs.{rel}")
+        if actual_digest != exp_digest:
+            raise CheckError(f"historical_inputs.{rel}: SHA-256 mismatch")
+        contents[rel] = raw
+    return contents
+
+
+def verify_ir_index_and_files(
+    ir_root: str,
+    tsv_bytes: bytes,
+) -> dict[tuple[str, str, str], tuple[dict[str, Any], str]]:
+    """Verify TSV index digest, parse unique (cohort, case, config) -> sha256, and load all IR JSONs."""
+    validate_private_abs_path(ir_root, label="historical_ir.root")
+    if hashlib.sha256(tsv_bytes).hexdigest() != IR_INDEX_SHA256:
+        raise CheckError("historical_ir.index: TSV SHA-256 mismatch")
+    try:
+        lines = tsv_bytes.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise CheckError("historical_ir.index: invalid UTF-8") from exc
+    if not lines or lines[0] != "cohort\tcase\tconfiguration\tir_sha256":
+        raise CheckError("historical_ir.index: invalid header")
+
+    entries: dict[tuple[str, str, str], str] = {}
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) != 4:
+            raise CheckError("historical_ir.index: malformed row")
+        cohort, case_id, cfg_id, sha = parts
+        if not cohort or not case_id or not cfg_id or not is_sha256_hex(sha):
+            raise CheckError("historical_ir.index: invalid field in row")
+        key = (cohort, case_id, cfg_id)
+        if key in entries:
+            raise CheckError("historical_ir.index: duplicate (cohort, case, configuration)")
+        entries[key] = sha
+
+    if len(entries) != IR_EXPECTED_COUNT:
+        raise CheckError(f"historical_ir.index: expected {IR_EXPECTED_COUNT} entries, got {len(entries)}")
+
+    loaded: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = {}
+    for (cohort, case_id, cfg_id), exp_sha in entries.items():
+        rel = f"ir/{cohort}/{case_id}/{cfg_id}.json"
+        validate_repo_relative_path(rel, label="historical_ir.entry")
+        raw, actual_sha = read_regular_bytes(f"{ir_root}/{rel}", role=f"historical_ir.{rel}")
+        if actual_sha != exp_sha:
+            raise CheckError(f"historical_ir.{rel}: SHA-256 mismatch")
+        obj, _ = parse_strict_json_bytes(raw, role=f"historical_ir.{rel}", require_canonical=False)
+        if type(obj) is not dict:
+            raise CheckError(f"historical_ir.{rel}: expected JSON object")
+        loaded[(cohort, case_id, cfg_id)] = (obj, actual_sha)
+    return loaded
+
+
+def check_k05_phase2_uuids(uuids: list[Any]) -> None:
+    """Apply SCHEMAS-v10 §3 K05 order-independent Phase 2 UUID check (all truthy equal, or all falsy)."""
+    if not uuids:
+        raise CheckError("k05.uuid: expected non-empty UUID list")
+    truthy_vals = [u for u in uuids if u]
+    if not truthy_vals:
+        return
+    if len(truthy_vals) != len(uuids):
+        raise CheckError("k05.uuid: mixed truthy and falsy GPU UUIDs rejected")
+    first = truthy_vals[0]
+    for u in truthy_vals[1:]:
+        if u != first:
+            raise CheckError("k05.uuid: unequal truthy GPU UUIDs rejected")
+
+
+def check_r05_artifact_match(jit_obj: Any, ir_obj: Any) -> tuple[list[str], int, int]:
+    """Apply SCHEMAS-v10 §3 R05 artifact, TTGIR, MMA, and resource checks; return (mma_shapes, regs, shared)."""
+    if type(jit_obj) is not dict or type(ir_obj) is not dict:
+        raise CheckError("r05.artifact: expected dict for JIT and IR")
+    if jit_obj.get("status") != "ok":
+        raise CheckError("r05.artifact: JIT status must be 'ok'")
+
+    metadata = ir_obj.get("metadata")
+    resources = ir_obj.get("resources")
+    launch = ir_obj.get("launch")
+    body = ir_obj.get("body")
+    if (
+        type(metadata) is not dict
+        or type(resources) is not dict
+        or type(launch) is not dict
+        or type(body) is not dict
+    ):
+        raise CheckError("r05.artifact: malformed IR top-level sections")
+
+    ir_tc = metadata.get("toolchain")
+    ir_cfg = metadata.get("config")
+    if type(ir_tc) is not dict or type(ir_cfg) is not dict:
+        raise CheckError("r05.artifact: malformed IR metadata.toolchain/config")
+
+    if ir_tc.get("artifact_hash_version") != "2":
+        raise CheckError("r05.artifact: IR artifact_hash_version must be '2'")
+    ptx_sha = ir_tc.get("ptx_sha256")
+    if not ptx_sha:
+        raise CheckError("r05.artifact: missing or empty IR ptx_sha256")
+    ttgir_sha = ir_tc.get("ttgir_sha256")
+    if not ttgir_sha:
+        raise CheckError("r05.artifact: missing or empty IR ttgir_sha256")
+    if jit_obj.get("ttgir_sha256") != ttgir_sha:
+        raise CheckError("r05.artifact: ttgir_sha256 mismatch")
+
+    jit_tc = jit_obj.get("toolchain", {})
+    if type(jit_tc) is not dict:
+        raise CheckError("r05.artifact: JIT toolchain must be a mapping when present")
+    actual: dict[str, Any] = dict(jit_tc)
+    actual.update(jit_obj)
+    raw_grid = actual.get("grid")
+    if type(raw_grid) is not list:
+        raise CheckError("r05.artifact: JIT grid must be a list")
+    actual["grid"] = (list(raw_grid) + [1, 1])[:3]
+
+    regs = resources.get("registers_per_thread")
+    static_smem = resources.get("static_smem_bytes")
+    dyn_smem = launch.get("dynamic_smem_bytes")
+    if not is_exact_int(regs) or not is_exact_int(static_smem) or not is_exact_int(dyn_smem):
+        raise CheckError("r05.artifact: IR resource fields must be integers")
+    total_shared = static_smem + dyn_smem
+
+    expected_fields: dict[str, Any] = {
+        "artifact_hash_version": "2",
+        "ptx_sha256": ptx_sha,
+        "grid": launch.get("grid"),
+        "registers_per_thread": regs,
+        "shared_bytes": total_shared,
+        "compiler": ir_tc.get("compiler"),
+        "compiler_version": ir_tc.get("compiler_version"),
+        "assembler": ir_tc.get("assembler"),
+        "assembler_version": ir_tc.get("assembler_version"),
+        "target_sm_compiled": ir_tc.get("target_sm_compiled"),
+        "enable_fp_fusion": ir_cfg.get("enable_fp_fusion", True),
+        "ptx_options": ir_cfg.get("ptx_options") or None,
+        "disable_ptxas_opt": False,
+    }
+    for k, exp_v in expected_fields.items():
+        if k not in actual or actual[k] != exp_v or type(actual[k]) is not type(exp_v):
+            raise CheckError(f"r05.artifact: mismatch for {k}")
+
+    # Extract MMA shapes strictly from body.pipeline_loop.ops
+    pipe_loop = body.get("pipeline_loop")
+    if type(pipe_loop) is not dict or type(pipe_loop.get("ops")) is not list:
+        raise CheckError("r05.artifact: missing IR body.pipeline_loop.ops")
+    mma_set: set[str] = set()
+    for op in pipe_loop["ops"]:
+        if type(op) is dict and op.get("op") == "mma":
+            mnk = op.get("inst_mnk")
+            if type(mnk) is not list or len(mnk) != 3 or not all(is_exact_int(d) and d > 0 for d in mnk):
+                raise CheckError("r05.artifact: invalid inst_mnk on MMA op")
+            mma_set.add("x".join(str(d) for d in mnk))
+    mma_shapes = sorted(mma_set)
+    if not mma_shapes:
+        raise CheckError("r05.artifact: empty IR MMA shape list")
+    if "mma_shapes" in jit_obj:
+        jit_mma = jit_obj["mma_shapes"]
+        if type(jit_mma) is not list or not jit_mma or sorted(set(jit_mma)) != mma_shapes:
+            raise CheckError("r05.artifact: JIT mma_shapes disagrees with IR")
+
+    return mma_shapes, regs, total_shared
+
+
+def parse_old_training_index(raw_bytes: bytes, *, family: str) -> dict[str, Any]:
+    """Strictly parse index/<family>-training-inputs.json per OLD-INDEX-SCHEMA.md (exact keys)."""
+    if family not in EXPECTED_FAMILIES:
+        raise CheckError("old_index: invalid family")
+    obj, _ = parse_strict_json_bytes(raw_bytes, role=f"old_index.{family}", require_canonical=False)
+    top = _require_exact_keys(obj, _OLD_INDEX_TOP_KEYS, label=f"old_index.{family}")
+    if not is_sha256_hex(top["features_sha256"]):
+        raise CheckError(f"old_index.{family}.features_sha256: invalid SHA-256")
+    prof = _require_exact_keys(
+        top["profile_sha256"], frozenset({"rtx4070", "gb10"}), label=f"old_index.{family}.profile_sha256"
+    )
+    for dev, sha in prof.items():
+        if not is_sha256_hex(sha):
+            raise CheckError(f"old_index.{family}.profile_sha256.{dev}: invalid SHA-256")
+        if sha != HISTORICAL_OLD_PROFILE_SHAS[f"profiles/{dev}.json"]:
+            raise CheckError(f"old_index.{family}.profile_sha256.{dev}: disagrees with pinned old profile")
+    if type(top["historical_file_sha256"]) is not dict or not top["historical_file_sha256"]:
+        raise CheckError(f"old_index.{family}.historical_file_sha256: expected non-empty dict")
+    for k, v in top["historical_file_sha256"].items():
+        if type(k) is not str or not k or not is_sha256_hex(v):
+            raise CheckError(f"old_index.{family}.historical_file_sha256: invalid entry")
+        validate_repo_relative_path(k, label=f"old_index.{family}.historical_file_sha256")
+    rows = top["rows"]
+    if type(rows) is not list or not rows:
+        raise CheckError(f"old_index.{family}.rows: expected non-empty list")
+    width = FAMILY_FEATURE_WIDTH[family]
+    prev_key: tuple[str, str, str, str] | None = None
+    for idx, row in enumerate(rows):
+        rec = _require_exact_keys(row, _OLD_INDEX_ROW_KEYS, label=f"old_index.{family}.rows[{idx}]")
+        if rec["split"] != "development":
+            raise CheckError(f"old_index.{family}.rows[{idx}].split: expected 'development'")
+        if rec["cache"] not in ("warm", "cold") or rec["device"] not in ("rtx4070", "gb10"):
+            raise CheckError(f"old_index.{family}.rows[{idx}]: invalid cache or device")
+        if not is_exact_int(rec["sample_count"]) or rec["sample_count"] != FORMAL_SAMPLE_COUNT:
+            raise CheckError(f"old_index.{family}.rows[{idx}].sample_count: expected 30")
+        mns = rec["measured_ns"]
+        if not (is_finite_float(mns) or is_exact_int(mns)) or float(mns) <= 0.0:
+            raise CheckError(f"old_index.{family}.rows[{idx}].measured_ns: expected positive finite number")
+        tile = _require_exact_keys(
+            rec["tile"], _OLD_INDEX_TILE_KEYS, label=f"old_index.{family}.rows[{idx}].tile"
+        )
+        vals = tile["values"]
+        if type(vals) is not list or len(vals) != width:
+            raise CheckError(f"old_index.{family}.rows[{idx}].tile.values: wrong width")
+        for v in vals:
+            if not (is_finite_float(v) or is_exact_int(v)):
+                raise CheckError(f"old_index.{family}.rows[{idx}].tile.values: non-numeric value")
+        key = (rec["source"], rec["case_id"], rec["config_id"], rec["cache"])
+        if prev_key is not None and key <= prev_key:
+            raise CheckError(f"old_index.{family}.rows[{idx}]: rows must be strictly sorted")
+        prev_key = key
+    return top
+
+
+def reconcile_attention_launch_failed(
+    session_configs: list[dict[str, dict[str, Any]]],
+    *,
+    expected_configs: set[str] | frozenset[str],
+    expected_excluded: int | None = 40,
+) -> tuple[set[str], set[str]]:
+    """Reconcile attention eligible vs launch_failed configs across 3 sessions per DECISIONS-21 §1."""
+    if len(session_configs) != 3:
+        raise CheckError("attention.reconcile: expected exactly 3 sessions")
+    eligible: set[str] = set()
+    excluded: set[str] = set()
+    for cfg_id in sorted(expected_configs):
+        statuses = []
+        for sess in session_configs:
+            entry_obj = sess.get(cfg_id, {"status": "missing"})
+            if type(entry_obj) is not dict:
+                raise CheckError(f"attention.reconcile: invalid config record for {cfg_id}")
+            st = entry_obj.get("status")
+            if st not in ("ok", "launch_failed"):
+                raise CheckError(f"attention.reconcile: disallowed status {st!r} for {cfg_id}")
+            statuses.append(st)
+        if len(set(statuses)) != 1:
+            raise CheckError(f"attention.reconcile: inconsistent status across sessions for {cfg_id}")
+        if statuses[0] == "ok":
+            eligible.add(cfg_id)
+        else:
+            excluded.add(cfg_id)
+    if expected_excluded is not None and len(excluded) != expected_excluded:
+        raise CheckError(
+            f"attention.reconcile: expected {expected_excluded} launch_failed configs, got {len(excluded)}"
+        )
+    return eligible, excluded
+
+
+HISTORICAL_SOURCE_SPECS: dict[str, dict[str, Any]] = {
+    "rtx4070-m2-development": {
+        "family": "gemm",
+        "history_key": "rtx4070-m2-development",
+        "warm_dir": "reports/results/m2",
+        "cold_dir": "reports/results/m2/clean-cold",
+        "seal": None,
+        "ir_cohort": None,
+        "device": "rtx4070",
+        "original_split": "development",
+        "cases_count": 9,
+    },
+    "rtx4070-phase1-workload": {
+        "family": "gemm",
+        "history_key": "rtx4070-phase1-workload-holdout",
+        "report_dir": "reports/results/holdout-sealed",
+        "seal": "holdout-seal",
+        "ir_cohort": None,
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "gb10-phase2-primary": {
+        "family": "gemm",
+        "history_key": "gb10-phase2-primary",
+        "report_dir": "reports/results/phase2-gb10/primary/sealed",
+        "seal": "phase2-gb10-seal",
+        "seal_prefix": "primary/sealed/",
+        "ir_cohort": None,
+        "device": "gb10",
+        "original_split": "development",
+        "cases_count": 9,
+    },
+    "gb10-phase2-secondary": {
+        "family": "gemm",
+        "history_key": "gb10-phase2-secondary",
+        "report_dir": "reports/results/phase2-gb10/secondary/sealed",
+        "seal": "phase2-gb10-seal",
+        "seal_prefix": "secondary/sealed/",
+        "ir_cohort": None,
+        "device": "gb10",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "rtx4070-v02-gemm": {
+        "family": "gemm",
+        "history_key": "v02-rtx4070-gemm",
+        "report_dir": "reports/results/v02-rtx4070/gemm/sealed",
+        "seal": "v02-rtx4070-gemm-seal",
+        "ir_cohort": "rtx4070-gemm",
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "gb10-v02-gemm": {
+        "family": "gemm",
+        "history_key": "v02-gb10-gemm",
+        "report_dir": "reports/results/v02-gb10/gemm/sealed",
+        "seal": "v02-gb10-gemm-seal",
+        "ir_cohort": "gb10-gemm",
+        "device": "gb10",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "rtx4070-attention-development": {
+        "family": "attention",
+        "history_key": "rtx4070-phase4-development",
+        "report_dir": "reports/results/attention-fde371d/development",
+        "seal": None,
+        "ir_cohort": None,
+        "device": "rtx4070",
+        "original_split": "development",
+        "cases_count": 8,
+    },
+    "rtx4070-attention-holdout": {
+        "family": "attention",
+        "history_key": "rtx4070-phase4-v02-holdout",
+        "report_dir": "reports/results/attention-fde371d/holdout-sealed",
+        "seal": "attention-holdout-seal",
+        "ir_cohort": "rtx4070-attention",
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "cases_count": 8,
+    },
+    "gb10-v02-attention": {
+        "family": "attention",
+        "history_key": "v02-gb10-attention",
+        "report_dir": "reports/results/v02-gb10/attention/sealed",
+        "seal": "v02-gb10-attention-seal",
+        "ir_cohort": "gb10-attention",
+        "device": "gb10",
+        "original_split": "holdout",
+        "cases_count": 8,
+    },
+}
+
+_V02_SEAL_PATHS: dict[str, str] = {
+    "v02-rtx4070-gemm-seal": "validation/v02-rtx4070-gemm-seal.json",
+    "v02-gb10-gemm-seal": "validation/v02-gb10-gemm-seal.json",
+    "v02-gb10-attention-seal": "validation/v02-gb10-attention-seal.json",
+    "attention-holdout-seal": "validation/attention-holdout-seal.json",
+}
+_V02_RETRY_PATH = "validation/v02-rtx4070-gemm-retry.json"
+
+
+def _parse_json_blob(raw: bytes, *, role: str) -> dict[str, Any]:
+    obj, _ = parse_strict_json_bytes(raw, role=role, require_canonical=False)
+    if type(obj) is not dict:
+        raise CheckError(f"{role}: expected JSON object")
+    return obj
+
+
+def _verify_k09_k10_v02_seals_and_retry(
+    seals: dict[str, dict[str, Any]],
+    seal_shas: dict[str, str],
+    retry_obj: dict[str, Any],
+    retry_sha: str,
+    freeze_obj: dict[str, Any],
+    plan_shas: dict[str, str],
+) -> None:
+    """Apply K09 seal state/receipt checks and K10 RG retry linkage checks (§3)."""
+    cohort_map = {
+        "rtx4070-gemm": ("v02-rtx4070-gemm-seal", "v02-gemm-holdout", False),
+        "gb10-gemm": ("v02-gb10-gemm-seal", "v02-gemm-holdout", False),
+        "gb10-attention": ("v02-gb10-attention-seal", "v02-attention-holdout", False),
+        "rtx4070-attention": ("attention-holdout-seal", "attention-suite", True),
+    }
+    if not is_valid_utc(freeze_obj.get("recorded_utc")):
+        raise CheckError("k15.freeze: invalid recorded_utc")
+    for f_key in ("aot_index_sha256", "binary_sha256", "fit_sha256", "prediction_archive_sha256"):
+        if not is_sha256_hex(freeze_obj.get(f_key)):
+            raise CheckError(f"k15.freeze: invalid {f_key}")
+    cohorts = freeze_obj.get("cohort_inputs")
+    if type(cohorts) is not dict or set(cohorts.keys()) != set(cohort_map.keys()):
+        raise CheckError("k15.freeze: cohort_inputs keys mismatch")
+
+    for cohort_name, (seal_key, manifest_key, is_legacy_ra) in cohort_map.items():
+        c_meta = cohorts[cohort_name]
+        if type(c_meta) is not dict:
+            raise CheckError(f"k15.freeze.{cohort_name}: expected dict")
+        if not is_sha256_hex(c_meta.get("profile_sha256")):
+            raise CheckError(f"k15.freeze.{cohort_name}: invalid profile_sha256")
+        seal = seals[seal_key]
+        if not is_legacy_ra and seal.get("profile_sha256") != c_meta.get("profile_sha256"):
+            raise CheckError(f"k15.freeze.{cohort_name}: seal profile_sha256 disagrees with freeze")
+        if c_meta.get("seal_sha256") != seal_shas[seal_key]:
+            raise CheckError(f"k09.{cohort_name}: seal SHA disagrees with freeze amendment")
+        if seal.get("manifest_sha256") != c_meta.get("manifest_sha256"):
+            raise CheckError(f"k09.{cohort_name}: seal manifest_sha256 disagrees with freeze")
+        if c_meta.get("manifest_sha256") != plan_shas[manifest_key]:
+            raise CheckError(f"k09.{cohort_name}: manifest_sha256 disagrees with tagged plan/suite")
+        if seal.get("pending") or seal.get("protocol_failures_without_report"):
+            raise CheckError(f"k09.{cohort_name}: pending or unreported protocol failure rejected")
+
+        reports = seal.get("reports")
+        if type(reports) is not dict or not reports:
+            raise CheckError(f"k09.{cohort_name}: missing seal reports")
+        for rname, rec in reports.items():
+            if type(rec) is not dict:
+                raise CheckError(f"k09.{cohort_name}.{rname}: invalid receipt")
+            if rec.get("status", "complete") != "complete":
+                raise CheckError(f"k09.{cohort_name}.{rname}: receipt status not complete")
+            st = rec.get("status", "complete" if is_legacy_ra else None)
+            blk = rec.get("complete_blocks", 10 if is_legacy_ra else None)
+            if st != "complete" or not is_exact_int(blk) or blk != 10:
+                raise CheckError(f"k09.{cohort_name}.{rname}: incomplete receipt blocks/status")
+            if not is_sha256_hex(rec.get("sha256")) or not is_valid_utc(rec.get("timestamp_utc")):
+                raise CheckError(f"k09.{cohort_name}.{rname}: invalid receipt sha256 or timestamp_utc")
+
+    # K10: verify RG retry linkage to v02-rtx4070-gemm-seal
+    rg_seal = seals["v02-rtx4070-gemm-seal"]
+    failed_reports = rg_seal.get("failed_reports", {})
+    if type(failed_reports) is not dict:
+        raise CheckError("k10.rg: seal failed_reports must be dict")
+    orig_report = retry_obj.get("original_report")
+    if orig_report != "v02-rtx4070-prefill-1536-session-2.json":
+        raise CheckError("k10.rg: unexpected retry original_report")
+    if retry_obj.get("case_id") != "v02-rtx4070-prefill-1536" or retry_obj.get("session") != 2:
+        raise CheckError("k10.rg: unexpected retry case_id/session")
+    if retry_obj.get("order_seed") != 102 or retry_obj.get("retry_attempt") != 1:
+        raise CheckError("k10.rg: unexpected retry order_seed/attempt")
+    if retry_obj.get("manifest_sha256") != rg_seal.get("manifest_sha256"):
+        raise CheckError("k10.rg: retry manifest_sha256 disagrees with seal")
+    if retry_obj.get("profile_sha256") != rg_seal.get("profile_sha256"):
+        raise CheckError("k10.rg: retry profile_sha256 disagrees with seal")
+    if retry_obj.get("aot_sha256") != rg_seal.get("aot_sha256_by_case", {}).get("v02-rtx4070-prefill-1536"):
+        raise CheckError("k10.rg: retry aot_sha256 disagrees with seal")
+    if not is_sha256_hex(retry_obj.get("original_seal_sha256")):
+        raise CheckError("k10.rg: invalid retry original_seal_sha256")
+    if (
+        not is_sha256_hex(retry_obj.get("wave_boundary_sha256"))
+        or retry_obj.get("wave_boundary_sha256") != rg_seal.get("wave_boundary_sha256")
+    ):
+        raise CheckError("k10.rg: retry wave_boundary_sha256 disagrees with seal")
+    if type(retry_obj.get("capture_revision")) is not str or not retry_obj["capture_revision"]:
+        raise CheckError("k10.rg: invalid retry capture_revision")
+    orig_rec = retry_obj.get("original_receipt")
+    eff_rec = retry_obj.get("retry_receipt")
+    if type(orig_rec) is not dict or type(eff_rec) is not dict:
+        raise CheckError("k10.rg: missing original_receipt or retry_receipt")
+    if orig_rec.get("status") != "protocol_failed" or orig_rec.get("sha256") != retry_obj.get("retry_of_sha256"):
+        raise CheckError("k10.rg: original_receipt must record protocol_failed matching retry_of_sha256")
+    failed_entries = failed_reports.get(orig_report)
+    if (
+        type(failed_entries) is not list
+        or not failed_entries
+        or type(failed_entries[0]) is not dict
+        or type(failed_entries[0].get("receipt")) is not dict
+        or failed_entries[0]["receipt"].get("status") != "protocol_failed"
+        or failed_entries[0]["receipt"].get("sha256") != orig_rec.get("sha256")
+        or failed_entries[0]["receipt"].get("timestamp_utc") != orig_rec.get("timestamp_utc")
+    ):
+        raise CheckError("k09.rg: seal failed_reports disagrees with retry original_receipt")
+    if (
+        eff_rec.get("status") != "complete"
+        or not is_exact_int(eff_rec.get("complete_blocks"))
+        or eff_rec.get("complete_blocks") != 10
+        or eff_rec.get("sha256") != RG_RETRY_REPORT_SHA256
+    ):
+        raise CheckError("k10.rg: retry_receipt incomplete or SHA mismatch")
+    if not is_valid_utc(orig_rec.get("timestamp_utc")) or not is_valid_utc(eff_rec.get("timestamp_utc")):
+        raise CheckError("k10.rg: invalid receipt timestamp_utc")
+    if eff_rec["timestamp_utc"] <= orig_rec["timestamp_utc"]:
+        raise CheckError("k10.rg: retry_receipt timestamp must be strictly later than original_receipt")
+    if rg_seal["reports"].get(orig_report, {}).get("sha256") != RG_RETRY_REPORT_SHA256:
+        raise CheckError("k10.rg: seal effective receipt SHA disagrees with retry_receipt")
+    if not is_sha256_hex(retry_sha):
+        raise CheckError("k10.rg: invalid retry file SHA")
+
+
+def load_historical_git_evidence(
+    checkout: str,
+    *,
+    git_pin: dict[str, Any],
+    tag_commit: str,
+) -> dict[str, Any]:
+    """Read and verify all public historical Git metadata (K15, seals, retry, plans, profiles, TSV)."""
+    with StrictOfflineGitReader(checkout, git_pin=git_pin) as reader:
+        # K15: v0.2-final annotated tag + freeze amendment immutable addition on pinned main
+        reader.verify_k15_v02_tag_ref()
+        freeze_intro, freeze_raw, _ = reader.verify_immutable_first_parent_addition(
+            K15_FREEZE_AMENDMENT_PATH
+        )
+        if freeze_intro != K15_FREEZE_AMENDMENT_INTRO:
+            raise CheckError("k15.v02_freeze_amendment: introduction commit mismatch")
+        freeze_tree_entry = reader.tree_entry_at_commit(reader.main_pin, K15_FREEZE_AMENDMENT_PATH)
+        if freeze_tree_entry is None or freeze_tree_entry[1] != K15_FREEZE_AMENDMENT_BLOB:
+            raise CheckError("k15.v02_freeze_amendment: blob OID mismatch")
+        freeze_obj = _parse_json_blob(freeze_raw, role="k15.v02_freeze_amendment")
+
+        build_meta = freeze_obj.get("build")
+        if (
+            type(build_meta) is not dict
+            or build_meta.get("commit") != K15_V02_TAG_COMMIT
+            or build_meta.get("dirty") is not False
+            or build_meta.get("result_class") != "formal"
+            or freeze_obj.get("tag") != "v0.2-final"
+            or freeze_obj.get("tag_object") != K15_V02_TAG_OBJECT
+            or freeze_obj.get("draws") != 32
+            or freeze_obj.get("seed") != 17
+            or freeze_obj.get("pair_margin") != 0.05
+        ):
+            raise CheckError("k15.v02_freeze_amendment: formal metadata mismatch")
+
+        frozen_fit_raw, _ = reader.read_blob_at_commit(reader.main_pin, "validation/v02-frozen-fit.json")
+        frozen_fit_obj = _parse_json_blob(frozen_fit_raw, role="k15.v02_frozen_fit")
+
+        for builder_path, exp_sha in HISTORICAL_BUILDER_SHAS.items():
+            _, tag_bsha = reader.read_blob_at_commit(tag_commit, builder_path)
+            _, v02_bsha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, builder_path)
+            if tag_bsha != exp_sha or v02_bsha != exp_sha:
+                raise CheckError(f"k15.builder.{builder_path}: SHA-256 mismatch")
+
+        old_profiles: dict[str, dict[str, Any]] = {}
+        for dev, old_prof_path in (("gb10", "profiles/gb10.json"), ("rtx4070", "profiles/rtx4070.json")):
+            raw_p, actual_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, old_prof_path)
+            if actual_sha != HISTORICAL_OLD_PROFILE_SHAS[old_prof_path]:
+                raise CheckError(f"k15.old_profile.{old_prof_path}: SHA-256 mismatch")
+            old_profiles[dev] = _parse_json_blob(raw_p, role=f"k15.old_profile.{dev}")
+
+        v03_profiles: dict[str, dict[str, Any]] = {}
+        for dev, (prof_path, exp_sha) in APPROVED_PROFILES.items():
+            raw_p, actual_sha = reader.read_blob_at_commit(tag_commit, prof_path)
+            if actual_sha != exp_sha:
+                raise CheckError(f"v03_profile.{dev}: SHA-256 mismatch")
+            v03_profiles[dev] = _parse_json_blob(raw_p, role=f"v03_profile.{dev}")
+
+        history_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/v03-holdout-history.json")
+        history_obj = _parse_json_blob(history_raw, role="v03_holdout_history")
+
+        tsv_bytes, tsv_sha = reader.read_blob_at_commit(tag_commit, IR_INDEX_PATH)
+        if tsv_sha != IR_INDEX_SHA256:
+            raise CheckError("historical_ir.index: tagged TSV SHA-256 mismatch")
+
+        p2_aot_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/phase2_aot.py")
+        if K05_FROZEN_REVISION.encode("ascii") not in p2_aot_raw:
+            raise CheckError("k05.phase2_aot: frozen_revision constant mismatch")
+
+        p2_seal_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/phase2-gb10-seal.json")
+        p1_seal_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/holdout-seal.json")
+        seals: dict[str, dict[str, Any]] = {
+            "phase2-gb10-seal": _parse_json_blob(p2_seal_raw, role="phase2_gb10_seal"),
+            "holdout-seal": _parse_json_blob(p1_seal_raw, role="holdout_seal"),
+        }
+        seal_shas: dict[str, str] = {}
+        for skey, spath in _V02_SEAL_PATHS.items():
+            v02_raw, v02_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, spath)
+            main_raw, main_sha = reader.read_blob_at_commit(reader.main_pin, spath)
+            if v02_raw != main_raw or v02_sha != main_sha:
+                raise CheckError(f"k15.seal.{skey}: v0.2 tag and pinned main bytes differ")
+            seals[skey] = _parse_json_blob(v02_raw, role=f"seal.{skey}")
+            seal_shas[skey] = v02_sha
+
+        retry_v02_raw, retry_v02_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, _V02_RETRY_PATH)
+        retry_main_raw, _ = reader.read_blob_at_commit(reader.main_pin, _V02_RETRY_PATH)
+        if retry_v02_raw != retry_main_raw:
+            raise CheckError("k15.retry: v0.2 tag and pinned main bytes differ")
+        retry_obj = _parse_json_blob(retry_v02_raw, role="v02_rtx4070_gemm_retry")
+
+        plans: dict[str, dict[str, Any]] = {}
+        plan_shas: dict[str, str] = {}
+        for pkey, ppath in (
+            ("v02-gemm-holdout", "validation/v02-gemm-holdout.json"),
+            ("v02-attention-holdout", "validation/v02-attention-holdout.json"),
+            ("attention-suite", "validation/attention-suite.json"),
+        ):
+            praw, psha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, ppath)
+            plans[pkey] = _parse_json_blob(praw, role=f"plan.{pkey}")
+            plan_shas[pkey] = psha
+
+    _verify_k09_k10_v02_seals_and_retry(seals, seal_shas, retry_obj, retry_v02_sha, freeze_obj, plan_shas)
+
+    return {
+        "freeze": freeze_obj,
+        "frozen_fit": frozen_fit_obj,
+        "old_profiles": old_profiles,
+        "v03_profiles": v03_profiles,
+        "history": history_obj,
+        "ir_tsv_bytes": tsv_bytes,
+        "seals": seals,
+        "seal_shas": seal_shas,
+        "retry": retry_obj,
+        "plans": plans,
+        "plan_shas": plan_shas,
+    }
+
+
+def build_expected_historical_report_plan(git_ev: dict[str, Any]) -> dict[str, Any]:
+    """Independently derive all 261 planned historical report paths and sealed report SHA bindings."""
+    history = git_ev["history"]
+    seals = git_ev["seals"]
+    expected_paths: set[str] = set()
+    sealed_shas: dict[str, str] = {}
+    source_cases: dict[str, dict[str, Any]] = {}
+    report_slots: dict[tuple[str, str, str], list[str]] = {}
+
+    ATTENTION_SHAPE_FIELDS = ("batch", "query_heads", "kv_heads", "seq_len", "head_dim", "causal")
+    for src, spec in HISTORICAL_SOURCE_SPECS.items():
+        fam = spec["family"]
+        h_entry = history.get(fam, {}).get(spec["history_key"])
+        if type(h_entry) is not dict or type(h_entry.get("cases")) is not dict:
+            raise CheckError(f"historical_plan.{src}: missing public history cases")
+        cases_dict = h_entry["cases"]
+        if len(cases_dict) != spec["cases_count"]:
+            raise CheckError(
+                f"historical_plan.{src}: expected {spec['cases_count']} cases, got {len(cases_dict)}"
+            )
+        source_cases[src] = cases_dict
+
+        if src == "rtx4070-m2-development":
+            for cid in sorted(cases_dict.keys()):
+                for regime, rdir in (("warm", spec["warm_dir"]), ("cold", spec["cold_dir"])):
+                    slots = [f"{rdir}/{cid}-session-{n}.json" for n in (1, 2, 3)]
+                    report_slots[(src, cid, regime)] = slots
+                    expected_paths.update(slots)
+        else:
+            rdir = spec["report_dir"]
+            seal_key = spec["seal"]
+            seal_prefix = spec.get("seal_prefix", "")
+            if spec["ir_cohort"] is not None and seal_key is not None:
+                aot_map = seals[seal_key].get("aot_sha256_by_case")
+                if (
+                    type(aot_map) is not dict
+                    or set(aot_map.keys()) != set(cases_dict.keys())
+                    or not all(is_sha256_hex(v) for v in aot_map.values())
+                ):
+                    raise CheckError(f"k09.{src}: seal aot_sha256_by_case keys/SHAs disagree with cases")
+                expected_seal_report_keys = {
+                    f"{seal_prefix}{cid}-session-{n}.json"
+                    for cid in cases_dict
+                    for n in (1, 2, 3)
+                }
+                if set(seals[seal_key].get("reports", {}).keys()) != expected_seal_report_keys:
+                    raise CheckError(f"k09.{src}: seal reports keys disagree with expected case sessions")
+            for cid in sorted(cases_dict.keys()):
+                slots: list[str] = []
+                for n in (1, 2, 3):
+                    basename = f"{cid}-session-{n}.json"
+                    if src == "rtx4070-v02-gemm" and cid == "v02-rtx4070-prefill-1536" and n == 2:
+                        rel = RG_RETRY_REPORT_REL
+                        sealed_shas[rel] = RG_RETRY_REPORT_SHA256
+                    else:
+                        rel = f"{rdir}/{basename}"
+                        if seal_key is not None:
+                            s_entry = seals[seal_key].get("reports", {}).get(f"{seal_prefix}{basename}")
+                            if type(s_entry) is not dict or not is_sha256_hex(s_entry.get("sha256")):
+                                raise CheckError(f"historical_plan.{src}: missing seal SHA for {basename}")
+                            sealed_shas[rel] = s_entry["sha256"]
+                    slots.append(rel)
+                    expected_paths.add(rel)
+                for regime in ("warm", "cold"):
+                    report_slots[(src, cid, regime)] = slots
+
+    if len(expected_paths) != HISTORICAL_REPORT_COUNT:
+        raise CheckError(
+            f"historical_plan: expected {HISTORICAL_REPORT_COUNT} unique report paths, got {len(expected_paths)}"
+        )
+    return {
+        "expected_report_paths": frozenset(expected_paths),
+        "sealed_shas": sealed_shas,
+        "source_cases": source_cases,
+        "report_slots": report_slots,
+    }
+
+
+def load_and_verify_historical_inputs(
+    hist_root: str,
+    ir_root: str,
+    git_ev: dict[str, Any],
+) -> dict[str, Any]:
+    """Verify 268-member historical manifest, old indexes, sealed report SHAs, and 1,104 IR files."""
+    plan = build_expected_historical_report_plan(git_ev)
+    contents = verify_historical_manifest_and_files(
+        hist_root,
+        expected_report_paths=plan["expected_report_paths"],
+    )
+    for aux_rel, exp_sha in HISTORICAL_OLD_INDEX_SHAS.items():
+        if hashlib.sha256(contents[aux_rel]).hexdigest() != exp_sha:
+            raise CheckError(f"historical_inputs.{aux_rel}: SHA-256 mismatch against pinned index")
+    for rep_rel, exp_sha in plan["sealed_shas"].items():
+        if hashlib.sha256(contents[rep_rel]).hexdigest() != exp_sha:
+            raise CheckError(f"historical_inputs.{rep_rel}: SHA-256 disagrees with public seal/retry")
+
+    old_indexes = {
+        "gemm": parse_old_training_index(contents["index/gemm-training-inputs.json"], family="gemm"),
+        "attention": parse_old_training_index(
+            contents["index/attention-training-inputs.json"], family="attention"
+        ),
+    }
+    ir_entries = verify_ir_index_and_files(ir_root, git_ev["ir_tsv_bytes"])
+    return {
+        "plan": plan,
+        "contents": contents,
+        "old_indexes": old_indexes,
+        "ir_entries": ir_entries,
+    }
+
+
+_GEMM_CFG_RE = re.compile(
+    r"^m([1-9][0-9]*)n([1-9][0-9]*)k([1-9][0-9]*)-w([1-9][0-9]*)-s([1-9][0-9]*)-g([1-9][0-9]*)$"
+)
+_ATTN_CFG_RE = re.compile(
+    r"^m([1-9][0-9]*)n([1-9][0-9]*)-w([1-9][0-9]*)-s([1-9][0-9]*)$"
+)
+
+
+def _decode_gemm_cfg_id(cfg_id: str) -> tuple[list[int], int, int, int]:
+    m = _GEMM_CFG_RE.fullmatch(cfg_id)
+    if m is None:
+        raise CheckError(f"historical.gemm: invalid config_id {cfg_id!r}")
+    bm, bn, bk, w, s, g = (int(x) for x in m.groups())
+    return [bm, bn, bk], w, s, g
+
+
+def _decode_attn_cfg_id(cfg_id: str) -> tuple[int, int, int, int]:
+    m = _ATTN_CFG_RE.fullmatch(cfg_id)
+    if m is None:
+        raise CheckError(f"historical.attention: invalid config_id {cfg_id!r}")
+    bm, bn, w, s = (int(x) for x in m.groups())
+    return bm, bn, w, s
+
+
+def _check_cache_control_probe(probe: Any, *, label: str) -> None:
+    """K14 cache_control_ns: exact {'warm', 'cold'} non-empty positive finite vectors with median(cold) > median(warm)."""
+    if type(probe) is not dict or set(probe.keys()) != {"warm", "cold"}:
+        raise CheckError(f"{label}: missing or invalid cache_control_ns")
+    warm = probe.get("warm")
+    cold = probe.get("cold")
+    if type(warm) is not list or not warm or type(cold) is not list or not cold:
+        raise CheckError(f"{label}: empty warm/cold cache_control_ns")
+    for vec in (warm, cold):
+        for v in vec:
+            if not (is_finite_float(v) or is_exact_int(v)) or float(v) <= 0.0:
+                raise CheckError(f"{label}: non-positive or non-finite cache_control_ns sample")
+    if statistics.median(float(x) for x in cold) <= statistics.median(float(x) for x in warm):
+        raise CheckError(f"{label}: cold probe median must exceed warm probe median")
+
+
+def _extract_session_samples(
+    report_obj: dict[str, Any],
+    *,
+    eligible_configs: set[str] | frozenset[str],
+    regimes: tuple[str, ...],
+    label: str,
+) -> dict[tuple[str, str], list[float]]:
+    """Extract unique (config_id, cache, block 0..9) finite positive samples for selected regimes (R01)."""
+    raw_samples = report_obj.get("samples")
+    if type(raw_samples) is not list or not raw_samples:
+        raise CheckError(f"{label}: missing or empty samples list")
+    grid: dict[tuple[str, str], dict[int, float]] = {}
+    regime_set = set(regimes)
+    for item in raw_samples:
+        if type(item) is not dict:
+            raise CheckError(f"{label}: sample entry must be dict")
+        cache = item.get("cache")
+        if cache not in regime_set:
+            continue
+        cfg = item.get("config_id")
+        if cfg not in eligible_configs:
+            raise CheckError(f"{label}: unexpected config_id in selected regime samples")
+        blk = item.get("block")
+        if not is_exact_int(blk) or blk < 0 or blk >= 10:
+            raise CheckError(f"{label}: sample block must be int in 0..9")
+        val = item.get("latency_ns")
+        if not (is_finite_float(val) or is_exact_int(val)) or float(val) <= 0.0:
+            raise CheckError(f"{label}: sample latency must be positive finite number")
+        key = (cfg, cache)
+        per_blk = grid.setdefault(key, {})
+        if blk in per_blk:
+            raise CheckError(f"{label}: duplicate sample block for {key}")
+        per_blk[blk] = float(val)
+
+    out: dict[tuple[str, str], list[float]] = {}
+    for cfg in eligible_configs:
+        for reg in regimes:
+            per_blk = grid.get((cfg, reg))
+            if per_blk is None or len(per_blk) != 10:
+                raise CheckError(f"{label}: missing blocks for ({cfg}, {reg})")
+            out[(cfg, reg)] = [per_blk[b] for b in range(10)]
+    return out
+
+
+def _legacy_tile_numeric_equal(computed: dict[str, Any], indexed: dict[str, Any], *, label: str) -> None:
+    """R04 numeric equality check against bound old index (allows 0 / 0.0 / -0.0 numeric equality)."""
+    if int(computed["waves"]) != int(indexed["waves"]):
+        raise CheckError(f"{label}: legacy waves replay mismatch")
+    for k in ("wave_floor_ns", "launch_ns"):
+        if float(computed[k]) != float(indexed[k]):
+            raise CheckError(f"{label}: legacy {k} replay mismatch")
+    c_vals = computed["values"]
+    i_vals = indexed["values"]
+    if len(c_vals) != len(i_vals):
+        raise CheckError(f"{label}: legacy feature width mismatch")
+    for j, (cv, iv) in enumerate(zip(c_vals, i_vals)):
+        if float(cv) != float(iv):
+            raise CheckError(f"{label}: legacy feature[{j}] replay mismatch")
+
+
+def reconstruct_reference_from_verified_inputs(
+    git_ev: dict[str, Any],
+    loaded_hist: dict[str, Any],
+) -> dict[str, Any]:
+    """Independently execute R01-R07 & K01-K14 across all 9 historical sources and rebuild 3,612 + 1,128 rows."""
+    fc = _get_fit_checker()
+    plan = loaded_hist["plan"]
+    contents: dict[str, bytes] = loaded_hist["contents"]
+    old_indexes = loaded_hist["old_indexes"]
+    ir_entries: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = loaded_hist["ir_entries"]
+    seals = git_ev["seals"]
+    plans = git_ev["plans"]
+    old_profiles = git_ev["old_profiles"]
+    v03_profiles = git_ev["v03_profiles"]
+    history = git_ev["history"]
+
+    # Index bound old training rows by (source, case_id, config_id, cache)
+    old_row_maps: dict[str, dict[tuple[str, str, str, str], dict[str, Any]]] = {}
+    for fam in EXPECTED_FAMILIES:
+        rmap: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for r in old_indexes[fam]["rows"]:
+            rmap[(r["source"], r["case_id"], r["config_id"], r["cache"])] = r
+        old_row_maps[fam] = rmap
+
+    # Parse all 261 reports strictly once and compute effective SHA-256
+    parsed_reports: dict[str, tuple[dict[str, Any], str]] = {}
+    for rel in plan["expected_report_paths"]:
+        raw = contents[rel]
+        sha = hashlib.sha256(raw).hexdigest()
+        obj = _parse_json_blob(raw, role=f"historical_report.{rel}")
+        parsed_reports[rel] = (obj, sha)
+
+    gemm_rows: list[dict[str, Any]] = []
+    attn_rows: list[dict[str, Any]] = []
+    gemm_inv: dict[tuple[str, str, str, str], list[str]] = {}
+    attn_inv: dict[tuple[str, str, str, str], list[str]] = {}
+
+    # Shared K05 Phase 2 UUID pool (54 reports across P2D & P2H) and K11 IR global session/UUID trackers
+    p2_uuids: list[Any] = []
+    p2_session_ids: set[str] = set()
+    ir_session_ids: set[str] = set()
+    ir_device_uuids: dict[str, str] = {}
+    seen_old_keys: dict[str, set[tuple[str, str, str, str]]] = {"gemm": set(), "attention": set()}
+
+    # Pre-index attention suite cases by case_id for AD & RA
+    attn_suite = plans["attention-suite"]
+    suite_cases_by_id: dict[str, dict[str, Any]] = {}
+    for cobj in attn_suite.get("cases", []):
+        if type(cobj) is dict and type(cobj.get("case_id")) is str:
+            suite_cases_by_id[cobj["case_id"]] = cobj
+
+    v02_attn_plan = plans["v02-attention-holdout"]
+    rtx_attn_dev = v02_attn_plan.get("devices", {}).get("rtx4070")
+    if (
+        type(rtx_attn_dev) is not dict
+        or rtx_attn_dev.get("manifest_sha256") != git_ev["plan_shas"]["attention-suite"]
+        or rtx_attn_dev.get("seal_sha256") != git_ev["seal_shas"]["attention-holdout-seal"]
+        or set(rtx_attn_dev.get("case_ids", [])) != set(plan["source_cases"]["rtx4070-attention-holdout"].keys())
+    ):
+        raise CheckError("r07.v02_attn_manifest: rtx4070 suite/seal/case_ids reference mismatch")
+    v02_attn_cfgs: set[str] = {
+        cobj["config_id"]
+        for cobj in v02_attn_plan.get("configs", [])
+        if type(cobj) is dict and type(cobj.get("config_id")) is str
+    }
+    gb10_attn_cases_by_id: dict[str, dict[str, Any]] = {}
+    for cobj in v02_attn_plan.get("devices", {}).get("gb10", {}).get("cases", []):
+        if type(cobj) is dict and type(cobj.get("case_id")) is str:
+            gb10_attn_cases_by_id[cobj["case_id"]] = cobj
+
+    # R04 (DECISIONS-41 E1): every old-training-source report read for a family must appear
+    # in that family's historical_file_sha256 under its historical key (member path without
+    # leading "reports/") with equal SHA-256; missing or cross-family report keys are rejected.
+    # Non-report keys (manifests, session hashes, AOT IR, captures) are allowed if valid
+    # relative paths with lowercase 64-hex SHA-256 values.
+    _OLD_TRAINING_SOURCES: dict[str, frozenset[str]] = {
+        "gemm": frozenset(
+            {
+                "rtx4070-m2-development",
+                "rtx4070-phase1-workload",
+                "gb10-phase2-primary",
+                "gb10-phase2-secondary",
+            }
+        ),
+        "attention": frozenset({"rtx4070-attention-development"}),
+    }
+    old_source_report_keys: dict[str, set[str]] = {"gemm": set(), "attention": set()}
+    for (slot_src, _slot_cid, _slot_reg), slot_paths in plan["report_slots"].items():
+        for fam_name, src_set in _OLD_TRAINING_SOURCES.items():
+            if slot_src in src_set:
+                for sp in slot_paths:
+                    if not sp.startswith("reports/"):
+                        raise CheckError(f"r04.{fam_name}: unexpected report path prefix {sp!r}")
+                    old_source_report_keys[fam_name].add(sp[len("reports/") :])
+
+    for fam_name in ("gemm", "attention"):
+        other_fam = "attention" if fam_name == "gemm" else "gemm"
+        h_map = old_indexes[fam_name]["historical_file_sha256"]
+        if type(h_map) is not dict or not h_map:
+            raise CheckError(f"r04.{fam_name}.historical_file_sha256: empty mapping")
+        for h_rel, h_sha in h_map.items():
+            if type(h_rel) is not str or not h_rel or not is_sha256_hex(h_sha):
+                raise CheckError(f"r04.{fam_name}.historical_file_sha256: invalid entry")
+            validate_repo_relative_path(h_rel, label=f"r04.{fam_name}.historical_file_sha256")
+            if h_rel in old_source_report_keys[other_fam]:
+                raise CheckError(
+                    f"r04.{fam_name}.historical_file_sha256: cross-family report key {h_rel!r} rejected"
+                )
+        for rep_key in sorted(old_source_report_keys[fam_name]):
+            if rep_key not in h_map:
+                raise CheckError(
+                    f"r04.{fam_name}.historical_file_sha256: missing required report key {rep_key!r}"
+                )
+            member_rel = f"reports/{rep_key}"
+            if member_rel not in contents:
+                raise CheckError(
+                    f"r04.{fam_name}.historical_file_sha256: required report {member_rel!r} not loaded"
+                )
+            if hashlib.sha256(contents[member_rel]).hexdigest() != h_map[rep_key]:
+                raise CheckError(f"r04.{fam_name}.historical_file_sha256: SHA mismatch for {rep_key}")
+
+    v02_gemm_plan = plans["v02-gemm-holdout"]
+    v02_gemm_cfgs: dict[str, dict[str, Any]] = {}
+    for cobj in v02_gemm_plan.get("configs", []):
+        if type(cobj) is dict and type(cobj.get("config_id")) is str:
+            v02_gemm_cfgs[cobj["config_id"]] = cobj
+
+    ATTENTION_SHAPE_FIELDS = ("batch", "query_heads", "kv_heads", "seq_len", "head_dim", "causal")
+    for src, spec in HISTORICAL_SOURCE_SPECS.items():
+        fam = spec["family"]
+        dev = spec["device"]
+        spl = spec["original_split"]
+        cases_dict = plan["source_cases"][src]
+        h_entry = history[fam][spec["history_key"]]
+        expected_manifest_sha = h_entry.get("manifest_sha256")
+        v03_prof = v03_profiles[dev]
+        old_prof = old_profiles[dev]
+        target_rows = gemm_rows if fam == "gemm" else attn_rows
+        target_inv = gemm_inv if fam == "gemm" else attn_inv
+
+        is_old = src in (
+            "rtx4070-m2-development",
+            "rtx4070-phase1-workload",
+            "gb10-phase2-primary",
+            "gb10-phase2-secondary",
+            "rtx4070-attention-development",
+        )
+        is_ir = spec["ir_cohort"] is not None
+
+        # Per-source attention launch_failed counter (DECISIONS-21 §1: 40 excluded configs per attention cohort)
+        attn_excluded_total = 0
+        src_start_count = len(target_rows)
+        m2_regime_counts: dict[str, int] = {"warm": 0, "cold": 0}
+
+        for cid in sorted(cases_dict.keys()):
+            # M2 has separate warm & clean-cold directories; all other sources share one 3-session trio per case
+            regime_groups: list[tuple[tuple[str, ...], list[str]]] = (
+                [
+                    (("warm",), plan["report_slots"][(src, cid, "warm")]),
+                    (("cold",), plan["report_slots"][(src, cid, "cold")]),
+                ]
+                if src == "rtx4070-m2-development"
+                else [(("warm", "cold"), plan["report_slots"][(src, cid, "warm")])]
+            )
+
+            m2_case_gpu_kernel_ref: tuple[Any, Any, Any] | None = None
+            m2_sids: set[str] = set()
+            for regimes, slot_paths in regime_groups:
+                reps = [parsed_reports[p][0] for p in slot_paths]
+                rep_shas = [parsed_reports[p][1] for p in slot_paths]
+                seal_key = spec["seal"]
+                seal_obj = seals[seal_key] if seal_key is not None else None
+                seal_prefix = spec.get("seal_prefix", "")
+
+                # Source-specific K01..K14 report-level checks
+                m2_regime_proto_ref: tuple[Any, ...] | None = None
+                p1_proto_ref: tuple[Any, ...] | None = None
+                for ordinal, (rep, rpath) in enumerate(zip(reps, slot_paths), start=1):
+                    if rep.get("case_id") != cid:
+                        raise CheckError(f"historical.{src}.{cid}: report case_id mismatch")
+                    proto = rep.get("protocol")
+                    if type(proto) is not dict:
+                        raise CheckError(f"historical.{src}.{cid}: missing protocol dict")
+
+                    if src == "rtx4070-m2-development":
+                        # K01 & K02
+                        if rep.get("split") != "development" or rep.get("manifest_sha256") != expected_manifest_sha:
+                            raise CheckError(f"k01.m2.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"k01.m2.{cid}: shape mismatch")
+                        sid = rep.get("session_id")
+                        if not sid or sid in m2_sids:
+                            raise CheckError(f"k01.m2.{cid}: missing or duplicate session_id")
+                        m2_sids.add(sid)
+                        m2_gk = (rep.get("gpu"), rep.get("software"), rep.get("kernel_sha256"))
+                        if m2_case_gpu_kernel_ref is None:
+                            m2_case_gpu_kernel_ref = m2_gk
+                        elif m2_gk != m2_case_gpu_kernel_ref:
+                            raise CheckError(f"k01.m2.{cid}: inconsistent GPU, software, or kernel_sha256 across sessions")
+                        cstates = proto.get("cache_states", ("warm", "cold"))
+                        if cstates is None or not set(regimes).issubset(set(cstates)):
+                            raise CheckError(f"k02.m2.{cid}: protocol.cache_states missing requested regime")
+                        if proto.get("blocks") != 10:
+                            raise CheckError(f"k02.m2.{cid}: protocol.blocks != 10")
+                        if regimes == ("cold",):
+                            l2b = proto.get("l2_bytes")
+                            evb = proto.get("eviction_bytes")
+                            if (
+                                proto.get("cold_flush") != "read_cg"
+                                or not is_exact_int(l2b)
+                                or not is_exact_int(evb)
+                                or evb < 2 * l2b
+                            ):
+                                raise CheckError(f"k02.m2.{cid}: invalid cold eviction policy")
+                        m2_reg_sig = (
+                            proto.get("clock_policy"),
+                            proto.get("timer"),
+                            proto.get("l2_bytes"),
+                            proto.get("eviction_bytes") if regimes == ("cold",) else None,
+                        )
+                        if m2_regime_proto_ref is None:
+                            m2_regime_proto_ref = m2_reg_sig
+                        elif m2_reg_sig != m2_regime_proto_ref:
+                            raise CheckError(f"k02.m2.{cid}: inconsistent session protocol metadata within regime")
+
+                    elif src == "rtx4070-phase1-workload":
+                        # K03 & K04
+                        assert seal_obj is not None
+                        bname = rpath.rsplit("/", 1)[-1]
+                        s_rec = seal_obj["reports"].get(bname, {})
+                        if rep.get("timestamp_utc") != s_rec.get("timestamp_utc"):
+                            raise CheckError(f"k03.p1.{cid}: report timestamp_utc disagrees with seal")
+                        if rep.get("split") != "holdout" or rep.get("manifest_sha256") != seal_obj.get("manifest_sha256"):
+                            raise CheckError(f"k03.p1.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("manifest_sha256") != expected_manifest_sha:
+                            raise CheckError(f"k03.p1.{cid}: manifest_sha256 disagrees with novelty history")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"r03.p1.{cid}: shape mismatch")
+                        p_sig = (
+                            rep.get("gpu"),
+                            rep.get("kernel_sha256"),
+                            proto.get("clock_policy"),
+                            proto.get("timer"),
+                            proto.get("l2_bytes"),
+                            proto.get("eviction_bytes"),
+                        )
+                        if p1_proto_ref is None:
+                            p1_proto_ref = p_sig
+                        elif p_sig != p1_proto_ref:
+                            raise CheckError(f"k04.p1.{cid}: inconsistent session protocol/GPU metadata")
+
+                    elif src in ("gb10-phase2-primary", "gb10-phase2-secondary"):
+                        # K05, K06, K07
+                        assert seal_obj is not None
+                        if seal_obj.get("device") != "GB10":
+                            raise CheckError("k05.p2: seal device must be GB10")
+                        bname = rpath.rsplit("/", 1)[-1]
+                        s_rec = seal_obj["reports"].get(f"{seal_prefix}{bname}", {})
+                        if rep.get("timestamp_utc") != s_rec.get("timestamp_utc"):
+                            raise CheckError(f"k05.{src}.{cid}: timestamp_utc disagrees with seal")
+                        if rep.get("split") != spl or rep.get("manifest_sha256") != expected_manifest_sha:
+                            raise CheckError(f"k05.{src}.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"k05.{src}.{cid}: shape mismatch")
+                        expected_cohort = "primary" if src == "gb10-phase2-primary" else "secondary"
+                        if rep.get("cohort") != expected_cohort:
+                            raise CheckError(f"k05.{src}.{cid}: report cohort mismatch (expected {expected_cohort!r})")
+                        if rep.get("frozen_revision") != K05_FROZEN_REVISION:
+                            raise CheckError(f"k05.{src}.{cid}: frozen_revision mismatch")
+                        gpu = rep.get("gpu")
+                        if type(gpu) is not dict or "uuid" not in gpu or gpu.get("arch") != "sm_121":
+                            raise CheckError(f"k05.{src}.{cid}: invalid GPU dict or arch != sm_121")
+                        p2_uuids.append(gpu["uuid"])
+                        sid = rep.get("session_id")
+                        if not sid or sid in p2_session_ids:
+                            raise CheckError(f"k05.{src}.{cid}: missing or duplicate session_id")
+                        p2_session_ids.add(sid)
+                        if rep.get("prediction_archive_sha256") != K06_PREDICTION_ARCHIVE_SHA256:
+                            raise CheckError(f"k06.{src}.{cid}: prediction_archive_sha256 mismatch")
+                        r_src = rep.get("source")
+                        if type(r_src) is not dict or r_src.get("commit") not in K06_HARNESS_COMMITS:
+                            raise CheckError(f"k06.{src}.{cid}: source.commit not in registered harness commits")
+                        l2b = proto.get("l2_bytes")
+                        evb = proto.get("eviction_bytes")
+                        tw = proto.get("thermal_warmup_seconds")
+                        if (
+                            proto.get("order_seed") != 100 + ordinal
+                            or proto.get("blocks") != 10
+                            or proto.get("cache_states") != ["warm", "cold"]
+                            or proto.get("timer") != "cuda_graph_single_launch"
+                            or rep.get("complete_blocks") != 10
+                            or proto.get("cold_flush") != "read_cg"
+                            or not is_exact_int(l2b)
+                            or l2b <= 0
+                            or not is_exact_int(evb)
+                            or evb < max(3 * l2b, 128 * 1024 * 1024)
+                            or not (is_finite_float(tw) or is_exact_int(tw))
+                            or float(tw) < 60.0
+                        ):
+                            raise CheckError(f"k07.{src}.{cid}: protocol check failed")
+
+                    elif src == "rtx4070-attention-development":
+                        # K08
+                        if rep.get("split") != "development" or rep.get("manifest_sha256") != git_ev["plan_shas"]["attention-suite"]:
+                            raise CheckError(f"k08.ad.{cid}: split or suite SHA mismatch")
+                        ad_case_obj = suite_cases_by_id[cid]
+                        exp_ad_shape = [ad_case_obj[k] for k in ATTENTION_SHAPE_FIELDS]
+                        exp_ad_workload = {k: ad_case_obj[k] for k in ATTENTION_SHAPE_FIELDS}
+                        if ad_case_obj.get("seq_len") != cases_dict[cid] or rep.get("shape") != exp_ad_shape:
+                            raise CheckError(f"k08.ad.{cid}: shape mismatch")
+                        if rep.get("workload") != exp_ad_workload:
+                            raise CheckError(f"k08.ad.{cid}: workload mismatch")
+                        tw = proto.get("thermal_warmup_seconds")
+                        if (
+                            proto.get("order_seed") != 100 + ordinal
+                            or proto.get("blocks") != 10
+                            or proto.get("cache_states") != ["warm", "cold"]
+                            or proto.get("timer") != "cuda_graph_single_launch"
+                            or not (is_finite_float(tw) or is_exact_int(tw))
+                            or float(tw) < 2.0
+                        ):
+                            raise CheckError(f"k08.ad.{cid}: seed/blocks/warmup check failed")
+
+                    elif is_ir:
+                        # K11, K12, K13, K14
+                        assert seal_obj is not None
+                        is_legacy_ra = src == "rtx4070-attention-holdout"
+                        bname = rpath.rsplit("/", 1)[-1]
+                        s_rec = (
+                            git_ev["retry"]["retry_receipt"]
+                            if rpath == RG_RETRY_REPORT_REL
+                            else seal_obj["reports"].get(bname, {})
+                        )
+                        if rep.get("timestamp_utc") != s_rec.get("timestamp_utc"):
+                            raise CheckError(f"k11.{src}.{cid}: timestamp_utc disagrees with receipt")
+                        if rep.get("split") != "holdout" or rep.get("manifest_sha256") != seal_obj.get("manifest_sha256"):
+                            raise CheckError(f"k11.{src}.{cid}: split or manifest_sha256 mismatch")
+                        if fam == "attention":
+                            ir_case_obj = (
+                                gb10_attn_cases_by_id[cid]
+                                if src == "gb10-v02-attention"
+                                else suite_cases_by_id[cid]
+                            )
+                            exp_ir_shape = [ir_case_obj[k] for k in ATTENTION_SHAPE_FIELDS]
+                            if ir_case_obj.get("seq_len") != cases_dict[cid] or rep.get("shape") != exp_ir_shape:
+                                raise CheckError(f"k11.{src}.{cid}: shape mismatch")
+                        elif rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"k11.{src}.{cid}: shape mismatch")
+                        if rep.get("aot_sha256") != seal_obj.get("aot_sha256_by_case", {}).get(cid):
+                            raise CheckError(f"k11.{src}.{cid}: aot_sha256 disagrees with seal")
+                        gpu = rep.get("gpu")
+                        exp_arch = "sm_89" if dev == "rtx4070" else "sm_121"
+                        if type(gpu) is not dict or gpu.get("arch") != exp_arch or not gpu.get("uuid"):
+                            raise CheckError(f"k11.{src}.{cid}: invalid GPU arch or empty uuid")
+                        prev_uuid = ir_device_uuids.setdefault(dev, gpu["uuid"])
+                        if gpu["uuid"] != prev_uuid:
+                            raise CheckError(f"k11.{src}.{cid}: inconsistent per-device GPU UUID")
+                        sid = rep.get("session_id")
+                        if not sid or sid in ir_session_ids:
+                            raise CheckError(f"k11.{src}.{cid}: duplicate or missing session_id")
+                        ir_session_ids.add(sid)
+
+                        if is_legacy_ra:
+                            # K08 & K13
+                            exp_ra_workload = {k: suite_cases_by_id[cid][k] for k in ATTENTION_SHAPE_FIELDS}
+                            if rep.get("workload") != exp_ra_workload:
+                                raise CheckError(f"k08.ra.{cid}: workload mismatch")
+                            if rep.get("kernel_key") != seal_obj.get("kernel_key"):
+                                raise CheckError(f"k13.ra.{cid}: kernel_key disagrees with seal")
+                            if rep.get("complete_blocks", 10) != 10 or rep.get("collection_status", "complete") != "complete":
+                                raise CheckError(f"k13.ra.{cid}: incomplete report")
+                        else:
+                            # K12
+                            if rep.get("source") != seal_obj.get("source"):
+                                raise CheckError(f"k12.{src}.{cid}: source disagrees with seal")
+                            if rep.get("profile_sha256") != seal_obj.get("profile_sha256"):
+                                raise CheckError(f"k12.{src}.{cid}: profile_sha256 disagrees with seal")
+                            if rep.get("complete_blocks") != 10 or rep.get("collection_status") != "complete":
+                                raise CheckError(f"k14.{src}.{cid}: incomplete modern report")
+
+                        # K14
+                        l2b = proto.get("l2_bytes")
+                        evb = proto.get("eviction_bytes")
+                        tw = proto.get("thermal_warmup_seconds")
+                        if (
+                            proto.get("order_seed") != 100 + ordinal
+                            or proto.get("blocks") != 10
+                            or proto.get("cache_states") != ["warm", "cold"]
+                            or proto.get("timer") != "cuda_graph_single_launch"
+                            or proto.get("cold_flush") != "read_cg"
+                            or not is_exact_int(l2b)
+                            or l2b <= 0
+                            or not is_exact_int(evb)
+                            or evb < max(3 * l2b, 128 * 1024 * 1024)
+                            or (
+                                dev == "gb10"
+                                and (not (is_finite_float(tw) or is_exact_int(tw)) or float(tw) < 60.0)
+                            )
+                        ):
+                            raise CheckError(f"k14.{src}.{cid}: protocol policy failed")
+                        _check_cache_control_probe(rep.get("cache_control_ns"), label=f"k14.{src}.{cid}")
+
+                # Determine eligible & excluded configs across the 3 sessions
+                rep_cfgs = [r.get("configs") for r in reps]
+                if any(type(rc) is not dict for rc in rep_cfgs):
+                    raise CheckError(f"historical.{src}.{cid}: missing configs mapping")
+                all_cfg_ids = set().union(*(rc.keys() for rc in rep_cfgs))
+                if fam == "attention":
+                    # Per-case reconciliation via reconcile_attention_launch_failed (N4); cohort total checked below
+                    case_elig, case_excl = reconcile_attention_launch_failed(
+                        rep_cfgs,
+                        expected_configs=all_cfg_ids,
+                        expected_excluded=None,
+                    )
+                    attn_excluded_total += len(case_excl)
+                    if is_ir:
+                        for ex_cfg in case_excl:
+                            if ex_cfg not in v02_attn_cfgs:
+                                raise CheckError(f"k14.{src}.{cid}.{ex_cfg}: excluded config not in attention manifest")
+                            if (spec["ir_cohort"], cid, ex_cfg) not in ir_entries:
+                                raise CheckError(f"r05.{src}.{cid}.{ex_cfg}: excluded config absent from IR index")
+                    eligible_cfgs = case_elig
+                else:
+                    eligible_cfgs = set()
+                    for cfg_id in sorted(all_cfg_ids):
+                        sts = [rc.get(cfg_id, {"status": "missing"}).get("status") for rc in rep_cfgs]
+                        if len(set(sts)) != 1:
+                            raise CheckError(f"historical.{src}.{cid}.{cfg_id}: inconsistent status across sessions")
+                        if sts[0] == "ok":
+                            eligible_cfgs.add(cfg_id)
+
+                # Extract 30 samples per (config_id, regime)
+                per_sess = [
+                    _extract_session_samples(
+                        rep,
+                        eligible_configs=eligible_cfgs,
+                        regimes=regimes,
+                        label=f"historical.{src}.{cid}.s{i}",
+                    )
+                    for i, rep in enumerate(reps, start=1)
+                ]
+
+                for cfg_id in sorted(eligible_cfgs):
+                    jits = [rc[cfg_id] for rc in rep_cfgs]
+                    if src == "rtx4070-phase1-workload":
+                        for jit_s in jits:
+                            if jit_s.get("artifact_hash_version") != "2" or not jit_s.get("ptx_sha256"):
+                                raise CheckError(f"k04.p1.{cid}.{cfg_id}: invalid JIT artifact hash metadata")
+
+                    if fam == "gemm":
+                        tile_dims, nw, ns, gm = _decode_gemm_cfg_id(cfg_id)
+                        shape = cases_dict[cid]
+                        if is_ir:
+                            ir_key = (spec["ir_cohort"], cid, cfg_id)
+                            if ir_key not in ir_entries:
+                                raise CheckError(f"r05.{src}.{cid}.{cfg_id}: missing IR entry")
+                            ir_obj, _ = ir_entries[ir_key]
+                            mma_shapes, regs, smem = check_r05_artifact_match(jits[0], ir_obj)
+                            for jit_s in jits[1:]:
+                                check_r05_artifact_match(jit_s, ir_obj)
+                            if cfg_id not in v02_gemm_cfgs:
+                                raise CheckError(f"k14.{src}.{cid}.{cfg_id}: config not in v02-gemm-holdout manifest")
+                            mcfg = v02_gemm_cfgs[cfg_id]
+                            if (
+                                mcfg.get("tile") != tile_dims
+                                or mcfg.get("num_warps") != nw
+                                or mcfg.get("num_stages") != ns
+                                or mcfg.get("group_m") != gm
+                            ):
+                                raise CheckError(f"r05.{src}.{cid}.{cfg_id}: manifest config mismatch")
+                        else:
+                            mma_shapes = jits[0].get("mma_shapes")
+                            regs = jits[0].get("registers_per_thread")
+                            smem = jits[0].get("shared_bytes")
+                            for jit_s in jits:
+                                if jit_s.get("mma_shapes") != ["16x8x16"]:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: mma_shapes must be ['16x8x16']")
+                                r_s = jit_s.get("registers_per_thread")
+                                s_s = jit_s.get("shared_bytes")
+                                if not is_exact_int(r_s) or not is_exact_int(s_s):
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                                if r_s != regs or s_s != smem:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: inconsistent resources across sessions")
+                        cfg_dict = {
+                            "tile": tile_dims,
+                            "num_warps": nw,
+                            "num_stages": ns,
+                            "group_m": gm,
+                            "registers_per_thread": regs,
+                            "shared_bytes": smem,
+                            "mma_shapes": mma_shapes,
+                        }
+                        for reg in regimes:
+                            s30 = per_sess[0][(cfg_id, reg)] + per_sess[1][(cfg_id, reg)] + per_sess[2][(cfg_id, reg)]
+                            med = float(statistics.median(s30))
+                            if is_old:
+                                old_rec = old_row_maps["gemm"].get((src, cid, cfg_id, reg))
+                                if old_rec is None:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old GEMM index")
+                                seen_old_keys["gemm"].add((src, cid, cfg_id, reg))
+                                if float(old_rec["measured_ns"]) != med:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
+                                old_tile = fc.gemm_tile_features(shape, cfg_dict, old_prof, reg)
+                                _legacy_tile_numeric_equal(
+                                    old_tile, old_rec["tile"], label=f"r04.{src}.{cid}.{cfg_id}.{reg}"
+                                )
+                            new_tile = fc.gemm_tile_features(shape, cfg_dict, v03_prof, reg)
+                            row_key = (src, cid, cfg_id, reg)
+                            target_rows.append(
+                                {
+                                    "source": src,
+                                    "device": dev,
+                                    "original_split": spl,
+                                    "case_id": cid,
+                                    "config_id": cfg_id,
+                                    "cache": reg,
+                                    "sample_count": FORMAL_SAMPLE_COUNT,
+                                    "measured_ns": med,
+                                    "tile": new_tile,
+                                }
+                            )
+                            target_inv[row_key] = list(rep_shas)
+                            if src == "rtx4070-m2-development":
+                                m2_regime_counts[reg] += 1
+                    else:
+                        bm, bn, nw, ns = _decode_attn_cfg_id(cfg_id)
+                        case_obj = (
+                            gb10_attn_cases_by_id[cid]
+                            if src == "gb10-v02-attention"
+                            else suite_cases_by_id[cid]
+                        )
+                        if is_ir:
+                            if cfg_id not in v02_attn_cfgs:
+                                raise CheckError(f"k14.{src}.{cid}.{cfg_id}: config not in v02-attention-holdout manifest")
+                            ir_key = (spec["ir_cohort"], cid, cfg_id)
+                            if ir_key not in ir_entries:
+                                raise CheckError(f"r05.{src}.{cid}.{cfg_id}: missing IR entry")
+                            ir_obj, _ = ir_entries[ir_key]
+                            mma_shapes, regs, smem = check_r05_artifact_match(jits[0], ir_obj)
+                            for jit_s in jits[1:]:
+                                check_r05_artifact_match(jit_s, ir_obj)
+                        else:
+                            mma_shapes = ["16x8x16"]
+                            regs = jits[0].get("registers_per_thread")
+                            smem = jits[0].get("shared_bytes")
+                            for jit_s in jits:
+                                r_s = jit_s.get("registers_per_thread")
+                                s_s = jit_s.get("shared_bytes")
+                                if not is_exact_int(r_s) or not is_exact_int(s_s):
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                                if r_s != regs or s_s != smem:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: inconsistent resources across sessions")
+                        cfg_dict = {
+                            "block_m": bm,
+                            "block_n": bn,
+                            "num_warps": nw,
+                            "num_stages": ns,
+                            "registers_per_thread": regs,
+                            "shared_bytes": smem,
+                            "mma_shapes": mma_shapes,
+                        }
+                        for reg in regimes:
+                            s30 = per_sess[0][(cfg_id, reg)] + per_sess[1][(cfg_id, reg)] + per_sess[2][(cfg_id, reg)]
+                            med = float(statistics.median(s30))
+                            if is_old:
+                                old_rec = old_row_maps["attention"].get((src, cid, cfg_id, reg))
+                                if old_rec is None:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old attention index")
+                                seen_old_keys["attention"].add((src, cid, cfg_id, reg))
+                                if float(old_rec["measured_ns"]) != med:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
+                                old_tile = fc.attention_tile_features(case_obj, cfg_dict, old_prof, reg)
+                                _legacy_tile_numeric_equal(
+                                    old_tile, old_rec["tile"], label=f"r04.{src}.{cid}.{cfg_id}.{reg}"
+                                )
+                            new_tile = fc.attention_tile_features(case_obj, cfg_dict, v03_prof, reg)
+                            row_key = (src, cid, cfg_id, reg)
+                            target_rows.append(
+                                {
+                                    "source": src,
+                                    "device": dev,
+                                    "original_split": spl,
+                                    "case_id": cid,
+                                    "config_id": cfg_id,
+                                    "cache": reg,
+                                    "sample_count": FORMAL_SAMPLE_COUNT,
+                                    "measured_ns": med,
+                                    "tile": new_tile,
+                                }
+                            )
+                            target_inv[row_key] = list(rep_shas)
+                            if src == "rtx4070-m2-development":
+                                m2_regime_counts[reg] += 1
+
+        if fam == "attention" and attn_excluded_total != 40:
+            raise CheckError(
+                f"attention.reconcile.{src}: expected 40 launch_failed configs, got {attn_excluded_total}"
+            )
+        src_row_count = len(target_rows) - src_start_count
+        expected_src_rows = {
+            "rtx4070-m2-development": 510,
+            "rtx4070-phase1-workload": 648,
+            "gb10-phase2-primary": 510,
+            "gb10-phase2-secondary": 648,
+            "rtx4070-v02-gemm": 648,
+            "gb10-v02-gemm": 648,
+            "rtx4070-attention-development": 376,
+            "rtx4070-attention-holdout": 376,
+            "gb10-v02-attention": 376,
+        }[src]
+        if src_row_count != expected_src_rows:
+            raise CheckError(
+                f"r01.{src}: reconstructed {src_row_count} rows, expected {expected_src_rows}"
+            )
+        if src == "rtx4070-m2-development" and (
+            m2_regime_counts["warm"] != 255 or m2_regime_counts["cold"] != 255
+        ):
+            raise CheckError(
+                f"r02.m2: expected 255 warm and 255 cold rows, got {m2_regime_counts}"
+            )
+
+    # R04 reverse check: old indexes must not contain any extra rows beyond reconstructed old-source rows
+    for fam_name in ("gemm", "attention"):
+        extra_old = set(old_row_maps[fam_name].keys()) - seen_old_keys[fam_name]
+        if extra_old:
+            raise CheckError(
+                f"r04.{fam_name}: old training index contains {len(extra_old)} unexpected extra row(s)"
+            )
+
+    # K05: order-independent UUID check across all 54 Phase 2 reports
+    if len(p2_uuids) != 54:
+        raise CheckError(f"k05.uuid: expected 54 Phase 2 reports, got {len(p2_uuids)}")
+    check_k05_phase2_uuids(p2_uuids)
+
+    gemm_rows.sort(key=_row_key_tuple)
+    attn_rows.sort(key=_row_key_tuple)
+    if len(gemm_rows) != FAMILY_ROW_COUNTS["gemm"] or len(attn_rows) != FAMILY_ROW_COUNTS["attention"]:
+        raise CheckError(
+            f"historical_reference: reconstructed row counts ({len(gemm_rows)}, {len(attn_rows)}) "
+            f"disagree with registered totals ({FAMILY_ROW_COUNTS['gemm']}, {FAMILY_ROW_COUNTS['attention']})"
+        )
+    return {
+        "families": {"gemm": gemm_rows, "attention": attn_rows},
+        "inventory_sha256": {"gemm": gemm_inv, "attention": attn_inv},
+    }
+
+
+def build_independent_historical_reference(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Build independent Stage 1/2 reference rows and 3-session report SHAs from authorized inputs.
+
+    Executes K15 v0.2-final checks, independent 268-member historical manifest verification,
+    1,104-entry IR index verification, and R01-R07 / K01-K15 source checks.
+    """
+    checkout = ctx["checkout"]
+    git_pin = ctx["git_pin"]
+    deployment = ctx["deployment"]
+    tag_commit = ctx["tag_commit"]
+
+    git_ev = load_historical_git_evidence(checkout, git_pin=git_pin, tag_commit=tag_commit)
+    hist_root = deployment["input_roots"]["historical_inputs"]["path"]
+    ir_root = deployment["input_roots"]["historical_ir"]["path"]
+    loaded_hist = load_and_verify_historical_inputs(hist_root, ir_root, git_ev)
+    return reconstruct_reference_from_verified_inputs(git_ev, loaded_hist)
+
+
+# ---------------------------------------------------------------------------
+# §6 Stage 1 independent Class A comparison, v9 cross-check & publication
+# ---------------------------------------------------------------------------
+
+
+def _row_key_tuple(row: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (row["source"], row["case_id"], row["config_id"], row["cache"])
+
+
+def _compare_class_a_pair(
+    official_row: dict[str, Any],
+    ref_row: dict[str, Any],
+    *,
+    row_index: int,
+    width: int,
+    compare_target: bool,
+) -> list[dict[str, Any]]:
+    """Compare one aligned official/reference row pair under Class A rules (binary64 bits)."""
+    failures: list[dict[str, Any]] = []
+    for field in ("device", "original_split", "sample_count"):
+        if official_row[field] != ref_row[field] or type(official_row[field]) is not type(ref_row[field]):
+            failures.append({"rule": "value", "row_index": row_index, "field": field})
+    if _float_bits(official_row["measured_ns"]) != _float_bits(ref_row["measured_ns"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "measured_ns"})
+
+    o_tile = official_row["tile"]
+    r_tile = ref_row["tile"]
+    if o_tile["waves"] != r_tile["waves"] or type(o_tile["waves"]) is not type(r_tile["waves"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "tile.waves"})
+    if _float_bits(o_tile["wave_floor_ns"]) != _float_bits(r_tile["wave_floor_ns"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "tile.wave_floor_ns"})
+    if _float_bits(o_tile["launch_ns"]) != _float_bits(r_tile["launch_ns"]):
+        failures.append({"rule": "value", "row_index": row_index, "field": "tile.launch_ns"})
+    for col in range(width):
+        if _float_bits(o_tile["values"][col]) != _float_bits(r_tile["values"][col]):
+            failures.append({"rule": "value", "row_index": row_index, "field": f"tile.values[{col}]"})
+
+    if compare_target:
+        if _float_bits(official_row["target"]) != _float_bits(ref_row["target"]):
+            failures.append({"rule": "target", "row_index": row_index, "field": "target"})
+    return failures
+
+
+def compare_stage1_family(
+    official_rows: list[dict[str, Any]],
+    official_inventory: list[dict[str, Any]],
+    ref_rows: list[dict[str, Any]],
+    ref_inventory_map: dict[tuple[str, str, str, str], list[str]],
+    *,
+    family: str,
+) -> dict[str, Any]:
+    """Execute independent Stage 1 Class A comparison for one family with v9 cross-check (§6)."""
+    if family not in EXPECTED_FAMILIES:
+        raise CheckError("stage1.compare: invalid family")
+    expected_n = FAMILY_ROW_COUNTS[family]
+    width = FAMILY_FEATURE_WIDTH[family]
+    if len(official_rows) != expected_n or len(official_inventory) != expected_n or len(ref_rows) != expected_n:
+        raise CheckError(f"stage1.compare.{family}: row count must equal {expected_n}")
+
+    # Input gate (Commander ruling 4b): any shared key's report_sha256 disagreement rejects without receipt
+    for inv_row in official_inventory:
+        key = _row_key_tuple(inv_row)
+        if key in ref_inventory_map and inv_row["report_sha256"] != ref_inventory_map[key]:
+            raise CheckError(f"stage1.compare.{family}: row_inventory report_sha256 mismatch")
+
+    off_keys = [_row_key_tuple(r) for r in official_rows]
+    ref_keys = [_row_key_tuple(r) for r in ref_rows]
+    if off_keys != ref_keys:
+        return {
+            "pass": False,
+            "checked_rows": expected_n,
+            "failures": [{"rule": "coverage", "row_index": None, "field": None}],
+        }
+
+    failures: list[dict[str, Any]] = []
+    for idx, (o_row, r_row) in enumerate(zip(official_rows, ref_rows)):
+        failures.extend(
+            _compare_class_a_pair(o_row, r_row, row_index=idx, width=width, compare_target=False)
+        )
+
+    # Deduplicate and sort canonically per §6
+    dedup: dict[tuple[str, int | None, str | None], dict[str, Any]] = {}
+    for rec in failures:
+        dedup[(rec["rule"], rec["row_index"], rec["field"])] = rec
+    ordered_failures = sorted(dedup.values(), key=_failure_sort_key)
+
+    # Cross-check against reviewed v9 compare_feature_matrices (stop without receipt on conflict)
+    v9_res = _get_fit_checker().compare_feature_matrices(
+        official_rows, ref_rows, family=family, require_target=False
+    )
+    if v9_res.get("checked_rows") != expected_n:
+        raise CheckError(f"stage1.compare.{family}: v9 checked_rows implementation conflict")
+    if bool(v9_res.get("pass")) != (len(ordered_failures) == 0):
+        raise CheckError(f"stage1.compare.{family}: v9 pass/fail implementation conflict")
+
+    return {
+        "pass": len(ordered_failures) == 0,
+        "checked_rows": expected_n,
+        "failures": ordered_failures,
+    }
+
+
+def _recheck_checker_runtime_after(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Observe 'after' checker environment and re-verify stdlib, import_paths, and loaded modules (§8, §10)."""
+    env_obj = ctx["env_expectation"]
+    deployment = ctx["deployment"]
+    before_env = ctx["checker_environment"]
+    after_env = observe_and_verify_checker_environment(env_obj, deployment)
+    if after_env != before_env:
+        raise CheckError("checker_environment: after observation disagrees with before observation")
+
+    stdlib_roots = verify_standard_library(deployment["runtime"]["standard_library"])
+    if stdlib_roots != ctx["stdlib_roots"]:
+        raise CheckError("standard_library: after stdlib roots disagree with before observation")
+    verify_checker_import_paths(
+        deployment["runtime"]["import_paths"],
+        checkout=ctx["checkout"],
+        default_sys_path=ctx["default_sys_path"],
+        numpy_root=deployment["runtime"]["numpy_root"],
+        formal_wheel_root=deployment["runtime"]["formal_wheel"]["root"],
+        dependency_wheel_roots=[
+            dw["root"] for dw in deployment["runtime"]["dependency_wheels"]
+        ],
+        stdlib_roots=stdlib_roots,
+    )
+    matrix_auth, _ = ctx["authorizations"]["matrix"]
+    verify_loaded_checker_modules(
+        checkout=ctx["checkout"],
+        comparison_code_sha256=matrix_auth["comparison_code_sha256"],
+        tag_blobs_by_path=ctx["tag_blobs"],
+        stdlib_roots=stdlib_roots,
+    )
+    return after_env
+
+
+def evaluate_and_publish_stage1(ctx: dict[str, Any]) -> int:
+    """Execute full Stage 1 comparison, verify after-boundary, and publish private + public receipts."""
+    public_dir: VerifiedDirectory = ctx["public_dir"]
+    private_dir: VerifiedDirectory = ctx["private_dir"]
+    deployment = ctx["deployment"]
+    env_expectation = ctx["env_expectation"]
+    matrix_auth, matrix_auth_ref = ctx["authorizations"]["matrix"]
+
+    # 1. Verify build receipt and formal wheel archive SHA
+    verify_build_receipt(
+        public_dir,
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+
+    # 2. Verify matrix run index, started marker, and matrix environment receipt
+    _, matrix_run_sha, run_artifacts = load_and_verify_producer_run(
+        public_dir,
+        expected_stage="matrix",
+        expected_auth=matrix_auth,
+        expected_auth_ref=matrix_auth_ref,
+        expected_deployment_sha256=matrix_auth["deployment_sha256"],
+    )
+    env_rec_sha_exp = run_artifacts["v03-matrix-environment-receipt.json"]
+    env_rec_obj, env_rec_sha, _ = _read_verified_public_json(
+        public_dir,
+        "v03-matrix-environment-receipt.json",
+        expected_sha256=env_rec_sha_exp,
+        role="matrix_environment_receipt",
+    )
+    validate_producer_environment_receipt(
+        env_rec_obj,
+        expected_stage="matrix",
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+    env_rec_ref = {"path": "v03-matrix-environment-receipt.json", "sha256": env_rec_sha}
+
+    # 3. Load official matrix & row inventory through full §3/§6 input gates
+    mat_obj, mat_sha, inv_obj, inv_sha = load_and_verify_official_matrix_and_inventory(
+        public_dir,
+        matrix_auth=matrix_auth,
+        matrix_run_artifacts=run_artifacts,
+        expected_env_receipt_ref=env_rec_ref,
+    )
+
+    # 4. Obtain independent reference rows & report SHA map
+    ref = build_independent_historical_reference(ctx)
+    ref_families = _require_exact_keys(ref.get("families"), frozenset(EXPECTED_FAMILIES), label="reference.families")
+    ref_inv_maps = _require_exact_keys(
+        ref.get("inventory_sha256"), frozenset(EXPECTED_FAMILIES), label="reference.inventory_sha256"
+    )
+
+    # 5. Independent Stage 1 Class A comparison across both families
+    family_results: dict[str, dict[str, Any]] = {}
+    for fam in EXPECTED_FAMILIES:
+        family_results[fam] = compare_stage1_family(
+            mat_obj["families"][fam],
+            inv_obj["families"][fam],
+            ref_families[fam],
+            ref_inv_maps[fam],
+            family=fam,
+        )
+
+    # 6. Take 'after' checker environment observation and re-verify loaded modules/paths before publication
+    after_env = _recheck_checker_runtime_after(ctx)
+
+    # 7. Publish independent private environment record first (write-once, fsync)
+    private_env_payload = {
+        "stage": "stage1",
+        "nonce": secrets.token_hex(16),
+        "before": ctx["checker_environment"],
+        "after": after_env,
+    }
+    private_env_sha, _ = publish_canonical_json_once(
+        private_dir,
+        STAGE1_PRIVATE_ENV_FILENAME,
+        private_env_payload,
+        role="stage1_private_environment",
+    )
+
+    # 8. Assemble, self-validate, and publish public Stage 1 receipt once without overwrite
+    overall_pass = all(family_results[fam]["pass"] for fam in EXPECTED_FAMILIES)
+    receipt: dict[str, Any] = {
+        "identity": extract_identity_from_auth(matrix_auth),
+        "timestamp_utc": _utc_now_str(),
+        "status": "PASS" if overall_pass else "FAIL",
+        "authorization": matrix_auth_ref,
+        "deployment_sha256": matrix_auth["deployment_sha256"],
+        "comparison_code_sha256": matrix_auth["comparison_code_sha256"],
+        "private_environment_sha256": private_env_sha,
+        "stage": 1,
+        "matrix_run": {"path": STAGE_RUN_FILENAMES["matrix"], "sha256": matrix_run_sha},
+        "matrix": {"path": "v03-fit-matrix.json", "sha256": mat_sha},
+        "row_inventory": {"path": "v03-fit-row-inventory.json", "sha256": inv_sha},
+        "environment_receipt": env_rec_ref,
+        "families": family_results,
+    }
+    validate_stage1_receipt(receipt)
+    publish_canonical_json_once(
+        public_dir,
+        STAGE1_RECEIPT_FILENAME,
+        receipt,
+        role="stage1_receipt",
+    )
+    return EXIT_PASS if overall_pass else EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
+# §6 & §7 Stage 2 fit bundle gate, Class A + Class B comparison & publication
+# ---------------------------------------------------------------------------
+
+BUNDLE_TARGET_FORMULA = "log(max(((measured_ns - launch_ns) / waves) / wave_floor_ns, 1.0))"
+BUNDLE_NORMALIZATION = "feature_mean_population_std"
+BUNDLE_RIDGE_PENALTY = 1.0
+FIT_BUNDLE_FILENAME = "v03-fit-bundle.json"
+FIT_ENV_RECEIPT_FILENAME = "v03-fit-environment-receipt.json"
+
+
+def load_and_verify_stage1_pass_receipt(
+    public_dir: VerifiedDirectory,
+    *,
+    matrix_auth: dict[str, Any],
+    fit_auth: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Load and verify v03-fit-stage1-receipt.json bound by fit authorization (must be PASS)."""
+    s1_ref = validate_ref(
+        fit_auth["stage1_receipt"],
+        expected_path=STAGE1_RECEIPT_FILENAME,
+        label="fit_auth.stage1_receipt",
+    )
+    s1_obj, s1_sha, _ = _read_verified_public_json(
+        public_dir,
+        STAGE1_RECEIPT_FILENAME,
+        expected_sha256=s1_ref["sha256"],
+        role="stage1_receipt",
+    )
+    validate_stage1_receipt(s1_obj)
+    if s1_obj["status"] != "PASS":
+        raise CheckError("stage1_receipt: Stage 2 requires Stage 1 status == 'PASS'")
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if s1_obj["identity"] != expected_identity:
+        raise CheckError("stage1_receipt.identity: disagrees with authorization")
+    if s1_obj["comparison_code_sha256"] != matrix_auth["comparison_code_sha256"]:
+        raise CheckError("stage1_receipt.comparison_code_sha256: disagrees with matrix authorization")
+    if s1_obj["matrix_run"] != fit_auth["matrix_run"]:
+        raise CheckError("stage1_receipt.matrix_run: disagrees with fit authorization")
+    if s1_obj["matrix"] != fit_auth["matrix"]:
+        raise CheckError("stage1_receipt.matrix: disagrees with fit authorization")
+    if s1_obj["row_inventory"] != fit_auth["row_inventory"]:
+        raise CheckError("stage1_receipt.row_inventory: disagrees with fit authorization")
+    return s1_obj, s1_sha
+
+
+def validate_fit_bundle(
+    obj: Any,
+    *,
+    matrix_auth: dict[str, Any],
+    fit_auth: dict[str, Any],
+    fit_env_receipt_ref: dict[str, str],
+) -> dict[str, Any]:
+    """Validate v03-fit-bundle.json exact schema, bindings, settings, targets, and positive scales (§7)."""
+    rec = _require_exact_keys(
+        obj,
+        frozenset(
+            {
+                "identity",
+                "historical_inputs_sha256",
+                "fit_code_sha256",
+                "matrix",
+                "row_inventory",
+                "environment_receipt",
+                "build_receipt",
+                "sources",
+                "settings",
+                "fits",
+            }
+        ),
+        label="fit_bundle",
+    )
+    expected_identity = extract_identity_from_auth(matrix_auth)
+    if validate_identity(rec["identity"], label="fit_bundle.identity") != expected_identity:
+        raise CheckError("fit_bundle.identity: disagrees with authorization")
+    if rec["historical_inputs_sha256"] != HISTORICAL_INPUTS_SHA256:
+        raise CheckError("fit_bundle.historical_inputs_sha256: mismatch")
+    if rec["fit_code_sha256"] != matrix_auth["fit_code_sha256"]:
+        raise CheckError("fit_bundle.fit_code_sha256: disagrees with matrix authorization")
+    if validate_ref(rec["matrix"], label="fit_bundle.matrix") != fit_auth["matrix"]:
+        raise CheckError("fit_bundle.matrix: disagrees with fit authorization")
+    if validate_ref(rec["row_inventory"], label="fit_bundle.row_inventory") != fit_auth["row_inventory"]:
+        raise CheckError("fit_bundle.row_inventory: disagrees with fit authorization")
+    if validate_ref(rec["environment_receipt"], label="fit_bundle.environment_receipt") != fit_env_receipt_ref:
+        raise CheckError("fit_bundle.environment_receipt: disagrees with fit environment receipt")
+    if validate_ref(rec["build_receipt"], label="fit_bundle.build_receipt") != matrix_auth["build_receipt"]:
+        raise CheckError("fit_bundle.build_receipt: must byte-bind the exact matrix build_receipt ref")
+
+    sources = _require_exact_keys(
+        rec["sources"], frozenset(SOURCE_EXPECTED_META.keys()), label="fit_bundle.sources"
+    )
+    for src, (exp_fam, exp_dev, exp_spl) in SOURCE_EXPECTED_META.items():
+        s_obj = _require_exact_keys(
+            sources[src],
+            frozenset({"family", "device", "original_split", "rows"}),
+            label=f"fit_bundle.sources.{src}",
+        )
+        if (
+            s_obj["family"] != exp_fam
+            or s_obj["device"] != exp_dev
+            or s_obj["original_split"] != exp_spl
+            or not is_exact_int(s_obj["rows"])
+            or s_obj["rows"] != SOURCE_EXPECTED_COUNTS[src]
+        ):
+            raise CheckError(f"fit_bundle.sources.{src}: metadata or row count mismatch")
+
+    settings = _require_exact_keys(
+        rec["settings"],
+        frozenset({"target", "normalization", "ridge_penalty"}),
+        label="fit_bundle.settings",
+    )
+    if settings["target"] != BUNDLE_TARGET_FORMULA:
+        raise CheckError("fit_bundle.settings.target: mismatch")
+    if settings["normalization"] != BUNDLE_NORMALIZATION:
+        raise CheckError("fit_bundle.settings.normalization: mismatch")
+    if type(settings["ridge_penalty"]) is not float or settings["ridge_penalty"] != BUNDLE_RIDGE_PENALTY:
+        raise CheckError("fit_bundle.settings.ridge_penalty: expected float 1.0")
+
+    fits = _require_exact_keys(rec["fits"], frozenset(EXPECTED_FAMILIES), label="fit_bundle.fits")
+    for fam in EXPECTED_FAMILIES:
+        fe = _require_exact_keys(
+            fits[fam], frozenset({"target", "coefficients"}), label=f"fit_bundle.fits.{fam}"
+        )
+        targets = fe["target"]
+        if type(targets) is not list or len(targets) != FAMILY_ROW_COUNTS[fam]:
+            raise CheckError(f"fit_bundle.fits.{fam}.target: wrong length")
+        for idx, tv in enumerate(targets):
+            if not is_finite_float(tv) or tv < 0.0:
+                raise CheckError(f"fit_bundle.fits.{fam}.target[{idx}]: expected finite nonnegative float")
+        coeffs = _require_exact_keys(
+            fe["coefficients"],
+            frozenset({"center", "scale", "weights", "intercept"}),
+            label=f"fit_bundle.fits.{fam}.coefficients",
+        )
+        width = FAMILY_FEATURE_WIDTH[fam]
+        for vec_name in ("center", "scale", "weights"):
+            vec = coeffs[vec_name]
+            if type(vec) is not list or len(vec) != width:
+                raise CheckError(f"fit_bundle.fits.{fam}.coefficients.{vec_name}: wrong length")
+            for idx, v in enumerate(vec):
+                if not is_finite_float(v):
+                    raise CheckError(
+                        f"fit_bundle.fits.{fam}.coefficients.{vec_name}[{idx}]: expected finite float"
+                    )
+                if vec_name == "scale" and v <= 0.0:
+                    raise CheckError(
+                        f"fit_bundle.fits.{fam}.coefficients.scale[{idx}]: scale must be strictly positive"
+                    )
+        if not is_finite_float(coeffs["intercept"]):
+            raise CheckError(f"fit_bundle.fits.{fam}.coefficients.intercept: expected finite float")
+    return rec
+
+
+def _make_difference(
+    off_d: Decimal,
+    ref_d: Decimal,
+    *,
+    norm_denom: Decimal | None,
+    dec_str_fn: Callable[[Decimal], str],
+) -> tuple[dict[str, str | None], Decimal]:
+    abs_d = abs(off_d - ref_d)
+    rel_d = None if ref_d == 0 else dec_str_fn(abs_d / abs(ref_d))
+    norm_d = abs_d if norm_denom is None else abs_d / norm_denom
+    return (
+        {
+            "official": dec_str_fn(off_d),
+            "reference": dec_str_fn(ref_d),
+            "absolute": dec_str_fn(abs_d),
+            "relative": rel_d,
+            "normalized": dec_str_fn(norm_d),
+        },
+        norm_d,
+    )
+
+
+def compare_stage2_family(
+    official_rows: list[dict[str, Any]],
+    official_inventory: list[dict[str, Any]],
+    ref_rows: list[dict[str, Any]],
+    ref_inventory_map: dict[tuple[str, str, str, str], list[str]],
+    cand_entry: dict[str, Any],
+    *,
+    family: str,
+) -> dict[str, Any]:
+    """Execute full Stage 2 Class A + Class B comparison with v9 cross-checks for one family (§6)."""
+    if family not in EXPECTED_FAMILIES:
+        raise CheckError("stage2.compare: invalid family")
+    expected_n = FAMILY_ROW_COUNTS[family]
+    width = FAMILY_FEATURE_WIDTH[family]
+    if len(official_rows) != expected_n or len(official_inventory) != expected_n or len(ref_rows) != expected_n:
+        raise CheckError(f"stage2.compare.{family}: row count must equal {expected_n}")
+
+    # Stage 2 input gate: keys must agree identically (no coverage FAIL receipt in Stage 2)
+    off_keys = [_row_key_tuple(r) for r in official_rows]
+    ref_keys = [_row_key_tuple(r) for r in ref_rows]
+    if off_keys != ref_keys:
+        raise CheckError(f"stage2.compare.{family}: official and reference keys disagree at input gate")
+    for inv_row in official_inventory:
+        key = _row_key_tuple(inv_row)
+        if key not in ref_inventory_map or inv_row["report_sha256"] != ref_inventory_map[key]:
+            raise CheckError(f"stage2.compare.{family}: row_inventory report_sha256 mismatch")
+
+    fc = _get_fit_checker()
+    official_with_targets = attach_stage2_targets(official_rows, cand_entry["target"])
+
+    # Independently recompute reference targets (uncomputable target fails input gate)
+    ref_with_targets = copy.deepcopy(ref_rows)
+    for idx, r in enumerate(ref_with_targets):
+        try:
+            tval = fc.compute_target(r["measured_ns"], r["tile"])
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError) as exc:
+            raise CheckError(f"stage2.compare.{family}: unable to compute reference target[{idx}]") from exc
+        if not is_finite_float(tval) or tval < 0.0:
+            raise CheckError(f"stage2.compare.{family}: invalid computed reference target[{idx}]")
+        r["target"] = tval
+
+    # Class A (including target) + v9 cross-check
+    a_failures: list[dict[str, Any]] = []
+    for idx, (o_row, r_row) in enumerate(zip(official_with_targets, ref_with_targets)):
+        a_failures.extend(
+            _compare_class_a_pair(o_row, r_row, row_index=idx, width=width, compare_target=True)
+        )
+    a_dedup = {(f["rule"], f["row_index"], f["field"]): f for f in a_failures}
+    a_ordered = sorted(a_dedup.values(), key=_failure_sort_key)
+
+    v9_a = fc.compare_feature_matrices(
+        official_with_targets, ref_with_targets, family=family, require_target=True
+    )
+    if v9_a.get("checked_rows") != expected_n or bool(v9_a.get("pass")) != (len(a_ordered) == 0):
+        raise CheckError(f"stage2.compare.{family}: Class A v9 cross-check conflict")
+    class_a = {
+        "pass": len(a_ordered) == 0,
+        "checked_rows": expected_n,
+        "failures": a_ordered,
+    }
+
+    # Class B: solve 50-digit reference and cross-check every projection against v9
+    try:
+        ref_fit = fc.solve_reference_decimal(ref_with_targets)
+    except (ValueError, ZeroDivisionError, OverflowError, InvalidOperation, DecOverflow) as exc:
+        raise CheckError(f"stage2.compare.{family}: reference Decimal solver failed") from exc
+
+    cand_coeffs = cand_entry["coefficients"]
+    v9_eval = fc.evaluate_candidate_fit(cand_coeffs, ref_fit)
+    v9_metrics = v9_eval.get("metrics_a_to_e")
+    if type(v9_metrics) is not dict:
+        raise CheckError(f"stage2.compare.{family}: v9 evaluate_candidate_fit returned invalid metrics")
+
+    dec_str_fn = fc._dec_str
+    bound_rows = ref_fit["_dec"]["rows"]
+    if len(bound_rows) != expected_n:
+        raise CheckError(f"stage2.compare.{family}: reference snapshot row count mismatch")
+
+    b_failures: list[dict[str, Any]] = []
+    indep_failed_checks: set[str] = set()
+
+    with localcontext() as dctx:
+        dctx.prec = fc.DECIMAL_PREC
+        dctx.rounding = ROUND_HALF_EVEN
+
+        dref = ref_fit["_dec"]
+        c_ref, s_ref, i_ref, w_ref = dref["center"], dref["scale"], dref["intercept"], dref["weights"]
+        c_off = [Decimal.from_float(x) for x in cand_coeffs["center"]]
+        s_off = [Decimal.from_float(x) for x in cand_coeffs["scale"]]
+        i_off = Decimal.from_float(cand_coeffs["intercept"])
+        w_off = [Decimal.from_float(x) for x in cand_coeffs["weights"]]
+
+        center_diffs: list[dict[str, str | None]] = []
+        a_norms: list[Decimal] = []
+        for j in range(width):
+            diff_obj, norm_v = _make_difference(c_off[j], c_ref[j], norm_denom=s_ref[j], dec_str_fn=dec_str_fn)
+            center_diffs.append(diff_obj)
+            a_norms.append(norm_v)
+            if norm_v > FORMAL_EPSILON_DEC:
+                b_failures.append({"rule": "B_a", "row_index": None, "field": f"coefficients.center[{j}]"})
+                indep_failed_checks.add("B_a_center")
+        a_max = max(a_norms)
+
+        scale_diffs: list[dict[str, str | None]] = []
+        b_norms: list[Decimal] = []
+        for j in range(width):
+            diff_obj, norm_v = _make_difference(s_off[j], s_ref[j], norm_denom=s_ref[j], dec_str_fn=dec_str_fn)
+            scale_diffs.append(diff_obj)
+            b_norms.append(norm_v)
+            if norm_v > FORMAL_EPSILON_DEC:
+                b_failures.append({"rule": "B_b", "row_index": None, "field": f"coefficients.scale[{j}]"})
+                indep_failed_checks.add("B_b_scale")
+        b_max = max(b_norms)
+
+        intercept_diff, c_val = _make_difference(i_off, i_ref, norm_denom=None, dec_str_fn=dec_str_fn)
+        if c_val > FORMAL_EPSILON_DEC:
+            b_failures.append({"rule": "B_c", "row_index": None, "field": "coefficients.intercept"})
+            indep_failed_checks.add("B_c_intercept")
+
+        weight_diffs: list[dict[str, str | None]] = []
+        d_norms: list[Decimal] = []
+        for j in range(width):
+            diff_obj, norm_v = _make_difference(w_off[j], w_ref[j], norm_denom=None, dec_str_fn=dec_str_fn)
+            weight_diffs.append(diff_obj)
+            d_norms.append(norm_v)
+            if norm_v > FORMAL_EPSILON_DEC:
+                b_failures.append({"rule": "B_d", "row_index": None, "field": f"coefficients.weights[{j}]"})
+                indep_failed_checks.add("B_d_weights")
+        d_max = max(d_norms)
+
+        # Cross-check independent a..d maxima against v9
+        if (
+            dec_str_fn(a_max) != v9_metrics.get("a_center_max_over_scale")
+            or dec_str_fn(b_max) != v9_metrics.get("b_scale_max_rel")
+            or dec_str_fn(c_val) != v9_metrics.get("c_intercept_abs")
+            or dec_str_fn(d_max) != v9_metrics.get("d_weights_max_abs")
+        ):
+            raise CheckError(f"stage2.compare.{family}: v9 a..d maxima cross-check conflict")
+
+        # Per-row prediction comparison (reuse v9 predict_ns_f64 & predict_ns_dec)
+        e_max = Decimal(0)
+        any_invalid_row = False
+        worst_idx: int | None = None
+        worst_row_key: dict[str, str] | None = None
+
+        for idx, snap_row in enumerate(bound_rows):
+            if _row_key_tuple(snap_row) != off_keys[idx]:
+                raise CheckError(f"stage2.compare.{family}: solver snapshot key mismatch at row {idx}")
+            row_valid = True
+            try:
+                p_f64 = fc.predict_ns_f64(snap_row["tile"], cand_coeffs)
+            except (OverflowError, ZeroDivisionError, ValueError):
+                p_f64 = float("inf")
+            if not (math.isfinite(p_f64) and p_f64 > 0.0):
+                row_valid = False
+
+            po_d: Decimal | None = None
+            pr_d: Decimal | None = None
+            if row_valid:
+                try:
+                    po_d = fc.predict_ns_dec(snap_row["tile"], c_off, s_off, i_off, w_off)
+                    pr_d = fc.predict_ns_dec(snap_row["tile"], c_ref, s_ref, i_ref, w_ref)
+                except (DecOverflow, InvalidOperation, ZeroDivisionError):
+                    row_valid = False
+                else:
+                    if not (po_d.is_finite() and po_d > 0 and pr_d.is_finite() and pr_d > 0):
+                        row_valid = False
+
+            if not row_valid:
+                any_invalid_row = True
+                indep_failed_checks.add("B_e_predict_ns")
+                b_failures.append({"rule": "arithmetic", "row_index": idx, "field": None})
+                continue
+
+            assert po_d is not None and pr_d is not None
+            rel = abs(po_d - pr_d) / pr_d
+            if rel > e_max:
+                e_max = rel
+                worst_idx = idx
+                worst_row_key = {
+                    "source": snap_row["source"],
+                    "case_id": snap_row["case_id"],
+                    "config_id": snap_row["config_id"],
+                    "cache": snap_row["cache"],
+                }
+            if rel > FORMAL_EPSILON_DEC:
+                indep_failed_checks.add("B_e_predict_ns")
+                b_failures.append({"rule": "B_e", "row_index": idx, "field": None})
+
+        # Cross-check structured v9 results (never parse error text)
+        if v9_metrics.get("e_rows_checked") != expected_n:
+            raise CheckError(f"stage2.compare.{family}: v9 e_rows_checked conflict")
+        if set(v9_eval.get("failed_checks", [])) != indep_failed_checks:
+            raise CheckError(f"stage2.compare.{family}: v9 failed_checks conflict")
+        if bool(v9_eval.get("pass")) != (len(b_failures) == 0):
+            raise CheckError(f"stage2.compare.{family}: v9 Class B pass/fail conflict")
+
+        if any_invalid_row:
+            maxima_e_out: str | None = None
+            e_worst_out: dict[str, str] | None = None
+        else:
+            maxima_e_out = dec_str_fn(e_max)
+            e_worst_out = worst_row_key
+            if v9_metrics.get("e_predict_max_rel") != maxima_e_out:
+                raise CheckError(f"stage2.compare.{family}: v9 e_predict_max_rel conflict")
+            v9_worst = v9_metrics.get("e_worst_row")
+            if e_worst_out is None:
+                if v9_worst is not None:
+                    raise CheckError(f"stage2.compare.{family}: v9 e_worst_row conflict (expected null)")
+            else:
+                if (
+                    type(v9_worst) is not dict
+                    or v9_worst.get("row_idx") != worst_idx
+                    or v9_worst.get("rel_diff") != maxima_e_out
+                    or {k: v9_worst.get(k) for k in ("source", "case_id", "config_id", "cache")} != e_worst_out
+                ):
+                    raise CheckError(f"stage2.compare.{family}: v9 e_worst_row conflict")
+
+        b_dedup = {(f["rule"], f["row_index"], f["field"]): f for f in b_failures}
+        b_ordered = sorted(b_dedup.values(), key=_failure_sort_key)
+
+        kappa_inf = v9_eval.get("descriptive_parameters", {}).get("kappa_inf_ref")
+        if not is_valid_decimal_str(kappa_inf):
+            raise CheckError(f"stage2.compare.{family}: missing or invalid kappa_inf_ref")
+        eq_res = v9_eval.get("exact_official_equation_residual")
+        resid_approx = eq_res.get("l2_residual_80digit_approx") if type(eq_res) is dict else None
+        if resid_approx is not None and not is_valid_decimal_str(resid_approx):
+            resid_approx = None
+
+        class_b = {
+            "pass": len(b_ordered) == 0,
+            "checked_rows": expected_n,
+            "failures": b_ordered,
+            "maxima": {
+                "a": dec_str_fn(a_max),
+                "b": dec_str_fn(b_max),
+                "c": dec_str_fn(c_val),
+                "d": dec_str_fn(d_max),
+                "e": maxima_e_out,
+            },
+            "e_worst_row": e_worst_out,
+            "diagnostics": {
+                "center": center_diffs,
+                "scale": scale_diffs,
+                "intercept": intercept_diff,
+                "weights": weight_diffs,
+                "kappa_inf": kappa_inf,
+                "residual_l2_approx": resid_approx,
+            },
+        }
+
+    return {"class_a": class_a, "class_b": class_b}
+
+
+def evaluate_and_publish_stage2(ctx: dict[str, Any]) -> int:
+    """Execute full Stage 2 comparison, verify after-boundary, and publish private + public receipts."""
+    public_dir: VerifiedDirectory = ctx["public_dir"]
+    private_dir: VerifiedDirectory = ctx["private_dir"]
+    deployment = ctx["deployment"]
+    env_expectation = ctx["env_expectation"]
+    matrix_auth, matrix_auth_ref = ctx["authorizations"]["matrix"]
+    fit_auth, fit_auth_ref = ctx["authorizations"]["fit"]
+
+    # 1. Verify build receipt and formal wheel archive SHA
+    verify_build_receipt(
+        public_dir,
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+
+    # 2. Verify Stage 1 PASS receipt bound by fit authorization
+    s1_obj, s1_sha = load_and_verify_stage1_pass_receipt(
+        public_dir,
+        matrix_auth=matrix_auth,
+        fit_auth=fit_auth,
+    )
+
+    # 3. Verify matrix run, matrix environment receipt, matrix, and row inventory
+    _, matrix_run_sha, matrix_artifacts = load_and_verify_producer_run(
+        public_dir,
+        expected_stage="matrix",
+        expected_auth=matrix_auth,
+        expected_auth_ref=matrix_auth_ref,
+        expected_deployment_sha256=matrix_auth["deployment_sha256"],
+        expected_run_sha256=fit_auth["matrix_run"]["sha256"],
+    )
+    mat_env_sha_exp = matrix_artifacts["v03-matrix-environment-receipt.json"]
+    if s1_obj["environment_receipt"] != {
+        "path": "v03-matrix-environment-receipt.json",
+        "sha256": mat_env_sha_exp,
+    }:
+        raise CheckError("stage2: stage1_receipt environment_receipt disagrees with matrix_run")
+    mat_env_obj, mat_env_sha, _ = _read_verified_public_json(
+        public_dir,
+        "v03-matrix-environment-receipt.json",
+        expected_sha256=mat_env_sha_exp,
+        role="matrix_environment_receipt",
+    )
+    validate_producer_environment_receipt(
+        mat_env_obj,
+        expected_stage="matrix",
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+    mat_obj, mat_sha, inv_obj, inv_sha = load_and_verify_official_matrix_and_inventory(
+        public_dir,
+        matrix_auth=matrix_auth,
+        matrix_run_artifacts=matrix_artifacts,
+        expected_env_receipt_ref={"path": "v03-matrix-environment-receipt.json", "sha256": mat_env_sha},
+        expected_matrix_ref=fit_auth["matrix"],
+        expected_inventory_ref=fit_auth["row_inventory"],
+    )
+
+    # 4. Verify fit run, fit environment receipt (same runtime_expectation_sha256), and fit bundle
+    _, fit_run_sha, fit_artifacts = load_and_verify_producer_run(
+        public_dir,
+        expected_stage="fit",
+        expected_auth=fit_auth,
+        expected_auth_ref=fit_auth_ref,
+        expected_deployment_sha256=fit_auth["deployment_sha256"],
+    )
+    fit_env_obj, fit_env_sha, _ = _read_verified_public_json(
+        public_dir,
+        FIT_ENV_RECEIPT_FILENAME,
+        expected_sha256=fit_artifacts[FIT_ENV_RECEIPT_FILENAME],
+        role="fit_environment_receipt",
+    )
+    validate_producer_environment_receipt(
+        fit_env_obj,
+        expected_stage="fit",
+        matrix_auth=matrix_auth,
+        env_expectation=env_expectation,
+        deployment=deployment,
+    )
+    if fit_env_obj["runtime_expectation_sha256"] != mat_env_obj["runtime_expectation_sha256"]:
+        raise CheckError("stage2: fit and matrix environment receipts disagree on runtime_expectation_sha256")
+    fit_env_ref = {"path": FIT_ENV_RECEIPT_FILENAME, "sha256": fit_env_sha}
+
+    bundle_obj, bundle_sha, _ = _read_verified_public_json(
+        public_dir,
+        FIT_BUNDLE_FILENAME,
+        expected_sha256=fit_artifacts[FIT_BUNDLE_FILENAME],
+        role="fit_bundle",
+    )
+    validate_fit_bundle(
+        bundle_obj,
+        matrix_auth=matrix_auth,
+        fit_auth=fit_auth,
+        fit_env_receipt_ref=fit_env_ref,
+    )
+
+    # 5. Obtain independent reference rows & report SHA map
+    ref = build_independent_historical_reference(ctx)
+    ref_families = _require_exact_keys(ref.get("families"), frozenset(EXPECTED_FAMILIES), label="reference.families")
+    ref_inv_maps = _require_exact_keys(
+        ref.get("inventory_sha256"), frozenset(EXPECTED_FAMILIES), label="reference.inventory_sha256"
+    )
+
+    # 6. Complete Stage 2 Class A + Class B comparisons across both families
+    family_results: dict[str, dict[str, Any]] = {}
+    for fam in EXPECTED_FAMILIES:
+        family_results[fam] = compare_stage2_family(
+            mat_obj["families"][fam],
+            inv_obj["families"][fam],
+            ref_families[fam],
+            ref_inv_maps[fam],
+            bundle_obj["fits"][fam],
+            family=fam,
+        )
+
+    # 7. After-boundary environment observation & loaded-module re-check
+    after_env = _recheck_checker_runtime_after(ctx)
+
+    # 8. Publish independent Stage 2 private environment record first (write-once, fsync)
+    private_env_payload = {
+        "stage": "stage2",
+        "nonce": secrets.token_hex(16),
+        "before": ctx["checker_environment"],
+        "after": after_env,
+    }
+    private_env_sha, _ = publish_canonical_json_once(
+        private_dir,
+        STAGE2_PRIVATE_ENV_FILENAME,
+        private_env_payload,
+        role="stage2_private_environment",
+    )
+
+    # 9. Assemble, self-validate, and publish public Stage 2 receipt once without overwrite
+    overall_pass = all(
+        family_results[fam]["class_a"]["pass"] and family_results[fam]["class_b"]["pass"]
+        for fam in EXPECTED_FAMILIES
+    )
+    receipt: dict[str, Any] = {
+        "identity": extract_identity_from_auth(matrix_auth),
+        "timestamp_utc": _utc_now_str(),
+        "status": "PASS" if overall_pass else "FAIL",
+        "authorization": fit_auth_ref,
+        "deployment_sha256": fit_auth["deployment_sha256"],
+        "comparison_code_sha256": matrix_auth["comparison_code_sha256"],
+        "private_environment_sha256": private_env_sha,
+        "stage": 2,
+        "matrix_run": {"path": STAGE_RUN_FILENAMES["matrix"], "sha256": matrix_run_sha},
+        "fit_run": {"path": STAGE_RUN_FILENAMES["fit"], "sha256": fit_run_sha},
+        "matrix": {"path": "v03-fit-matrix.json", "sha256": mat_sha},
+        "row_inventory": {"path": "v03-fit-row-inventory.json", "sha256": inv_sha},
+        "fits": {"path": FIT_BUNDLE_FILENAME, "sha256": bundle_sha},
+        "stage1_receipt": {"path": STAGE1_RECEIPT_FILENAME, "sha256": s1_sha},
+        "environment_receipt": fit_env_ref,
+        "epsilon": FORMAL_EPSILON_STR,
+        "penalty": FORMAL_PENALTY_STR,
+        "families": family_results,
+    }
+    validate_stage2_receipt(receipt)
+    publish_canonical_json_once(
+        public_dir,
+        STAGE2_RECEIPT_FILENAME,
+        receipt,
+        role="stage2_receipt",
+    )
+    return EXIT_PASS if overall_pass else EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
+# §10 Checker-owned static AST closure scanner & Git launch site registry
+# ---------------------------------------------------------------------------
+
+_CHECKER_CONTROLLED_TARGETS: frozenset[str] = frozenset(
+    {
+        "subprocess.Popen",
+        "subprocess.run",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.call",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+        "os.system",
+        "os.popen",
+        "os.posix_spawn",
+        "os.posix_spawnp",
+        "os.execl",
+        "os.execle",
+        "os.execlp",
+        "os.execlpe",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "os.spawnl",
+        "os.spawnle",
+        "os.spawnlp",
+        "os.spawnlpe",
+        "os.spawnv",
+        "os.spawnve",
+        "os.spawnvp",
+        "os.spawnvpe",
+        "posix.execv",
+        "posix.execve",
+        "posix.posix_spawn",
+        "posix.posix_spawnp",
+        "posix.system",
+        "_posixsubprocess.fork_exec",
+        "asyncio.create_subprocess_exec",
+        "asyncio.create_subprocess_shell",
+        "asyncio.subprocess.create_subprocess_exec",
+        "asyncio.subprocess.create_subprocess_shell",
+        "pty.spawn",
+        "importlib.import_module",
+        "importlib.__import__",
+        "importlib.util.spec_from_file_location",
+        "importlib.util.spec_from_loader",
+        "runpy.run_module",
+        "runpy.run_path",
+        "builtins.exec",
+        "builtins.eval",
+        "builtins.__import__",
+    }
+)
+
+_BARE_CONTROLLED_BUILTINS: frozenset[str] = frozenset({"exec", "eval", "__import__"})
+
+APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
+    {
+        "path": "validation/v03_check_fit.py",
+        "scope": ("_run_capped_git",),
+        "lineno": 2105,
+        "col_offset": 15,
+        "call": (
+            "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
+            "'-c', 'core.commitGraph=false', *git_args], bufsize=0, stdin=subprocess.DEVNULL, "
+            "stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_strict_git_env(), "
+            "close_fds=True, start_new_session=True)"
+        ),
+    },
+    {
+        "path": "validation/v03_check_fit.py",
+        "scope": ("_CatFileBatch", "__init__"),
+        "lineno": 2234,
+        "col_offset": 25,
+        "call": (
+            "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
+            "'-c', 'core.commitGraph=false', 'cat-file', '--batch'], bufsize=0, "
+            "stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, "
+            "env=_strict_git_env(), close_fds=True, start_new_session=True)"
+        ),
+    },
+)
+
+
+def _resolve_local_module_paths(checkout: str, module_name: str) -> list[str]:
+    """Resolve a dotted module name to existing local repo-relative .py paths (including __init__.py)."""
+    if not module_name:
+        return []
+    parts = module_name.split(".")
+    if any(not p or p in (".", "..") for p in parts):
+        return []
+    found: list[str] = []
+    # Check enclosing packages for __init__.py
+    for depth in range(1, len(parts)):
+        init_rel = "/".join(parts[:depth]) + "/__init__.py"
+        if os.path.isfile(f"{checkout}/{init_rel}"):
+            found.append(init_rel)
+    mod_rel = "/".join(parts) + ".py"
+    pkg_init_rel = "/".join(parts) + "/__init__.py"
+    if os.path.isfile(f"{checkout}/{mod_rel}"):
+        found.append(mod_rel)
+    elif os.path.isfile(f"{checkout}/{pkg_init_rel}"):
+        found.append(pkg_init_rel)
+    return found
+
+
+def _collect_import_bindings_and_local_deps(
+    checkout: str,
+    rel_path: str,
+    tree: ast.AST,
+) -> tuple[dict[str, set[str]], list[str]]:
+    """Collect conservative name -> possible target sets and local module dependencies from AST."""
+    bindings: dict[str, set[str]] = {}
+    local_deps: list[str] = []
+    pkg_parts = rel_path[:-3].split("/")[:-1] if rel_path.endswith(".py") else []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    bindings.setdefault(alias.asname, set()).add(alias.name)
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    bindings.setdefault(top, set()).add(top)
+                local_deps.extend(_resolve_local_module_paths(checkout, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                dots = "." * node.level
+                mod_suffix = node.module or ""
+                base_target = f"{dots}{mod_suffix}"
+                if node.level - 1 <= len(pkg_parts):
+                    base_pkg = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                    resolved_mod = ".".join([*base_pkg, *([mod_suffix] if mod_suffix else [])])
+                    if resolved_mod:
+                        local_deps.extend(_resolve_local_module_paths(checkout, resolved_mod))
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local_name = alias.asname or alias.name
+                    target = f"{base_target}.{alias.name}" if mod_suffix else f"{dots}{alias.name}"
+                    bindings.setdefault(local_name, set()).add(target)
+                    if node.level - 1 <= len(pkg_parts):
+                        base_pkg = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                        cand_mod = ".".join(
+                            [*base_pkg, *([mod_suffix] if mod_suffix else []), alias.name]
+                        )
+                        local_deps.extend(_resolve_local_module_paths(checkout, cand_mod))
+            else:
+                mod_name = node.module or ""
+                resolved_local = _resolve_local_module_paths(checkout, mod_name) if mod_name else []
+                local_deps.extend(resolved_local)
+                for alias in node.names:
+                    if alias.name == "*":
+                        top_mod = mod_name.split(".", 1)[0] if mod_name else ""
+                        if top_mod in sys.stdlib_module_names or not resolved_local:
+                            raise CheckError(
+                                f"closure: wildcard import from stdlib/non-local module rejected: {mod_name}"
+                            )
+                        continue
+                    local_name = alias.asname or alias.name
+                    target = f"{mod_name}.{alias.name}" if mod_name else alias.name
+                    bindings.setdefault(local_name, set()).add(target)
+                    if mod_name:
+                        local_deps.extend(_resolve_local_module_paths(checkout, f"{mod_name}.{alias.name}"))
+    return bindings, local_deps
+
+
+def _call_candidate_targets(func_node: ast.AST, bindings: dict[str, set[str]]) -> set[str]:
+    """Expand a call target expression into all conservatively possible qualified targets."""
+    attrs: list[str] = []
+    cur = func_node
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return set()
+    root_name = cur.id
+    suffix = ".".join(reversed(attrs))
+    candidates: set[str] = set()
+    if not attrs and root_name in _BARE_CONTROLLED_BUILTINS:
+        candidates.add(f"builtins.{root_name}")
+    for bound in bindings.get(root_name, ()):
+        candidates.add(f"{bound}.{suffix}" if suffix else bound)
+    return candidates
+
+
+def scan_checker_closure(
+    checkout: str,
+    *,
+    roots: tuple[str, ...] | list[str] | None = None,
+    approved_sites: tuple[dict[str, Any], ...] | list[dict[str, Any]] | None = None,
+    expected_file_shas: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Statically scan checker local import closure and enforce exact Git launch registrations (§10)."""
+    validate_private_abs_path(checkout, label="closure.checkout")
+    root_list = list(sorted(CHECKER_REQUIRED_CODE_PATHS)) if roots is None else list(roots)
+    if not root_list:
+        raise CheckError("closure: roots must be non-empty")
+    sites_list = list(APPROVED_CHECKER_LAUNCH_SITES) if approved_sites is None else list(approved_sites)
+
+    approved_index: dict[tuple[str, tuple[str, ...], int, int, str], int] = {}
+    for idx, site in enumerate(sites_list):
+        key = (
+            site["path"],
+            tuple(site["scope"]),
+            int(site["lineno"]),
+            int(site["col_offset"]),
+            site["call"],
+        )
+        if key in approved_index:
+            raise CheckError("closure: duplicate entry in approved launch sites")
+        approved_index[key] = idx
+    matched_site_indices: set[int] = set()
+
+    closure: dict[str, str] = {}
+    queue: deque[str] = deque(root_list)
+    seen: set[str] = set()
+
+    while queue:
+        rel_path = queue.popleft()
+        validate_repo_relative_path(rel_path, label="closure.path")
+        if _is_test_path(rel_path):
+            raise CheckError(f"closure: test path not allowed in runtime closure: {rel_path}")
+        if rel_path in seen:
+            continue
+        seen.add(rel_path)
+
+        raw, file_sha = read_regular_bytes(f"{checkout}/{rel_path}", role=f"closure.{rel_path}")
+        if expected_file_shas is not None:
+            if rel_path not in expected_file_shas or expected_file_shas[rel_path] != file_sha:
+                raise CheckError(f"closure: SHA-256 mismatch or unexpected file {rel_path}")
+        closure[rel_path] = file_sha
+
+        try:
+            tree = ast.parse(raw.decode("utf-8"), filename=rel_path)
+        except (UnicodeDecodeError, SyntaxError) as exc:
+            raise CheckError(f"closure: failed to parse {rel_path}") from exc
+
+        bindings, local_deps = _collect_import_bindings_and_local_deps(checkout, rel_path, tree)
+        for dep in local_deps:
+            if dep not in seen:
+                queue.append(dep)
+
+        def _audit_calls(node: ast.AST, scope: tuple[str, ...]) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    _audit_calls(child, (*scope, child.name))
+                else:
+                    if isinstance(child, ast.Call):
+                        targets = _call_candidate_targets(child.func, bindings)
+                        if targets & _CHECKER_CONTROLLED_TARGETS:
+                            site_key = (
+                                rel_path,
+                                scope,
+                                child.lineno,
+                                child.col_offset,
+                                ast.unparse(child),
+                            )
+                            if site_key not in approved_index:
+                                raise CheckError(
+                                    f"closure: unapproved launch or dynamic import at "
+                                    f"{rel_path}:{child.lineno}:{child.col_offset}"
+                                )
+                            matched_site_indices.add(approved_index[site_key])
+                    _audit_calls(child, scope)
+
+        _audit_calls(tree, ())
+
+    for site_key, idx in approved_index.items():
+        if site_key[0] in closure and idx not in matched_site_indices:
+            raise CheckError(f"closure: stale or unmatched launch registration for {site_key[0]}:{site_key[2]}")
+
+    if expected_file_shas is not None and set(closure.keys()) != set(expected_file_shas.keys()):
+        raise CheckError("closure: scanned closure differs from expected_file_shas key set")
+
+    return dict(sorted(closure.items()))
+
+
+def _write_private_failure_once(
+    private_dir: VerifiedDirectory,
+    *,
+    stage_label: str,
+    public_reason: str,
+    exc: BaseException,
+) -> None:
+    """Publish private failure evidence once without overwrite (DECISIONS-19B §3, 29 §2, 39)."""
+    filename = FAILURE_EVIDENCE_FILENAMES.get(stage_label)
+    if filename is None:
+        return
+    try:
+        payload = {
+            "stage": stage_label,
+            "public_reason": public_reason,
+            "exception": traceback.format_exception(type(exc), exc, exc.__traceback__),
+        }
+        publish_canonical_json_once(
+            private_dir,
+            filename,
+            payload,
+            role=f"{stage_label}_private_failure",
+        )
+    except KeyboardInterrupt as ki:
+        raise ki from exc
+    except (Exception, SystemExit):
+        # Never replace original failure or leak internal error to terminal (DECISIONS-39 §1)
+        return
+
+
+def _redirect_stdio_to_devnull() -> tuple[int | None, bool]:
+    """Save original stderr fd above 0/1/2 via F_DUPFD_CLOEXEC and redirect fd 1 & 2 to devnull (DECISIONS-36/36A)."""
+    saved_stderr_fd: int | None = None
+    try:
+        saved_stderr_fd = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
+    except OSError:
+        saved_stderr_fd = None
+
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return saved_stderr_fd, True
+    try:
+        for target_fd in (1, 2):
+            try:
+                os.dup2(devnull_fd, target_fd)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(devnull_fd)
+        except OSError:
+            pass
+    return saved_stderr_fd, True
+
+
+def _write_public_error(
+    message: str,
+    *,
+    stderr_fd: int | None = None,
+    use_saved_fd: bool = False,
+) -> None:
+    """Write a single fixed public error line to saved stderr fd (or sys.stderr), ignoring errors."""
+    line_bytes = f"{message}\n".encode("utf-8")
+    if use_saved_fd:
+        if stderr_fd is None:
+            return
+        try:
+            os.write(stderr_fd, line_bytes)
+        except OSError:
+            pass
+        return
+
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            stream.write(f"{message}\n")
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+        return
+    try:
+        os.write(fd, line_bytes)
+    except OSError:
+        pass
+
+
+def main(argv: list[str] | None = None, *, redirect_stdio: bool | None = None) -> int:
+    """Formal CLI entry point for ``python -I -S -B <checkout>/validation/v03_check_fit.py``."""
+    if _signal.getsignal(_signal.SIGINT) is _early_sigint_handler:
+        _signal.signal(_signal.SIGINT, _signal.default_int_handler)
+    do_redirect = (argv is None) if redirect_stdio is None else bool(redirect_stdio)
+    saved_stderr_fd: int | None = None
+    use_saved_fd = False
+    if do_redirect:
+        saved_stderr_fd, use_saved_fd = _redirect_stdio_to_devnull()
+
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    ctx: dict[str, Any] | None = None
+    try:
+        try:
+            subcommand, stage, deployment_path = parse_cli_args(raw_argv)
+        except CheckError:
+            _write_public_error(
+                PUBLIC_ERR_INVALID_ARGS, stderr_fd=saved_stderr_fd, use_saved_fd=use_saved_fd
+            )
+            return EXIT_ERROR
+
+        try:
+            _, default_sys_path = prepare_entry_sys_path()
+            ctx = bootstrap_checker_context(
+                stage=stage,
+                deployment_path=deployment_path,
+                default_sys_path=default_sys_path,
+            )
+            return _run_stage_comparison(subcommand, ctx)
+        except KeyboardInterrupt as exc:
+            if ctx is not None:
+                priv_dir = ctx.get("private_dir")
+                if isinstance(priv_dir, VerifiedDirectory):
+                    _write_private_failure_once(
+                        priv_dir,
+                        stage_label=subcommand,
+                        public_reason=PUBLIC_ERR_CHECK_FAILED,
+                        exc=exc,
+                    )
+            raise
+        except (Exception, SystemExit) as exc:
+            if ctx is not None:
+                priv_dir = ctx.get("private_dir")
+                if isinstance(priv_dir, VerifiedDirectory):
+                    _write_private_failure_once(
+                        priv_dir,
+                        stage_label=subcommand,
+                        public_reason=PUBLIC_ERR_CHECK_FAILED,
+                        exc=exc,
+                    )
+            _write_public_error(
+                PUBLIC_ERR_CHECK_FAILED, stderr_fd=saved_stderr_fd, use_saved_fd=use_saved_fd
+            )
+            return EXIT_ERROR
+        finally:
+            if ctx is not None:
+                for key in ("private_dir", "public_dir"):
+                    handle = ctx.get(key)
+                    if handle is not None:
+                        handle.close()
+    finally:
+        if saved_stderr_fd is not None:
+            try:
+                os.close(saved_stderr_fd)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(EXIT_INTERRUPTED) from None
