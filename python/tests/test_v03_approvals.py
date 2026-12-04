@@ -5170,6 +5170,52 @@ def test_deployment_file_must_be_private_canonical_and_outside_the_roots(deploye
         approvals.load_deployment(str(alias / Path(path).name), "forecast", sha, checkout)
 
 
+# The public root and the evidence root stay apart from the checkout, in both directions.
+
+ROOT_INSIDE_CHECKOUT = "^Deployment: private files and outputs must be outside the checkout$"
+CHECKOUT_INSIDE_ROOT = "^Deployment: the checkout must be outside the output roots$"
+OUTPUT_ROOT_CASES = [
+    (stage, root, relation)
+    for stage, roots in (
+        ("matrix", ("public", "evidence")),
+        ("forecast", ("public", "evidence")),
+        ("geometry", ("public",)),
+    )
+    for root in roots
+    for relation in ("equal", "inside", "contains", "beside")
+]
+
+
+@pytest.mark.parametrize(("stage", "root", "relation"), OUTPUT_ROOT_CASES)
+def test_output_roots_must_be_apart_from_the_checkout(deployed, monkeypatch, stage, root, relation):
+    """Decided from the record as written. A root that contains the checkout is refused too."""
+    write, _, identities, base = deployed
+    # The checkout has a parent of its own, which then contains nothing else.
+    checkout = base / "apart" / "checkout" / "root"
+    place = {
+        "equal": checkout,
+        "inside": checkout / "deeper",
+        "contains": checkout.parent,
+        "beside": checkout.parent / "root-2",
+    }[relation]
+    changed = {**identities[root], "path": str(place)}
+    key = "output_root" if root == "public" else "private_evidence_root"
+    path, sha, record = write(stage, checkout=str(checkout), **{key: changed})
+    opened = []
+    monkeypatch.setattr(approvals, "open_directory", opened.append)
+
+    def load():
+        return approvals.load_deployment(path, stage, sha, str(checkout))
+
+    if relation == "beside":
+        assert load() == record
+    else:
+        message = CHECKOUT_INSIDE_ROOT if relation == "contains" else ROOT_INSIDE_CHECKOUT
+        with pytest.raises(approvals.AuthorityError, match=message):
+            load()
+    assert opened == []
+
+
 # Input roots stay apart from the outputs, the checkout and each other.
 
 APART = (

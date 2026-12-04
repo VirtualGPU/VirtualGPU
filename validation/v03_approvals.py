@@ -1707,6 +1707,8 @@ def load_deployment(path, stage, expected_sha256, checkout):
     # Outputs, evidence and the deployment itself stay outside the checkout and each other.
     if _inside(path, checkout) or any(_inside(root, checkout) for root in roots):
         raise AuthorityError("Deployment: private files and outputs must be outside the checkout")
+    if any(_inside(checkout, root) for root in roots):
+        raise AuthorityError("Deployment: the checkout must be outside the output roots")
     if len(roots) == 2 and (_inside(roots[0], roots[1]) or _inside(roots[1], roots[0])):
         raise AuthorityError("Deployment: the evidence root must be outside the public root")
     if _inside(path, roots[0]):
