@@ -1,7 +1,10 @@
 """Test the runtime observer without an approved environment or real training input."""
 
 import os
+import subprocess
+import sys
 from hashlib import sha256
+from importlib.machinery import all_suffixes
 from pathlib import Path
 
 import pytest
@@ -425,7 +428,7 @@ def test_command_line_interruption_hides_private_traceback(tmp_path):
         capture_output=True,
         text=True,
     )
-    assert process.returncode in (130, -2)
+    assert process.returncode == 130
     assert process.stdout == ""
     assert process.stderr == environment.PUBLIC_FAILURE + "\n"
 
@@ -1670,3 +1673,146 @@ def test_extracted_fit_closure_matches_previous_source_bytes_and_is_bound():
     new_module = "validation/v03_fit_closure.py"
     scoring = import_closure(checkout, ("validation.v03_score",), candidates, APPROVED_SITES)
     assert new_module in extracted["fit"] and new_module in scoring and scoring <= set(SCORE_CODE)
+
+
+def _isolated_command(entry, stage, output):
+    command = [sys.executable, "-I", "-S", "-B", str(entry), stage]
+    if stage == "build-receipt":
+        command.extend(
+            (
+                "--public-output",
+                str(output),
+                "--formal-wheel",
+                "/unused/wheel",
+                "--private-build",
+                "/unused/build",
+            )
+        )
+    elif stage == "observe-runtime":
+        for name in ("interpreter", "numpy-wheel", "numpy-root", "formal-wheel", "formal-root"):
+            command.extend(("--" + name, "/unused/" + name))
+        command.extend(
+            (
+                "--private-output",
+                str(output),
+                "--module",
+                "virtualgpu._core",
+                "core.so",
+                "--library",
+                "libm",
+                "/unused/libm",
+            )
+        )
+    else:
+        command.append("/unused/deployment")
+    return command
+
+
+def _entry_source(stage):
+    if stage in ("matrix", "fit"):
+        return Path(__file__).resolve().parents[2] / "validation" / "v03_fit_historical.py"
+    return Path(environment.__file__)
+
+
+def _entry_failure(stage):
+    if stage in ("matrix", "fit"):
+        return environment.PUBLIC_FAILURE + "\n"
+    return "Fitting environment provisioning stopped\n"
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+def test_isolated_entries_refuse_untracked_validation_module(tmp_path, stage):
+    checkout = tmp_path / "checkout"
+    validation = checkout / "validation"
+    validation.mkdir(parents=True)
+    output = tmp_path / "output"
+    output.mkdir()
+    source = _entry_source(stage)
+    entry = validation / source.name
+    entry.write_bytes(source.read_bytes())
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "add", "validation"], check=True)
+    marker = output / "imported"
+    (checkout / "validation.py").write_text(
+        f"import sys\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\nsys.exit(0)\n"
+    )
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(checkout), "ls-files", "--others", "--exclude-standard"]
+        )
+        == b"validation.py\n"
+    )
+
+    process = subprocess.run(
+        _isolated_command(entry, stage, output), check=False, capture_output=True, text=True
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+    assert list(output.iterdir()) == []
+    assert {item.name for item in validation.iterdir()} == {entry.name}
+
+
+@pytest.mark.parametrize("stage", ("matrix", "build-receipt"))
+@pytest.mark.parametrize("stem", ("validation", "validation/__init__"))
+@pytest.mark.parametrize("suffix", all_suffixes())
+def test_namespace_check_rejects_every_import_suffix_even_on_dangling_links(
+    tmp_path, stage, stem, suffix
+):
+    if stage == "matrix":
+        from validation.v03_fit_historical import _require_validation_namespace as check
+    else:
+        check = environment._require_validation_namespace
+    (tmp_path / "validation").mkdir()
+    check(str(tmp_path))
+    (tmp_path / (stem + suffix)).symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="namespace is shadowed"):
+        check(str(tmp_path))
+
+
+@pytest.mark.parametrize("stage", ("fit", "observe-runtime"))
+def test_isolated_entry_refuses_linked_validation_directory(tmp_path, stage):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    real = tmp_path / "backing"
+    real.mkdir()
+    (real / "entry.py").write_bytes(_entry_source(stage).read_bytes())
+    callable_name = "run_producer" if stage == "fit" else "run_provisioning"
+    (real / "v03_fit_environment.py").write_text(f"def {callable_name}(*args):\n    pass\n")
+    validation = checkout / "validation"
+    validation.symlink_to(real, target_is_directory=True)
+    output = tmp_path / "output"
+    output.mkdir()
+    process = subprocess.run(
+        _isolated_command(validation / "entry.py", stage, output),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+    assert list(output.iterdir()) == []
+
+
+@pytest.mark.parametrize("stage", ("matrix", "observe-runtime"))
+@pytest.mark.parametrize(
+    "raised", ("SystemExit(0)", "SystemExit(23)", "SystemExit(130)", "KeyboardInterrupt()")
+)
+@pytest.mark.parametrize("when", ("import", "run"))
+def test_isolated_entries_treat_repository_system_exit_as_failure(tmp_path, stage, raised, when):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    callable_name = "run_producer" if stage == "matrix" else "run_provisioning"
+    stub = (
+        f"raise {raised}\n"
+        if when == "import"
+        else f"def {callable_name}(*args):\n    raise {raised}\n"
+    )
+    (validation / "v03_fit_environment.py").write_text(stub)
+    process = subprocess.run(
+        _isolated_command(entry, stage, tmp_path), check=False, capture_output=True, text=True
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        130 if raised == "KeyboardInterrupt()" else 1,
+        "",
+        _entry_failure(stage),
+    )

@@ -14,7 +14,7 @@ import sysconfig
 import traceback
 from email.parser import BytesHeaderParser
 from hashlib import file_digest, sha256
-from importlib.machinery import EXTENSION_SUFFIXES
+from importlib.machinery import EXTENSION_SUFFIXES, all_suffixes
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
@@ -1409,6 +1409,20 @@ def _provisioning_arguments():
     return parser
 
 
+def _require_validation_namespace(checkout):
+    # This check runs before importing anything from the checkout.
+    validation = Path(checkout) / "validation"
+    if not stat.S_ISDIR(validation.lstat().st_mode):
+        raise ValueError("Expected a real validation directory")
+    for stem in (validation, validation / "__init__"):
+        for suffix in all_suffixes():
+            try:
+                stem.with_name(stem.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("The validation namespace is shadowed")
+
+
 def _main():
     parser = _provisioning_arguments()
     args = parser.parse_args()
@@ -1418,20 +1432,16 @@ def _main():
     default_paths = list(sys.path)
     if checkout in default_paths:
         parser.exit(1, "Unexpected fitting environment import paths\n")
-    sys.path.append(checkout)
     failure = "Fitting environment provisioning stopped"
     try:
+        _require_validation_namespace(checkout)
+        sys.path.append(checkout)
         from validation.v03_fit_environment import run_provisioning
 
         run_provisioning(checkout, default_paths, args)
     except KeyboardInterrupt:
-        sys.excepthook = lambda *_: print(failure, file=sys.stderr)
-        raise
-    except SystemExit as error:
-        parser.exit(
-            error.code if type(error.code) is int and error.code != 0 else 1, failure + "\n"
-        )
-    except Exception:
+        parser.exit(130, failure + "\n")
+    except (Exception, SystemExit):
         parser.exit(1, failure + "\n")
 
 

@@ -9,11 +9,13 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from hashlib import sha256
+from importlib.machinery import all_suffixes
 from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -1628,6 +1630,20 @@ class _ProducerArguments(argparse.ArgumentParser):
         self.exit(2, "Use the fixed historical producer stage and its deployment path\n")
 
 
+def _require_validation_namespace(checkout):
+    # This check runs before importing anything from the checkout.
+    validation = Path(checkout) / "validation"
+    if not stat.S_ISDIR(validation.lstat().st_mode):
+        raise ValueError("Expected a real validation directory")
+    for stem in (validation, validation / "__init__"):
+        for suffix in all_suffixes():
+            try:
+                stem.with_name(stem.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("The validation namespace is shadowed")
+
+
 def _main():
     """File entry under the approved isolated interpreter startup."""
     parser = _ProducerArguments(description=__doc__)
@@ -1640,22 +1656,16 @@ def _main():
     default_paths = list(sys.path)
     if checkout in default_paths:
         parser.exit(1, "Unexpected historical producer import paths\n")
-    sys.path.append(checkout)
     failure = "Historical producer stopped; preserve any existing attempt evidence"
     try:
+        _require_validation_namespace(checkout)
+        sys.path.append(checkout)
         from validation.v03_fit_environment import run_producer
 
         run_producer(checkout, args.stage, args.deployment, default_paths)
     except KeyboardInterrupt:
-        # Preserve the interruption and its process status without exposing
-        # its traceback on the terminal.
-        sys.excepthook = lambda *_: print(failure, file=sys.stderr)
-        raise
-    except SystemExit as error:
-        parser.exit(
-            error.code if type(error.code) is int and error.code != 0 else 1, failure + "\n"
-        )
-    except Exception:
+        parser.exit(130, failure + "\n")
+    except (Exception, SystemExit):
         parser.exit(1, failure + "\n")
 
 
