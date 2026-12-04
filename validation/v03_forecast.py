@@ -1,21 +1,23 @@
 """Formal v0.3 forecast entry: verified inputs in, write-once outputs out."""
 
-import os
-import signal
+import _signal
+import posix
 
 
 def _early_sigint_handler(_signum, _frame):
-    os._exit(130)
+    posix._exit(130)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, _early_sigint_handler)
+    _signal.signal(_signal.SIGINT, _early_sigint_handler)
 
 import argparse  # noqa: E402
 import hashlib  # noqa: E402
 import importlib.machinery  # noqa: E402
+import os  # noqa: E402
 import platform  # noqa: E402
 import re  # noqa: E402
+import signal  # noqa: E402
 import stat  # noqa: E402
 import sys  # noqa: E402
 import sysconfig  # noqa: E402

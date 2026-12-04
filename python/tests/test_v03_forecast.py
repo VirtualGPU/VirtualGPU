@@ -1839,6 +1839,7 @@ def test_formal_forecast_decisions_33_validation_shadowing():
     import importlib.machinery
     import py_compile
     import subprocess
+    import sys
     import tempfile
     from pathlib import Path
 
@@ -1869,7 +1870,8 @@ def test_formal_forecast_decisions_33_validation_shadowing():
                 found_early_sigint = True
                 break
     assert found_early_sigint, "Missing early if __name__ == '__main__' SIGINT handler install"
-    assert seen_imports == ["os", "signal"], seen_imports
+    assert seen_imports == ["_signal", "posix"], seen_imports
+    assert all(name in sys.builtin_module_names for name in seen_imports), seen_imports
 
     with tempfile.TemporaryDirectory(prefix="v03-fc-d33-") as temp:
         base = Path(temp)
@@ -2053,14 +2055,19 @@ def test_formal_forecast_decisions_33_validation_shadowing():
         # and main() restores signal.default_int_handler at its start ---
         fx_sig = _build_formal_forecast_env(base / "early_sigint")
         early_sigint_driver = (
-            "import os, signal, sys\n"
+            "import _signal, posix, sys\n"
             "entry = sys.argv[1]\n"
             "src = open(entry, 'rb').read().decode('utf-8')\n"
             "prefix = src.split('import argparse')[0]\n"
+            "before = set(sys.modules)\n"
             "ns = {'__name__': '__main__', '__file__': entry}\n"
             "exec(compile(prefix, entry, 'exec'), ns)\n"
-            "assert signal.getsignal(signal.SIGINT) is ns['_early_sigint_handler']\n"
-            "os.kill(os.getpid(), signal.SIGINT)\n"
+            "loaded = set(sys.modules) - before\n"
+            "assert not loaded, f'early SIGINT prefix imported extra modules: {sorted(loaded)}'\n"
+            "for forbidden in ('signal', 'enum', 'functools', 'collections'):\n"
+            "    assert forbidden not in sys.modules, forbidden\n"
+            "assert _signal.getsignal(_signal.SIGINT) is ns['_early_sigint_handler']\n"
+            "posix.kill(posix.getpid(), _signal.SIGINT)\n"
         )
         p_early = subprocess.run(
             [
