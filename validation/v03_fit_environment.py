@@ -232,6 +232,13 @@ def _expectation(raw):
     return expected
 
 
+def _distribution_name(name):
+    return (
+        type(name) is str
+        and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name) is not None
+    )
+
+
 def _dependency_pins(rows):
     if type(rows) is not list:
         raise ValueError("The tagged dependency wheel list is invalid")
@@ -241,8 +248,7 @@ def _dependency_pins(rows):
         _shape(row, ("distribution", "version", "wheel_sha256", "roles"), "dependency wheel pin")
         distribution = row["distribution"]
         if (
-            type(distribution) is not str
-            or not distribution
+            not _distribution_name(distribution)
             or distribution in pins
             or type(row["version"]) is not str
             or not row["version"]
@@ -280,7 +286,7 @@ def _dependency_paths(rows, pins):
         _shape(row, ("distribution", "wheel", "root"), "deployed dependency wheel")
         name = row["distribution"]
         if (
-            type(name) is not str
+            not _distribution_name(name)
             or name not in pins
             or name in seen
             or not private_path(row["wheel"])
@@ -530,7 +536,10 @@ def _import_paths(paths, default_paths, numpy_root, core_root, checkout, depende
         or paths[: len(default_paths)] != default_paths
         or paths[-1] != checkout
         or set(roots) != set(paths[len(default_paths) : -1])
-        or any({"site-packages", "dist-packages"} & set(path.split("/")) for path in paths)
+        or any(
+            {"site-packages", "dist-packages"} & set(path.split("/"))
+            for path in (*default_paths, checkout)
+        )
     ):
         raise ValueError("Approved import paths differ from the isolated startup order")
     require_standard_zip(paths, _stdlib_roots()[0])

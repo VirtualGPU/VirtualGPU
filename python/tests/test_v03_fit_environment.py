@@ -683,6 +683,49 @@ def test_dependency_path_order_requires_every_wheel_root_once(monkeypatch):
         environment._import_paths(good, default, wheel, formal, checkout, ("/formal/child",))
 
 
+@pytest.mark.parametrize("package_dir", ["site-packages", "dist-packages"])
+@pytest.mark.parametrize("role", ["numpy", "formal", "dependency"])
+def test_import_paths_allow_package_directories_in_approved_wheel_roots(
+    monkeypatch, package_dir, role
+):
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    default, checkout = ["/stdlib"], "/checkout"
+    roots = {"numpy": "/numpy", "formal": "/formal", "dependency": "/dependency"}
+    roots[role] += f"/{package_dir}/wheel"
+    paths = [*default, *roots.values(), checkout]
+    assert (
+        environment._import_paths(
+            paths, default, roots["numpy"], roots["formal"], checkout, (roots["dependency"],)
+        )
+        == paths
+    )
+
+
+@pytest.mark.parametrize("package_dir", ["site-packages", "dist-packages"])
+@pytest.mark.parametrize("role", ["default", "checkout"])
+def test_import_paths_refuse_package_directories_outside_the_wheel_roots(
+    monkeypatch, package_dir, role
+):
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    default, checkout = ["/stdlib"], "/checkout"
+    if role == "default":
+        default.append(f"/stdlib/{package_dir}")
+    else:
+        checkout += f"/{package_dir}/worktree"
+    with pytest.raises(ValueError, match="Approved import paths differ"):
+        environment._import_paths(
+            [*default, "/numpy", "/formal", checkout], default, "/numpy", "/formal", checkout
+        )
+
+
+@pytest.mark.parametrize("package_dir", ["site-packages", "dist-packages"])
+def test_standard_library_still_refuses_package_directories(monkeypatch, package_dir):
+    roots = [f"/stdlib/{package_dir}"]
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: roots)
+    with pytest.raises(ValueError, match="standard-library directory points to packages"):
+        environment._stdlib({"roots": roots})
+
+
 def _dependency_pin(distribution, roles=()):
     return {
         "distribution": distribution,
@@ -690,6 +733,57 @@ def _dependency_pin(distribution, roles=()):
         "wheel_sha256": "a" * 64,
         "roles": list(roles),
     }
+
+
+@pytest.mark.parametrize("name", ["X", "7", "Example.__-Pkg9"])
+def test_tagged_and_private_dependency_names_admit_pep508_names(name):
+    pin = _dependency_pin(name)
+    row = {"distribution": name, "wheel": "/wheels/example.whl", "root": "/extract/example"}
+    pins = environment._dependency_pins([pin])
+    assert pins == {name: pin}
+    assert environment._dependency_paths([row], pins) == ((row, pin),)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        None,
+        "",
+        " example",
+        "two words",
+        "-example",
+        "example_",
+        "Example.",
+        "name+extra",
+        "name\n",
+        "\u0130demo",
+    ],
+)
+def test_tagged_dependency_pins_reject_names_outside_pep508(name):
+    with pytest.raises(ValueError, match="dependency wheel pin is invalid"):
+        environment._dependency_pins([_dependency_pin(name)])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        None,
+        "",
+        " example",
+        "two words",
+        "-example",
+        "example_",
+        "Example.",
+        "name+extra",
+        "name\n",
+        "\u0130demo",
+    ],
+)
+def test_private_dependency_paths_check_pep508_names_independently(name):
+    # Exercise the private reader's lexical guard even with a matching key.
+    row = {"distribution": name, "wheel": "/wheels/example.whl", "root": "/extract/example"}
+    with pytest.raises(ValueError, match="differ from the tagged pins"):
+        environment._dependency_paths([row], {name: _dependency_pin(name)})
 
 
 @pytest.mark.parametrize(
