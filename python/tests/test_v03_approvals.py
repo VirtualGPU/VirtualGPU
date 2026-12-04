@@ -6076,3 +6076,39 @@ def test_authority_module_source_imports_no_plan_or_third_party_module():
         "datetime",
         "validation.v03_artifacts",
     }
+
+
+@pytest.mark.parametrize("change", ("ok", "wrong-pin", "same-commit", "earlier-freeze"))
+def test_scoring_authority_reuses_the_verified_main_and_requires_pre_freeze_approval(
+    chain, monkeypatch, change
+):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    pin = chain.repo.commit("Freeze", {"freeze.json": b"fixture\n"})
+    checkout = chain.at_tag()
+    monkeypatch.setattr(
+        approvals._StrictGit,
+        "pin_published_main",
+        lambda *_: pytest.fail("scoring re-queried published main"),
+    )
+    frozen_at = pin
+    if change == "same-commit":
+        frozen_at = chain.commits["prediction"]
+    elif change == "earlier-freeze":
+        frozen_at = chain.commits["fit"]
+    elif change == "wrong-pin":
+        pin = chain.commits["prediction"]
+
+    def read():
+        return approvals.read_scoring_authority(
+            checkout, pin, frozen_at, lambda history, *_: history.blob(pin, "freeze.json")
+        )
+
+    if change == "ok":
+        result = read()
+        assert result.pin == pin and result.extra == b"fixture\n"
+        assert result.authorization["commit"] == chain.commits["prediction"]
+    else:
+        message = "scoring main pin changed" if change == "wrong-pin" else "Git order"
+        with pytest.raises(approvals.AuthorityError, match=message):
+            read()

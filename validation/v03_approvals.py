@@ -1527,7 +1527,7 @@ class TagAuthority(_Verified):
     __slots__ = ()
 
 
-def _read(checkout, path, verify, clean, reader):
+def _read(checkout, path, verify, clean, reader, *, main_pin=None):
     """The one way history is read: start, pin, tag, ``verify``, observe, callback, end.
 
     ``verify(history, tag_object, revision, expectation)`` holds what differs between
@@ -1536,7 +1536,13 @@ def _read(checkout, path, verify, clean, reader):
     expectation = read_checkout_file(checkout, path)
     git = _StrictGit(checkout, expectation)
     try:
-        pin = git.pin_published_main()
+        if main_pin is None:
+            pin = git.pin_published_main()
+        else:
+            pin = git.reference(MAIN_REF)
+            if not _is(COMMIT, main_pin) or pin != main_pin:
+                raise AuthorityError("The verified scoring main pin changed")
+            git._pin = main_pin
         history = git.history()
         tag_object, revision = history.tag()
         verified = verify(history, tag_object, revision, expectation)
@@ -1624,6 +1630,17 @@ def read_authority(checkout, stage, reader=None):
     """
     if type(stage) is not str or stage not in AUTHORITY_READERS:
         raise AuthorityError("Unknown stage")
+    return _read_stage_authority(checkout, stage, reader)
+
+
+def read_scoring_authority(checkout, main_pin, frozen_at, reader):
+    """Read prediction authorization on the main pin already verified by scoring."""
+    if not _is(COMMIT, main_pin) or not _is(COMMIT, frozen_at):
+        raise AuthorityError("Scoring requires its verified main pin and freeze commit")
+    return _read_stage_authority(checkout, "freeze", reader, main_pin=main_pin, frozen_at=frozen_at)
+
+
+def _read_stage_authority(checkout, stage, reader, *, main_pin=None, frozen_at=None):
     name, path = AUTHORITY_READERS[stage]
 
     def verify(history, tag_object, revision, expectation):
@@ -1635,9 +1652,13 @@ def read_authority(checkout, stage, reader=None):
         else:
             bound = authorizations["matrix"][0]["environment_expectation"]["sha256"]
         authenticate_expectation(history, revision, path, expectation, bound)
+        if frozen_at is not None:
+            history.require_before(authorizations["prediction"][1]["commit"], frozen_at, path)
         return authorizations
 
-    authorizations, fields = _read(checkout, path, verify, name != "prediction", reader)
+    authorizations, fields = _read(
+        checkout, path, verify, name != "prediction", reader, main_pin=main_pin
+    )
     record, reference = authorizations[name]
     return Authority(
         _INTERNAL,
@@ -1923,12 +1944,12 @@ def reserve_marker(root, stage, identity, deployment_sha256, authorization, fore
     return {"path": name, "sha256": _sha256(raw)}
 
 
-def _read_outputs(root, names):
+def _read_outputs(directory, names):
     """Read each named file once. Return its bytes and its reference."""
     contents, references = {}, []
     for name in sorted(names):
         try:
-            contents[name], _ = read_regular(root.descriptor, name)
+            contents[name], _ = read_regular(directory, name)
         except ValueError as error:
             raise _refused(error, "Index: a stage output is missing") from None
         references.append({"path": name, "sha256": _sha256(contents[name])})
@@ -1948,7 +1969,7 @@ def publish_index(root, stage, marker):
     _exact(marker, ("path", "sha256"), "Index marker")
     if type(marker["path"]) is not str or not marker["path"].startswith(f".v03-{stage}-"):
         raise AuthorityError("Index: the attempt marker belongs to another attempt")
-    contents, references = _read_outputs(root, (marker["path"], *STAGE_OUTPUTS[stage]))
+    contents, references = _read_outputs(root.descriptor, (marker["path"], *STAGE_OUTPUTS[stage]))
     started = _checked_marker(contents[marker["path"]], stage)
     if (
         marker["path"] != marker_name(stage, started["authorization"]["sha256"])
@@ -1996,10 +2017,21 @@ def read_run(root, stage, expected_sha256=None):
     ``marker``, ``reference``, ``outputs`` (name to bytes) and ``root``.
     """
     _require_root(root, "public_output")
+    return _read_indexed_run(root.descriptor, stage, expected_sha256, root)
+
+
+def read_scoring_run(directory, stage, expected_sha256):
+    """Read digest-bound fitting evidence from a held scoring-directory descriptor."""
+    if stage not in ("matrix", "fit") or not _is(DIGEST, expected_sha256):
+        raise AuthorityError("Scoring index: expected a bound matrix or fit run")
+    return _read_indexed_run(directory, stage, expected_sha256, None)
+
+
+def _read_indexed_run(directory, stage, expected_sha256, root):
     if stage not in STAGES:
         raise AuthorityError("Index: unknown stage")
     try:
-        raw, _ = read_regular(root.descriptor, index_name(stage))
+        raw, _ = read_regular(directory, index_name(stage))
         index = read_canonical(raw)
     except ValueError as error:
         raise _refused(error, "Index: missing or not canonical") from None
@@ -2014,7 +2046,7 @@ def read_run(root, stage, expected_sha256=None):
     if not _is(DIGEST, index["deployment_sha256"]):
         raise AuthorityError("Index: unexpected authorization or deployment digest")
     name = marker_name(stage, authorization["sha256"])
-    contents, references = _read_outputs(root, (name, *STAGE_OUTPUTS[stage]))
+    contents, references = _read_outputs(directory, (name, *STAGE_OUTPUTS[stage]))
     if index["artifacts"] != references:
         raise AuthorityError("Index: listed outputs differ from the files in the root")
     started = _checked_marker(contents.pop(name), stage)

@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from validation.holdout import sha256
@@ -15,8 +16,11 @@ from validation.v02_score import (
     utc,
     verify_reports,
 )
+from validation.v03_approvals import read_scoring_authority, read_scoring_run
 from validation.v03_archives import verify_archives
 from validation.v03_artifacts import (
+    Releases,
+    open_directory,
     publish_result,
     require_hard_links,
     reserve_attempt,
@@ -24,7 +28,13 @@ from validation.v03_artifacts import (
 )
 from validation.v03_controls import ldmatrix_report
 from validation.v03_dependencies import APPROVED_SITES, import_closure
-from validation.v03_fits import load_bound_fit, tagged_training_approval
+from validation.v03_fit_closure import tagged_fit_bindings
+from validation.v03_fits import (
+    load_authorized_fit,
+    verify_fit_identity,
+    verify_frozen_fit,
+    verify_scored_fit_wheel,
+)
 from validation.v03_plan import (
     DEVICES,
     FAMILIES,
@@ -134,7 +144,9 @@ def verify_score_approval(main, freeze, release, release_sha, revision):
         or approval.get("release_sha256") != release_sha
         or any(approval.get(field) != freeze.get(field) for field in frozen_fields)
     ):
-        raise ValueError("Score approval must identify the exact freeze bindings and manifest release")
+        raise ValueError(
+            "Score approval must identify the exact freeze bindings and manifest release"
+        )
     ids = approval.get("control_ids")
     if ids != sorted(CONTROL_IDS):
         raise ValueError("Score approval must identify exactly the registered controls")
@@ -155,7 +167,11 @@ def verify_score_approval(main, freeze, release, release_sha, revision):
     if f"A\t{SCORE_APPROVAL}" not in changes_at_approval:
         raise ValueError("Score approval history must record an addition")
     plan_commit = introduction(main, PLAN)
-    if plan_commit == approved_at or not isinstance(score_commit, str) or score_commit == approved_at:
+    if (
+        plan_commit == approved_at
+        or not isinstance(score_commit, str)
+        or score_commit == approved_at
+    ):
         raise ValueError("Score approval must follow the independently reviewed score code commit")
     require_ancestor(plan_commit, approved_at)
     require_ancestor(release["code_commit"], score_commit)
@@ -181,8 +197,12 @@ def verified_freeze(main, release, release_sha, root):
     plan_commit = introduction(main, PLAN)
     require_ancestor(plan_commit, frozen_at)
     require_ancestor(frozen_at, opened_at)
-    if (opened_at == frozen_at or opened["freeze_sha256"] != sha
-            or datetime.fromisoformat(opened["timestamp_utc"]) < datetime.fromisoformat(freeze["timestamp_utc"])):
+    if (
+        opened_at == frozen_at
+        or opened["freeze_sha256"] != sha
+        or datetime.fromisoformat(opened["timestamp_utc"])
+        < datetime.fromisoformat(freeze["timestamp_utc"])
+    ):
         raise ValueError("Opening authorization must follow and identify the published freeze")
     # JSON validity only. The opening gate above keeps its place before any further access.
     require_strict_record(main, FREEZE, sha)
@@ -194,8 +214,14 @@ def verified_freeze(main, release, release_sha, root):
     require_ancestor(revision, frozen_at)
     score_commit = verify_score_approval(main, freeze, release, release_sha, revision)
     head = require_reviewed_code(score_commit, capture=False)
-    if freeze["revision"] != revision or head != revision or freeze["release_sha256"] != release_sha:
-        raise ValueError("Score only from the clean tagged checkout against its approved manifest release")
+    if (
+        freeze["revision"] != revision
+        or head != revision
+        or freeze["release_sha256"] != release_sha
+    ):
+        raise ValueError(
+            "Score only from the clean tagged checkout against its approved manifest release"
+        )
     verify_scoring_dependencies()
     verify_prediction_profiles(revision, freeze["profiles"])
     from virtualgpu import _core
@@ -205,16 +231,15 @@ def verified_freeze(main, release, release_sha, root):
     tag_object = git("rev-parse", f"refs/tags/{TAG}").decode().strip()
     if freeze.get("tag_object") != tag_object or freeze.get("build") != build:
         raise ValueError("The freeze must bind the published tag object and formal build")
-    fit = freeze["fits"]
-    if set(fit) != {"path", "sha256"}:
-        raise ValueError("The freeze must bind a single fit bundle")
-    approval = tagged_training_approval(main, revision, freeze["profiles"])
-    load_bound_fit(
-        root, fit["path"], fit["sha256"], expected_binding=fit,
-        revision=revision,
-        tag_object=tag_object,
-        build=build, profiles=freeze["profiles"], approval=approval,
+    authority = read_scoring_authority(
+        str(REPO_ROOT), main, frozen_at, partial(tagged_fit_bindings, str(REPO_ROOT))
     )
+    verify_fit_identity(authority, freeze)
+    verify_frozen_fit(authority, freeze)
+    with Releases(lambda: ValueError("Scoring evidence directory could not be closed")) as held:
+        directory = held.acquire(open_directory, str(root))
+        verify_scored_fit_wheel(directory, authority, freeze)
+        load_authorized_fit(directory, authority, partial(read_scoring_run, directory))
     return freeze, sha, opening_sha
 
 
@@ -229,8 +254,11 @@ def prepare_collection(freeze, inputs, root, aot_directory, archive, capture_pro
         seal = checked_json(checked_path(root, seal_ref["path"]), seal_ref["sha256"])
         if seal["reports"].keys() & seal["failures"].keys():
             raise ValueError(f"{name}: duplicate attempt across receipt categories")
-        if (seal["pending"] or seal["release_sha256"] != freeze["release_sha256"]
-                or (seal["device"], seal["family"]) != (device, family)):
+        if (
+            seal["pending"]
+            or seal["release_sha256"] != freeze["release_sha256"]
+            or (seal["device"], seal["family"]) != (device, family)
+        ):
             raise ValueError(f"{name}: missing or invalid cohort seal")
         cases = inputs[family]["devices"][device]["cases"]
         if set(archive[name]) != {case["case_id"] for case in cases}:
@@ -247,14 +275,22 @@ def prepare_collection(freeze, inputs, root, aot_directory, archive, capture_pro
                     continue
                 session, attempt = row.get("session"), row.get("attempt")
                 # JSON true and 1.0 compare equal to 1. Attempts start at 1 and have no registered limit.
-                if (type(session) is not int or session not in (1, 2, 3)
-                        or type(attempt) is not int or attempt < 1):
-                    raise ValueError(f"{name}/{filename}: session and attempt must be registered integers")
-                if (filename != session_receipt_name(key, row["session"], row["attempt"])
-                        or row["aot_sha256"] != artifact["sha256"]
-                        or row["manifest_sha256"] != inputs["aot"]["manifests"][family]
-                        or row["release_sha256"] != freeze["release_sha256"]
-                        or row.get("profile_sha256") != capture_profiles[device]):
+                if (
+                    type(session) is not int
+                    or session not in (1, 2, 3)
+                    or type(attempt) is not int
+                    or attempt < 1
+                ):
+                    raise ValueError(
+                        f"{name}/{filename}: session and attempt must be registered integers"
+                    )
+                if (
+                    filename != session_receipt_name(key, row["session"], row["attempt"])
+                    or row["aot_sha256"] != artifact["sha256"]
+                    or row["manifest_sha256"] != inputs["aot"]["manifests"][family]
+                    or row["release_sha256"] != freeze["release_sha256"]
+                    or row.get("profile_sha256") != capture_profiles[device]
+                ):
                     raise ValueError(f"{name}/{filename}: receipt identity mismatch")
                 path = checked_path(root, f"{name}/sealed/{filename}")
                 if "sha256" in row:
@@ -272,16 +308,29 @@ def prepare_collection(freeze, inputs, root, aot_directory, archive, capture_pro
             first = effective[1][1]
             # Scoring compares every parsed report with this commit after the attempt marker.
             commit = first.get("source_commit")
-            if (not isinstance(commit, str) or not COMMIT_SHA.fullmatch(commit)
-                    or any(row.get("source_commit") != commit for _, row in effective.values())):
+            if (
+                not isinstance(commit, str)
+                or not COMMIT_SHA.fullmatch(commit)
+                or any(row.get("source_commit") != commit for _, row in effective.values())
+            ):
                 raise ValueError(f"{name}/{key}: effective sessions need one valid source commit")
             entries[key] = {
-                "case": case, "reports": effective, "failed": failed, "forecasts": forecast,
-                "capture_sha256": artifact["sha256"], "capture_profile_sha256": first["profile_sha256"],
+                "case": case,
+                "reports": effective,
+                "failed": failed,
+                "forecasts": forecast,
+                "capture_sha256": artifact["sha256"],
+                "capture_profile_sha256": first["profile_sha256"],
                 "receipt_manifest": first["manifest_sha256"],
-                "capture": {"configs": artifact["configs"], "kernel_key": first["kernel_key"],
-                            "source": {"commit": first["source_commit"], "python_dirty": False,
-                                       "validation_dirty": False}},
+                "capture": {
+                    "configs": artifact["configs"],
+                    "kernel_key": first["kernel_key"],
+                    "source": {
+                        "commit": first["source_commit"],
+                        "python_dirty": False,
+                        "validation_dirty": False,
+                    },
+                },
             }
         if len(seal["reports"]) != 3 * len(cases) or any(
             row["case_id"] not in entries for row in seal["failures"].values()
@@ -296,8 +345,10 @@ def prepare_collection(freeze, inputs, root, aot_directory, archive, capture_pro
 def verify_collection_reports(collection):
     # The existing verifier hashes every report before the first timing parse.
     on_disk = {
-        name: {key: {**entry, "failed": [(p, r) for p, r in entry["failed"] if p is not None]}
-               for key, entry in cases.items()}
+        name: {
+            key: {**entry, "failed": [(p, r) for p, r in entry["failed"] if p is not None]}
+            for key, entry in cases.items()
+        }
         for name, cases in collection.items()
     }
     return verify_reports(on_disk)
@@ -309,7 +360,13 @@ def score_collection(collection, snapshots):
         cases = {}
         for key, entry in entries.items():
             timings, statuses, probes = report_timings(
-                name, key, entry, snapshots[name][key], sessions, devices, legacy=False,
+                name,
+                key,
+                entry,
+                snapshots[name][key],
+                sessions,
+                devices,
+                legacy=False,
             )
             case = scored_case(timings, entry["forecasts"], statuses)
             case["cache_control_ns"] = probes
@@ -319,7 +376,9 @@ def score_collection(collection, snapshots):
     return cohorts
 
 
-def run_scoring(main, root, aot_directory, output, freeze, freeze_sha, opening_sha, release, inputs):
+def run_scoring(
+    main, root, aot_directory, output, freeze, freeze_sha, opening_sha, release, inputs
+):
     marker = root / f".v03-score-{freeze_sha}.started.json"
     controls_output = root / f"v03-control-ldmatrix-{freeze_sha}.json"
     if marker.exists():
@@ -331,7 +390,12 @@ def run_scoring(main, root, aot_directory, output, freeze, freeze_sha, opening_s
     archives = verify_archives(root, freeze, inputs, release["inputs"], CONTROL_IDS)
     verify_published_seals(main, freeze["seals"])
     collection = prepare_collection(
-        freeze, inputs, root, aot_directory, archives["official"]["forecasts"], release["capture_profiles"]
+        freeze,
+        inputs,
+        root,
+        aot_directory,
+        archives["official"]["forecasts"],
+        release["capture_profiles"],
     )
     require_hard_links(output.parent)
     snapshots = verify_collection_reports(collection)
@@ -342,26 +406,34 @@ def run_scoring(main, root, aot_directory, output, freeze, freeze_sha, opening_s
         for path, receipt in (*entry["reports"].values(), *entry["failed"])
         if path is not None
     }
-    reserve_attempt(marker, {
-        "freeze_sha256": freeze_sha,
-        "release_sha256": freeze["release_sha256"],
-        "opening_sha256": opening_sha,
-        "score_approval_sha256": freeze["score_approval_sha256"],
-        "score_code_commit": freeze["score_code_commit"],
-        "revision": freeze["revision"],
-        "seals": freeze["seals"],
-        "reports": reports,
-        "output": str(output),
-    })
+    reserve_attempt(
+        marker,
+        {
+            "freeze_sha256": freeze_sha,
+            "release_sha256": freeze["release_sha256"],
+            "opening_sha256": opening_sha,
+            "score_approval_sha256": freeze["score_approval_sha256"],
+            "score_code_commit": freeze["score_code_commit"],
+            "revision": freeze["revision"],
+            "seals": freeze["seals"],
+            "reports": reports,
+            "output": str(output),
+        },
+    )
     cohorts = score_collection(collection, snapshots)
     decisions = {
         device: all(cohorts[f"{device}-{family}"]["pass"] for family in FAMILIES)
         for device in DEVICES
     }
-    publish_result(output, {
-        "timestamp_utc": utc(), "revision": freeze["revision"],
-        "cohorts": cohorts, "devices": decisions,
-    })
+    publish_result(
+        output,
+        {
+            "timestamp_utc": utc(),
+            "revision": freeze["revision"],
+            "cohorts": cohorts,
+            "devices": decisions,
+        },
+    )
     measurements = {
         cohort: {
             case_id: {
@@ -375,10 +447,13 @@ def run_scoring(main, root, aot_directory, output, freeze, freeze_sha, opening_s
         }
         for cohort, cohort_result in cohorts.items()
     }
-    attention_stages = {row["config_id"]: row["num_stages"] for row in inputs["attention"]["configs"]}
-    publish_result(controls_output, ldmatrix_report(
-        archives["control/ldmatrix"], measurements, attention_stages
-    ))
+    attention_stages = {
+        row["config_id"]: row["num_stages"] for row in inputs["attention"]["configs"]
+    }
+    publish_result(
+        controls_output,
+        ldmatrix_report(archives["control/ldmatrix"], measurements, attention_stages),
+    )
 
 
 def main():
@@ -392,7 +467,17 @@ def main():
     root = args.directory.resolve()
     freeze, freeze_sha, opening_sha = verified_freeze(main_revision, release, release_sha, root)
     output = args.output.absolute()
-    run_scoring(main_revision, root, args.aot_directory, output, freeze, freeze_sha, opening_sha, release, inputs)
+    run_scoring(
+        main_revision,
+        root,
+        args.aot_directory,
+        output,
+        freeze,
+        freeze_sha,
+        opening_sha,
+        release,
+        inputs,
+    )
 
 
 if __name__ == "__main__":

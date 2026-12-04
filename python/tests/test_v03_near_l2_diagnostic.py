@@ -2128,6 +2128,7 @@ _FORMAL_REPO_MODULES = (
     "validation/v03_approvals.py",
     "validation/v03_artifacts.py",
     "validation/v03_geometry.py",
+    "validation/v03_fits.py",
     "validation/v03_ldmatrix.py",
     "validation/v03_near_l2_diagnostic.py",
     "validation/v03_ptxas.py",

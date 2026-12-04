@@ -1628,3 +1628,45 @@ def test_runtime_provisioning_checks_locations_before_opening_formal_wheel(monke
     )
     with pytest.raises(ValueError, match="duplicate wheel archive|aliased wheel extraction roots"):
         environment._observe_provisioning(None, "/checkout", ["/stdlib"], args)
+
+
+def test_extracted_fit_closure_matches_previous_source_bytes_and_is_bound():
+    from validation.v03_approvals import CODE_ROOTS
+    from validation.v03_artifacts import canonical_json
+    from validation.v03_dependencies import APPROVED_SITES, import_closure
+    from validation.v03_fit_closure import tagged_fit_sources
+    from validation.v03_score_code import SCORE_CODE
+
+    checkout = Path(environment.__file__).resolve().parents[1]
+    candidates = {
+        path.relative_to(checkout).as_posix()
+        for root in ("validation", "python/virtualgpu", "microbench")
+        for path in (checkout / root).rglob("*.py")
+    }
+
+    class History:
+        def entry(self, revision, path):
+            assert revision == "synthetic"
+            return (b"100644", "synthetic") if path in candidates else None
+
+        def blob(self, revision, path):
+            assert revision == "synthetic"
+            return (checkout / path).read_bytes()
+
+    roots = [path.removesuffix(".py").replace("/", ".") for path in CODE_ROOTS["fit_code_sha256"]]
+    old_closure = import_closure(checkout, roots, candidates, APPROVED_SITES)
+    expected_fit = {
+        path: sha256((checkout / path).read_bytes()).hexdigest() for path in old_closure
+    }
+    expected_wheel = {
+        path: sha256((checkout / path).read_bytes()).hexdigest()
+        for path in candidates
+        if path.startswith("python/virtualgpu/")
+    }
+    extracted = tagged_fit_sources(str(checkout), History(), "synthetic")
+    assert canonical_json(extracted) == canonical_json(
+        {"fit": expected_fit, "tagged_sources": expected_fit | expected_wheel}
+    )
+    new_module = "validation/v03_fit_closure.py"
+    scoring = import_closure(checkout, ("validation.v03_score",), candidates, APPROVED_SITES)
+    assert new_module in extracted["fit"] and new_module in scoring and scoring <= set(SCORE_CODE)
