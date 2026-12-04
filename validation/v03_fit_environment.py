@@ -217,6 +217,7 @@ def _expectation(raw):
     if (
         type(libraries) is not dict
         or not {"libm", "numpy_core", "numpy_linalg", "openblas"} <= libraries.keys()
+        or any(re.fullmatch(r"[a-z][a-z0-9_]*", role) is None for role in libraries)
         or not _digest(libraries["libm"])
     ):
         raise ValueError("The tagged numerical library roles differ")
@@ -226,7 +227,10 @@ def _expectation(raw):
         _shape(pin, ("distribution", "member", "sha256"), "wheel library role")
         if pin["distribution"] != "numpy" or not _digest(pin["sha256"]):
             raise ValueError("The tagged numerical wheel role differs")
-        _wheel_member(pin["member"])
+        member = _wheel_member(pin["member"])
+        top = member.partition("/")[0].partition(".")[0]
+        if top in ("sitecustomize", "usercustomize"):
+            raise ValueError("The tagged numerical wheel role names a startup module")
     _dependency_pins(expected["dependency_wheels"])
     return expected
 

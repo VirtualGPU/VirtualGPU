@@ -6206,7 +6206,7 @@ def test_scoring_run_is_digest_bound_without_root_identity(public_root, tmp_path
 
 @pytest.mark.parametrize("directory", [None, "3", b"3", False, 3.0])
 def test_scoring_run_rejects_noninteger_descriptors(directory):
-    with pytest.raises(approvals.AuthorityError, match="expected an integer directory descriptor"):
+    with pytest.raises(approvals.AuthorityError, match="expected an open directory descriptor"):
         approvals.read_scoring_run(directory, "fit", SHA)
 
 
@@ -6216,3 +6216,36 @@ def test_scoring_run_rejects_other_stages_and_missing_sha(public_root):
         approvals.read_scoring_run(root.descriptor, "geometry", SHA)
     with pytest.raises(approvals.AuthorityError, match="expected a bound matrix or fit run"):
         approvals.read_scoring_run(root.descriptor, "fit")
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit"))
+def test_scoring_run_rejects_at_fdcwd_even_with_valid_cwd_evidence(public_root, monkeypatch, stage):
+    root, directory = public_root
+    marker = approvals.reserve_marker(root, stage, IDENTITY, SHA, authorization(stage))
+    write_outputs(directory, stage)
+    reference = approvals.publish_index(root, stage, marker)
+    monkeypatch.chdir(directory)
+    with pytest.raises(approvals.AuthorityError, match="expected an open directory descriptor"):
+        approvals.read_scoring_run(-100, stage, reference["sha256"])
+    assert (
+        approvals.read_scoring_run(root.descriptor, stage, reference["sha256"]).reference
+        == reference
+    )
+
+
+@pytest.mark.parametrize("kind", ("closed", "regular-file", "out-of-range"))
+def test_scoring_run_rejects_invalid_descriptors_before_reading(tmp_path, monkeypatch, kind):
+    def refuse_read(*_args):
+        pytest.fail("an invalid descriptor reached the evidence reader")
+
+    monkeypatch.setattr(approvals, "read_regular", refuse_read)
+    with pytest.raises(approvals.AuthorityError, match="expected an open directory descriptor"):
+        if kind == "out-of-range":
+            approvals.read_scoring_run(1 << 200, "fit", SHA)
+        elif kind == "closed":
+            fd = approvals.open_directory(str(tmp_path))
+            os.close(fd)
+            approvals.read_scoring_run(fd, "fit", SHA)
+        else:
+            with (tmp_path / "file").open("wb") as stream:
+                approvals.read_scoring_run(stream.fileno(), "fit", SHA)

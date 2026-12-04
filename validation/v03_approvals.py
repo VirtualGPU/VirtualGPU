@@ -2050,13 +2050,19 @@ def read_run(root, stage, expected_sha256=None):
 
 
 def read_scoring_run(directory, stage, expected_sha256=None):
-    """Read a digest-bound matrix or fit run from a held directory descriptor.
+    """Read a digest-bound matrix or fit run from an open directory descriptor.
 
-    The digest binds the copied evidence. This does not verify a root identity, and
-    the returned Run.root is None.
+    The caller keeps the descriptor open for the read. The digest binds the copied
+    evidence. This does not verify a root identity, and the returned Run.root is None.
     """
-    if type(directory) is not int:
-        raise AuthorityError("Scoring index: expected an integer directory descriptor")
+    try:
+        is_directory = (
+            type(directory) is int and directory >= 0 and stat.S_ISDIR(os.fstat(directory).st_mode)
+        )
+    except (OSError, OverflowError):
+        is_directory = False
+    if not is_directory:
+        raise AuthorityError("Scoring index: expected an open directory descriptor")
     if stage not in ("matrix", "fit") or not _is(DIGEST, expected_sha256):
         raise AuthorityError("Scoring index: expected a bound matrix or fit run")
     return _read_indexed_run(directory, stage, expected_sha256, None)

@@ -876,6 +876,47 @@ def _provisioning_expectation():
     }
 
 
+@pytest.mark.parametrize("role", ("x", "extra_1", "extra_", "a0"))
+def test_tagged_numerical_libraries_accept_literal_extra_role_names(role):
+    expected = _provisioning_expectation()
+    expected["libraries"][role] = {
+        "distribution": "numpy",
+        "member": "numpy.libs/extra.so",
+        "sha256": "5" * 64,
+    }
+    assert environment._expectation(environment.canonical_json(expected)) == expected
+
+
+@pytest.mark.parametrize(
+    "role", ("", "Upper", "1abc", "_abc", "a-b", "a b", "a.b", "a\n", "\u00e9")
+)
+def test_tagged_numerical_libraries_reject_invalid_extra_role_names(role):
+    expected = _provisioning_expectation()
+    expected["libraries"][role] = {
+        "distribution": "numpy",
+        "member": "numpy.libs/extra.so",
+        "sha256": "5" * 64,
+    }
+    with pytest.raises(ValueError, match="tagged numerical library roles differ"):
+        environment._expectation(environment.canonical_json(expected))
+
+
+@pytest.mark.parametrize(
+    "member",
+    (
+        "sitecustomize.py",
+        "usercustomize.py",
+        "sitecustomize/__init__.py",
+        "usercustomize.cpython-312-x86_64-linux-gnu.so",
+    ),
+)
+def test_tagged_numerical_libraries_reject_startup_modules(member):
+    expected = _provisioning_expectation()
+    expected["libraries"]["openblas"]["member"] = member
+    with pytest.raises(ValueError, match="tagged numerical wheel role names a startup module"):
+        environment._expectation(environment.canonical_json(expected))
+
+
 def _provisioning_tag(extra):
     from types import SimpleNamespace
 
