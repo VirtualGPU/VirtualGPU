@@ -899,6 +899,28 @@ def _normalize_pep503_name(name: str) -> str:
     return _PEP503_RUN_RE.sub("-", name).lower()
 
 
+_ENV_LIBRARY_ROLE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_STARTUP_MODULE_STEMS = ("sitecustomize", "usercustomize")
+
+
+def _validate_library_wheel_member(path: Any, *, label: str) -> tuple[str, ...]:
+    """Validate tagged libraries wheel member per DECISIONS-34 & DECISIONS-17B."""
+    parts = validate_wheel_member_path(path, label=label)
+    top = parts[0]
+    leaf = parts[-1]
+    if top == "validation" or top.startswith("validation."):
+        raise CheckError(f"{label}: top-level validation module or package rejected")
+    if (
+        leaf.endswith(".pth")
+        or leaf.endswith(".egg-link")
+        or top.endswith(".data")
+        or top in _STARTUP_MODULE_STEMS
+        or any(top.startswith(f"{stem}.") for stem in _STARTUP_MODULE_STEMS)
+    ):
+        raise CheckError(f"{label}: startup or relocation wheel member rejected")
+    return parts
+
+
 def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
     """Validate complete SCHEMAS-v10 §8 & DECISIONS-29A schema of validation/v03-fit-environment.json."""
     rec = _require_exact_keys(
@@ -1011,7 +1033,7 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
     if not is_sha256_hex(libs["libm"]):
         raise CheckError("environment_expectation.libraries.libm: invalid sha256")
     for role_name, role_val in libs.items():
-        if type(role_name) is not str or not role_name:
+        if type(role_name) is not str or _ENV_LIBRARY_ROLE_RE.fullmatch(role_name) is None:
             raise CheckError("environment_expectation.libraries: invalid role key")
         if role_name == "libm":
             continue
@@ -1020,9 +1042,11 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
             frozenset({"distribution", "member", "sha256"}),
             label=f"environment_expectation.libraries.{role_name}",
         )
-        if type(wr["distribution"]) is not str or not wr["distribution"]:
-            raise CheckError(f"environment_expectation.libraries.{role_name}.distribution: invalid")
-        validate_wheel_member_path(
+        if wr["distribution"] != "numpy":
+            raise CheckError(
+                f"environment_expectation.libraries.{role_name}.distribution: invalid (must be exact 'numpy')"
+            )
+        _validate_library_wheel_member(
             wr["member"], label=f"environment_expectation.libraries.{role_name}.member"
         )
         if not is_sha256_hex(wr["sha256"]):
