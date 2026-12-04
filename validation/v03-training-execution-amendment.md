@@ -124,8 +124,9 @@ contents. The historical-copy check runs only through its authorized
 entry.
 
 Fixed builders and the approved profiles supply all new matrix
-features, waves, floors and launch values by recomputation. Recompute `measured_ns` as the median of 30 valid
-samples. Use the old indexes for verification under the registered
+features, waves, floors and launch values by recomputation.
+Recompute `measured_ns` as the median of 30 valid samples.
+Use the old indexes for verification under the registered
 numeric comparison. They supply no new matrix values. Store the
 computed binary64 fields unchanged, including `-0.0` when produced.
 Reject a computed integer in a float field rather than converting it.
@@ -149,7 +150,10 @@ original expression unless this proposal explicitly replaces or
 tightens it, as with Phase 2 UUID and the Phase 1 hash-failure stop.
 Checks listed as omitted remain outside the plan. Use source-specific
 assertions. A failed check is invalid input, with nonzero exit and no
-comparison receipt.
+comparison receipt. The
+[November 30 decision](https://github.com/VirtualGPU/VirtualGPU/pull/96#issuecomment-7284436128)
+confirms retaining the checks supported by authorized inputs and
+listing the rest.
 
 | Sources | Checks using authorized evidence | Checks this plan does not repeat |
 | --- | --- | --- |
@@ -530,13 +534,13 @@ tree, including when the tag lies on a merged side branch.
 
 The path-state rule cannot distinguish a rename or copy from an ordinary
 addition. For the merged scope registration it only verifies the existing
-introduction. Its bytes and approvals remain unchanged. If either owner
-does not accept the rule, choose an alternative deterministic test,
-write it into the final text of this file before merge, and confirm
-that the merged scope registration's existing introduction satisfies
-it. An instruction to reject renames without defining how
-to identify them does not specify a test. Both owners must decide this
-rule before this registration can merge.
+introduction. Its bytes and approvals remain unchanged. The
+[November 30 decision](https://github.com/VirtualGPU/VirtualGPU/pull/96#issuecomment-7284436128)
+confirms the fixed-path rule. Any replacement requires a deterministic
+test in the final text of this file before merge and confirmation that
+the merged scope registration's existing introduction satisfies it.
+An instruction to reject renames without defining how to identify them
+does not specify a test.
 
 Check ordinary graph ancestry for tag precedence
 and preserve the registered score approval, tag, freeze and opening
@@ -737,10 +741,11 @@ registering an unreviewed schema, toolchain, environment or implementation.
   paired Git pin, dedicated clone and exact config, rejection of
   common-directory or gitdir redirection and symlinked repository metadata,
   graph and first-parent checks, and absence of all three authorization
-  paths from the tagged tree, including merged side-branch tags. Approve
-  path-only introduction without rename detection for the three authorities
-  and both registrations, which differs from the registered score approval
-  check, and the separate producer HTTPS check and offline checkers.
+  paths from the tagged tree, including merged side-branch tags. Apply the
+  [November 30 fixed-path decision](https://github.com/VirtualGPU/VirtualGPU/pull/96#issuecomment-7284436128)
+  to the three authorities and both registrations. The registered score
+  approval check continues to reject renames. Approve the separate
+  producer HTTPS check and offline checkers.
   Exact limits and commands must be reviewed and tested in the
   implementation PRs.
 - [ ] **Standard-library and import path derivation.** Approve the
