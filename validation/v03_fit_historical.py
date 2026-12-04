@@ -88,6 +88,8 @@ if __name__ != "__main__":
     _INVENTORY_FIELDS = {*ROW_KEY, "report_sha256"}
 
 
+PUBLIC_FAILURE = "Historical producer stopped; preserve any existing attempt evidence"
+
 _FAMILIES = ("gemm", "attention")
 _AUXILIARY = {
     "build_list.py",
@@ -1587,7 +1589,7 @@ def _fit_bundle(authority, environment_ref, solved):
     }
 
 
-def produce_stage(stage, authority, deployment, root, evidence, environment):
+def produce_stage(stage, authority, deployment, root, evidence, environment, *, on_started=None):
     """Run one matrix or fit attempt with verified stage authority and runtime."""
     if stage not in ("matrix", "fit"):
         raise ValueError("Unknown historical producer stage")
@@ -1600,6 +1602,8 @@ def produce_stage(stage, authority, deployment, root, evidence, environment):
     marker = reserve_marker(
         root, stage, authority.identity, authority.deployment_sha256, authority.authorization
     )
+    if on_started is not None:
+        on_started()
     if stage == "matrix":
         inputs = deployment["input_roots"]
         public = authority.extra["historical_history"]
@@ -1693,7 +1697,6 @@ def _main():
     default_paths = list(sys.path)
     if checkout in default_paths:
         parser.exit(1, "Unexpected historical producer import paths\n")
-    failure = "Historical producer stopped; preserve any existing attempt evidence"
     stderr = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
         _require_validation_namespace(checkout)
@@ -1703,7 +1706,7 @@ def _main():
 
         run_producer(checkout, args.stage, args.deployment, default_paths)
     except (Exception, SystemExit, KeyboardInterrupt) as error:
-        os.write(stderr, (failure + "\n").encode("utf-8"))
+        os.write(stderr, (PUBLIC_FAILURE + "\n").encode("utf-8"))
         raise SystemExit(130 if isinstance(error, KeyboardInterrupt) else 1) from None
     finally:
         os.close(stderr)

@@ -1153,11 +1153,7 @@ def run_producer(checkout, stage, deployment_path, default_paths):
     with Releases(lambda: ReleaseFailed("Producer evidence directory could not be closed")) as held:
         evidence = open_root(deployment["private_evidence_root"], "private_evidence")
         held.hold("private evidence", evidence.close)
-        try:
-            return _run_deployment(stage, authority, deployment, evidence, default_paths)
-        except BaseException as error:
-            _save_failure(evidence, stage, error)
-            raise
+        return _run_deployment(stage, authority, deployment, evidence, default_paths)
 
 
 def _run_deployment(stage, authority, deployment, evidence, default_paths):
@@ -1165,10 +1161,25 @@ def _run_deployment(stage, authority, deployment, evidence, default_paths):
     sys.path[:] = environment.paths
     from validation.v03_fit_historical import produce_stage
 
-    with Releases(lambda: ReleaseFailed("Producer output directory could not be closed")) as held:
-        output = open_root(deployment["output_root"], "public_output")
-        held.hold("public output", output.close)
-        return produce_stage(stage, authority, deployment, output, evidence, environment)
+    started = False
+
+    def note_start():
+        nonlocal started
+        started = True
+
+    try:
+        with Releases(
+            lambda: ReleaseFailed("Producer output directory could not be closed")
+        ) as held:
+            output = open_root(deployment["output_root"], "public_output")
+            held.hold("public output", output.close)
+            return produce_stage(
+                stage, authority, deployment, output, evidence, environment, on_started=note_start
+            )
+    except BaseException as error:
+        if started:
+            _save_failure(evidence, stage, error)
+        raise
 
 
 def _save_failure(evidence, stage, error):
@@ -1182,9 +1193,12 @@ def _save_failure(evidence, stage, error):
             }
         )
         write_private_evidence(evidence, stage, f"v03-{stage}-failure.json", raw)
+    except KeyboardInterrupt as interrupt:
+        if interrupt is error:
+            raise
+        raise interrupt from error
     except BaseException:
-        # This operation is already failing. Losing diagnostic evidence cannot
-        # replace the first error, even if private publication is interrupted.
+        # An error during publication cannot replace the stage failure.
         pass
 
 

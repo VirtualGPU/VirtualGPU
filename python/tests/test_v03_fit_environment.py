@@ -348,11 +348,8 @@ def test_tagged_source_binding_detects_missing_import_or_changed_checkout(tmp_pa
         environment._tagged_source_bindings(checkout, history, "tag")
 
 
-@pytest.mark.parametrize(
-    "where", ["authorization", "deployment", "runtime", "interruption", "existing", "write_fails"]
-)
-def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeypatch, where):
-    import json
+@pytest.mark.parametrize("where", ("authorization", "deployment", "runtime"))
+def test_producer_never_writes_private_failure_before_marker(tmp_path, monkeypatch, where):
     from types import SimpleNamespace
 
     from validation.v03_approvals import provision_root
@@ -363,12 +360,7 @@ def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeyp
         "path": str(private),
         "root_id_sha256": provision_root(str(private), "private_evidence"),
     }
-    marker = private / "v03-matrix-failure.json"
-    original = (
-        KeyboardInterrupt("/private/interrupt")
-        if where == "interruption"
-        else ValueError("/private/first failure")
-    )
+    original = ValueError("/private/first failure")
     authority = SimpleNamespace(
         authorizations={"matrix": ({"fit_code_sha256": {}, "comparison_code_sha256": {}}, {})},
         deployment_sha256="a" * 64,
@@ -386,43 +378,25 @@ def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeyp
         return {"private_evidence_root": identity}
 
     def fail_runtime(*_):
-        try:
-            raise OSError("synthetic original cause")
-        except OSError as cause:
-            raise original from cause
+        raise original
+
+    writes = []
+
+    def refuse_write(*args):
+        writes.append(args)
+        pytest.fail("The unmarked stage tried to write private failure evidence")
 
     monkeypatch.setattr(environment, "Authority", SimpleNamespace)
     monkeypatch.setattr(environment, "read_authority", verify_authority)
     monkeypatch.setattr(environment, "load_deployment", verify_deployment)
     monkeypatch.setattr(environment, "_run_deployment", fail_runtime)
-    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/std"])
-    monkeypatch.setattr(environment, "_stdlib_module", lambda *_: None)
-    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
-    monkeypatch.setattr(environment.sys, "path", ["/std", "/checkout"])
-    if where == "existing":
-        marker.write_bytes(b"earlier failure")
-    if where == "write_fails":
-
-        def cannot_write(*_):
-            raise OSError("private publication failed")
-
-        monkeypatch.setattr(environment, "write_private_evidence", cannot_write)
-    with pytest.raises(type(original)) as caught:
+    monkeypatch.setattr(environment, "_check_bootstrap", lambda *_: None)
+    monkeypatch.setattr(environment, "write_private_evidence", refuse_write)
+    with pytest.raises(ValueError) as caught:
         environment.run_producer("/checkout", "matrix", "/private/deployment", ["/std"])
     assert caught.value is original
-    if where in ("authorization", "deployment", "write_fails"):
-        assert not marker.exists()
-    elif where == "existing":
-        assert marker.read_bytes() == b"earlier failure"
-    else:
-        raw = marker.read_bytes()
-        record = json.loads(raw)
-        assert raw == environment.canonical_json(record)
-        assert record.keys() == {"stage", "public_reason", "exception"}
-        assert record["stage"] == "matrix"
-        assert "/private/" not in record["public_reason"]
-        assert str(original) in "".join(record["exception"])
-        assert "synthetic original cause" in "".join(record["exception"])
+    assert writes == []
+    assert not (private / "v03-matrix-failure.json").exists()
 
 
 def test_command_line_interruption_hides_private_traceback(tmp_path):
@@ -447,7 +421,7 @@ def test_command_line_interruption_hides_private_traceback(tmp_path):
     )
     assert process.returncode == 130
     assert process.stdout == ""
-    assert process.stderr == environment.PUBLIC_FAILURE + "\n"
+    assert process.stderr == "Historical producer stopped; preserve any existing attempt evidence\n"
 
 
 def _test_wheel(parent, directory, distribution, version, content):
@@ -1775,7 +1749,7 @@ def _entry_source(stage):
 
 def _entry_failure(stage):
     if stage in ("matrix", "fit"):
-        return environment.PUBLIC_FAILURE + "\n"
+        return "Historical producer stopped; preserve any existing attempt evidence\n"
     return "Fitting environment provisioning stopped\n"
 
 
@@ -2050,7 +2024,6 @@ env.read_authority = lambda *a, **kw: SimpleNamespace(
 )
 env.load_deployment = lambda *_: fixture["deployment"]
 env.open_root = lambda *_: SimpleNamespace(close=lambda: None)
-env._save_failure = lambda *_: None
 env._require_interpreter = lambda *_: None
 env._tagged_provision_context = lambda *_: SimpleNamespace(
     tag_identity={}, expectation=env.canonical_json(fixture["expectation"]), extra={}
@@ -2324,3 +2297,218 @@ def test_isolated_entry_restores_the_python_sigint_handler(tmp_path, stage):
         _isolated_command(entry, stage, tmp_path), check=False, capture_output=True, text=True
     )
     assert (process.returncode, process.stdout, process.stderr) == (130, "", _entry_failure(stage))
+
+
+_MARKED_FAILURE_PROBE = """
+import json
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+checkout, workspace, stage, phase, first_kind, write_kind, *imports = sys.argv[1:]
+sys.path.extend([*imports, checkout + "/python", checkout])
+from validation import v03_approvals as approvals, v03_fit_environment as env, v03_fit_historical as fit
+sys.path.pop()
+workspace = Path(workspace)
+output = workspace / "output"
+private = workspace / "evidence"
+output.mkdir()
+private.mkdir()
+
+def root(path, purpose):
+    return {"path": str(path), "root_id_sha256": approvals.provision_root(str(path), purpose)}
+
+identity = {
+    "revision": "1" * 40, "tag_object": "2" * 40, "profiles": approvals.PROFILES,
+    "build": {"commit": "1" * 40, "dirty": False, "result_class": "formal", "wheel_sha256": "3" * 64},
+    "registrations": {
+        name: {"commit": "4" * 40, "path": path, "sha256": "5" * 64}
+        for name, path in approvals.REGISTRATION_PATHS.items()
+    },
+}
+authorization = {"path": approvals.APPROVALS[stage][0], "commit": "6" * 40, "sha256": "7" * 64}
+authority = SimpleNamespace(
+    identity=identity, authorization=authorization, revision=identity["revision"],
+    deployment_sha256="8" * 64,
+    authorizations={"matrix": ({
+        "historical_inputs_sha256": fit.MANIFEST_SHA256,
+        "build_receipt": {},
+        "fit_code_sha256": {},
+        "comparison_code_sha256": {},
+    }, {})},
+    extra={"fit": {}, "comparison": {}, "historical_history": SimpleNamespace(history_sha256="9" * 64)},
+)
+deployment = {
+    "output_root": root(output, "public_output"),
+    "private_evidence_root": root(private, "private_evidence"), "input_roots": {},
+}
+marker = output / approvals.marker_name(stage, authorization["sha256"])
+first = {
+    "ordinary": ValueError("/private/first stage error"),
+    "system-exit": SystemExit("/private/first stage exit"),
+    "interrupt": KeyboardInterrupt("/private/first stage interrupt"),
+}[first_kind]
+cause = OSError("/private/source cause")
+writer = env.write_private_evidence
+if write_kind == "existing":
+    (private / f"v03-{stage}-failure.json").write_bytes(b"previous evidence")
+
+def fail(*args):
+    assert marker.exists() is (phase == "after")
+    raise first from cause
+
+def write(evidence, stage, name, raw):
+    with (workspace / "attempts.jsonl").open("ab") as stream:
+        stream.write(raw)
+    assert marker.is_file()
+    if write_kind == "system-exit":
+        raise SystemExit("/private/secondary exit")
+    if write_kind == "interrupt":
+        raise KeyboardInterrupt("/private/secondary interrupt")
+    if write_kind == "io-error":
+        raise OSError("/private/secondary I/O failure")
+    return writer(evidence, stage, name, raw)
+
+env._check_bootstrap = lambda *_: None
+env.Authority = SimpleNamespace
+env.read_authority = lambda *args, **kwargs: authority
+env.load_deployment = lambda *_: deployment
+env.ProducerRuntime = lambda *_: SimpleNamespace(
+    paths=sys.path[:], require_build=lambda _: None,
+    observe=fail if phase == "before" else lambda: {},
+)
+fit._read_bound_artifact = lambda *_: {}
+fit._fit_prerequisites = lambda *_: None
+fit._planned_sources = fail
+fit.solve_families = fail
+env.write_private_evidence = write
+if phase == "cleanup":
+    open_root = env.open_root
+
+    def open_with_failing_close(ref, purpose):
+        opened = open_root(ref, purpose)
+        if purpose == "public_output":
+            close = opened.close
+
+            def close_and_fail():
+                close()
+                raise first
+
+            opened.close = close_and_fail
+        return opened
+
+    def mark_only(stage, auth, deployment, root, evidence, runtime, *, on_started):
+        approvals.reserve_marker(root, stage, auth.identity, auth.deployment_sha256, auth.authorization)
+        on_started()
+
+    env.open_root = open_with_failing_close
+    fit.produce_stage = mark_only
+
+run = env.run_producer
+
+def verify_escape(*args):
+    try:
+        run(*args)
+    except BaseException as error:
+        diagnostic = {
+            "escaped_type": type(error).__name__, "is_first": error is first,
+            "cause_is_first": error.__cause__ is first, "first_cause_preserved": first.__cause__ is cause,
+        }
+        (workspace / "escaped.json").write_bytes(env.canonical_json(diagnostic))
+        raise
+
+env.run_producer = verify_escape
+entry = checkout + "/validation/v03_fit_historical.py"
+sys.argv = [entry, stage, "/fixture/deployment"]
+runpy.run_path(entry, run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit"))
+@pytest.mark.parametrize(
+    ("phase", "first_kind", "write_kind", "status"),
+    (
+        ("before", "system-exit", "none", 1),
+        ("before", "interrupt", "none", 130),
+        ("after", "system-exit", "none", 1),
+        ("after", "interrupt", "none", 130),
+        ("after", "ordinary", "system-exit", 1),
+        ("after", "interrupt", "system-exit", 130),
+        ("after", "ordinary", "interrupt", 130),
+        ("after", "system-exit", "interrupt", 130),
+        ("after", "ordinary", "io-error", 1),
+        ("after", "ordinary", "existing", 1),
+        ("cleanup", "system-exit", "none", 1),
+        ("cleanup", "interrupt", "none", 130),
+    ),
+)
+def test_isolated_producer_keeps_first_failure_and_records_once(
+    tmp_path, stage, phase, first_kind, write_kind, status
+):
+    import json
+
+    checkout = Path(environment.__file__).resolve().parents[1]
+    module_roots = [
+        path
+        for path in sys.path
+        if Path(path).is_absolute()
+        and ("site-packages" in Path(path).parts or "dist-packages" in Path(path).parts)
+    ]
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            _MARKED_FAILURE_PROBE,
+            str(checkout),
+            str(tmp_path),
+            stage,
+            phase,
+            first_kind,
+            write_kind,
+            *module_roots,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        status,
+        "",
+        _entry_failure(stage),
+    )
+    attempt = tmp_path / "attempts.jsonl"
+    marked = phase != "before"
+    assert attempt.exists() is marked
+    assert len(list((tmp_path / "output").glob("*.started.json"))) == marked
+    assert not (tmp_path / "output" / f"v03-{stage}-run.json").exists()
+    published = tmp_path / "evidence" / f"v03-{stage}-failure.json"
+    assert published.exists() is (marked and write_kind in ("none", "existing"))
+    original_type = {
+        "ordinary": "ValueError",
+        "system-exit": "SystemExit",
+        "interrupt": "KeyboardInterrupt",
+    }[first_kind]
+    if attempt.exists():
+        (line,) = attempt.read_bytes().splitlines(keepends=True)
+        record = json.loads(line)
+        assert line == environment.canonical_json(record)
+        assert record.keys() == {"stage", "public_reason", "exception"}
+        assert record["stage"] == stage
+        assert record["public_reason"] + "\n" == _entry_failure(stage)
+        assert ("/private/source cause" in "".join(record["exception"])) == (phase != "cleanup")
+        assert record["exception"][-1].startswith(original_type + ": /private/first stage")
+        assert "secondary" not in "".join(record["exception"])
+        if published.exists():
+            assert published.read_bytes() == (
+                b"previous evidence" if write_kind == "existing" else line
+            )
+    assert json.loads((tmp_path / "escaped.json").read_bytes()) == {
+        "escaped_type": "KeyboardInterrupt" if write_kind == "interrupt" else original_type,
+        "is_first": write_kind != "interrupt",
+        "cause_is_first": write_kind == "interrupt",
+        "first_cause_preserved": phase != "cleanup",
+    }
