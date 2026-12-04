@@ -1,21 +1,31 @@
 """Core reader, artifact builder, and formal CLI entry for pre-opening GB10 near-L2 geometry."""
 
-import argparse
-import base64
-import hashlib
-import importlib.machinery
-import io
 import os
-import platform
-import re
-import stat
-import sys
-import sysconfig
-import typing as _STDLIB_TYPING
-from datetime import datetime, timedelta
-from email.parser import BytesHeaderParser
-from pathlib import Path, PurePosixPath
-from zipfile import ZipFile
+import signal
+
+
+def _early_sigint_handler(_signum, _frame):
+    os._exit(130)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, _early_sigint_handler)
+
+import argparse  # noqa: E402
+import base64  # noqa: E402
+import hashlib  # noqa: E402
+import importlib.machinery  # noqa: E402
+import io  # noqa: E402
+import platform  # noqa: E402
+import re  # noqa: E402
+import stat  # noqa: E402
+import sys  # noqa: E402
+import sysconfig  # noqa: E402
+import typing as _STDLIB_TYPING  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
+from email.parser import BytesHeaderParser  # noqa: E402
+from pathlib import Path, PurePosixPath  # noqa: E402
+from zipfile import ZipFile  # noqa: E402
 
 _STDLIB_TYPING_REFS = (
     _STDLIB_TYPING,
@@ -1817,8 +1827,17 @@ def _parse_tagged_plan_and_profile(authority):
     return release, parsed_inputs, score_code_commit, profile_raw.decode("utf-8"), profile_sha
 
 
+_PRE_AUTH_REPO_MODULE_NAMES = (
+    "holdout",
+    "v03_approvals",
+    "v03_artifacts",
+    "v03_near_l2_diagnostic",
+    "v03_score_code",
+)
+
+
 def _reject_validation_shadowing(checkout):
-    """DECISIONS-33: refuse validation package shadowing before appending checkout to sys.path."""
+    """DECISIONS-33 & DECISIONS-33A: refuse validation and pre-auth repo module shadowing via lstat."""
     checkout_stat = os.lstat(checkout)
     if not stat.S_ISDIR(checkout_stat.st_mode):
         raise ValueError("Checkout root must be a real directory")
@@ -1826,7 +1845,8 @@ def _reject_validation_shadowing(checkout):
     validation_stat = os.lstat(validation_dir)
     if not stat.S_ISDIR(validation_stat.st_mode):
         raise ValueError("Checkout validation directory must be a real directory")
-    for suffix in importlib.machinery.all_suffixes():
+    suffixes = tuple(importlib.machinery.all_suffixes())
+    for suffix in suffixes:
         for candidate in (
             os.path.join(checkout, f"validation{suffix}"),
             os.path.join(validation_dir, f"__init__{suffix}"),
@@ -1836,6 +1856,26 @@ def _reject_validation_shadowing(checkout):
             except FileNotFoundError:
                 continue
             raise ValueError("Checkout contains a validation package shadowing entry")
+    # DECISIONS-33A item 1: every pre-authorization repository module must exist solely as a
+    # regular <name>.py file with no same-name directory/entry or other import suffix.
+    for mod_name in _PRE_AUTH_REPO_MODULE_NAMES:
+        py_path = os.path.join(validation_dir, f"{mod_name}.py")
+        py_stat = os.lstat(py_path)
+        if not stat.S_ISREG(py_stat.st_mode):
+            raise ValueError("Pre-authorization repository module is not a regular file")
+        for forbidden in (
+            os.path.join(validation_dir, mod_name),
+            *(
+                os.path.join(validation_dir, f"{mod_name}{suffix}")
+                for suffix in suffixes
+                if suffix != ".py"
+            ),
+        ):
+            try:
+                os.lstat(forbidden)
+            except FileNotFoundError:
+                continue
+            raise ValueError("Checkout contains a pre-authorization module shadowing entry")
 
 
 def run_formal_geometry(deployment_path, *, entry_file=__file__):
@@ -2216,7 +2256,8 @@ class _SilentArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    """CLI entry point: redirects fd 1/2 to /dev/null and emits only fixed text to saved stderr."""
+    """CLI entry point: restores default SIGINT, redirects fd 1/2 to /dev/null, writes fixed stderr."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     _install_output_boundary()
     parser = _SilentArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--deployment", required=True, action=_OnceStoreAction, default=None)

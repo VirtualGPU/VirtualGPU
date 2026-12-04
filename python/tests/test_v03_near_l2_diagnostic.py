@@ -4537,7 +4537,7 @@ def test_formal_geometry_decisions_29c_rejects_before_opening_any_wheel_and_allo
             "import sys\n"
             "checkout, dep_path = sys.argv[1], sys.argv[2]\n"
             "entry = f'{checkout}/validation/v03_near_l2_diagnostic.py'\n"
-            "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+            "src = open(entry, 'r', encoding='utf-8').read().rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
             "ns = {'__name__': '__main__', '__file__': entry}\n"
             "exec(compile(src, entry, 'exec'), ns)\n"
             "opened = []\n"
@@ -5000,7 +5000,7 @@ def test_geometry_requires_64bit_x86_64_interpreter_and_rejects_32bit_userspace(
             driver = (
                 "import platform, sys\n"
                 "entry, dep_path = sys.argv[1], sys.argv[2]\n"
-                "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+                "src = open(entry, 'r', encoding='utf-8').read().rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
                 "ns = {'__name__': '__main__', '__file__': entry}\n"
                 "exec(compile(src, entry, 'exec'), ns)\n"
                 + patch_snippet
@@ -5225,7 +5225,7 @@ def test_width_gate_rejects_before_any_wheel_open_on_all_call_paths_audit_hook()
             "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
             "            opened.append(p)\n"
             "sys.addaudithook(hook)\n"
-            "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+            "src = open(entry, 'r', encoding='utf-8').read().rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
             "ns = {'__name__': '__main__', '__file__': entry}\n"
             "exec(compile(src, entry, 'exec'), ns)\n"
             "sys.maxsize = 2**31 - 1\n"
@@ -5995,19 +5995,48 @@ def test_decisions_34_fit_libraries_role_names_and_member_parity():
 
 
 def test_decisions_33_validation_shadowing_and_system_exit_refusal():
-    """DECISIONS-33: refuse validation shadowing before sys.path append in real -I -S -B entry."""
+    """DECISIONS-33 & DECISIONS-33A: pre-auth module shadow checks (marker-file proofs per suffix family) and early SIGINT."""
+    import ast
     import importlib.machinery
+    import py_compile
     import subprocess
     import tempfile
 
     ext_suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
+
+    # --- DECISIONS-33A item 2: AST check that ONLY os and signal precede early SIGINT install ---
+    entry_path = Path(diag.__file__)
+    tree = ast.parse(entry_path.read_text(encoding="utf-8"))
+    seen_imports = []
+    found_early_sigint = False
+    for node in tree.body:
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if isinstance(node, ast.Import):
+            seen_imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            seen_imports.append(node.module or "")
+        elif isinstance(node, ast.FunctionDef) and node.name == "_early_sigint_handler":
+            continue
+        elif isinstance(node, ast.If):
+            if (
+                isinstance(node.test, ast.Compare)
+                and isinstance(node.test.left, ast.Name)
+                and node.test.left.id == "__name__"
+            ):
+                found_early_sigint = True
+                break
+    assert found_early_sigint, "Missing early if __name__ == '__main__' SIGINT handler install"
+    assert seen_imports == ["os", "signal"], seen_imports
+
     with tempfile.TemporaryDirectory(prefix="v03-geom-d33-") as temp:
         base = Path(temp)
 
-        # Unit check: real validation/ directory passes; symlinked validation/ or any shadowing
-        # entry (including validation/__init__<suffix>) is refused directly by lstat check.
+        # Unit check on validation/ and every pre-authorization repository module.
         clean_dir = base / "unit_clean"
         (clean_dir / "validation").mkdir(parents=True)
+        for mod_name in diag._PRE_AUTH_REPO_MODULE_NAMES:
+            (clean_dir / "validation" / f"{mod_name}.py").write_bytes(b"# ok\n")
         diag._reject_validation_shadowing(str(clean_dir))
         for unit_shadow in (
             "validation.py",
@@ -6020,6 +6049,31 @@ def test_decisions_33_validation_shadowing_and_system_exit_refusal():
             with pytest.raises(ValueError, match="validation package shadowing entry"):
                 diag._reject_validation_shadowing(str(clean_dir))
             shadow_path.unlink()
+
+        for mod_name in diag._PRE_AUTH_REPO_MODULE_NAMES:
+            py_file = clean_dir / "validation" / f"{mod_name}.py"
+            saved = py_file.read_bytes()
+            py_file.unlink()
+            with pytest.raises(FileNotFoundError):
+                diag._reject_validation_shadowing(str(clean_dir))
+            real_target = base / f"real_{mod_name}.py"
+            real_target.write_bytes(saved)
+            py_file.symlink_to(real_target)
+            with pytest.raises(ValueError, match="not a regular file"):
+                diag._reject_validation_shadowing(str(clean_dir))
+            py_file.unlink()
+            py_file.write_bytes(saved)
+            pkg_dir = clean_dir / "validation" / mod_name
+            pkg_dir.mkdir()
+            with pytest.raises(ValueError, match="pre-authorization module shadowing entry"):
+                diag._reject_validation_shadowing(str(clean_dir))
+            pkg_dir.rmdir()
+            for suf in (".pyc", ext_suffix):
+                extra = clean_dir / "validation" / f"{mod_name}{suf}"
+                extra.write_bytes(b"")
+                with pytest.raises(ValueError, match="pre-authorization module shadowing entry"):
+                    diag._reject_validation_shadowing(str(clean_dir))
+                extra.unlink()
 
         sym_dir = base / "unit_sym_val"
         real_val = base / "real_val_target"
@@ -6035,42 +6089,75 @@ def test_decisions_33_validation_shadowing_and_system_exit_refusal():
         assert proc_clean.returncode == 0, proc_clean.stderr
         assert (fx_clean["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
 
-        # DECISIONS-33 item 4: real -I -S -B runs with untracked validation shadowing entries
-        # (including validation.py containing sys.exit(0), validation/__init__.py, .pyc, ext .so,
-        # and dangling symlink) must be refused with exit code 1, fixed bootstrap error, zero
-        # partial outputs, and without ever opening or executing the shadowing file.
-        shadow_cases = (
-            ("validation_py_exit0", "validation.py", b"import sys\nsys.exit(0)\n", False),
-            (
-                "validation_init_py_exit0",
-                "validation/__init__.py",
-                b"import sys\nsys.exit(0)\n",
-                False,
-            ),
-            ("validation_pyc", "validation.pyc", b"\x00" * 16, False),
-            ("validation_init_pyc", "validation/__init__.pyc", b"\x00" * 16, False),
-            ("validation_ext_so", f"validation{ext_suffix}", b"\x7fELF", False),
-            ("validation_init_ext_so", f"validation/__init__{ext_suffix}", b"\x7fELF", False),
-            ("validation_py_dangling_link", "validation.py", None, True),
-        )
-        for label, rel_path, payload, is_dangling_link in shadow_cases:
-            fx = _build_formal_geometry_env(base / label)
-            target = fx["checkout"] / rel_path
-            if is_dangling_link:
-                target.symlink_to(base / f"nonexistent-{label}")
-            else:
-                target.write_bytes(payload)
+        def _compile_marker_pyc(marker_path: Path, dst_pyc: Path) -> None:
+            src_file = base / f"_src_{dst_pyc.name}.py"
+            src_file.write_text(
+                f"from pathlib import Path\nPath({str(marker_path)!r}).write_text('RAN')\n",
+                encoding="utf-8",
+            )
+            py_compile.compile(str(src_file), cfile=str(dst_pyc), doraise=True)
 
-            # Direct -I -S -B invocation of the formal entry script.
+        # DECISIONS-33A item 3: real -I -S -B tests where planted files write a marker file
+        # (NOT sys.exit(0)), covering every suffix family for validation and pre-auth repo modules.
+        shadow_cases = (
+            ("validation_py_marker", "validation.py", "py_marker"),
+            ("validation_init_py_marker", "validation/__init__.py", "py_marker"),
+            ("validation_pyc_marker", "validation.pyc", "pyc_marker"),
+            ("validation_init_pyc_marker", "validation/__init__.pyc", "pyc_marker"),
+            ("validation_ext_so", f"validation{ext_suffix}", "ext_so"),
+            ("validation_init_ext_so", f"validation/__init__{ext_suffix}", "ext_so"),
+            ("validation_py_symlink_marker", "validation.py", "symlink_marker"),
+            ("validation_py_dangling_link", "validation.py", "dangling_link"),
+            ("preauth_pkg_approvals", "validation/v03_approvals/__init__.py", "pkg_marker"),
+            ("preauth_pkg_artifacts", "validation/v03_artifacts/__init__.py", "pkg_marker"),
+            ("preauth_pkg_holdout", "validation/holdout/__init__.py", "pkg_marker"),
+            ("preauth_pkg_score_code", "validation/v03_score_code/__init__.py", "pkg_marker"),
+            ("preauth_pyc_approvals", "validation/v03_approvals.pyc", "pyc_marker"),
+            ("preauth_ext_approvals", f"validation/v03_approvals{ext_suffix}", "ext_so"),
+            ("preauth_symlink_approvals", "validation/v03_approvals.py", "replace_symlink_marker"),
+            ("preauth_dangling_ext", f"validation/v03_artifacts{ext_suffix}", "dangling_link"),
+        )
+        for label, rel_path, kind in shadow_cases:
+            fx = _build_formal_geometry_env(base / label)
+            marker_file = base / f"marker-{label}.txt"
+            marker_py = (
+                f"from pathlib import Path\nPath({str(marker_file)!r}).write_text('SHADOW_RAN')\n"
+            ).encode()
+            target = fx["checkout"] / rel_path
+            if kind == "py_marker":
+                target.write_bytes(marker_py)
+            elif kind == "pkg_marker":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(marker_py)
+            elif kind == "pyc_marker":
+                _compile_marker_pyc(marker_file, target)
+            elif kind == "ext_so":
+                target.write_bytes(b"\x7fELF")
+            elif kind == "symlink_marker":
+                ext_target = base / f"ext-{label}.py"
+                ext_target.write_bytes(marker_py)
+                target.symlink_to(ext_target)
+            elif kind == "replace_symlink_marker":
+                ext_target = base / f"ext-{label}.py"
+                ext_target.write_bytes(marker_py)
+                target.unlink()
+                target.symlink_to(ext_target)
+            elif kind == "dangling_link":
+                target.symlink_to(base / f"nonexistent-{label}")
+
             proc = _run_formal_cli(fx)
             assert proc.returncode == 1, (label, proc.returncode, proc.stdout, proc.stderr)
             assert proc.stdout == ""
             assert proc.stderr == "Formal geometry failed: bootstrap\n"
+            assert not marker_file.exists(), f"{label}: planted file executed!"
             assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
             assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
 
-            # For validation.py and validation/__init__.py, also prove via audit hook zero opens.
-            if label in ("validation_py_exit0", "validation_init_py_exit0"):
+            if label in (
+                "validation_py_marker",
+                "validation_init_py_marker",
+                "preauth_pkg_approvals",
+            ):
                 driver = (
                     "import os, sys\n"
                     "entry, dep_path, forbidden = sys.argv[1:4]\n"
@@ -6109,6 +6196,72 @@ def test_decisions_33_validation_shadowing_and_system_exit_refusal():
                 assert hook_proc.returncode == 0, hook_proc.stdout + hook_proc.stderr
                 assert hook_proc.stdout == ""
                 assert hook_proc.stderr == "Formal geometry failed: bootstrap\n"
+                assert not marker_file.exists()
+
+        # --- DECISIONS-33A item 2: real -I -S -B early SIGINT exits 130 with empty output,
+        # and main() restores signal.default_int_handler at its start ---
+        early_sigint_driver = (
+            "import os, signal, sys\n"
+            "entry = sys.argv[1]\n"
+            "src = open(entry, 'rb').read().decode('utf-8')\n"
+            "prefix = src.split('import argparse')[0]\n"
+            "ns = {'__name__': '__main__', '__file__': entry}\n"
+            "exec(compile(prefix, entry, 'exec'), ns)\n"
+            "assert signal.getsignal(signal.SIGINT) is ns['_early_sigint_handler']\n"
+            "os.kill(os.getpid(), signal.SIGINT)\n"
+        )
+        p_early = subprocess.run(
+            [
+                fx_clean["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                early_sigint_driver,
+                str(fx_clean["entry"]),
+            ],
+            env=fx_clean["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_early.returncode == 130, (p_early.returncode, p_early.stdout, p_early.stderr)
+        assert p_early.stdout == ""
+        assert p_early.stderr == ""
+
+        restore_driver = (
+            "import signal, sys, types\n"
+            "entry, dep_path = sys.argv[1:3]\n"
+            "mod = types.ModuleType('__main__')\n"
+            "mod.__file__ = entry\n"
+            "sys.modules['__main__'] = mod\n"
+            "src = open(entry, 'rb').read().decode('utf-8').rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
+            "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
+            "assert signal.getsignal(signal.SIGINT) is mod._early_sigint_handler\n"
+            "seen = []\n"
+            "def fake_run(*a, **kw):\n"
+            "    seen.append(signal.getsignal(signal.SIGINT) is signal.default_int_handler)\n"
+            "mod.run_formal_geometry = fake_run\n"
+            "rc = mod.main(['--deployment', dep_path])\n"
+            "assert rc == 0 and seen == [True], (rc, seen)\n"
+        )
+        p_restore = subprocess.run(
+            [
+                fx_clean["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                restore_driver,
+                str(fx_clean["entry"]),
+                str(fx_clean["deployment_path"]),
+            ],
+            env=fx_clean["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_restore.returncode == 0, p_restore.stdout + p_restore.stderr
+        assert p_restore.stdout == ""
+        assert p_restore.stderr == ""
 
 
 def test_decisions_36_geometry_wheel_outside_checkout_cli_strictness_and_output_boundary():
@@ -6261,6 +6414,11 @@ def test_decisions_36_geometry_wheel_outside_checkout_cli_strictness_and_output_
         )
         p_ok = _run_formal_cli(fx_noisy_ok)
         assert p_ok.returncode == 0, p_ok.stdout + p_ok.stderr
+        # DECISIONS-33A item 3: four separate assertions (print/os.write x fd 1/fd 2).
+        assert "GEOM_LEAK_PRINT_STDOUT" not in p_ok.stdout
+        assert "GEOM_LEAK_PRINT_STDERR" not in p_ok.stderr
+        assert "GEOM_LEAK_FD1_RAW" not in p_ok.stdout
+        assert "GEOM_LEAK_FD2_RAW" not in p_ok.stderr
         assert p_ok.stdout == ""
         assert p_ok.stderr == ""
         assert (fx_noisy_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
@@ -6273,5 +6431,9 @@ def test_decisions_36_geometry_wheel_outside_checkout_cli_strictness_and_output_
         (fx_noisy_fail["out_dir"] / "v03-forecast-run.json").unlink()
         p_fail = _run_formal_cli(fx_noisy_fail)
         assert p_fail.returncode == 1
+        assert "GEOM_LEAK_PRINT_STDOUT" not in p_fail.stdout
+        assert "GEOM_LEAK_PRINT_STDERR" not in p_fail.stderr
+        assert "GEOM_LEAK_FD1_RAW" not in p_fail.stdout
+        assert "GEOM_LEAK_FD2_RAW" not in p_fail.stderr
         assert p_fail.stdout == ""
         assert p_fail.stderr == "Formal geometry failed: prerequisites\n"
