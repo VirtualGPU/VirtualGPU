@@ -266,6 +266,20 @@ def check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots):
                 raise ValueError("Wheel archive path must not equal or lie inside any wheel root")
 
 
+def check_wheel_paths_outside_checkout(checkout, wheel_paths, wheel_roots):
+    """Enforce DECISIONS-36 item 2: every wheel archive and unpacked root must lie outside checkout."""
+    for wheel_path in wheel_paths:
+        if path_is_equal_or_inside(wheel_path, checkout) or path_is_equal_or_inside(
+            checkout, wheel_path
+        ):
+            raise ValueError("Wheel archive path must lie outside the checkout")
+    for wheel_root in wheel_roots:
+        if path_is_equal_or_inside(wheel_root, checkout) or path_is_equal_or_inside(
+            checkout, wheel_root
+        ):
+            raise ValueError("Wheel root must lie outside the checkout")
+
+
 def require_no_validation_package_members(members, *, label="Approved wheel"):
     """DECISIONS-29 item 5 / 29C item 2: no wheel may contain a top-level validation package."""
     for member in members:
@@ -1236,11 +1250,12 @@ def load_private_binding(source, expectation, *, expected_checkout=None, expecte
     for key in PRIVATE_ENVIRONMENT - {"PATH"}:
         _path(environment[key])
 
-    # DECISIONS-29C item 1: zero-I/O disjointness on normalized wheel archive & root strings.
+    # DECISIONS-29C item 1 & DECISIONS-36 item 2: zero-I/O disjointness and outside-checkout checks.
     wheel_archives = [core["archive"], *(str(pin.archive) for pin in wheels)]
     wheel_roots = [core["root"], *(str(pin.root) for pin in wheels)]
     try:
         check_wheel_path_and_root_disjointness(wheel_archives, wheel_roots)
+        check_wheel_paths_outside_checkout(repo_root, wheel_archives, wheel_roots)
     except ValueError as err:
         raise ValueError(f"Private toolchain binding: {err}") from None
 

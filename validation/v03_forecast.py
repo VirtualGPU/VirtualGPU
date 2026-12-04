@@ -446,31 +446,55 @@ def verify_forecast_fit_cross_bindings(
     return fit_record
 
 
-def _resolve_runtime_assemblers(triton_mod, find_bundled_ptxas_fn):
-    """Resolve both Triton-selected and compiler-bundled ptxas paths for sm_89 and sm_121."""
+def _resolve_runtime_assemblers(toolchain, find_bundled_ptxas_fn, get_ptxas_fn):
+    """DECISIONS-36 item 1: verify approved ptxas identity BEFORE triggering Triton's selector.
+
+    Reads NvidiaTool.path from Triton's real selector (get_ptxas(arch)), then strictly compares
+    both Triton's selected path and the compiler-bundled resolver path against the approved pin.
+    """
     from validation.v03_ptxas import TARGETS as _PTXAS_TARGETS
 
-    triton_file = getattr(triton_mod, "__file__", None)
-    if type(triton_file) is not str:
-        raise ValueError("Loaded triton module lacks a file path")
-    bin_dir = Path(triton_file).parent / "backends" / "nvidia" / "bin"
-    nvidia_knobs = getattr(getattr(triton_mod, "knobs", None), "nvidia", None)
+    pins_by_target = {pin.target: pin for pin in toolchain.assemblers}
+    if set(pins_by_target) != set(_PTXAS_TARGETS):
+        raise ValueError("Approved toolchain assemblers differ from registered targets")
 
-    resolved = {}
-    for target, (basename, _) in _PTXAS_TARGETS.items():
+    # 1. Verify every approved ptxas executable's file identity & bundled location BEFORE
+    # triggering Triton's NvidiaTool descriptor (which may execute `[path, "--version"]`).
+    pre_identities = {}
+    bundled_by_target = {}
+    for target, pin in pins_by_target.items():
+        pre_identities[target] = pin.file_identity()
         arch_num = int(target.removeprefix("sm_"))
-        knob_attr = "ptxas_blackwell" if arch_num >= 100 else "ptxas"
-        knob_override = getattr(nvidia_knobs, knob_attr, None) if nvidia_knobs is not None else None
-        triton_path = Path(knob_override) if knob_override else (bin_dir / basename)
         _, bundled_path = find_bundled_ptxas_fn(arch_num)
-        resolved[target] = (triton_path, Path(bundled_path))
+        if type(bundled_path) is not str or bundled_path != str(pin.path):
+            raise ValueError(f"{target}: bundled ptxas path differs from approved pin")
+        bundled_by_target[target] = Path(bundled_path)
+
+    # 2. Trigger Triton's real selector and require an NvidiaTool-shaped object with `.path: str`.
+    resolved = {}
+    for target, pin in pins_by_target.items():
+        arch_num = int(target.removeprefix("sm_"))
+        selected = get_ptxas_fn(arch_num)
+        if isinstance(selected, (str, bytes, os.PathLike)):
+            raise ValueError(
+                f"{target}: Triton ptxas selector must return a tool object with .path"
+            )
+        selected_path = getattr(selected, "path", None)
+        if type(selected_path) is not str or not selected_path:
+            raise ValueError(f"{target}: Triton ptxas selector object lacks a valid string .path")
+        if selected_path != str(pin.path):
+            raise ValueError(f"{target}: Triton-selected ptxas path differs from approved pin")
+        if pin.file_identity() != pre_identities[target]:
+            raise ValueError(f"{target}: approved ptxas file changed during selector check")
+        resolved[target] = (Path(selected_path), bundled_by_target[target])
     return resolved
 
 
 def _default_load_runtime_modules(toolchain, revision):
     """Import approved wheel modules after sys.path is configured and verify _core build identity."""
     import numpy  # noqa: F401
-    import triton
+    import triton  # noqa: F401
+    from triton.backends.nvidia.compiler import get_ptxas
     from virtualgpu import _core as loaded_core
     from virtualgpu.frontend.compiler import find_bundled_ptxas
 
@@ -492,7 +516,7 @@ def _default_load_runtime_modules(toolchain, revision):
     if not callable(build_info):
         raise ValueError("Loaded virtualgpu._core lacks callable build_info()")
     formal_build(build_info(), revision)
-    assemblers = _resolve_runtime_assemblers(triton, find_bundled_ptxas)
+    assemblers = _resolve_runtime_assemblers(toolchain, find_bundled_ptxas, get_ptxas)
     return loaded_core, assemblers
 
 
@@ -1272,6 +1296,55 @@ def run_formal_forecast(
         )
 
 
+_PUBLIC_STDERR_FD = None
+
+
+def _write_public_stderr(message):
+    """Write one fixed public diagnostic line to the saved original stderr fd (or sys.stderr)."""
+    raw = message.encode("utf-8")
+    if _PUBLIC_STDERR_FD is not None:
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(_PUBLIC_STDERR_FD, view) :]
+        return
+    sys.stderr.write(message)
+    sys.stderr.flush()
+
+
+def _install_output_boundary():
+    """DECISIONS-36 item 4: save original stderr fd and redirect fd 1 and fd 2 to os.devnull."""
+    global _PUBLIC_STDERR_FD
+    if _PUBLIC_STDERR_FD is not None:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+    saved = os.dup(2)
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+        finally:
+            os.close(devnull)
+    except BaseException:
+        os.close(saved)
+        raise
+    _PUBLIC_STDERR_FD = saved
+
+
+class _OnceStoreAction(argparse.Action):
+    """DECISIONS-36 item 3: accept each CLI option at most once; reject repeats as usage."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise ForecastRuleError("usage")
+        setattr(namespace, self.dest, values)
+
+
 class _SilentArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that never writes usage, program name, or details to stdout/stderr."""
 
@@ -1289,31 +1362,32 @@ class _SilentArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    """CLI entry point: emits only fixed public failure text to stderr, never tracebacks or payloads."""
-    parser = _SilentArgumentParser(add_help=False)
-    parser.add_argument("--deployment", required=True)
+    """CLI entry point: redirects fd 1/2 to /dev/null and emits only fixed text to saved stderr."""
+    _install_output_boundary()
+    parser = _SilentArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--deployment", required=True, action=_OnceStoreAction, default=None)
     try:
         args = parser.parse_args(argv)
     except ForecastRuleError as error:
-        sys.stderr.write(f"{error}\n")
+        _write_public_stderr(f"{error}\n")
         return 2
     except (Exception, SystemExit):
-        sys.stderr.write("Formal forecast failed: usage\n")
+        _write_public_stderr("Formal forecast failed: usage\n")
         return 2
 
     try:
         run_formal_forecast(args.deployment, entry_file=__file__)
     except ForecastRuleError as error:
-        sys.stderr.write(f"{error}\n")
+        _write_public_stderr(f"{error}\n")
         return 1
     except (Exception, SystemExit):
-        sys.stderr.write("Formal forecast failed: unexpected\n")
+        _write_public_stderr("Formal forecast failed: unexpected\n")
         return 1
     except KeyboardInterrupt:
-        sys.stderr.write("Formal forecast failed: interrupted\n")
+        _write_public_stderr("Formal forecast failed: interrupted\n")
         return 130
     except BaseException:
-        sys.stderr.write("Formal forecast failed: interrupted\n")
+        _write_public_stderr("Formal forecast failed: interrupted\n")
         return 1
     return 0
 
@@ -1322,12 +1396,12 @@ if __name__ == "__main__":
     try:
         _exit_code = main()
     except KeyboardInterrupt:
-        sys.stderr.write("Formal forecast failed: interrupted\n")
+        _write_public_stderr("Formal forecast failed: interrupted\n")
         _exit_code = 130
     except SystemExit:
-        sys.stderr.write("Formal forecast failed: unexpected\n")
+        _write_public_stderr("Formal forecast failed: unexpected\n")
         _exit_code = 1
     except BaseException:
-        sys.stderr.write("Formal forecast failed: interrupted\n")
+        _write_public_stderr("Formal forecast failed: interrupted\n")
         _exit_code = 1
     raise SystemExit(_exit_code)

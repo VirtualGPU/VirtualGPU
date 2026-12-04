@@ -1556,3 +1556,42 @@ def test_geometry_delegates_shared_checks_to_v03_toolchain():
     assert diag._verify_standard_library_roots is v03_toolchain.verify_standard_library_roots
     assert diag._verify_reviewed_sources is v03_toolchain.verify_reviewed_sources
     assert diag._verify_bootstrap_typing_refs is v03_toolchain.verify_bootstrap_typing_refs
+
+
+def test_decisions_36_wheel_paths_outside_checkout(bound_toolchain):
+    import copy
+
+    from validation.v03_toolchain import (
+        check_wheel_paths_outside_checkout,
+        load_expectation,
+        load_private_binding,
+    )
+
+    # Pure lexical component-wise checks: sibling prefix allowed, equal/inside/enclosing refused.
+    check_wheel_paths_outside_checkout(
+        "/opt/work/checkout",
+        ["/opt/work/checkout-wheels/pkg.whl"],
+        ["/opt/work/checkout-wheels/pkg-root"],
+    )
+    for bad_archives, bad_roots in (
+        (["/opt/work/checkout/pkg.whl"], ["/opt/wheels/root"]),
+        (["/opt/wheels/pkg.whl"], ["/opt/work/checkout/vendor/root"]),
+        (["/opt/wheels/pkg.whl"], ["/opt/work/checkout"]),
+        (["/opt/wheels/pkg.whl"], ["/opt/work"]),
+    ):
+        with pytest.raises(ValueError, match="outside the checkout"):
+            check_wheel_paths_outside_checkout("/opt/work/checkout", bad_archives, bad_roots)
+
+    expectation, binding, _, encode = bound_toolchain
+    public_a = load_expectation(encode(expectation))
+    repo = binding["repository"]["root"]
+    for mutate in (
+        lambda b: b["core"].update({"root": f"{repo}/vendor/core"}),
+        lambda b: b["core"].update({"archive": f"{repo}/vendor/core.whl"}),
+        lambda b: b["wheels"][0].update({"root": f"{repo}/vendor/triton"}),
+        lambda b: b["wheels"][0].update({"archive": f"{repo}/vendor/triton.whl"}),
+    ):
+        bad = copy.deepcopy(binding)
+        mutate(bad)
+        with pytest.raises(ValueError, match="outside the checkout"):
+            load_private_binding(bad, public_a)

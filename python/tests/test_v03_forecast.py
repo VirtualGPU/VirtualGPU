@@ -700,6 +700,8 @@ def _build_formal_forecast_env(
     core_wheel_extra_py=None,
     extra_gemm_configs=None,
     synth_hook=None,
+    triton_import_extra_code="",
+    triton_compiler_override=None,
     numpy_root_rel="wheels/numpy-root",
     triton_root_rel="wheels/triton-root",
     core_root_rel="wheels/core-root",
@@ -1032,19 +1034,57 @@ def _build_formal_forecast_env(
     ptxas_sm121_raw = b"#!/bin/sh\nprintf 'B' >&2\nprintf 'L'\nprintf 'K' >&2\n"
     triton_archive = wheels_dir / "triton-3.9.0.whl"
     triton_root = base / triton_root_rel
+    triton_knobs_py = (
+        b"import subprocess\n"
+        b"from pathlib import Path\n\n"
+        b"class NvidiaTool:\n"
+        b"    def __init__(self, path, version):\n"
+        b"        self.path = path\n"
+        b"        self.version = version\n\n"
+        b"class env_nvidia_tool:\n"
+        b"    def __init__(self, basename):\n"
+        b"        self._basename = basename\n"
+        b"        self._cached = None\n"
+        b"    def __get__(self, obj, objclass=None):\n"
+        b"        if obj is None:\n"
+        b"            return self\n"
+        b"        if self._cached is None:\n"
+        b"            bin_dir = Path(__file__).parent / 'backends' / 'nvidia' / 'bin'\n"
+        b"            path = str(bin_dir / self._basename)\n"
+        b"            out = subprocess.check_output([path, '--version'], stderr=subprocess.STDOUT)\n"
+        b"            self._cached = NvidiaTool(path, out.decode('utf-8', errors='replace'))\n"
+        b"        return self._cached\n\n"
+        b"class _NvidiaKnobs:\n"
+        b"    ptxas = env_nvidia_tool('ptxas')\n"
+        b"    ptxas_blackwell = env_nvidia_tool('ptxas-blackwell')\n\n"
+        b"nvidia = _NvidiaKnobs()\n"
+    )
+    triton_compiler_py = (
+        triton_compiler_override
+        if triton_compiler_override is not None
+        else (
+            "from triton import knobs\n\n"
+            "def get_ptxas(arch: int = 89):\n"
+            "    if arch < 90:\n"
+            "        return knobs.nvidia.ptxas\n"
+            "    return knobs.nvidia.ptxas_blackwell\n"
+        )
+    ).encode("utf-8")
+    triton_init_py = (
+        "__version__ = '3.9.0'\n"
+        "from . import knobs\n"
+        "class CompilationError(Exception):\n    pass\n"
+        "def jit(fn=None, **kw):\n    return fn if fn is not None else (lambda f: f)\n"
+        "def cdiv(x, y):\n    return (x + y - 1) // y\n" + triton_import_extra_code
+    ).encode("utf-8")
     triton_sha = _make_wheel(
         triton_archive,
         triton_root,
         "triton",
         "3.9.0",
         {
-            "triton/__init__.py": (
-                b"__version__ = '3.9.0'\n"
-                b"class CompilationError(Exception):\n    pass\n"
-                b"def jit(fn=None, **kw):\n    return fn if fn is not None else (lambda f: f)\n"
-                b"def cdiv(x, y):\n    return (x + y - 1) // y\n",
-                False,
-            ),
+            "triton/__init__.py": (triton_init_py, False),
+            "triton/knobs.py": (triton_knobs_py, False),
             "triton/language/__init__.py": (b"constexpr = object\n", False),
             "triton/runtime/__init__.py": (b"", False),
             "triton/runtime/errors.py": (
@@ -1054,7 +1094,7 @@ def _build_formal_forecast_env(
             ),
             "triton/backends/__init__.py": (b"", False),
             "triton/backends/nvidia/__init__.py": (b"", False),
-            "triton/backends/nvidia/compiler.py": (b"def get_ptxas():\n    return None\n", False),
+            "triton/backends/nvidia/compiler.py": (triton_compiler_py, False),
             "triton/backends/nvidia/bin/ptxas": (ptxas_sm89_raw, True),
             "triton/backends/nvidia/bin/ptxas-blackwell": (ptxas_sm121_raw, True),
         },
@@ -2023,9 +2063,10 @@ def test_formal_forecast_part2_pre_marker_zero_body_opens_and_marker_reservation
         # and AOT case files are opened only post-marker; full CLI completes exit 0.
         fx_ok = _build_formal_forecast_env(base / "ok")
         marker_name = f".v03-forecast-{fx_ok['pred_auth_sha']}.started.json"
+        events_out = base / "ok_events.json"
         order_driver = (
             "import json, os, sys\n"
-            "entry, dep_path, marker_name, aot_json = sys.argv[1:5]\n"
+            "entry, dep_path, marker_name, aot_json, events_path = sys.argv[1:6]\n"
             "aot_names = set(json.loads(aot_json))\n"
             "events = []\n"
             "def hook(event, args):\n"
@@ -2044,7 +2085,7 @@ def test_formal_forecast_part2_pre_marker_zero_body_opens_and_marker_reservation
             "except SystemExit as exc:\n"
             "    rc = exc.code\n"
             "assert rc == 0, f'expected rc=0, got {rc}'\n"
-            "print(json.dumps(events))\n"
+            "open(events_path, 'w', encoding='utf-8').write(json.dumps(events))\n"
         )
         proc_ok = subprocess.run(
             [
@@ -2058,14 +2099,16 @@ def test_formal_forecast_part2_pre_marker_zero_body_opens_and_marker_reservation
                 str(fx_ok["deployment_path"]),
                 marker_name,
                 json.dumps([os.path.basename(p) for p in fx_ok["aot_case_files"]]),
+                str(events_out),
             ],
             env=fx_ok["env"],
             capture_output=True,
             text=True,
         )
         assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+        assert proc_ok.stdout == ""
         assert proc_ok.stderr == ""
-        events = json.loads(proc_ok.stdout)
+        events = json.loads(events_out.read_text(encoding="utf-8"))
         marker_positions = [idx for idx, (kind, _) in enumerate(events) if kind == "marker"]
         assert marker_positions, events
         first_marker = marker_positions[0]
@@ -2569,3 +2612,310 @@ def test_formal_forecast_part3_post_marker_failures():
         ).is_file()
         assert not (fx_fit_bad["out_dir"] / "v03-predictions.json").exists()
         assert not (fx_fit_bad["out_dir"] / "v03-forecast-run.json").exists()
+
+
+def test_formal_forecast_decisions_36_all_four_items():
+    """DECISIONS-36 real -I -S -B tests for NvidiaTool.path ordering, wheel-outside-checkout, CLI strictness, and fd 1/2 output boundary."""
+    import json
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from validation import v03_forecast as entry
+
+    # --- Item 1 unit check: file_identity runs BEFORE get_ptxas, rejects raw str / wrong .path ---
+    events = []
+
+    class _RecordingPin:
+        def __init__(self, target, path, *, fail=False):
+            self.target = target
+            self.path = Path(path)
+            self._fail = fail
+
+        def file_identity(self):
+            events.append(("file_identity", self.target))
+            if self._fail:
+                raise ValueError("tampered ptxas binary")
+            return ("id", self.target)
+
+    pins = (
+        _RecordingPin("sm_121", "/opt/triton/bin/ptxas-blackwell"),
+        _RecordingPin("sm_89", "/opt/triton/bin/ptxas"),
+    )
+    tc = SimpleNamespace(assemblers=pins)
+
+    def fake_bundled(arch):
+        events.append(("bundled", arch))
+        if arch >= 100:
+            return ("ptxas-blackwell", "/opt/triton/bin/ptxas-blackwell")
+        return ("ptxas", "/opt/triton/bin/ptxas")
+
+    def fake_get_ptxas(arch):
+        events.append(("get_ptxas", arch))
+        path = "/opt/triton/bin/ptxas-blackwell" if arch >= 100 else "/opt/triton/bin/ptxas"
+        return SimpleNamespace(path=path, version="13.0")
+
+    resolved = entry._resolve_runtime_assemblers(tc, fake_bundled, fake_get_ptxas)
+    assert resolved["sm_89"] == (Path("/opt/triton/bin/ptxas"), Path("/opt/triton/bin/ptxas"))
+    assert resolved["sm_121"] == (
+        Path("/opt/triton/bin/ptxas-blackwell"),
+        Path("/opt/triton/bin/ptxas-blackwell"),
+    )
+    # Every pre-selection file_identity MUST precede the first get_ptxas call.
+    first_selector_idx = next(i for i, (kind, _) in enumerate(events) if kind == "get_ptxas")
+    pre_id_targets = {t for kind, t in events[:first_selector_idx] if kind == "file_identity"}
+    assert pre_id_targets == {"sm_89", "sm_121"}, events
+
+    # Tampered ptxas fails file_identity BEFORE get_ptxas is ever called!
+    events.clear()
+    bad_tc = SimpleNamespace(
+        assemblers=(
+            _RecordingPin("sm_121", "/opt/triton/bin/ptxas-blackwell", fail=True),
+            _RecordingPin("sm_89", "/opt/triton/bin/ptxas"),
+        )
+    )
+    with pytest.raises(ValueError, match="tampered ptxas binary"):
+        entry._resolve_runtime_assemblers(bad_tc, fake_bundled, fake_get_ptxas)
+    assert all(kind != "get_ptxas" for kind, _ in events), events
+
+    # Selector returning raw string instead of NvidiaTool-shaped object is rejected.
+    with pytest.raises(ValueError, match="tool object with .path"):
+        entry._resolve_runtime_assemblers(
+            tc,
+            fake_bundled,
+            lambda arch: (
+                "/opt/triton/bin/ptxas-blackwell" if arch >= 100 else "/opt/triton/bin/ptxas"
+            ),
+        )
+    # Selector returning object with mismatched .path is rejected.
+    with pytest.raises(ValueError, match="Triton-selected ptxas path differs"):
+        entry._resolve_runtime_assemblers(
+            tc,
+            fake_bundled,
+            lambda arch: SimpleNamespace(path="/other/ptxas", version="13.0"),
+        )
+
+    with tempfile.TemporaryDirectory(prefix="v03-fc-d36-") as temp:
+        base = Path(temp)
+
+        # --- Item 1 real -I -S -B negative: Triton selector returning raw string or wrong NvidiaTool.path ---
+        fx_raw_str = _build_formal_forecast_env(
+            base / "triton_raw_str",
+            triton_compiler_override=(
+                "from triton import knobs\n"
+                "def get_ptxas(arch: int = 89):\n"
+                "    return (knobs.nvidia.ptxas if arch < 90 else knobs.nvidia.ptxas_blackwell).path\n"
+            ),
+        )
+        p_raw = subprocess.run(
+            [
+                fx_raw_str["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_raw_str["entry"]),
+                "--deployment",
+                str(fx_raw_str["deployment_path"]),
+            ],
+            env=fx_raw_str["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_raw.returncode == 1
+        assert p_raw.stdout == ""
+        assert p_raw.stderr == "Formal forecast failed: environment_before\n"
+        assert not list(fx_raw_str["out_dir"].glob(".v03-forecast-*.started.json"))
+
+        fx_wrong_tool = _build_formal_forecast_env(
+            base / "triton_wrong_tool",
+            triton_compiler_override=(
+                "from triton.knobs import NvidiaTool\n"
+                "def get_ptxas(arch: int = 89):\n"
+                "    return NvidiaTool('/usr/bin/ptxas', '13.0')\n"
+            ),
+        )
+        p_wrong = subprocess.run(
+            [
+                fx_wrong_tool["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_wrong_tool["entry"]),
+                "--deployment",
+                str(fx_wrong_tool["deployment_path"]),
+            ],
+            env=fx_wrong_tool["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_wrong.returncode == 1
+        assert p_wrong.stdout == ""
+        assert p_wrong.stderr == "Formal forecast failed: environment_before\n"
+        assert not list(fx_wrong_tool["out_dir"].glob(".v03-forecast-*.started.json"))
+
+        # --- Item 2 real -I -S -B: wheel root or wheel archive inside checkout refused with ZERO wheel opens ---
+        def run_wheel_zero_open(fx, expected_rule):
+            driver = (
+                "import json, os, sys\n"
+                "entry, dep_path, watched_json = sys.argv[1:4]\n"
+                "watched = set(json.loads(watched_json))\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        if p in watched or p.endswith('.whl'):\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before checkout-containment refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                    json.dumps(fx["watched_wheels"]),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == f"Formal forecast failed: {expected_rule}\n"
+            assert not list(fx["out_dir"].glob(".v03-forecast-*.started.json"))
+
+        # Wheel unpacked root inside checkout (e.g. <checkout>/vendor/numpy-root).
+        def put_numpy_root_in_checkout(tc, b):
+            inside = str(b / "checkout/vendor/numpy-root")
+            for row in tc["wheels"]:
+                if row["distribution"] == "numpy":
+                    row["root"] = inside
+            tc["import_paths"] = [
+                inside if p.endswith("numpy-root") else p for p in tc["import_paths"]
+            ]
+
+        fx_root_in = _build_formal_forecast_env(
+            base / "root_in_checkout", toolchain_mutator=put_numpy_root_in_checkout
+        )
+        run_wheel_zero_open(fx_root_in, "environment_before")
+
+        # Wheel archive inside checkout (e.g. <checkout>/vendor/numpy-2.5.5.whl).
+        def put_numpy_archive_in_checkout(tc, b):
+            for row in tc["wheels"]:
+                if row["distribution"] == "numpy":
+                    row["archive"] = str(b / "checkout/vendor/numpy-2.5.5.whl")
+
+        fx_arch_in = _build_formal_forecast_env(
+            base / "archive_in_checkout", toolchain_mutator=put_numpy_archive_in_checkout
+        )
+        run_wheel_zero_open(fx_arch_in, "environment_before")
+
+        # Positive lexical control: sibling directory starting with checkout name ("checkout-wheels/numpy-root") is OUTSIDE checkout -> accepted!
+        fx_sibling = _build_formal_forecast_env(
+            base / "sibling_prefix", numpy_root_rel="checkout-wheels/numpy-root"
+        )
+        p_sib = subprocess.run(
+            [
+                fx_sibling["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_sibling["entry"]),
+                "--deployment",
+                str(fx_sibling["deployment_path"]),
+            ],
+            env=fx_sibling["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_sib.returncode == 0, p_sib.stdout + p_sib.stderr
+        assert p_sib.stdout == ""
+        assert p_sib.stderr == ""
+
+        # --- Item 3 real -I -S -B: --dep abbreviation and repeated --deployment refused with usage / exit 2 ---
+        fx_cli = _build_formal_forecast_env(base / "cli_strict")
+        for bad_args in (
+            ["--dep", str(fx_cli["deployment_path"])],
+            ["--deployment", "/missing/file.json", "--deployment", str(fx_cli["deployment_path"])],
+            [
+                f"--deployment={fx_cli['deployment_path']}",
+                f"--deployment={fx_cli['deployment_path']}",
+            ],
+        ):
+            p_cli = subprocess.run(
+                [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), *bad_args],
+                env=fx_cli["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert p_cli.returncode == 2, (bad_args, p_cli.returncode, p_cli.stdout, p_cli.stderr)
+            assert p_cli.stdout == ""
+            assert p_cli.stderr == "Formal forecast failed: usage\n"
+            assert not list(fx_cli["out_dir"].glob(".v03-forecast-*.started.json"))
+
+        # --- Item 4 real -I -S -B: verified synthetic wheel printing via print() and os.write(1/2) leaves ZERO trace ---
+        noisy_code = (
+            "import os as _os, sys as _sys\n"
+            "print('LEAK_PRINT_STDOUT', flush=True)\n"
+            "print('LEAK_PRINT_STDERR', file=_sys.stderr, flush=True)\n"
+            "_os.write(1, b'LEAK_FD1_RAW\\n')\n"
+            "_os.write(2, b'LEAK_FD2_RAW\\n')\n"
+        )
+        # Success path: zero bytes on stdout AND zero bytes on stderr!
+        fx_noisy_ok = _build_formal_forecast_env(
+            base / "noisy_ok", triton_import_extra_code=noisy_code
+        )
+        p_noisy_ok = subprocess.run(
+            [
+                fx_noisy_ok["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_noisy_ok["entry"]),
+                "--deployment",
+                str(fx_noisy_ok["deployment_path"]),
+            ],
+            env=fx_noisy_ok["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_noisy_ok.returncode == 0, p_noisy_ok.stdout + p_noisy_ok.stderr
+        assert p_noisy_ok.stdout == ""
+        assert p_noisy_ok.stderr == ""
+
+        # Failure path (after wheel import, failing at prerequisites): ONLY fixed public line on stderr, zero leak!
+        fx_noisy_fail = _build_formal_forecast_env(
+            base / "noisy_fail", triton_import_extra_code=noisy_code
+        )
+        (fx_noisy_fail["out_dir"] / "v03-fit-run.json").unlink()
+        p_noisy_fail = subprocess.run(
+            [
+                fx_noisy_fail["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_noisy_fail["entry"]),
+                "--deployment",
+                str(fx_noisy_fail["deployment_path"]),
+            ],
+            env=fx_noisy_fail["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_noisy_fail.returncode == 1
+        assert p_noisy_fail.stdout == ""
+        assert p_noisy_fail.stderr == "Formal forecast failed: prerequisites\n"
