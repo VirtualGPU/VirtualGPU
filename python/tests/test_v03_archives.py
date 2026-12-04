@@ -400,6 +400,7 @@ def produced_freeze(tmp_path, monkeypatch):
     """Write the producer's own bundle to disk and describe it in a formal freeze record."""
     from validation import v03_archives
     from validation.v02_inputs import TARGETS
+    from validation.v03_artifacts import canonical_json
     from validation.v03_forecast_rows import LAUNCH_FIELDS, assemble_case_rows
     from validation.v03_geometry import (
         DIAGNOSTIC_SOURCES,
@@ -420,7 +421,16 @@ def produced_freeze(tmp_path, monkeypatch):
         }
         for family in FAMILIES
     }
-    wave = {key: {"ctas": count, "full_wave_capacity": 96} for key, count in RESIDENT_WAVE.items()}
+    wave = {
+        key: {
+            "config_id": f"wave-{count}",
+            "ctas": count,
+            "full_wave_capacity": 96,
+            "resident_ctas_per_sm": 2,
+            "resources": {"registers_per_thread": 64, "static_smem_bytes": 49152},
+        }
+        for key, count in RESIDENT_WAVE.items()
+    }
     inputs["aot"] = {
         "cohorts": {
             "gb10-gemm": {"cases": {key: {"wave_reference": row} for key, row in wave.items()}}
@@ -535,7 +545,7 @@ def produced_freeze(tmp_path, monkeypatch):
             }
             for family in FAMILIES
         }
-        geometry = canonical_ir(
+        geometry = canonical_json(
             {
                 "inputs": {
                     "revision": REVISION,
