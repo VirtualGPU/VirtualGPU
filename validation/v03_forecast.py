@@ -57,6 +57,9 @@ _FORECAST_PROFILES = {
     "gb10": "profiles/gb10-0.23.0.json",
     "rtx4070": "validation/v03-prediction-profiles/rtx4070-carry-over.json",
 }
+_FORECAST_DEVICES = {"gb10": "sm_121", "rtx4070": "sm_89"}
+_FORECAST_FAMILIES = ("gemm", "attention")
+_FORECAST_INPUT_KEYS = frozenset({"gemm", "attention", "aot", "history"})
 
 FORECAST_POST_MARKER_RULES = frozenset(
     {
@@ -674,10 +677,288 @@ def prepare_formal_forecast(deployment_path, *, entry_file=__file__, load_runtim
     return _step("environment_before", _verify_env_before)
 
 
+@dataclass(frozen=True)
+class ForecastPrerequisites:
+    """Verified pre-marker metadata (zero AOT case files and zero fit bundle bodies opened)."""
+
+    release: dict
+    inputs: dict
+    score_code_commit: str
+    profiles_raw: dict
+    profiles_parsed: dict
+    aot_root: str
+    fit_index: dict
+    fit_marker: dict
+    stage2_receipt: dict
+
+
+def verify_aot_input_root(aot_root_path):
+    """Verify the bound AOT input root is a canonical real directory without opening any AOT file."""
+    _verify_real_directory(aot_root_path)
+    return aot_root_path
+
+
+def parse_forecast_tagged_inputs(authority):
+    """Validate tagged release, manifests, AOT audit metadata index, score approval, and profiles.
+
+    Reads only bytes already authenticated in authority.extra; never opens external AOT case files.
+    """
+    from validation.v03_artifacts import strict_json as _strict_json
+
+    extra = authority.extra
+    pred_record = authority.record
+
+    release_raw = extra["release_raw"]
+    if hashlib.sha256(release_raw).hexdigest() != pred_record["release_sha256"]:
+        raise ValueError("Manifest release digest differs from prediction authorization")
+    release = _strict_json(release_raw)
+    if type(release) is not dict or release.get("status") != "released":
+        raise ValueError("Manifest release status mismatch")
+    release_inputs = release.get("inputs")
+    if type(release_inputs) is not dict or set(release_inputs) != _FORECAST_INPUT_KEYS:
+        raise ValueError("Manifest release inputs are incomplete")
+    capture_profiles = release.get("capture_profiles")
+    if type(capture_profiles) is not dict or set(capture_profiles) != set(_FORECAST_DEVICES):
+        raise ValueError("Manifest release capture_profiles are incomplete")
+
+    parsed_inputs = {}
+    for key in ("gemm", "attention", "aot", "history"):
+        raw = extra["input_blobs"][key]
+        if hashlib.sha256(raw).hexdigest() != release_inputs[key]:
+            raise ValueError(f"Tagged {key} input digest differs from release")
+        parsed = _strict_json(raw)
+        if type(parsed) is not dict:
+            raise ValueError(f"Tagged {key} input must be a JSON object")
+        parsed_inputs[key] = parsed
+
+    aot = parsed_inputs["aot"]
+    if aot.get("history_sha256") != release_inputs["history"] or aot.get("manifests") != {
+        family: release_inputs[family] for family in _FORECAST_FAMILIES
+    }:
+        raise ValueError("Tagged AOT audit differs from release inputs")
+
+    cohorts = aot.get("cohorts")
+    expected_cohorts = {
+        f"{device}-{family}" for device in _FORECAST_DEVICES for family in _FORECAST_FAMILIES
+    }
+    if type(cohorts) is not dict or set(cohorts) != expected_cohorts:
+        raise ValueError("Tagged AOT audit cohort coverage is incomplete")
+    for device in _FORECAST_DEVICES:
+        for family in _FORECAST_FAMILIES:
+            cohort_name = f"{device}-{family}"
+            manifest_devices = parsed_inputs[family].get("devices")
+            if type(manifest_devices) is not dict or device not in manifest_devices:
+                raise ValueError(f"Manifest {family} is missing device {device}")
+            manifest_cases = manifest_devices[device].get("cases")
+            if type(manifest_cases) is not list:
+                raise ValueError(f"Manifest {cohort_name} cases must be a list")
+            cohort_entry = cohorts[cohort_name]
+            cohort_cases = cohort_entry.get("cases") if type(cohort_entry) is dict else None
+            if type(cohort_cases) is not dict:
+                raise ValueError(f"AOT audit {cohort_name} cases must be a JSON object")
+            for case in manifest_cases:
+                case_id = case.get("case_id") if type(case) is dict else None
+                if type(case_id) is not str or case_id not in cohort_cases:
+                    raise ValueError(f"AOT audit {cohort_name} is missing manifest case")
+                row = cohort_cases[case_id]
+                if type(row) is not dict:
+                    raise ValueError(f"AOT audit entry for {cohort_name}/{case_id} is invalid")
+                aot_file = row.get("aot_file")
+                aot_sha = row.get("aot_sha256")
+                if (
+                    type(aot_file) is not str
+                    or not aot_file
+                    or aot_file in (".", "..")
+                    or "/" in aot_file
+                    or "\\" in aot_file
+                    or Path(aot_file).name != aot_file
+                    or type(aot_sha) is not str
+                    or _DIGEST_RE.fullmatch(aot_sha) is None
+                ):
+                    raise ValueError(
+                        f"AOT audit entry for {cohort_name}/{case_id} has invalid filename or digest"
+                    )
+
+    score_raw = extra["score_approval_raw"]
+    if hashlib.sha256(score_raw).hexdigest() != pred_record["score_approval_sha256"]:
+        raise ValueError("Score approval digest differs from prediction authorization")
+    score_approval = _strict_json(score_raw)
+    if type(score_approval) is not dict:
+        raise ValueError("Score approval must be a JSON object")
+    score_code_commit = score_approval.get("score_code_commit")
+    if (
+        type(score_code_commit) is not str
+        or _COMMIT_RE.fullmatch(score_code_commit) is None
+        or score_code_commit != extra["verified_score_commit"]
+        or score_approval.get("profiles") != authority.identity["profiles"]
+    ):
+        raise ValueError("Score approval lacks a valid bound score_code_commit or profiles")
+
+    profiles_raw = {}
+    profiles_parsed = {}
+    for device, target_arch in _FORECAST_DEVICES.items():
+        raw = extra["profile_blobs"][device]
+        expected_sha = authority.identity["profiles"][device]["sha256"]
+        if hashlib.sha256(raw).hexdigest() != expected_sha:
+            raise ValueError(f"{device}: tagged prediction profile digest differs from identity")
+        parsed = _strict_json(raw)
+        if type(parsed) is not dict:
+            raise ValueError(f"{device}: tagged prediction profile must be a JSON object")
+        prof_identity = parsed.get("identity")
+        if type(prof_identity) is not dict or prof_identity.get("arch") != target_arch:
+            raise ValueError(f"{device}: tagged prediction profile arch differs from target")
+        profiles_raw[device] = raw
+        profiles_parsed[device] = parsed
+
+    return release, parsed_inputs, score_code_commit, profiles_raw, profiles_parsed
+
+
+def verify_fit_index_prerequisites(public_root, authority):
+    """Verify upstream fit index, fit marker, and Stage 2 PASS receipt BEFORE marking.
+
+    Reads ONLY v03-fit-run.json, .v03-fit-<sha>.started.json, and v03-fit-stage2-receipt.json.
+    Never opens v03-fit-bundle.json or v03-fit-environment-receipt.json before the forecast marker.
+    """
+    from validation import v03_approvals, v03_fits
+    from validation.v03_artifacts import read_canonical as _read_canonical
+    from validation.v03_artifacts import read_regular as _read_regular
+
+    pred_record = authority.record
+    fit_record, fit_auth_ref = authority.authorizations["fit"]
+    identity = authority.identity
+
+    fit_run_ref = pred_record["fit_run"]
+    if fit_run_ref["path"] != "v03-fit-run.json":
+        raise ValueError("Fit run reference path differs from v03-fit-run.json")
+    public_root.recheck()
+    index_raw, _ = _read_regular(public_root.descriptor, "v03-fit-run.json")
+    if hashlib.sha256(index_raw).hexdigest() != fit_run_ref["sha256"]:
+        raise ValueError("Fit completion index digest differs from prediction authorization")
+    fit_index = _read_canonical(index_raw)
+    if type(fit_index) is not dict or set(fit_index) != set(v03_approvals.INDEX_KEYS):
+        raise ValueError("Fit completion index has unexpected keys")
+    if fit_index["status"] != "complete" or fit_index["stage"] != "fit":
+        raise ValueError("Fit completion index status or stage mismatch")
+    v03_approvals.require_stage_timestamp(fit_index["timestamp_utc"], "Fit completion index")
+    if (
+        fit_index["identity"] != identity
+        or fit_index["authorization"] != fit_auth_ref
+        or fit_index["deployment_sha256"] != fit_record["deployment_sha256"]
+    ):
+        raise ValueError("Fit completion index differs from bound fit authorization or identity")
+
+    fit_marker_name = v03_approvals.marker_name("fit", fit_auth_ref["sha256"])
+    expected_names = sorted((fit_marker_name, *v03_approvals.STAGE_OUTPUTS["fit"]))
+    artifacts = fit_index["artifacts"]
+    if (
+        type(artifacts) is not list
+        or any(
+            type(ref) is not dict
+            or set(ref) != {"path", "sha256"}
+            or type(ref["path"]) is not str
+            or type(ref["sha256"]) is not str
+            or _DIGEST_RE.fullmatch(ref["sha256"]) is None
+            for ref in artifacts
+        )
+        or [ref["path"] for ref in artifacts] != expected_names
+    ):
+        raise ValueError("Fit completion index artifacts differ from registered fit outputs")
+    by_path = {ref["path"]: ref for ref in artifacts}
+
+    if pred_record["fits"] != by_path[v03_fits.FIT_BUNDLE_NAME]:
+        raise ValueError("Fit completion index bundle reference differs from prediction authority")
+
+    marker_raw, _ = _read_regular(public_root.descriptor, fit_marker_name)
+    if hashlib.sha256(marker_raw).hexdigest() != by_path[fit_marker_name]["sha256"]:
+        raise ValueError("Fit attempt marker digest differs from fit completion index")
+    fit_marker = _read_canonical(marker_raw)
+    marker_keys = {
+        "status",
+        "stage",
+        "timestamp_utc",
+        "identity",
+        "deployment_sha256",
+        "authorization",
+    }
+    if type(fit_marker) is not dict or set(fit_marker) != marker_keys:
+        raise ValueError("Fit attempt marker has unexpected keys")
+    if fit_marker["status"] != "started" or fit_marker["stage"] != "fit":
+        raise ValueError("Fit attempt marker status or stage mismatch")
+    v03_approvals.require_stage_timestamp(fit_marker["timestamp_utc"], "Fit attempt marker")
+    if (
+        fit_marker["identity"] != identity
+        or fit_marker["authorization"] != fit_auth_ref
+        or fit_marker["deployment_sha256"] != fit_record["deployment_sha256"]
+    ):
+        raise ValueError("Fit attempt marker differs from fit completion index")
+
+    fit_env_ref = by_path[v03_fits.FIT_ENVIRONMENT_RECEIPT_NAME]
+    stage2_receipt = v03_fits.verify_stage2_receipt(public_root.descriptor, authority, fit_env_ref)
+    return fit_index, fit_marker, stage2_receipt
+
+
+def reserve_forecast_marker_with_prerequisites(prepared, public_root, evidence_root):
+    """Run all pre-marker control checks (without reading AOT/fit bodies), then reserve marker."""
+    from validation import v03_approvals
+
+    def _verify_prereqs():
+        public_root.recheck()
+        evidence_root.recheck()
+        aot_root = verify_aot_input_root(prepared.deployment["input_roots"]["aot"]["path"])
+        release, parsed_inputs, score_code_commit, profiles_raw, profiles_parsed = (
+            parse_forecast_tagged_inputs(prepared.authority)
+        )
+        fit_index, fit_marker, stage2_receipt = verify_fit_index_prerequisites(
+            public_root, prepared.authority
+        )
+        return ForecastPrerequisites(
+            release=release,
+            inputs=parsed_inputs,
+            score_code_commit=score_code_commit,
+            profiles_raw=profiles_raw,
+            profiles_parsed=profiles_parsed,
+            aot_root=aot_root,
+            fit_index=fit_index,
+            fit_marker=fit_marker,
+            stage2_receipt=stage2_receipt,
+        )
+
+    prereqs = _step("prerequisites", _verify_prereqs)
+    marker = _step(
+        "marker",
+        lambda: v03_approvals.reserve_marker(
+            public_root,
+            "forecast",
+            prepared.authority.identity,
+            prepared.authority.deployment_sha256,
+            prepared.authority.authorization,
+        ),
+    )
+    return prereqs, marker
+
+
 def run_formal_forecast(deployment_path, *, entry_file=__file__):
-    """Formal forecast entry runner (Part 1 prepares verified state; Parts 2-4 wire execution)."""
-    prepare_formal_forecast(deployment_path, entry_file=entry_file)
-    raise ForecastRuleError("prerequisites")
+    """Formal forecast entry runner (Parts 1-2 prepare, check prerequisites, and reserve marker)."""
+    prepared = prepare_formal_forecast(deployment_path, entry_file=entry_file)
+    from validation import v03_approvals, v03_artifacts
+
+    with v03_artifacts.Releases(lambda: ForecastRuleError("cleanup")) as held:
+        public_root = _step(
+            "prerequisites",
+            lambda: v03_approvals.open_root(prepared.deployment["output_root"], "public_output"),
+        )
+        held.hold("public_output", public_root.close)
+        evidence_root = _step(
+            "prerequisites",
+            lambda: v03_approvals.open_root(
+                prepared.deployment["private_evidence_root"], "private_evidence"
+            ),
+        )
+        held.hold("private_evidence", evidence_root.close)
+
+        reserve_forecast_marker_with_prerequisites(prepared, public_root, evidence_root)
+        # Parts 3-4 will execute post-marker fit/AOT reads, prediction, publication, and private failure output.
+        raise ForecastRuleError("forecast_compute")
 
 
 class _SilentArgumentParser(argparse.ArgumentParser):

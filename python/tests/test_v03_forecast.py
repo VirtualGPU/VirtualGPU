@@ -305,6 +305,7 @@ _FORECAST_TEST_REPO_MODULES = (
     "validation/v02_score.py",
     "validation/v03_approvals.py",
     "validation/v03_artifacts.py",
+    "validation/v03_fits.py",
     "validation/v03_forecast.py",
     "validation/v03_ldmatrix.py",
     "validation/v03_ptxas.py",
@@ -393,12 +394,60 @@ def _probe_python_runtime(interpreter):
     )
 
 
+def _synthetic_stage2_families(passed=True):
+    from validation.v03_fits import STAGE2_FAMILY_ROWS, STAGE2_FEATURE_WIDTH
+
+    diff = {
+        "official": "1.0",
+        "reference": "1.0",
+        "absolute": "0",
+        "relative": "0",
+        "normalized": "0",
+    }
+    out = {}
+    for family in ("gemm", "attention"):
+        n_rows = STAGE2_FAMILY_ROWS[family]
+        width = STAGE2_FEATURE_WIDTH[family]
+        out[family] = {
+            "class_a": {"pass": passed, "checked_rows": n_rows, "failures": []},
+            "class_b": {
+                "pass": passed,
+                "checked_rows": n_rows,
+                "failures": [],
+                "maxima": {
+                    "a": "0.0000001",
+                    "b": "0.0000001",
+                    "c": "0.0000001",
+                    "d": "0.0000001",
+                    "e": "0.0000001",
+                },
+                "e_worst_row": {
+                    "source": "gb10-v02",
+                    "case_id": "case-0",
+                    "config_id": "cfg-0",
+                    "cache": "warm",
+                },
+                "diagnostics": {
+                    "center": [dict(diff) for _ in range(width)],
+                    "scale": [dict(diff) for _ in range(width)],
+                    "intercept": dict(diff),
+                    "weights": [dict(diff) for _ in range(width)],
+                    "kappa_inf": "12.5",
+                    "residual_l2_approx": "0.00000001",
+                },
+            },
+        }
+    return out
+
+
 def _build_formal_forecast_env(
     base,
     *,
     expectation_mutator=None,
     fit_expectation_mutator=None,
     toolchain_mutator=None,
+    aot_audit_mutator=None,
+    stage2_status="PASS",
     core_wheel_extra_py=None,
     numpy_root_rel="wheels/numpy-root",
     triton_root_rel="wheels/triton-root",
@@ -445,25 +494,50 @@ def _build_formal_forecast_env(
     _git_cmd(work, "commit", "-m", "Add synthetic registrations")
     reg_commit = _git_cmd(work, "rev-parse", "HEAD").decode().strip()
 
-    # 2. Manifest release + inputs + profiles.
+    # 2. Manifest release + inputs + profiles + synthetic AOT case files.
     gb10_profile_raw = canonical_ir({"identity": {"name": "gb10-synth", "arch": "sm_121"}})
     rtx_profile_raw = canonical_ir({"identity": {"name": "rtx4070-synth", "arch": "sm_89"}})
     gb10_profile_sha = sha256(gb10_profile_raw)
     rtx_profile_sha = sha256(rtx_profile_raw)
     history_raw = canonical_ir({"records": []})
-    gemm_raw = canonical_ir(
-        {"devices": {"gb10": {"cases": []}, "rtx4070": {"cases": []}}, "configs": []}
-    )
-    attn_raw = canonical_ir(
-        {"devices": {"gb10": {"cases": []}, "rtx4070": {"cases": []}}, "configs": []}
-    )
-    aot_raw = canonical_ir(
-        {
-            "history_sha256": sha256(history_raw),
-            "manifests": {"gemm": sha256(gemm_raw), "attention": sha256(attn_raw)},
-            "cohorts": {},
-        }
-    )
+    aot_dir = base / "aot_in"
+    aot_dir.mkdir(parents=True, exist_ok=True)
+    aot_case_files = {}
+    aot_cohorts = {}
+    gemm_devices = {}
+    attn_devices = {}
+    for device in ("gb10", "rtx4070"):
+        for family in ("gemm", "attention"):
+            cohort = f"{device}-{family}"
+            case_id = f"{cohort}-case0"
+            aot_name = f"{case_id}.json"
+            aot_payload = canonical_ir({"cfg0": {"status": "fits_profile"}})
+            aot_path = aot_dir / aot_name
+            aot_path.write_bytes(aot_payload)
+            aot_case_files[cohort] = aot_path
+            aot_cohorts[cohort] = {
+                "cases": {
+                    case_id: {
+                        "aot_file": aot_name,
+                        "aot_sha256": sha256(aot_payload),
+                    }
+                }
+            }
+            case_entry = {"cases": [{"case_id": case_id, "config_ids": ["cfg0"]}]}
+            if family == "gemm":
+                gemm_devices[device] = case_entry
+            else:
+                attn_devices[device] = case_entry
+    gemm_raw = canonical_ir({"devices": gemm_devices, "configs": [{"config_id": "cfg0"}]})
+    attn_raw = canonical_ir({"devices": attn_devices, "configs": [{"config_id": "cfg0"}]})
+    aot_doc = {
+        "history_sha256": sha256(history_raw),
+        "manifests": {"gemm": sha256(gemm_raw), "attention": sha256(attn_raw)},
+        "cohorts": aot_cohorts,
+    }
+    if aot_audit_mutator is not None:
+        aot_audit_mutator(aot_doc)
+    aot_raw = canonical_ir(aot_doc)
     release_doc = {
         "status": "released",
         "timestamp_utc": "2026-12-01T10:00:00+00:00",
@@ -697,13 +771,11 @@ def _build_formal_forecast_env(
     core_root = base / core_root_rel
     core_wheel_sha = _make_wheel(core_archive, core_root, "virtualgpu", "0.3.0", core_files)
 
-    # 8. Provision public output root, private evidence root, AOT input root, and private temp dirs.
+    # 8. Provision public output root, private evidence root, and private temp dirs.
     out_dir = base / "public_out"
     ev_dir = base / "private_ev"
-    aot_dir = base / "aot_in"
     out_dir.mkdir()
     ev_dir.mkdir()
-    aot_dir.mkdir()
     out_root_id = v03_approvals.provision_root(str(out_dir), "public_output")
     ev_root_id = v03_approvals.provision_root(str(ev_dir), "private_evidence")
 
@@ -880,6 +952,80 @@ def _build_formal_forecast_env(
     write_rel("validation/v03-approvals/fit.json", fit_raw)
     _git_cmd(work, "add", "validation/v03-approvals/fit.json")
     _git_cmd(work, "commit", "-m", "Approve fit")
+    fit_auth_commit = _git_cmd(work, "rev-parse", "HEAD").decode().strip()
+    fit_auth_ref = {
+        "path": "validation/v03-approvals/fit.json",
+        "commit": fit_auth_commit,
+        "sha256": sha256(fit_raw),
+    }
+
+    # 10b. Populate synthetic upstream fit completion index, marker, bundle, env receipt, and Stage 2 receipt.
+    fit_marker_name = v03_approvals.marker_name("fit", fit_auth_ref["sha256"])
+    fit_marker_doc = {
+        "status": "started",
+        "stage": "fit",
+        "timestamp_utc": "2026-12-02T10:01:10.000000+00:00",
+        "identity": identity,
+        "deployment_sha256": fit_auth["deployment_sha256"],
+        "authorization": fit_auth_ref,
+    }
+    fit_marker_raw = canonical_json(fit_marker_doc)
+    (out_dir / fit_marker_name).write_bytes(fit_marker_raw)
+
+    fit_bundle_raw = canonical_json({"synthetic_fit_bundle": True})
+    fit_env_receipt_raw = canonical_json({"synthetic_fit_env_receipt": True})
+    (out_dir / "v03-fit-bundle.json").write_bytes(fit_bundle_raw)
+    (out_dir / "v03-fit-environment-receipt.json").write_bytes(fit_env_receipt_raw)
+
+    fit_env_receipt_ref = {
+        "path": "v03-fit-environment-receipt.json",
+        "sha256": sha256(fit_env_receipt_raw),
+    }
+    fit_bundle_ref = {"path": "v03-fit-bundle.json", "sha256": sha256(fit_bundle_raw)}
+    fit_artifacts = sorted(
+        [
+            {"path": fit_marker_name, "sha256": sha256(fit_marker_raw)},
+            fit_bundle_ref,
+            fit_env_receipt_ref,
+        ],
+        key=lambda ref: ref["path"],
+    )
+    fit_run_doc = {
+        "status": "complete",
+        "stage": "fit",
+        "timestamp_utc": "2026-12-02T10:01:20.000000+00:00",
+        "identity": identity,
+        "authorization": fit_auth_ref,
+        "deployment_sha256": fit_auth["deployment_sha256"],
+        "artifacts": fit_artifacts,
+    }
+    fit_run_raw = canonical_json(fit_run_doc)
+    (out_dir / "v03-fit-run.json").write_bytes(fit_run_raw)
+    fit_run_ref = {"path": "v03-fit-run.json", "sha256": sha256(fit_run_raw)}
+
+    stage2_doc = {
+        "identity": identity,
+        "timestamp_utc": "2026-12-02T10:01:30.000000+00:00",
+        "status": stage2_status,
+        "authorization": fit_auth_ref,
+        "deployment_sha256": fit_auth["deployment_sha256"],
+        "comparison_code_sha256": matrix_auth["comparison_code_sha256"],
+        "private_environment_sha256": "9" * 64,
+        "stage": 2,
+        "matrix_run": fit_auth["matrix_run"],
+        "fit_run": fit_run_ref,
+        "matrix": fit_auth["matrix"],
+        "row_inventory": fit_auth["row_inventory"],
+        "fits": fit_bundle_ref,
+        "stage1_receipt": fit_auth["stage1_receipt"],
+        "environment_receipt": fit_env_receipt_ref,
+        "epsilon": "0.000001",
+        "penalty": "1.0",
+        "families": _synthetic_stage2_families(passed=(stage2_status == "PASS")),
+    }
+    stage2_raw = canonical_json(stage2_doc)
+    (out_dir / "v03-fit-stage2-receipt.json").write_bytes(stage2_raw)
+    stage2_ref = {"path": "v03-fit-stage2-receipt.json", "sha256": sha256(stage2_raw)}
 
     pred_auth = {
         "status": "prediction_approved",
@@ -888,9 +1034,9 @@ def _build_formal_forecast_env(
         "release_sha256": sha256(release_raw),
         "score_approval_sha256": sha256(score_approval_raw),
         "toolchain_expectation_sha256": sha256(expectation_raw),
-        "fit_run": {"path": "v03-fit-run.json", "sha256": "1" * 64},
-        "fits": {"path": "v03-fit-bundle.json", "sha256": "2" * 64},
-        "stage2_receipt": {"path": "v03-fit-stage2-receipt.json", "sha256": "3" * 64},
+        "fit_run": fit_run_ref,
+        "fits": fit_bundle_ref,
+        "stage2_receipt": stage2_ref,
         "deployments": {"forecast": deployment_sha, "geometry": "4" * 64},
         "outputs": {
             "forecast": sorted(
@@ -906,6 +1052,7 @@ def _build_formal_forecast_env(
         },
     }
     pred_raw = canonical_json(pred_auth)
+    pred_auth_sha = sha256(pred_raw)
     write_rel("validation/v03-approvals/prediction.json", pred_raw)
     _git_cmd(work, "add", "validation/v03-approvals/prediction.json")
     _git_cmd(work, "commit", "-m", "Approve prediction")
@@ -928,8 +1075,13 @@ def _build_formal_forecast_env(
         "checkout": checkout_dir,
         "entry": checkout_dir / "validation/v03_forecast.py",
         "deployment_path": deployment_path,
+        "deployment_sha": deployment_sha,
+        "pred_auth_sha": pred_auth_sha,
         "out_dir": out_dir,
         "ev_dir": ev_dir,
+        "aot_dir": aot_dir,
+        "aot_case_files": [str(p) for p in aot_case_files.values()],
+        "fit_marker_name": fit_marker_name,
         "env": {**PUBLIC_ENVIRONMENT, **private_env},
         "core_wheel_sha": core_wheel_sha,
         "core_root": core_root,
@@ -953,7 +1105,7 @@ def test_formal_forecast_part1_prepare_e2e_isolated_success():
 
     with tempfile.TemporaryDirectory(prefix="v03-fc-p1-ok-") as temp:
         fx = _build_formal_forecast_env(temp)
-        # Direct CLI invocation stops cleanly at Part 1 boundary (prerequisites) with no outputs written.
+        # Direct CLI invocation passes Parts 1-2 (writes exclusive marker) and stops at Part 3 boundary.
         cli_proc = subprocess.run(
             [
                 fx["interpreter"],
@@ -970,7 +1122,9 @@ def test_formal_forecast_part1_prepare_e2e_isolated_success():
         )
         assert cli_proc.returncode == 1, cli_proc.stderr
         assert cli_proc.stdout == ""
-        assert cli_proc.stderr == "Formal forecast failed: prerequisites\n"
+        assert cli_proc.stderr == "Formal forecast failed: forecast_compute\n"
+        assert (fx["out_dir"] / f".v03-forecast-{fx['pred_auth_sha']}.started.json").is_file()
+        assert not (fx["out_dir"] / "v03-forecast-run.json").exists()
 
         # Now run prepare_formal_forecast directly under -I -S -B (with __main__ == entry) to verify
         # every Part 1 invariant end-to-end.
@@ -1327,3 +1481,173 @@ def test_formal_forecast_part1_isolated_refusals_and_zero_wheel_opens():
         assert proc_tamper.returncode == 1
         assert proc_tamper.stdout == ""
         assert proc_tamper.stderr == "Formal forecast failed: environment_before\n"
+
+
+def test_formal_forecast_part2_pre_marker_zero_body_opens_and_marker_reservation():
+    """Part 2: pre-marker checks read ONLY indexes/metadata (zero fit bundle & zero AOT opens), then reserve exclusive marker."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from validation.v03_artifacts import canonical_json, read_canonical
+
+    def run_with_body_audit(fx, expected_rule, *, expect_marker=False):
+        forbidden_names = {
+            "v03-fit-bundle.json",
+            "v03-fit-environment-receipt.json",
+            *(os.path.basename(p) for p in fx["aot_case_files"]),
+        }
+        forbidden_paths = {
+            str(fx["out_dir"] / "v03-fit-bundle.json"),
+            str(fx["out_dir"] / "v03-fit-environment-receipt.json"),
+            *fx["aot_case_files"],
+        }
+        driver = (
+            "import json, os, sys\n"
+            "entry, dep_path, names_json, paths_json = sys.argv[1:5]\n"
+            "bad_names = set(json.loads(names_json))\n"
+            "bad_paths = set(json.loads(paths_json))\n"
+            "opened = []\n"
+            "def hook(event, args):\n"
+            "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+            "        p = os.fsdecode(args[0])\n"
+            "        if p in bad_paths or os.path.basename(p) in bad_names:\n"
+            "            opened.append(p)\n"
+            "sys.addaudithook(hook)\n"
+            "sys.argv = [entry, '--deployment', dep_path]\n"
+            "__file__ = entry\n"
+            "rc = None\n"
+            "try:\n"
+            "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+            "except SystemExit as exc:\n"
+            "    rc = exc.code\n"
+            "assert rc == 1, f'expected rc=1, got {rc}'\n"
+            "assert not opened, f'pre-marker opened forbidden body files: {opened}'\n"
+        )
+        proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                driver,
+                str(fx["entry"]),
+                str(fx["deployment_path"]),
+                json.dumps(sorted(forbidden_names)),
+                json.dumps(sorted(forbidden_paths)),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout == ""
+        assert proc.stderr == f"Formal forecast failed: {expected_rule}\n"
+        marker_path = fx["out_dir"] / f".v03-forecast-{fx['pred_auth_sha']}.started.json"
+        if expect_marker:
+            assert marker_path.is_file()
+            marker = read_canonical(marker_path.read_bytes())
+            assert marker["status"] == "started"
+            assert marker["stage"] == "forecast"
+            assert marker["deployment_sha256"] == fx["deployment_sha"]
+            assert marker["authorization"]["sha256"] == fx["pred_auth_sha"]
+        else:
+            assert not marker_path.exists()
+        assert not (fx["out_dir"] / "v03-forecast-run.json").exists()
+
+    with tempfile.TemporaryDirectory(prefix="v03-fc-p2-") as temp:
+        base = Path(temp)
+
+        # Positive: passes all pre-marker checks with ZERO opens of v03-fit-bundle.json,
+        # v03-fit-environment-receipt.json, or any AOT case file; writes exclusive marker;
+        # stops at forecast_compute (Part 3 boundary) preserving marker and no completion index.
+        fx_ok = _build_formal_forecast_env(base / "ok")
+        run_with_body_audit(fx_ok, "forecast_compute", expect_marker=True)
+
+        # Negative 1: missing v03-fit-run.json -> prerequisites, no marker, zero body opens.
+        fx_no_fit_run = _build_formal_forecast_env(base / "no_fit_run")
+        (fx_no_fit_run["out_dir"] / "v03-fit-run.json").unlink()
+        run_with_body_audit(fx_no_fit_run, "prerequisites", expect_marker=False)
+
+        # Negative 2: valid-schema v03-fit-run.json with 1-us timestamp drift (SHA mismatch only).
+        fx_bad_fit_run = _build_formal_forecast_env(base / "bad_fit_run")
+        fit_run_path = fx_bad_fit_run["out_dir"] / "v03-fit-run.json"
+        drifted_fit_run = read_canonical(fit_run_path.read_bytes())
+        drifted_fit_run["timestamp_utc"] = "2026-12-02T10:01:20.000001+00:00"
+        fit_run_path.write_bytes(canonical_json(drifted_fit_run))
+        run_with_body_audit(fx_bad_fit_run, "prerequisites", expect_marker=False)
+
+        # Negative 3: missing fit attempt marker -> prerequisites, no marker, zero body opens.
+        fx_no_fit_marker = _build_formal_forecast_env(base / "no_fit_marker")
+        (fx_no_fit_marker["out_dir"] / fx_no_fit_marker["fit_marker_name"]).unlink()
+        run_with_body_audit(fx_no_fit_marker, "prerequisites", expect_marker=False)
+
+        # Negative 4: Stage 2 receipt status FAIL (even with matching authorized SHA) -> prerequisites.
+        fx_s2_fail = _build_formal_forecast_env(base / "stage2_fail", stage2_status="FAIL")
+        run_with_body_audit(fx_s2_fail, "prerequisites", expect_marker=False)
+
+        # Negative 5: tampered Stage 2 receipt bytes -> prerequisites.
+        fx_s2_tamper = _build_formal_forecast_env(base / "stage2_tamper")
+        (fx_s2_tamper["out_dir"] / "v03-fit-stage2-receipt.json").write_bytes(b"{}\n")
+        run_with_body_audit(fx_s2_tamper, "prerequisites", expect_marker=False)
+
+        # Negative 6: wrong root-id purpose in private_evidence_root -> prerequisites.
+        fx_bad_ev_root = _build_formal_forecast_env(base / "bad_ev_root")
+        ev_id_path = fx_bad_ev_root["ev_dir"] / ".v03-root-id.json"
+        ev_id_path.unlink()
+        ev_id_path.write_bytes(
+            canonical_json(
+                {"schema": "v03-root-id-v1", "purpose": "public_output", "nonce": "0" * 32}
+            )
+        )
+        run_with_body_audit(fx_bad_ev_root, "prerequisites", expect_marker=False)
+
+        # Negative 7: AOT input root replaced by symlink -> prerequisites, no marker, zero body opens.
+        fx_sym_aot = _build_formal_forecast_env(base / "sym_aot")
+        real_aot = base / "sym_aot" / "aot_real_moved"
+        shutil.move(str(fx_sym_aot["aot_dir"]), str(real_aot))
+        fx_sym_aot["aot_dir"].symlink_to(real_aot)
+        run_with_body_audit(fx_sym_aot, "prerequisites", expect_marker=False)
+
+        # Negative 8: AOT audit missing cohort or containing an unregistered extra cohort -> prerequisites.
+        fx_missing_cohort = _build_formal_forecast_env(
+            base / "missing_cohort",
+            aot_audit_mutator=lambda d: d["cohorts"].pop("gb10-attention"),
+        )
+        run_with_body_audit(fx_missing_cohort, "prerequisites", expect_marker=False)
+
+        fx_extra_cohort = _build_formal_forecast_env(
+            base / "extra_cohort",
+            aot_audit_mutator=lambda d: d["cohorts"].update({"extra-cohort": {"cases": {}}}),
+        )
+        run_with_body_audit(fx_extra_cohort, "prerequisites", expect_marker=False)
+
+        # Negative 9: AOT audit entry with traversal aot_file -> prerequisites, no marker.
+        fx_bad_aot_name = _build_formal_forecast_env(
+            base / "bad_aot_name",
+            aot_audit_mutator=lambda d: d["cohorts"]["gb10-gemm"]["cases"][
+                "gb10-gemm-case0"
+            ].update({"aot_file": "../escape.json"}),
+        )
+        run_with_body_audit(fx_bad_aot_name, "prerequisites", expect_marker=False)
+
+        # Negative 10 (marker): pre-existing forecast marker blocks reservation without overwrite.
+        fx_prev_marker = _build_formal_forecast_env(base / "prev_marker")
+        old_marker = fx_prev_marker["out_dir"] / f".v03-forecast-{'0' * 64}.started.json"
+        old_marker.write_bytes(b"original-marker\n")
+        run_with_body_audit(fx_prev_marker, "marker", expect_marker=False)
+        assert old_marker.read_bytes() == b"original-marker\n"
+
+        # Negative 11 (marker): pre-existing ir/ directory blocks forecast marker reservation.
+        fx_prev_ir = _build_formal_forecast_env(base / "prev_ir")
+        (fx_prev_ir["out_dir"] / "ir").mkdir()
+        run_with_body_audit(fx_prev_ir, "marker", expect_marker=False)
+
+        # Negative 12 (marker): pre-existing forecast output v03-predictions.json blocks reservation.
+        fx_prev_out = _build_formal_forecast_env(base / "prev_out")
+        (fx_prev_out["out_dir"] / "v03-predictions.json").write_bytes(b"existing\n")
+        run_with_body_audit(fx_prev_out, "marker", expect_marker=False)
+        assert (fx_prev_out["out_dir"] / "v03-predictions.json").read_bytes() == b"existing\n"
