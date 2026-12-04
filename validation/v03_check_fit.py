@@ -41,8 +41,6 @@ Formal Stage 1/2 comparison entry points follow SCHEMAS-v10, DECISIONS-17A/19B/2
     may print a single-line traceback referencing this entry path.
 """
 
-from __future__ import annotations
-
 import _signal
 import posix
 
@@ -708,7 +706,7 @@ class VerifiedDirectory:
             except OSError:
                 pass
 
-    def __enter__(self) -> VerifiedDirectory:
+    def __enter__(self) -> "VerifiedDirectory":
         return self
 
     def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
@@ -2540,7 +2538,7 @@ class _CatFileBatch:
                 notes=self._cleanup_notes,
             )
 
-    def __enter__(self) -> _CatFileBatch:
+    def __enter__(self) -> "_CatFileBatch":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
@@ -3085,7 +3083,7 @@ class StrictOfflineGitReader:
             else:
                 self._release_dir_fds()
 
-    def __enter__(self) -> StrictOfflineGitReader:
+    def __enter__(self) -> "StrictOfflineGitReader":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
@@ -6017,11 +6015,19 @@ def reconstruct_reference_from_verified_inputs(
         if type(cobj) is dict and type(cobj.get("case_id")) is str:
             gb10_attn_cases_by_id[cobj["case_id"]] = cobj
 
-    # R04: verify any historical_file_sha256 entries present in loaded contents match actual SHA-256
+    # R04: every historical_file_sha256 key maps to "reports/" + key in loaded contents;
+    # reject empty mappings, any unmatched key, or any SHA-256 mismatch.
     for fam_name in ("gemm", "attention"):
-        for h_rel, h_sha in old_indexes[fam_name]["historical_file_sha256"].items():
-            norm_rel = h_rel[len("validation/") :] if h_rel.startswith("validation/") else h_rel
-            if norm_rel in contents and hashlib.sha256(contents[norm_rel]).hexdigest() != h_sha:
+        h_map = old_indexes[fam_name]["historical_file_sha256"]
+        if type(h_map) is not dict or not h_map:
+            raise CheckError(f"r04.{fam_name}.historical_file_sha256: empty mapping")
+        for h_rel, h_sha in h_map.items():
+            member_rel = f"reports/{h_rel}"
+            if member_rel not in contents:
+                raise CheckError(
+                    f"r04.{fam_name}.historical_file_sha256: key {h_rel!r} does not match any loaded member"
+                )
+            if hashlib.sha256(contents[member_rel]).hexdigest() != h_sha:
                 raise CheckError(f"r04.{fam_name}.historical_file_sha256: SHA mismatch for {h_rel}")
 
     v02_gemm_plan = plans["v02-gemm-holdout"]
@@ -6068,7 +6074,8 @@ def reconstruct_reference_from_verified_inputs(
                 else [(("warm", "cold"), plan["report_slots"][(src, cid, "warm")])]
             )
 
-            m2_case_gpu_kernel_ref: tuple[Any, Any] | None = None
+            m2_case_gpu_kernel_ref: tuple[Any, Any, Any] | None = None
+            m2_sids: set[str] = set()
             for regimes, slot_paths in regime_groups:
                 reps = [parsed_reports[p][0] for p in slot_paths]
                 rep_shas = [parsed_reports[p][1] for p in slot_paths]
@@ -6077,7 +6084,6 @@ def reconstruct_reference_from_verified_inputs(
                 seal_prefix = spec.get("seal_prefix", "")
 
                 # Source-specific K01..K14 report-level checks
-                m2_sids: set[str] = set()
                 m2_regime_proto_ref: tuple[Any, ...] | None = None
                 p1_proto_ref: tuple[Any, ...] | None = None
                 for ordinal, (rep, rpath) in enumerate(zip(reps, slot_paths), start=1):
@@ -6210,8 +6216,11 @@ def reconstruct_reference_from_verified_inputs(
                             raise CheckError(f"k08.ad.{cid}: split or suite SHA mismatch")
                         ad_case_obj = suite_cases_by_id[cid]
                         exp_ad_shape = [ad_case_obj[k] for k in ATTENTION_SHAPE_FIELDS]
+                        exp_ad_workload = {k: ad_case_obj[k] for k in ATTENTION_SHAPE_FIELDS}
                         if ad_case_obj.get("seq_len") != cases_dict[cid] or rep.get("shape") != exp_ad_shape:
                             raise CheckError(f"k08.ad.{cid}: shape mismatch")
+                        if rep.get("workload") != exp_ad_workload:
+                            raise CheckError(f"k08.ad.{cid}: workload mismatch")
                         tw = proto.get("thermal_warmup_seconds")
                         if (
                             proto.get("order_seed") != 100 + ordinal
@@ -6263,7 +6272,10 @@ def reconstruct_reference_from_verified_inputs(
                         ir_session_ids.add(sid)
 
                         if is_legacy_ra:
-                            # K13
+                            # K08 & K13
+                            exp_ra_workload = {k: suite_cases_by_id[cid][k] for k in ATTENTION_SHAPE_FIELDS}
+                            if rep.get("workload") != exp_ra_workload:
+                                raise CheckError(f"k08.ra.{cid}: workload mismatch")
                             if rep.get("kernel_key") != seal_obj.get("kernel_key"):
                                 raise CheckError(f"k13.ra.{cid}: kernel_key disagrees with seal")
                             if rep.get("complete_blocks", 10) != 10 or rep.get("collection_status", "complete") != "complete":
@@ -7468,7 +7480,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_run_capped_git",),
-        "lineno": 2072,
+        "lineno": 2070,
         "col_offset": 15,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7480,7 +7492,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_CatFileBatch", "__init__"),
-        "lineno": 2201,
+        "lineno": 2199,
         "col_offset": 25,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
