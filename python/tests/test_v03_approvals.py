@@ -5428,8 +5428,12 @@ def sums(root, stage):
 
 
 def write_outputs(directory, stage):
+    expected = {}
     for name in approvals.STAGE_OUTPUTS[stage]:
-        (directory / name).write_bytes(canonical_json({"fixture": name}))
+        raw = canonical_json({"fixture": name})
+        (directory / name).write_bytes(raw)
+        expected[name] = digest(raw)
+    return expected
 
 
 def test_complete_stage_has_a_marker_outputs_and_a_final_index(public_root):
@@ -6323,8 +6327,8 @@ def test_scoring_authority_reuses_the_verified_main_and_requires_pre_freeze_appr
 def test_scoring_run_is_digest_bound_without_root_identity(public_root, tmp_path, stage):
     root, directory = public_root
     marker = approvals.reserve_marker(root, stage, IDENTITY, SHA, authorization(stage))
-    write_outputs(directory, stage)
-    reference = approvals.publish_index(root, stage, marker)
+    expected = write_outputs(directory, stage)
+    reference = approvals.publish_index(root, stage, marker, expected)
     scoring = tmp_path / "scoring"
     shutil.copytree(directory, scoring, ignore=shutil.ignore_patterns(approvals.ROOT_ID))
     descriptor = approvals.open_directory(str(scoring))
@@ -6358,8 +6362,8 @@ def test_scoring_run_rejects_other_stages_and_missing_sha(public_root):
 def test_scoring_run_rejects_at_fdcwd_even_with_valid_cwd_evidence(public_root, monkeypatch, stage):
     root, directory = public_root
     marker = approvals.reserve_marker(root, stage, IDENTITY, SHA, authorization(stage))
-    write_outputs(directory, stage)
-    reference = approvals.publish_index(root, stage, marker)
+    expected = write_outputs(directory, stage)
+    reference = approvals.publish_index(root, stage, marker, expected)
     monkeypatch.chdir(directory)
     with pytest.raises(approvals.AuthorityError, match="expected an open directory descriptor"):
         approvals.read_scoring_run(-100, stage, reference["sha256"])

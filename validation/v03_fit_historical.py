@@ -786,11 +786,13 @@ def matrix_artifact_bytes(matrix, inventory, *, identity, fit_code_sha256, envir
 def publish_matrix_artifacts(directory, artifacts):
     """Publish under the fixed names, propagating collisions and interruptions.
 
-    If the second write fails, preserve the first artifact as evidence.
+    Return hashes of the published bytes. Preserve the first artifact if the
+    second write fails.
     """
     matrix_raw, inventory_raw = artifacts
-    publish_exclusive(directory, "v03-fit-matrix.json", matrix_raw)
-    publish_exclusive(directory, "v03-fit-row-inventory.json", inventory_raw)
+    publish_exclusive(directory, _MATRIX, matrix_raw)
+    publish_exclusive(directory, _INVENTORY, inventory_raw)
+    return {_MATRIX: sha256(matrix_raw).hexdigest(), _INVENTORY: sha256(inventory_raw).hexdigest()}
 
 
 _V02_TAG = "ea2ced7e13023f528b859e7ad8860f9373d773e8"
@@ -1628,12 +1630,15 @@ def produce_stage(stage, authority, deployment, root, evidence, environment, *, 
     write_private_evidence(evidence, stage, f"v03-{stage}-private-environment.json", private_raw)
     root.recheck()
     if stage == "matrix":
-        publish_matrix_artifacts(root.descriptor, artifacts)
+        expected = publish_matrix_artifacts(root.descriptor, artifacts)
     else:
-        publish_exclusive(root.descriptor, "v03-fit-bundle.json", bundle)
+        bundle_name = "v03-fit-bundle.json"
+        publish_exclusive(root.descriptor, bundle_name, bundle)
+        expected = {bundle_name: sha256(bundle).hexdigest()}
     root.recheck()
     publish_exclusive(root.descriptor, env_name, public_raw)
-    return publish_index(root, stage, marker)
+    expected[env_name] = env_reference["sha256"]
+    return publish_index(root, stage, marker, expected)
 
 
 class _ProducerArguments(argparse.ArgumentParser):

@@ -64,10 +64,13 @@ def authorized_fit(tmp_path):
     environment = {"path": "validation/v03-fit-environment.json", "sha256": DIGEST}
     python = {"implementation": "cpython", "version": "3.12.3", "executable_sha256": DIGEST}
 
+    published = {}
+
     def publish(path, value):
         raw = value if isinstance(value, bytes) else canonical_json(value)
         (root_path / path).write_bytes(raw)
-        return {"path": path, "sha256": sha256(raw)}
+        published[path] = sha256(raw)
+        return {"path": path, "sha256": published[path]}
 
     def mark(stage, auth):
         path = v03_approvals.marker_name(stage, auth["sha256"])
@@ -86,7 +89,8 @@ def authorized_fit(tmp_path):
     def index(stage, mark_ref):
         with_root = v03_approvals.open_root(root_path_ref, "public_output")
         try:
-            return v03_approvals.publish_index(with_root, stage, mark_ref)
+            expected = {name: published[name] for name in v03_approvals.STAGE_OUTPUTS[stage]}
+            return v03_approvals.publish_index(with_root, stage, mark_ref, expected)
         finally:
             with_root.close()
 
