@@ -5,6 +5,7 @@ authority and environment checks run before the commands use their inputs.
 """
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -1644,9 +1645,19 @@ def _require_validation_namespace(checkout):
             raise ValueError("The validation namespace is shadowed")
 
 
+def _silence_output():
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+    finally:
+        if null > 2:
+            os.close(null)
+
+
 def _main():
     """File entry under the approved isolated interpreter startup."""
-    parser = _ProducerArguments(description=__doc__)
+    parser = _ProducerArguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("stage", choices=("matrix", "fit"))
     parser.add_argument("deployment")
     args = parser.parse_args()
@@ -1657,16 +1668,19 @@ def _main():
     if checkout in default_paths:
         parser.exit(1, "Unexpected historical producer import paths\n")
     failure = "Historical producer stopped; preserve any existing attempt evidence"
+    stderr = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
         _require_validation_namespace(checkout)
+        _silence_output()
         sys.path.append(checkout)
         from validation.v03_fit_environment import run_producer
 
         run_producer(checkout, args.stage, args.deployment, default_paths)
-    except KeyboardInterrupt:
-        parser.exit(130, failure + "\n")
-    except (Exception, SystemExit):
-        parser.exit(1, failure + "\n")
+    except (Exception, SystemExit, KeyboardInterrupt) as error:
+        os.write(stderr, (failure + "\n").encode("utf-8"))
+        raise SystemExit(130 if isinstance(error, KeyboardInterrupt) else 1) from None
+    finally:
+        os.close(stderr)
 
 
 if __name__ == "__main__":

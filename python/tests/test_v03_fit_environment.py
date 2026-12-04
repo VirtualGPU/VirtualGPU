@@ -266,7 +266,7 @@ def test_isolated_file_entry_loads_no_numerical_modules_before_authority(tmp_pat
     )
     assert (process.returncode, process.stdout, process.stderr) == (
         0,
-        "synthetic authority boundary reached\n",
+        "",
         "",
     )
     invalid = subprocess.run(
@@ -1166,7 +1166,7 @@ def test_provision_file_bootstrap_uses_stdlib_before_checkout(tmp_path):
     )
     assert (process.returncode, process.stdout, process.stderr) == (
         0,
-        "synthetic tag callback boundary\n",
+        "",
         "",
     )
 
@@ -1304,7 +1304,7 @@ print('static build receipt; no wheel imports')
     )
     assert (process.returncode, process.stdout, process.stderr) == (
         0,
-        "static build receipt; no wheel imports\n",
+        "",
         "",
     )
 
@@ -1577,7 +1577,7 @@ def separate_wheel_locations():
 
 
 def test_wheel_locations_allow_separate_paths_with_a_shared_string_prefix(separate_wheel_locations):
-    environment._require_wheel_locations(separate_wheel_locations)
+    environment._require_wheel_locations(separate_wheel_locations, "/checkout")
 
 
 @pytest.mark.parametrize(
@@ -1625,7 +1625,7 @@ def test_wheel_locations_reject_aliases_and_containment(
         owner = owner[field]
     owner[path_fields[-1]] = path
     with pytest.raises(ValueError, match=reason):
-        environment._require_wheel_locations(separate_wheel_locations)
+        environment._require_wheel_locations(separate_wheel_locations, "/checkout")
 
 
 def test_bound_runtime_refuses_archive_under_a_dependency_root(
@@ -1857,3 +1857,291 @@ def test_isolated_entries_treat_repository_system_exit_as_failure(tmp_path, stag
         "",
         _entry_failure(stage),
     )
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("fails", (False, True))
+def test_isolated_entry_suppresses_python_and_fd_writes(tmp_path, stage, fails):
+    validation = tmp_path / "checkout" / "validation"
+    validation.mkdir(parents=True)
+    output = tmp_path / "public"
+    output.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    wheel_root = tmp_path / "wheel"
+    wheel_root.mkdir()
+    member = wheel_root / "synthetic_library.py"
+    raw = (
+        b"import os, sys\n"
+        b"print('synthetic stdout', flush=True)\n"
+        b"print('synthetic stderr', file=sys.stderr, flush=True)\n"
+        b"os.write(1, b'native stdout\\n')\n"
+        b"os.write(2, b'native stderr\\n')\n"
+    )
+    member.write_bytes(raw)
+    callable_name = (
+        "run_provisioning" if stage in ("build-receipt", "observe-runtime") else "run_producer"
+    )
+    stub = (
+        "from hashlib import sha256\nfrom pathlib import Path\nimport sys\n"
+        f"def {callable_name}(*args):\n"
+        f"    assert sha256(Path({str(member)!r}).read_bytes()).hexdigest() == {sha256(raw).hexdigest()!r}\n"
+    )
+    if stage == "build-receipt":
+        # This static command has no wheel import. Exercise repository chatter instead.
+        stub = raw.decode() + stub
+    else:
+        stub += f"    sys.path.append({str(wheel_root)!r})\n    import synthetic_library\n"
+    stub += f"    Path({str(output / 'reached')!r}).touch()\n"
+    if fails:
+        stub += "    raise ValueError('private synthetic detail')\n"
+    (validation / "v03_fit_environment.py").write_text(stub)
+
+    process = subprocess.run(
+        _isolated_command(entry, stage, output), check=False, capture_output=True, text=True
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        1 if fails else 0,
+        "",
+        _entry_failure(stage) if fails else "",
+    )
+    assert (output / "reached").is_file()
+
+
+@pytest.mark.parametrize(
+    ("stage", "option", "extra"),
+    (
+        ("matrix", "", ("--dep", "other")),
+        ("fit", "", ("--deployment", "first", "--deployment", "second")),
+        ("build-receipt", "--public-output", ("--public-out",)),
+        ("build-receipt", "", ("--formal-wheel=/unused/second",)),
+        ("observe-runtime", "", ("--module", "another.module", "another.py")),
+        ("observe-runtime", "--dependency-wheel", ("--dep",)),
+        ("observe-runtime", "", ("--library", "openblas", "/unused/openblas")),
+        (
+            "observe-runtime",
+            "",
+            (
+                "--dependency-wheel",
+                "one",
+                "/one.whl",
+                "/one",
+                "--dependency-wheel",
+                "two",
+                "/two.whl",
+                "/two",
+            ),
+        ),
+        ("observe-runtime", "", ("--dependency-wheel", "bad", "/incomplete.whl")),
+    ),
+)
+def test_isolated_entries_reject_abbreviated_and_repeated_options(tmp_path, stage, option, extra):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    command = _isolated_command(entry, stage, tmp_path)
+    if option == "--dependency-wheel":
+        command.extend((extra[0], "one", "/one.whl", "/one"))
+    elif option:
+        command[command.index(option)] = extra[0]
+    else:
+        command.extend(extra)
+    (validation / "v03_fit_environment.py").write_text(
+        "raise RuntimeError('usage error reached repository import')\n"
+    )
+    process = subprocess.run(command, check=False, capture_output=True, text=True)
+    message = (
+        "Use the fixed historical producer stage and its deployment path\n"
+        if stage in ("matrix", "fit")
+        else "Use the fixed fitting environment command and its required operands\n"
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (2, "", message)
+
+
+def test_observe_cli_declares_multiple_records_with_each_option_once(tmp_path):
+    command = _isolated_command(tmp_path / "entry.py", "observe-runtime", tmp_path)
+    library = command.index("--library")
+    command[library:library] = ["virtualgpu.other", "other.py"]
+    command.extend(
+        (
+            "openblas",
+            "/shared/lib",
+            "--dependency-wheel",
+            "one",
+            "/one.whl",
+            "/one",
+            "two",
+            "/two.whl",
+            "/two",
+        )
+    )
+    result = environment._provisioning_arguments().parse_args(command[5:])
+    assert result.module == [["virtualgpu._core", "core.so"], ["virtualgpu.other", "other.py"]]
+    assert result.library == [["libm", "/unused/libm"], ["openblas", "/shared/lib"]]
+    assert result.dependency_wheel == [["one", "/one.whl", "/one"], ["two", "/two.whl", "/two"]]
+
+
+@pytest.mark.parametrize("role", ("numpy", "formal", "dependency"))
+@pytest.mark.parametrize("kind", ("archive", "root"))
+def test_wheel_location_checks_every_role_outside_checkout(separate_wheel_locations, role, kind):
+    runtime = separate_wheel_locations
+    if role == "numpy":
+        runtime["numpy_wheel" if kind == "archive" else "numpy_root"] = "/checkout/inside"
+    elif role == "formal":
+        runtime["formal_wheel"][kind] = "/checkout/inside"
+    else:
+        runtime["dependency_wheels"][0]["wheel" if kind == "archive" else "root"] = (
+            "/checkout/inside"
+        )
+    with pytest.raises(ValueError, match="wheels must be outside the checkout"):
+        environment._require_wheel_locations(runtime, "/checkout")
+    environment._require_wheel_locations(runtime, "/checkout-sibling")
+
+
+_WHEEL_BOUNDARY_PROBE = """
+import json
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+source, fixture_name, *command = sys.argv[1:]
+fixture = json.loads(Path(fixture_name).read_bytes())
+sys.path.append(source)
+from validation import v03_fit_environment as env
+sys.path.pop()
+env._check_bootstrap = lambda *_: None
+env.Authority = SimpleNamespace
+env.read_authority = lambda *a, **kw: SimpleNamespace(
+    authorizations={"matrix": ({"environment_expectation": {}, "fit_code_sha256": {}, "comparison_code_sha256": {}}, {})},
+    extra={"fit": {}, "comparison": {}, "tagged_sources": {}},
+    deployment_sha256="0" * 64, identity={}, expectation=env.canonical_json(fixture["expectation"]),
+)
+env.load_deployment = lambda *_: fixture["deployment"]
+env.open_root = lambda *_: SimpleNamespace(close=lambda: None)
+env._save_failure = lambda *_: None
+env._require_interpreter = lambda *_: None
+env._tagged_provision_context = lambda *_: SimpleNamespace(
+    tag_identity={}, expectation=env.canonical_json(fixture["expectation"]), extra={}
+)
+
+def audit(event, args):
+    if event == "open" and isinstance(args[0], str):
+        if {"wheel-fixtures", "inside-wheel-root"} & set(args[0].split("/")):
+            Path(fixture["opened"]).touch()
+            raise AssertionError("wheel I/O happened before reader refused the path")
+
+sys.addaudithook(audit)
+
+def require_path_rejection(call):
+    def invoke(*args):
+        try:
+            call(*args)
+        except ValueError as error:
+            if str(error) == fixture["reason"]:
+                Path(fixture["rejected"]).touch()
+            raise
+    return invoke
+
+env.run_producer = require_path_rejection(env.run_producer)
+env.run_provisioning = require_path_rejection(env.run_provisioning)
+sys.argv = command
+runpy.run_path(command[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+def test_isolated_entries_reject_inside_wheel_root_before_wheel_io(tmp_path, stage):
+    checkout = tmp_path / "checkout"
+    validation = checkout / "validation"
+    validation.mkdir(parents=True)
+    entry = validation / _entry_source(stage).name
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    outside = tmp_path / "wheel-fixtures"
+    output = tmp_path / "output"
+    output.mkdir()
+    inside = str(checkout / "inside-wheel-root")
+    expectation = _provisioning_expectation()
+    wheel = {
+        "archive": str(outside / "formal.whl"),
+        "root": str(outside / "formal"),
+        "distribution": "virtualgpu",
+        "version": "fixture",
+        "modules": [],
+    }
+    runtime = {
+        "interpreter": sys.executable,
+        "numpy_wheel": str(outside / "numpy.whl"),
+        "numpy_root": inside,
+        "formal_wheel": wheel,
+        "dependency_wheels": [],
+        "libraries": {},
+        "standard_library": {},
+        "import_paths": [],
+        "expectation": str(tmp_path / "runtime.json"),
+        "runtime_expectation_sha256": "4" * 64,
+    }
+    deployment = {
+        "checkout": str(checkout),
+        "output_root": {"path": str(output)},
+        "private_evidence_root": {"path": str(tmp_path / "evidence")},
+        "input_roots": {"build": {"path": str(outside)}},
+        "runtime": runtime,
+    }
+    command = _isolated_command(entry, stage, output)
+    reason = "The numerical wheels must be outside the checkout"
+    if stage == "build-receipt":
+        private = tmp_path / "v03-fit-build-private.json"
+        private.write_bytes(
+            environment.canonical_json(
+                {
+                    "nonce": "4" * 32,
+                    "output_root": {"path": str(output), "root_id_sha256": "4" * 64},
+                    "wheel": {**wheel, "root": inside},
+                    "interpreter": sys.executable,
+                    "expectation_sha256": sha256(
+                        environment.canonical_json(expectation)
+                    ).hexdigest(),
+                }
+            )
+        )
+        command[command.index("--private-build") + 1] = str(private)
+        command[command.index("--formal-wheel") + 1] = wheel["archive"]
+        reason = "The private build record differs from the provisioning inputs"
+    elif stage == "observe-runtime":
+        command[command.index("--numpy-root") + 1] = inside
+        command[command.index("--numpy-wheel") + 1] = runtime["numpy_wheel"]
+        command[command.index("--formal-root") + 1] = wheel["root"]
+        command[command.index("--formal-wheel") + 1] = wheel["archive"]
+    opened = tmp_path / "opened"
+    rejected = tmp_path / "rejected"
+    fixture = tmp_path / "fixture.json"
+    fixture.write_bytes(
+        environment.canonical_json(
+            {
+                "deployment": deployment,
+                "expectation": expectation,
+                "reason": reason,
+                "opened": str(opened),
+                "rejected": str(rejected),
+            }
+        )
+    )
+    process = subprocess.run(
+        [
+            *command[:4],
+            "-c",
+            _WHEEL_BOUNDARY_PROBE,
+            str(Path(environment.__file__).resolve().parents[1]),
+            str(fixture),
+            *command[4:],
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+    assert rejected.is_file()
+    assert not opened.exists()
+    assert list(output.iterdir()) == []

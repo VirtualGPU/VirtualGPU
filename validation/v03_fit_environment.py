@@ -4,6 +4,7 @@ import argparse
 import base64
 import csv
 import ctypes
+import fcntl
 import io
 import os
 import platform
@@ -513,7 +514,7 @@ def _require_disjoint_wheel_roots(roots):
         raise ValueError("Invalid or aliased wheel extraction roots")
 
 
-def _require_wheel_locations(runtime):
+def _require_wheel_locations(runtime, checkout):
     """Check relationships between canonical wheel paths without resolving them."""
     core = runtime["formal_wheel"]
     dependencies = runtime["dependency_wheels"]
@@ -524,6 +525,8 @@ def _require_wheel_locations(runtime):
         set(archives)
     ):
         raise ValueError("Invalid or duplicate wheel archive paths")
+    if any(_inside(path, checkout) for path in (*roots, *archives)):
+        raise ValueError("The numerical wheels must be outside the checkout")
     if any(_inside(archive, root) for archive in archives for root in roots):
         raise ValueError("A wheel archive path lies within a wheel extraction root")
 
@@ -609,7 +612,7 @@ class _RuntimeChecks:
         self.dependencies = _dependency_paths(
             runtime["dependency_wheels"], _dependency_pins(self.expected["dependency_wheels"])
         )
-        _require_wheel_locations(runtime)
+        _require_wheel_locations(runtime, checkout)
         self.paths = tuple(
             _import_paths(
                 runtime["import_paths"],
@@ -634,17 +637,7 @@ class _RuntimeChecks:
             )
         ):
             raise ValueError("Noncanonical numerical runtime path")
-        if any(
-            _inside(path, self.checkout)
-            for path in (
-                runtime["interpreter"],
-                runtime["numpy_wheel"],
-                runtime["numpy_root"],
-                self.core["archive"],
-                self.core["root"],
-                *(row[key] for row, _ in self.dependencies for key in ("wheel", "root")),
-            )
-        ):
+        if _inside(runtime["interpreter"], self.checkout):
             raise ValueError("The numerical runtime must be outside the checkout")
         self.numpy_args = (
             runtime["numpy_wheel"],
@@ -1307,7 +1300,7 @@ def _observe_provisioning(tag, checkout, default_paths, args):
     }
     dependencies = [
         {"distribution": name, "wheel": wheel, "root": root}
-        for name, wheel, root in args.dependency_wheel
+        for name, wheel, root in getattr(args, "dependency_wheel", ())
     ]
     runtime = {
         "interpreter": args.interpreter,
@@ -1325,7 +1318,7 @@ def _observe_provisioning(tag, checkout, default_paths, args):
             checkout,
         ],
     }
-    _require_wheel_locations(runtime)
+    _require_wheel_locations(runtime, checkout)
     wheel_raw = read_private_file(args.formal_wheel)
     wheel_sha = sha256(wheel_raw).hexdigest()
     formal["version"] = _archive_version(wheel_raw, "virtualgpu")
@@ -1380,8 +1373,30 @@ def run_provisioning(checkout, default_paths, args):
 
 
 class _ProvisionArguments(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
     def error(self, message):
         self.exit(2, "Use the fixed fitting environment command and its required operands\n")
+
+
+class _StoreOnce(argparse.Action):
+    def __init__(self, option_strings, dest, *, group_width=0, **kwargs):
+        kwargs["default"] = argparse.SUPPRESS
+        super().__init__(option_strings, dest, **kwargs)
+        self.group_width = group_width
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if hasattr(namespace, self.dest):
+            parser.error("Duplicate option")
+        if self.group_width:
+            if len(values) % self.group_width:
+                parser.error("Incomplete option group")
+            values = [
+                values[start : start + self.group_width]
+                for start in range(0, len(values), self.group_width)
+            ]
+        setattr(namespace, self.dest, values)
 
 
 def _provisioning_arguments():
@@ -1396,7 +1411,7 @@ def _provisioning_arguments():
         ),
     )
     for option in ("public-output", "formal-wheel", "private-build"):
-        build.add_argument("--" + option, required=True)
+        build.add_argument("--" + option, required=True, action=_StoreOnce)
     observe = commands.add_parser("observe-runtime")
     for option in (
         "interpreter",
@@ -1406,10 +1421,10 @@ def _provisioning_arguments():
         "formal-root",
         "private-output",
     ):
-        observe.add_argument("--" + option, required=True)
-    observe.add_argument("--module", nargs=2, action="append", required=True)
-    observe.add_argument("--library", nargs=2, action="append", required=True)
-    observe.add_argument("--dependency-wheel", nargs=3, action="append", default=[])
+        observe.add_argument("--" + option, required=True, action=_StoreOnce)
+    observe.add_argument("--module", nargs="+", action=_StoreOnce, group_width=2, required=True)
+    observe.add_argument("--library", nargs="+", action=_StoreOnce, group_width=2, required=True)
+    observe.add_argument("--dependency-wheel", nargs="+", action=_StoreOnce, group_width=3)
     return parser
 
 
@@ -1427,6 +1442,16 @@ def _require_validation_namespace(checkout):
             raise ValueError("The validation namespace is shadowed")
 
 
+def _silence_output():
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+    finally:
+        if null > 2:
+            os.close(null)
+
+
 def _main():
     parser = _provisioning_arguments()
     args = parser.parse_args()
@@ -1437,16 +1462,19 @@ def _main():
     if checkout in default_paths:
         parser.exit(1, "Unexpected fitting environment import paths\n")
     failure = "Fitting environment provisioning stopped"
+    stderr = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
         _require_validation_namespace(checkout)
+        _silence_output()
         sys.path.append(checkout)
         from validation.v03_fit_environment import run_provisioning
 
         run_provisioning(checkout, default_paths, args)
-    except KeyboardInterrupt:
-        parser.exit(130, failure + "\n")
-    except (Exception, SystemExit):
-        parser.exit(1, failure + "\n")
+    except (Exception, SystemExit, KeyboardInterrupt) as error:
+        os.write(stderr, (failure + "\n").encode("utf-8"))
+        raise SystemExit(130 if isinstance(error, KeyboardInterrupt) else 1) from None
+    finally:
+        os.close(stderr)
 
 
 if __name__ == "__main__":
