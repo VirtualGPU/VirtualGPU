@@ -6,7 +6,10 @@ already establishes the profile pair, permitted uses and order. This
 proposal specifies how to build, check and bind the historical fits within
 that scope. It grants no authority to use real inputs, fit, tag, forecast,
 open labels or score. Technical review and stage authorization are
-separate from approval of this registration.
+separate from approval of this registration. This text records the
+[four decisions confirmed on November 30, 2026](https://github.com/VirtualGPU/VirtualGPU/pull/96#issuecomment-7284436128)
+and the [December 3 choice for failure reasons](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7385333998).
+Approval of the complete registration is pending.
 
 Introduce this file once on the first-parent history of main using
 the path-state rule below and keep its bytes unchanged after merge.
@@ -48,8 +51,16 @@ internal session ID or digest order. The M2 original and replacement
 directories each have their own sequence. Use only warm observations
 from the first and cold observations from the second. For Phase 4
 development, runner slots map to seeds 101, 102 and 103. Use three sessions
-of ten eligible blocks to compute each median. Exclude the 240 registered
-attention launch-failure rows. The producer and independent checker each
+of ten eligible blocks to compute each median. For each declared
+attention configuration, read the status from all three effective,
+SHA-bound reports. Require those statuses to agree and to be either
+`ok` or `launch_failed`. A missing status, disagreement or any other
+status stops preparation. Determine exclusions from the report bytes.
+The old index and the IR inventory are cross-checks. Each of the three
+attention sources must have exactly 40 failed case/configuration pairs
+and 376 retained rows, 188 per cache regime. The 40 failures in each
+source exclude 80 rows across the two regimes, or 240 excluded rows
+in total. The producer and independent checker each
 reconstruct the exact nine counts and the 3,612 GEMM and 1,128 attention
 keys. The 268-member manifest lists 261 reports and seven other members:
 
@@ -112,9 +123,8 @@ non-sealed legacy files in that review, without rewriting or disclosing
 contents. The historical-copy check runs only through its authorized
 entry.
 
-Under this proposal, fixed builders and the approved profiles supply
-all new matrix features, waves, floors and launch values by
-recomputation. Recompute `measured_ns` as the median of 30 valid
+Fixed builders and the approved profiles supply all new matrix
+features, waves, floors and launch values by recomputation. Recompute `measured_ns` as the median of 30 valid
 samples. Use the old indexes for verification under the registered
 numeric comparison. They supply no new matrix values. Store the
 computed binary64 fields unchanged, including `-0.0` when produced.
@@ -125,8 +135,9 @@ values by type and binary64 bits. The public builders' `math.log2`,
 multiplication by `1e3`, floor uses true division, and the even sample
 median averages the two middle values. This source review explains
 the expected types on normal inputs. The actual types must still be
-checked. Both owners must approve this rule or amend it in the final
-text before merge. The proposal cannot merge with this rule undecided.
+checked. The November 30 decision confirms storing the exact recomputed values
+and stopping on a wrong type. Both owners must approve the final
+registration text before merge.
 
 ### Historical reader checks and limits
 
@@ -182,16 +193,17 @@ file at the tag. This proposal omits the historical scorers' remote queries
 and their checkout and worktree requirements. The v0.3 entry points retain
 the HEAD, status and code checks specified below.
 
-**Separate Phase 2 UUID proposal.** After strict parsing, directly read
+**Separate Phase 2 UUID decision.** After strict parsing, directly read
 `report["gpu"]["uuid"]` for the 54 admitted primary and secondary
 reports. Missing fields or an invalid object fail preparation without a
 receipt. Accept all equal truthy values or all falsy values, using
 ordinary Python equality and truthiness. Reject mixtures and unequal
 truthy values. Add no string or nonempty gate. The historical traversal
 also included diagnostic reports and relied on excluded files. The
-proposed rule does not replay that order, does not infer diagnostic UUIDs
-and may reject a population the actual old order accepted. Refer a stop
-to both owners without reordering or retrying. The v0.2 per-device
+stricter rule applies only to the admitted reports and may reject a
+population the actual old order accepted. If it stops preparation,
+report the result to both owners for review. Preserve the rule and
+the report order through that review. The v0.2 per-device
 nonempty UUID check remains distinct.
 
 Preserve the old expressions in four categories. Field defaults apply
@@ -386,8 +398,35 @@ dependency when present. Bind system libm separately. Identify
 OpenBLAS by the approved member, path and SHA. A basename guess
 provides no evidence. Preserve the requirement to reject forbidden
 wheel members and unlisted, modified or shadowed executable content.
-The forecast/scorer PR fixes the actual dependency set after tested
-imports. No exception for startup or relocation files is approved.
+The forecast/scorer PR fixes any remaining prediction dependencies
+after tested imports. No exception for startup or relocation files
+is approved.
+
+### Dependencies of the formal wheel
+
+Importing `virtualgpu` loads `virtualgpu.profile`, which imports
+`jsonschema`. That import chain needs the six packages below in the
+formal fitting runtime. The SHA-256 in each row identifies the exact
+wheel archive. Set up each dependency in its own extraction root.
+NumPy and the formal VirtualGPU wheel also have separate roots.
+Verify each archive, its `RECORD` and member bytes, and the loaded
+copies under the matching root.
+
+| Distribution | Version | Wheel filename | Archive SHA-256 |
+| --- | --- | --- | --- |
+| attrs | 26.1.0 | `attrs-26.1.0-py3-none-any.whl` | `c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309` |
+| jsonschema | 4.26.0 | `jsonschema-4.26.0-py3-none-any.whl` | `d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce` |
+| jsonschema-specifications | 2025.9.1 | `jsonschema_specifications-2025.9.1-py3-none-any.whl` | `98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe` |
+| referencing | 0.37.0 | `referencing-0.37.0-py3-none-any.whl` | `381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231` |
+| rpds-py | 2026.9.1 | `rpds_py-2026.9.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` | `addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab` |
+| typing_extensions | 4.16.0 | `typing_extensions-4.16.0-py3-none-any.whl` | `481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8` |
+
+The only native member among these six wheels is
+`rpds/rpds.cpython-312-x86_64-linux-gnu.so` in the rpds-py wheel.
+Its member SHA-256 is
+`1e3c483ab69b4b0637cbcbf0a7e3989e350f8195388724ce4f7d8efe4b6fe05e`.
+Verify it against the pinned member and the loaded file. The
+independent checker does not import these wheels.
 
 Both producers use the same separately approved private runtime
 expectation. Verify it before use and bind its SHA in both public
@@ -477,6 +516,7 @@ matrix, fit and prediction order at `validation/v03-approvals/matrix.json`,
 publication and immutability along first-parent history, including
 mode and bytes.
 
+The November 30 decision uses the fixed path for introduction.
 Decide introduction by path state alone: the fixed path is absent in the
 first-parent predecessor and is a regular file in the commit. Use no
 rename or similarity detection, so a file renamed or copied from another
@@ -587,6 +627,25 @@ geometry binding and the separate release checks require approval
 before opening. No new rule in this document changes numerical
 scores, shortlist thresholds or the treatment of measured candidates.
 
+## Failure reasons before publication
+
+Use [option A](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7384186130)
+from the public decision. Keep the failure reasons verbatim under
+the [AOT failure amendment](v03-aot-failure-amendment.md). Use fixed
+neutral names for the formal prediction paths, including `HOME`,
+the virtual environment, `TMPDIR`, the Triton cache directory and the
+temporary directory used by `ptxas`. A traceback can include paths to
+installed packages and caches as well as assembler temporary files.
+The names must contain no personal or machine information. The
+[follow-up decision](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7385832975)
+applies this rule to the full run environment.
+
+Before publishing any archive, both owners read every failure reason.
+If a reason exposes private information, stop publication and register
+a fix. Preserve the recorded reason verbatim. Neutral paths reduce
+what a traceback can expose. The manual check covers private
+information that may appear even with those paths.
+
 ## Decisions for reviewers and owners
 
 The following are unapproved proposals. Eight items receive approval
@@ -666,12 +725,11 @@ registering an unreviewed schema, toolchain, environment or implementation.
   and wheel and match the registered candidate-availability rules.
 - [ ] **Failure reason publication.** The
   [AOT failure amendment](v03-aot-failure-amendment.md) remains in
-  force. Before score approval, decide between retaining verbatim
-  reasons after reviewing disclosure across forecast, controls,
-  geometry, freeze and score, or approving a registration change
-  for path handling and any private original evidence. Verify the
-  chosen behavior end to end. Formal forecast and affected
-  publication stay paused until then.
+  force. Confirm the selected verbatim policy, neutral deployment
+  paths and the required manual review. Review the policy and test
+  reason handling across forecast, controls, geometry, freeze and
+  score before score approval. Verify the actual neutral paths
+  before formal prediction. Review every reason before publishing.
 - [ ] **Additional native roles.** The forecast/scorer and near-L2
   PRs must explicitly review any native role beyond the interpreter.
   Unreviewed loaded libraries provide no grounds for an exception.
@@ -729,9 +787,9 @@ registering an unreviewed schema, toolchain, environment or implementation.
 | When fixed | Remaining values and evidence |
 | --- | --- |
 | In this registration before merge | Both owners' decisions on the numerical and execution rules, the proposed new matrix value representation, and the separate Phase 2 UUID rule. |
-| Before score approval | The published failure-reason choice must preserve the existing amendment or explicitly amend it before affected production. |
+| Before score approval | Review the neutral-path deployment policy and test verbatim reason handling. Verify the actual paths before formal forecast and review every reason before publication. |
 | Reviewed code PRs before tag and score approval where applicable | Closures, fixed role names and JSON fields, exact Git invocation and format, dependency import and wheel verification, environment and build procedure, full synthetic producer/checker and freeze tests, privacy handling, geometry and sensitivity publication, and scoring-directory preparation. The file and deployment validators, independent comparison program and integration tests still need public code review. |
-| In approved files included in the tag | Actual interpreter, Git, wheel and dependency versions/digests, loaded native roles, profile and code bindings, and verified environment/toolchain expectations. Public connectivity and actual import/loading evidence remain open. |
+| In approved files included in the tag | Actual interpreter, Git and remaining wheel/dependency versions and digests, loaded native roles, profile and code bindings, and verified environment/toolchain expectations. Include the six fixed wheel pins above. Public connectivity and actual import/loading evidence remain open. |
 | Post-tag and before individual stage approval | Clean build and wheel receipt, approved private runtime and deployment digests, output root identity, exact matrix, inventory, result and PASS receipt digests. Publish only completed outputs in the order above. |
 | Before opening and scoring | Actual forecast, geometry, sensitivity report and freeze hashes after publication, plus the privately designated scoring path. The owners verify the public report and freeze SHA records before opening. |
 
