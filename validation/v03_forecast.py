@@ -142,8 +142,28 @@ def _step(rule, fn):
         ) from None
 
 
+def _write_ir_exclusive(directory, name, raw):
+    """DECISIONS-37 item 2: write one IR file exclusively under Releases with os.write loop + fsync."""
+    from validation.v03_artifacts import PublicationInterrupted as _PublicationInterrupted
+    from validation.v03_artifacts import Releases as _Releases
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with _Releases(_PublicationInterrupted) as held:
+        descriptor = held.acquire(os.open, name, flags, 0o444, dir_fd=directory)
+        view = memoryview(raw)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError("Short zero-byte write while storing official IR")
+            view = view[written:]
+        os.fsync(descriptor)
+
+
 def store_ir(root, bodies):
     """Write each matched official IR once as ir/<sha256>.json with its canonical bytes."""
+    from validation.v03_artifacts import PublicationInterrupted as _PublicationInterrupted
+    from validation.v03_artifacts import Releases as _Releases
+
     for digest, raw in bodies.items():
         require_digest(digest, "Official IR")
         if sha256(raw) != digest or not _canonical_object(raw):
@@ -152,27 +172,16 @@ def store_ir(root, bodies):
         os.mkdir(root / IR_DIRECTORY, 0o700)
     except FileExistsError:
         pass
-    directory = os.open(root / IR_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with _Releases(_PublicationInterrupted) as held:
+        directory = held.acquire(os.open, root / IR_DIRECTORY, dir_flags)
         for digest, raw in sorted(bodies.items()):
             name = f"{digest}.json"
             try:
-                fd = os.open(
-                    name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o444,
-                    dir_fd=directory,
-                )
+                _write_ir_exclusive(directory, name, raw)
             except FileExistsError:
                 _require_same_ir(directory, name, raw)
-                continue
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
         os.fsync(directory)
-    finally:
-        os.close(directory)
     sync_directory(root)
 
 
@@ -186,36 +195,21 @@ def _canonical_object(raw):
 
 
 def _require_same_ir(directory, name, raw):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or stream.read() != raw:
-            raise ValueError(f"Stored official IR differs from the forecast: {name}")
+    from validation.v03_artifacts import read_regular as _read_regular
+
+    existing, _ = _read_regular(directory, name)
+    if existing != raw:
+        raise ValueError(f"Stored official IR differs from the forecast: {name}")
 
 
 def verify_ir_store(root, official_ir):
     """Require exactly the IR files that the official archive indexes, with matching bytes."""
-    indexed = {
-        binding["sha256"]
-        for cases in official_ir.values()
-        for bindings in cases.values()
-        for binding in bindings.values()
-        if binding["status"] == "ok"
-    }
-    directory = os.open(root / IR_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if set(os.listdir(directory)) != {f"{digest}.json" for digest in indexed}:
-            raise ValueError("Stored IR files differ from the official archive index")
-        for digest in sorted(indexed):
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            fd = os.open(f"{digest}.json", flags, dir_fd=directory)
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ValueError("Stored official IR is not a regular file")
-                raw = stream.read()
-            if sha256(raw) != digest or not _canonical_object(raw):
-                raise ValueError(f"Stored official IR differs from its digest: {digest}")
-    finally:
-        os.close(directory)
+    from validation.v03_artifacts import Releases as _Releases
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY
+    with _Releases(lambda: ValueError("Root directory could not be closed")) as held:
+        root_fd = held.acquire(os.open, root, dir_flags)
+        _verify_ir_store_fd(root_fd, official_ir)
 
 
 # --- Bootstrap, DECISIONS-33 shadowing refusal, and pre-authorization isolation ---
@@ -1018,8 +1012,9 @@ def reserve_forecast_marker_with_prerequisites(prepared, public_root, evidence_r
 
 
 def _verify_ir_store_fd(root_fd, official_ir):
-    """Verify ir/<sha256>.json inside an open public_output root descriptor."""
+    """Verify ir/<sha256>.json inside an open public_output root descriptor using read_regular."""
     from validation.v03_artifacts import Releases as _Releases
+    from validation.v03_artifacts import read_regular as _read_regular
 
     indexed = {
         binding["sha256"]
@@ -1029,23 +1024,19 @@ def _verify_ir_store_fd(root_fd, official_ir):
         if binding["status"] == "ok"
     }
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with _Releases(lambda: ValueError("IR directory could not be closed")) as held:
         directory = held.acquire(os.open, IR_DIRECTORY, dir_flags, dir_fd=root_fd)
         if set(os.listdir(directory)) != {f"{digest}.json" for digest in indexed}:
             raise ValueError("Stored IR files differ from the official archive index")
         for digest in sorted(indexed):
-            fd = os.open(f"{digest}.json", file_flags, dir_fd=directory)
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ValueError("Stored official IR is not a regular file")
-                raw = stream.read()
+            raw, _ = _read_regular(directory, f"{digest}.json")
             if hashlib.sha256(raw).hexdigest() != digest or not _canonical_object(raw):
                 raise ValueError(f"Stored official IR differs from its digest: {digest}")
 
 
 def _publish_ir_store_exclusive(root_fd, bodies, official_ir):
-    """Create a fresh ir/ directory inside root_fd, write each IR exclusively, and verify."""
+    """Create a fresh ir/ directory inside root_fd, write each IR exclusively via Releases, and verify."""
+    from validation.v03_artifacts import PublicationInterrupted as _PublicationInterrupted
     from validation.v03_artifacts import Releases as _Releases
 
     for digest, raw in bodies.items():
@@ -1056,15 +1047,10 @@ def _publish_ir_store_exclusive(root_fd, bodies, official_ir):
     # Never reuse a pre-existing ir/ directory from any earlier attempt (SCHEMAS-v10 §9).
     os.mkdir(IR_DIRECTORY, 0o700, dir_fd=root_fd)
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with _Releases(lambda: ValueError("IR directory could not be closed")) as held:
+    with _Releases(_PublicationInterrupted) as held:
         directory = held.acquire(os.open, IR_DIRECTORY, dir_flags, dir_fd=root_fd)
         for digest, raw in sorted(bodies.items()):
-            fd = os.open(f"{digest}.json", file_flags, 0o444, dir_fd=directory)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
+            _write_ir_exclusive(directory, f"{digest}.json", raw)
         os.fsync(directory)
     os.fsync(root_fd)
     _verify_ir_store_fd(root_fd, official_ir)

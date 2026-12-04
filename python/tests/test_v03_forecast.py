@@ -125,6 +125,125 @@ def test_stored_ir_must_be_strict_utf8_even_with_a_matching_digest(tmp_path, raw
         verify_ir_store(tmp_path, _index(raw))
 
 
+def test_decisions_37_ir_descriptors_release_and_keep_first_error(tmp_path, monkeypatch):
+    """DECISIONS-37 item 2: IR reads use read_regular; IR writes use Releases + os.write loop + fsync, keeping first error and releasing fds."""
+    import errno
+
+    from validation import v03_artifacts, v03_forecast
+
+    # 1. Partial os.write loop + fsync produces exact bytes with zero leaked fds.
+    real_write = os.write
+    real_fsync = os.fsync
+    write_calls = []
+    fsync_calls = []
+
+    def short_write(fd, data):
+        write_calls.append(len(data))
+        return real_write(fd, bytes(data)[:3])
+
+    def track_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "write", short_write)
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    root_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        v03_forecast._publish_ir_store_exclusive(root_fd, {sha256(FIRST): FIRST}, _index(FIRST))
+    finally:
+        os.close(root_fd)
+    assert len(write_calls) > 1
+    assert fsync_calls
+    assert (tmp_path / "ir" / f"{sha256(FIRST)}.json").read_bytes() == FIRST
+    monkeypatch.undo()
+
+    # 2. Write failure + secondary close failure: primary write error is KEPT, never masked by close!
+    opened_fds = []
+    real_open = os.open
+    real_close = os.close
+
+    def track_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        if args and str(args[0]).endswith(".json"):
+            opened_fds.append(fd)
+        return fd
+
+    def fail_write(fd, data):
+        raise OSError(errno.ENOSPC, "primary disk full")
+
+    def fail_close_ir(fd):
+        if fd in opened_fds:
+            real_close(fd)
+            raise OSError(errno.EIO, "secondary close failure")
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "write", fail_write)
+    monkeypatch.setattr(os, "close", fail_close_ir)
+    ir_dir_fd = real_open(tmp_path / "ir", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError, match="primary disk full"):
+            v03_forecast._write_ir_exclusive(ir_dir_fd, f"{sha256(SECOND)}.json", SECOND)
+    finally:
+        real_close(ir_dir_fd)
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError) as badf:
+        os.fstat(opened_fds[0])
+    assert badf.value.errno == errno.EBADF
+    monkeypatch.undo()
+
+    # 3. fsync failure releases fd and keeps primary fsync error (even when close also fails).
+    opened_fds.clear()
+    (tmp_path / "ir" / f"{sha256(SECOND)}.json").unlink()
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("primary fsync err")))
+    monkeypatch.setattr(os, "close", fail_close_ir)
+    ir_dir_fd = real_open(tmp_path / "ir", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError, match="primary fsync err"):
+            v03_forecast._write_ir_exclusive(ir_dir_fd, f"{sha256(SECOND)}.json", SECOND)
+    finally:
+        real_close(ir_dir_fd)
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError) as badf2:
+        os.fstat(opened_fds[0])
+    assert badf2.value.errno == errno.EBADF
+    monkeypatch.undo()
+
+    # 4. Only close fails after write + fsync succeed -> PublicationInterrupted.
+    opened_fds.clear()
+    (tmp_path / "ir" / f"{sha256(SECOND)}.json").unlink()
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", fail_close_ir)
+    ir_dir_fd = real_open(tmp_path / "ir", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(v03_artifacts.PublicationInterrupted):
+            v03_forecast._write_ir_exclusive(ir_dir_fd, f"{sha256(SECOND)}.json", SECOND)
+    finally:
+        real_close(ir_dir_fd)
+    monkeypatch.undo()
+
+    # 5. IR read path uses read_regular (no os.fdopen) and releases fd on read error.
+    opened_fds.clear()
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(
+        os, "fdopen", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("os.fdopen forbidden"))
+    )
+    monkeypatch.setattr(
+        os, "read", lambda fd, n: (_ for _ in ()).throw(OSError(errno.EIO, "read error"))
+    )
+    root_fd = real_open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(ValueError, match="could not be read"):
+            v03_forecast._verify_ir_store_fd(root_fd, _index(FIRST, SECOND))
+    finally:
+        real_close(root_fd)
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError) as badf3:
+        os.fstat(opened_fds[0])
+    assert badf3.value.errno == errno.EBADF
+
+
 # --- Stage 2 / Part 1: formal forecast entry, DECISIONS-33, authority, deployment, cross-bindings ---
 
 
