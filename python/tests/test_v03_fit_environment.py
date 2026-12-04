@@ -2592,3 +2592,75 @@ def test_isolated_entry_interrupts_during_cold_import(tmp_path, stage, module):
         finally:
             for descriptor in (ready_read, ready_write, release_read, release_write):
                 os.close(descriptor)
+
+
+_CLOSE_STANDARD_DESCRIPTOR = """
+import os
+import sys
+
+os.close(int(sys.argv[1]))
+os.execv(sys.executable, [sys.executable, *sys.argv[2:]])
+"""
+
+
+_RUN_WITH_CLOSED_DESCRIPTOR = """
+import os
+import runpy
+import sys
+
+descriptor = int(sys.argv[1])
+sys.argv = sys.argv[2:]
+
+def close_before_main(frame, event, arg):
+    if event == "call" and frame.f_code.co_name == "_main" and frame.f_globals.get("__name__") == "__main__":
+        sys.setprofile(None)
+        os.close(descriptor)
+
+sys.setprofile(close_before_main)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("closed_fd", (0, 1), ids=("closed-stdin", "closed-stdout"))
+@pytest.mark.parametrize("invalid_option", (True, False), ids=("usage", "runtime"))
+def test_isolated_entry_keeps_fixed_stderr_with_a_closed_standard_descriptor(
+    tmp_path, stage, closed_fd, invalid_option
+):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    (validation / "v03_fit_environment.py").write_text(
+        "def fail(*args):\n"
+        "    raise ValueError('/private/runtime error')\n"
+        "run_producer = run_provisioning = fail\n"
+    )
+    command = _isolated_command(entry, stage, tmp_path)
+    if invalid_option:
+        launcher = _CLOSE_STANDARD_DESCRIPTOR
+        arguments = [*command[1:], "--invalid-option"]
+    else:
+        launcher = _RUN_WITH_CLOSED_DESCRIPTOR
+        arguments = command[4:]
+    process = subprocess.run(
+        [*command[:4], "-c", launcher, str(closed_fd), *arguments],
+        stdin=subprocess.DEVNULL,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if invalid_option:
+        message = (
+            "Use the fixed historical producer stage and its deployment path\n"
+            if stage in ("matrix", "fit")
+            else "Use the fixed fitting environment command and its required operands\n"
+        )
+        assert (process.returncode, process.stdout, process.stderr) == (2, "", message)
+    else:
+        assert (process.returncode, process.stdout, process.stderr) == (
+            1,
+            "",
+            _entry_failure(stage),
+        )
