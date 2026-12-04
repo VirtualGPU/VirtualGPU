@@ -6072,3 +6072,169 @@ def test_decisions_33_validation_shadowing_and_system_exit_refusal():
                 assert hook_proc.returncode == 0, hook_proc.stdout + hook_proc.stderr
                 assert hook_proc.stdout == ""
                 assert hook_proc.stderr == "Formal geometry failed: bootstrap\n"
+
+
+def test_decisions_36_geometry_wheel_outside_checkout_cli_strictness_and_output_boundary():
+    """DECISIONS-36 items 2-4 in geometry: wheel outside checkout (zero wheel opens), strict CLI, and fd 1/2 output boundary."""
+    import subprocess
+    import tempfile
+
+    # Unit check on lexical component-wise _check_wheel_paths_outside_checkout.
+    diag._check_wheel_paths_outside_checkout(
+        "/opt/work/checkout",
+        ["/opt/work/checkout-wheels/core.whl"],
+        ["/opt/work/checkout-wheels/core-root"],
+    )
+    for bad_archives, bad_roots in (
+        (["/opt/work/checkout/core.whl"], ["/opt/wheels/core-root"]),
+        (["/opt/wheels/core.whl"], ["/opt/work/checkout/vendor/core-root"]),
+        (["/opt/wheels/core.whl"], ["/opt/work/checkout"]),
+        (["/opt/wheels/core.whl"], ["/opt/work"]),
+    ):
+        with pytest.raises(ValueError, match="outside the checkout"):
+            diag._check_wheel_paths_outside_checkout("/opt/work/checkout", bad_archives, bad_roots)
+    with pytest.raises(ValueError, match="outside the checkout"):
+        diag._verify_geometry_wheel_paths_outside_checkout(
+            {
+                "distribution": "virtualgpu",
+                "version": "0.24.0",
+                "archive": "/opt/work/checkout/core.whl",
+                "root": "/opt/wheels/core-root",
+                "modules": [["virtualgpu._core", "virtualgpu/_core.py"]],
+            },
+            [],
+            "/opt/work/checkout",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d36-") as temp:
+        base = Path(temp)
+
+        # --- Item 2 real -I -S -B: wheel root or archive inside checkout refused with ZERO wheel opens ---
+        def run_zero_wheel_open(fx):
+            driver = (
+                "import os, sys\n"
+                "entry, dep_path = sys.argv[1:3]\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        bn = os.path.basename(p)\n"
+                "        if p.endswith('.whl') or 'wheel' in bn or bn == 'v03-score-approval.json':\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before outside-checkout refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+        def mutate_core_root_in_checkout(env_doc, b):
+            inside = f"{b}/checkout/vendor/core-root"
+            old_root = env_doc["core"]["root"]
+            env_doc["core"]["root"] = inside
+            env_doc["import_paths"] = [
+                inside if p == old_root else p for p in env_doc["import_paths"]
+            ]
+
+        def mutate_core_archive_in_checkout(env_doc, b):
+            env_doc["core"]["archive"] = f"{b}/checkout/validation/v03-score-approval.json"
+
+        def mutate_dep_root_in_checkout(env_doc, b):
+            inside = f"{b}/checkout/vendor/dep-root"
+            old_root = env_doc["dependency_wheels"][0]["root"]
+            env_doc["dependency_wheels"][0]["root"] = inside
+            env_doc["import_paths"] = [
+                inside if p == old_root else p for p in env_doc["import_paths"]
+            ]
+
+        def mutate_dep_archive_in_checkout(env_doc, b):
+            env_doc["dependency_wheels"][0]["wheel"] = f"{b}/checkout/vendor/jsonschema.whl"
+
+        for label, mutator in (
+            ("core_root_in", mutate_core_root_in_checkout),
+            ("core_archive_in", mutate_core_archive_in_checkout),
+            ("dep_root_in", mutate_dep_root_in_checkout),
+            ("dep_archive_in", mutate_dep_archive_in_checkout),
+        ):
+            fx_bad = _build_formal_geometry_env(base / label, deployment_env_mutator=mutator)
+            run_zero_wheel_open(fx_bad)
+
+        # --- Item 3 real -I -S -B: --dep abbreviation and repeated --deployment refused with usage / exit 2 ---
+        fx_cli = _build_formal_geometry_env(base / "cli_strict")
+        for bad_args in (
+            ["--dep", str(fx_cli["deployment_path"])],
+            ["--deployment", "/missing/file.json", "--deployment", str(fx_cli["deployment_path"])],
+            [
+                f"--deployment={fx_cli['deployment_path']}",
+                f"--deployment={fx_cli['deployment_path']}",
+            ],
+        ):
+            p_cli = subprocess.run(
+                [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), *bad_args],
+                env=fx_cli["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert p_cli.returncode == 2, (bad_args, p_cli.returncode, p_cli.stdout, p_cli.stderr)
+            assert p_cli.stdout == ""
+            assert p_cli.stderr == "Formal geometry failed: usage\n"
+            assert not list(fx_cli["out_dir"].glob(".v03-geometry-*.started.json"))
+
+        # --- Item 4 real -I -S -B: verified synthetic wheel printing via print() and os.write(1/2) leaves ZERO trace ---
+        noisy_jsonschema = (
+            b"import os as _os, sys as _sys\n"
+            b"print('GEOM_LEAK_PRINT_STDOUT', flush=True)\n"
+            b"print('GEOM_LEAK_PRINT_STDERR', file=_sys.stderr, flush=True)\n"
+            b"_os.write(1, b'GEOM_LEAK_FD1_RAW\\n')\n"
+            b"_os.write(2, b'GEOM_LEAK_FD2_RAW\\n')\n"
+            b"class Draft202012Validator:\n"
+            b"    def __init__(self, schema):\n"
+            b"        self.schema = schema\n"
+            b"    def validate(self, instance):\n"
+            b"        return None\n"
+        )
+        # Success path: zero bytes on stdout and zero bytes on stderr.
+        fx_noisy_ok = _build_formal_geometry_env(
+            base / "noisy_ok", dep_wheel_extra_files={"jsonschema/__init__.py": noisy_jsonschema}
+        )
+        p_ok = _run_formal_cli(fx_noisy_ok)
+        assert p_ok.returncode == 0, p_ok.stdout + p_ok.stderr
+        assert p_ok.stdout == ""
+        assert p_ok.stderr == ""
+        assert (fx_noisy_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+        # Failure path (after wheel import, failing at prerequisites): ONLY fixed public line on stderr, zero leak.
+        fx_noisy_fail = _build_formal_geometry_env(
+            base / "noisy_fail",
+            dep_wheel_extra_files={"jsonschema/__init__.py": noisy_jsonschema},
+        )
+        (fx_noisy_fail["out_dir"] / "v03-forecast-run.json").unlink()
+        p_fail = _run_formal_cli(fx_noisy_fail)
+        assert p_fail.returncode == 1
+        assert p_fail.stdout == ""
+        assert p_fail.stderr == "Formal geometry failed: prerequisites\n"

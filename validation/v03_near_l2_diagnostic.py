@@ -1046,6 +1046,20 @@ def _check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots):
                 raise ValueError("Wheel archive path must not equal or lie inside any wheel root")
 
 
+def _check_wheel_paths_outside_checkout(checkout, wheel_paths, wheel_roots):
+    """Enforce DECISIONS-36 item 2: every wheel archive and unpacked root must lie outside checkout."""
+    for wheel_path in wheel_paths:
+        if _path_is_equal_or_inside(wheel_path, checkout) or _path_is_equal_or_inside(
+            checkout, wheel_path
+        ):
+            raise ValueError("Wheel archive path must lie outside the checkout")
+    for wheel_root in wheel_roots:
+        if _path_is_equal_or_inside(wheel_root, checkout) or _path_is_equal_or_inside(
+            checkout, wheel_root
+        ):
+            raise ValueError("Wheel root must lie outside the checkout")
+
+
 def _verify_geometry_wheel_path_relations(core_wheel, private_deps):
     """Enforce DECISIONS-29C item 1 on normalized wheel paths and roots BEFORE opening any wheel."""
     if type(core_wheel) is not dict or set(core_wheel) != CORE_WHEEL_KEYS:
@@ -1074,6 +1088,13 @@ def _verify_geometry_wheel_path_relations(core_wheel, private_deps):
         wheel_roots.append(root)
 
     _check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots)
+
+
+def _verify_geometry_wheel_paths_outside_checkout(core_wheel, private_deps, checkout):
+    """Enforce DECISIONS-36 item 2 on all geometry wheel archives and roots BEFORE any wheel I/O."""
+    wheel_paths = [core_wheel["archive"], *(entry["wheel"] for entry in private_deps)]
+    wheel_roots = [core_wheel["root"], *(entry["root"] for entry in private_deps)]
+    _check_wheel_paths_outside_checkout(checkout, wheel_paths, wheel_roots)
 
 
 def _verify_dependency_wheel_metadata(private_deps, pinned_by_dist, core_root, checkout):
@@ -1120,6 +1141,7 @@ def _verify_dependency_wheel_metadata(private_deps, pinned_by_dist, core_root, c
     if seen_roots != sorted(set(seen_roots)):
         raise ValueError("GeometryEnvironment dependency_wheels must be unique and sorted by root")
     _check_wheel_path_and_root_disjointness(seen_wheels, [core_root, *seen_roots])
+    _check_wheel_paths_outside_checkout(checkout, seen_wheels, [core_root, *seen_roots])
     if seen_dists != set(pinned_by_dist):
         raise ValueError(
             "GeometryEnvironment dependency_wheels distribution set differs from the tagged pin set"
@@ -1917,9 +1939,10 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 raise ValueError(f"Missing tagged blob: {path}")
             return tag_blobs[path]
 
-        # Complete all zero-I/O metadata checks (DECISIONS-29C paths/roots + DECISIONS-29D names)
+        # Complete all zero-I/O metadata checks (DECISIONS-29C/29D/36)
         # BEFORE opening the core wheel or any dependency wheel.
         _verify_geometry_wheel_path_relations(core_wheel, dep_wheels)
+        _verify_geometry_wheel_paths_outside_checkout(core_wheel, dep_wheels, checkout)
         _verify_dependency_wheel_metadata(dep_wheels, dep_pins, core_wheel["root"], checkout)
 
         # Verify core wheel and all dependency wheels (RECORD, tags, native roles, DECISIONS-17B #2)
@@ -2124,6 +2147,55 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
         return {"marker": marker, "artifact": artifact_ref, "index": index_ref}
 
 
+_PUBLIC_STDERR_FD = None
+
+
+def _write_public_stderr(message):
+    """Write one fixed public diagnostic line to the saved original stderr fd (or sys.stderr)."""
+    raw = message.encode("utf-8")
+    if _PUBLIC_STDERR_FD is not None:
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(_PUBLIC_STDERR_FD, view) :]
+        return
+    sys.stderr.write(message)
+    sys.stderr.flush()
+
+
+def _install_output_boundary():
+    """DECISIONS-36 item 4: save original stderr fd and redirect fd 1 and fd 2 to os.devnull."""
+    global _PUBLIC_STDERR_FD
+    if _PUBLIC_STDERR_FD is not None:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+    saved = os.dup(2)
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+        finally:
+            os.close(devnull)
+    except BaseException:
+        os.close(saved)
+        raise
+    _PUBLIC_STDERR_FD = saved
+
+
+class _OnceStoreAction(argparse.Action):
+    """DECISIONS-36 item 3: accept each CLI option at most once; reject repeats as usage."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise GeometryRuleError("usage")
+        setattr(namespace, self.dest, values)
+
+
 class _SilentArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that never writes usage, program name, or details to stdout/stderr."""
 
@@ -2141,31 +2213,32 @@ class _SilentArgumentParser(argparse.ArgumentParser):
 
 
 def main(argv=None):
-    """CLI entry point: emits only fixed public failure text to stderr, never tracebacks or payloads."""
-    parser = _SilentArgumentParser(add_help=False)
-    parser.add_argument("--deployment", required=True)
+    """CLI entry point: redirects fd 1/2 to /dev/null and emits only fixed text to saved stderr."""
+    _install_output_boundary()
+    parser = _SilentArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--deployment", required=True, action=_OnceStoreAction, default=None)
     try:
         args = parser.parse_args(argv)
     except GeometryRuleError as error:
-        sys.stderr.write(f"{error}\n")
+        _write_public_stderr(f"{error}\n")
         return 2
-    except Exception:
-        sys.stderr.write("Formal geometry failed: usage\n")
+    except (Exception, SystemExit):
+        _write_public_stderr("Formal geometry failed: usage\n")
         return 2
 
     try:
         run_formal_geometry(args.deployment, entry_file=__file__)
     except GeometryRuleError as error:
-        sys.stderr.write(f"{error}\n")
+        _write_public_stderr(f"{error}\n")
         return 1
     except (Exception, SystemExit):
-        sys.stderr.write("Formal geometry failed: unexpected\n")
+        _write_public_stderr("Formal geometry failed: unexpected\n")
         return 1
     except KeyboardInterrupt:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         return 130
     except BaseException:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         return 1
     return 0
 
@@ -2174,12 +2247,12 @@ if __name__ == "__main__":
     try:
         _exit_code = main()
     except KeyboardInterrupt:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         _exit_code = 130
     except SystemExit:
-        sys.stderr.write("Formal geometry failed: unexpected\n")
+        _write_public_stderr("Formal geometry failed: unexpected\n")
         _exit_code = 1
     except BaseException:
-        sys.stderr.write("Formal geometry failed: interrupted\n")
+        _write_public_stderr("Formal geometry failed: interrupted\n")
         _exit_code = 1
     raise SystemExit(_exit_code)
