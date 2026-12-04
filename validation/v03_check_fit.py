@@ -5341,6 +5341,423 @@ def reconcile_attention_launch_failed(
     return eligible, excluded
 
 
+HISTORICAL_SOURCE_SPECS: dict[str, dict[str, Any]] = {
+    "rtx4070-m2-development": {
+        "family": "gemm",
+        "history_key": "rtx4070-m2-development",
+        "warm_dir": "reports/results/m2",
+        "cold_dir": "reports/results/m2/clean-cold",
+        "seal": None,
+        "ir_cohort": None,
+        "device": "rtx4070",
+        "original_split": "development",
+        "cases_count": 9,
+    },
+    "rtx4070-phase1-workload": {
+        "family": "gemm",
+        "history_key": "rtx4070-phase1-workload-holdout",
+        "report_dir": "reports/results/holdout-sealed",
+        "seal": "holdout-seal",
+        "ir_cohort": None,
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "gb10-phase2-primary": {
+        "family": "gemm",
+        "history_key": "gb10-phase2-primary",
+        "report_dir": "reports/results/phase2-gb10/primary/sealed",
+        "seal": "phase2-gb10-seal",
+        "seal_prefix": "primary/sealed/",
+        "ir_cohort": None,
+        "device": "gb10",
+        "original_split": "development",
+        "cases_count": 9,
+    },
+    "gb10-phase2-secondary": {
+        "family": "gemm",
+        "history_key": "gb10-phase2-secondary",
+        "report_dir": "reports/results/phase2-gb10/secondary/sealed",
+        "seal": "phase2-gb10-seal",
+        "seal_prefix": "secondary/sealed/",
+        "ir_cohort": None,
+        "device": "gb10",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "rtx4070-v02-gemm": {
+        "family": "gemm",
+        "history_key": "v02-rtx4070-gemm",
+        "report_dir": "reports/results/v02-rtx4070/gemm/sealed",
+        "seal": "v02-rtx4070-gemm-seal",
+        "ir_cohort": "rtx4070-gemm",
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "gb10-v02-gemm": {
+        "family": "gemm",
+        "history_key": "v02-gb10-gemm",
+        "report_dir": "reports/results/v02-gb10/gemm/sealed",
+        "seal": "v02-gb10-gemm-seal",
+        "ir_cohort": "gb10-gemm",
+        "device": "gb10",
+        "original_split": "holdout",
+        "cases_count": 9,
+    },
+    "rtx4070-attention-development": {
+        "family": "attention",
+        "history_key": "rtx4070-phase4-development",
+        "report_dir": "reports/results/attention-fde371d/development",
+        "seal": None,
+        "ir_cohort": None,
+        "device": "rtx4070",
+        "original_split": "development",
+        "cases_count": 8,
+    },
+    "rtx4070-attention-holdout": {
+        "family": "attention",
+        "history_key": "rtx4070-phase4-v02-holdout",
+        "report_dir": "reports/results/attention-fde371d/holdout-sealed",
+        "seal": "attention-holdout-seal",
+        "ir_cohort": "rtx4070-attention",
+        "device": "rtx4070",
+        "original_split": "holdout",
+        "cases_count": 8,
+    },
+    "gb10-v02-attention": {
+        "family": "attention",
+        "history_key": "v02-gb10-attention",
+        "report_dir": "reports/results/v02-gb10/attention/sealed",
+        "seal": "v02-gb10-attention-seal",
+        "ir_cohort": "gb10-attention",
+        "device": "gb10",
+        "original_split": "holdout",
+        "cases_count": 8,
+    },
+}
+
+_V02_SEAL_PATHS: dict[str, str] = {
+    "v02-rtx4070-gemm-seal": "validation/v02-rtx4070-gemm-seal.json",
+    "v02-gb10-gemm-seal": "validation/v02-gb10-gemm-seal.json",
+    "v02-gb10-attention-seal": "validation/v02-gb10-attention-seal.json",
+    "attention-holdout-seal": "validation/attention-holdout-seal.json",
+}
+_V02_RETRY_PATH = "validation/v02-rtx4070-gemm-retry.json"
+
+
+def _parse_json_blob(raw: bytes, *, role: str) -> dict[str, Any]:
+    obj, _ = parse_strict_json_bytes(raw, role=role, require_canonical=False)
+    if type(obj) is not dict:
+        raise CheckError(f"{role}: expected JSON object")
+    return obj
+
+
+def _verify_k09_k10_v02_seals_and_retry(
+    seals: dict[str, dict[str, Any]],
+    seal_shas: dict[str, str],
+    retry_obj: dict[str, Any],
+    retry_sha: str,
+    freeze_obj: dict[str, Any],
+    plan_shas: dict[str, str],
+) -> None:
+    """Apply K09 seal state/receipt checks and K10 RG retry linkage checks (§3)."""
+    cohort_map = {
+        "rtx4070-gemm": ("v02-rtx4070-gemm-seal", "v02-gemm-holdout", False),
+        "gb10-gemm": ("v02-gb10-gemm-seal", "v02-gemm-holdout", False),
+        "gb10-attention": ("v02-gb10-attention-seal", "v02-attention-holdout", False),
+        "rtx4070-attention": ("attention-holdout-seal", "attention-suite", True),
+    }
+    cohorts = freeze_obj.get("cohort_inputs")
+    if type(cohorts) is not dict or set(cohorts.keys()) != set(cohort_map.keys()):
+        raise CheckError("k15.freeze: cohort_inputs keys mismatch")
+
+    for cohort_name, (seal_key, manifest_key, is_legacy_ra) in cohort_map.items():
+        c_meta = cohorts[cohort_name]
+        if type(c_meta) is not dict:
+            raise CheckError(f"k15.freeze.{cohort_name}: expected dict")
+        seal = seals[seal_key]
+        if c_meta.get("seal_sha256") != seal_shas[seal_key]:
+            raise CheckError(f"k09.{cohort_name}: seal SHA disagrees with freeze amendment")
+        if seal.get("manifest_sha256") != c_meta.get("manifest_sha256"):
+            raise CheckError(f"k09.{cohort_name}: seal manifest_sha256 disagrees with freeze")
+        if c_meta.get("manifest_sha256") != plan_shas[manifest_key]:
+            raise CheckError(f"k09.{cohort_name}: manifest_sha256 disagrees with tagged plan/suite")
+        if seal.get("pending") or seal.get("protocol_failures_without_report"):
+            raise CheckError(f"k09.{cohort_name}: pending or unreported protocol failure rejected")
+
+        reports = seal.get("reports")
+        if type(reports) is not dict or not reports:
+            raise CheckError(f"k09.{cohort_name}: missing seal reports")
+        for rname, rec in reports.items():
+            if type(rec) is not dict:
+                raise CheckError(f"k09.{cohort_name}.{rname}: invalid receipt")
+            if rec.get("status", "complete") != "complete":
+                raise CheckError(f"k09.{cohort_name}.{rname}: receipt status not complete")
+            st = rec.get("status", "complete" if is_legacy_ra else None)
+            blk = rec.get("complete_blocks", 10 if is_legacy_ra else None)
+            if st != "complete" or not is_exact_int(blk) or blk != 10:
+                raise CheckError(f"k09.{cohort_name}.{rname}: incomplete receipt blocks/status")
+            if not is_sha256_hex(rec.get("sha256")) or not is_valid_utc(rec.get("timestamp_utc")):
+                raise CheckError(f"k09.{cohort_name}.{rname}: invalid receipt sha256 or timestamp_utc")
+
+    # K10: verify RG retry linkage to v02-rtx4070-gemm-seal
+    rg_seal = seals["v02-rtx4070-gemm-seal"]
+    failed_reports = rg_seal.get("failed_reports", {})
+    if type(failed_reports) is not dict:
+        raise CheckError("k10.rg: seal failed_reports must be dict")
+    orig_report = retry_obj.get("original_report")
+    if orig_report != "v02-rtx4070-prefill-1536-session-2.json":
+        raise CheckError("k10.rg: unexpected retry original_report")
+    if retry_obj.get("case_id") != "v02-rtx4070-prefill-1536" or retry_obj.get("session") != 2:
+        raise CheckError("k10.rg: unexpected retry case_id/session")
+    if retry_obj.get("order_seed") != 102 or retry_obj.get("retry_attempt") != 1:
+        raise CheckError("k10.rg: unexpected retry order_seed/attempt")
+    if retry_obj.get("manifest_sha256") != rg_seal.get("manifest_sha256"):
+        raise CheckError("k10.rg: retry manifest_sha256 disagrees with seal")
+    if retry_obj.get("profile_sha256") != rg_seal.get("profile_sha256"):
+        raise CheckError("k10.rg: retry profile_sha256 disagrees with seal")
+    if retry_obj.get("aot_sha256") != rg_seal.get("aot_sha256_by_case", {}).get("v02-rtx4070-prefill-1536"):
+        raise CheckError("k10.rg: retry aot_sha256 disagrees with seal")
+    orig_rec = retry_obj.get("original_receipt")
+    eff_rec = retry_obj.get("retry_receipt")
+    if type(orig_rec) is not dict or type(eff_rec) is not dict:
+        raise CheckError("k10.rg: missing original_receipt or retry_receipt")
+    if orig_rec.get("status") != "protocol_failed" or orig_rec.get("sha256") != retry_obj.get("retry_of_sha256"):
+        raise CheckError("k10.rg: original_receipt must record protocol_failed matching retry_of_sha256")
+    if (
+        eff_rec.get("status") != "complete"
+        or not is_exact_int(eff_rec.get("complete_blocks"))
+        or eff_rec.get("complete_blocks") != 10
+        or eff_rec.get("sha256") != RG_RETRY_REPORT_SHA256
+    ):
+        raise CheckError("k10.rg: retry_receipt incomplete or SHA mismatch")
+    if not is_valid_utc(orig_rec.get("timestamp_utc")) or not is_valid_utc(eff_rec.get("timestamp_utc")):
+        raise CheckError("k10.rg: invalid receipt timestamp_utc")
+    if eff_rec["timestamp_utc"] <= orig_rec["timestamp_utc"]:
+        raise CheckError("k10.rg: retry_receipt timestamp must be strictly later than original_receipt")
+    if rg_seal["reports"].get(orig_report, {}).get("sha256") != RG_RETRY_REPORT_SHA256:
+        raise CheckError("k10.rg: seal effective receipt SHA disagrees with retry_receipt")
+    if not is_sha256_hex(retry_sha):
+        raise CheckError("k10.rg: invalid retry file SHA")
+
+
+def load_historical_git_evidence(
+    checkout: str,
+    *,
+    git_pin: dict[str, Any],
+    tag_commit: str,
+) -> dict[str, Any]:
+    """Read and verify all public historical Git metadata (K15, seals, retry, plans, profiles, TSV)."""
+    with StrictOfflineGitReader(checkout, git_pin=git_pin) as reader:
+        # K15: v0.2-final annotated tag + freeze amendment immutable addition on pinned main
+        reader.verify_k15_v02_tag_ref()
+        freeze_intro, freeze_raw, _ = reader.verify_immutable_first_parent_addition(
+            K15_FREEZE_AMENDMENT_PATH
+        )
+        if freeze_intro != K15_FREEZE_AMENDMENT_INTRO:
+            raise CheckError("k15.v02_freeze_amendment: introduction commit mismatch")
+        freeze_tree_entry = reader.tree_entry_at_commit(reader.main_pin, K15_FREEZE_AMENDMENT_PATH)
+        if freeze_tree_entry is None or freeze_tree_entry[1] != K15_FREEZE_AMENDMENT_BLOB:
+            raise CheckError("k15.v02_freeze_amendment: blob OID mismatch")
+        freeze_obj = _parse_json_blob(freeze_raw, role="k15.v02_freeze_amendment")
+
+        build_meta = freeze_obj.get("build")
+        if (
+            type(build_meta) is not dict
+            or build_meta.get("commit") != K15_V02_TAG_COMMIT
+            or build_meta.get("dirty") is not False
+            or build_meta.get("result_class") != "formal"
+            or freeze_obj.get("tag") != "v0.2-final"
+            or freeze_obj.get("tag_object") != K15_V02_TAG_OBJECT
+            or freeze_obj.get("draws") != 32
+            or freeze_obj.get("seed") != 17
+            or freeze_obj.get("pair_margin") != 0.05
+        ):
+            raise CheckError("k15.v02_freeze_amendment: formal metadata mismatch")
+
+        frozen_fit_raw, _ = reader.read_blob_at_commit(reader.main_pin, "validation/v02-frozen-fit.json")
+        frozen_fit_obj = _parse_json_blob(frozen_fit_raw, role="k15.v02_frozen_fit")
+
+        for builder_path, exp_sha in HISTORICAL_BUILDER_SHAS.items():
+            _, tag_bsha = reader.read_blob_at_commit(tag_commit, builder_path)
+            _, v02_bsha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, builder_path)
+            if tag_bsha != exp_sha or v02_bsha != exp_sha:
+                raise CheckError(f"k15.builder.{builder_path}: SHA-256 mismatch")
+
+        old_profiles: dict[str, dict[str, Any]] = {}
+        for dev, old_prof_path in (("gb10", "profiles/gb10.json"), ("rtx4070", "profiles/rtx4070.json")):
+            raw_p, actual_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, old_prof_path)
+            if actual_sha != HISTORICAL_OLD_PROFILE_SHAS[old_prof_path]:
+                raise CheckError(f"k15.old_profile.{old_prof_path}: SHA-256 mismatch")
+            old_profiles[dev] = _parse_json_blob(raw_p, role=f"k15.old_profile.{dev}")
+
+        v03_profiles: dict[str, dict[str, Any]] = {}
+        for dev, (prof_path, exp_sha) in APPROVED_PROFILES.items():
+            raw_p, actual_sha = reader.read_blob_at_commit(tag_commit, prof_path)
+            if actual_sha != exp_sha:
+                raise CheckError(f"v03_profile.{dev}: SHA-256 mismatch")
+            v03_profiles[dev] = _parse_json_blob(raw_p, role=f"v03_profile.{dev}")
+
+        history_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/v03-holdout-history.json")
+        history_obj = _parse_json_blob(history_raw, role="v03_holdout_history")
+
+        tsv_bytes, tsv_sha = reader.read_blob_at_commit(tag_commit, IR_INDEX_PATH)
+        if tsv_sha != IR_INDEX_SHA256:
+            raise CheckError("historical_ir.index: tagged TSV SHA-256 mismatch")
+
+        p2_aot_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/phase2_aot.py")
+        if K05_FROZEN_REVISION.encode("ascii") not in p2_aot_raw:
+            raise CheckError("k05.phase2_aot: frozen_revision constant mismatch")
+
+        p2_seal_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/phase2-gb10-seal.json")
+        p1_seal_raw, _ = reader.read_blob_at_commit(tag_commit, "validation/holdout-seal.json")
+        seals: dict[str, dict[str, Any]] = {
+            "phase2-gb10-seal": _parse_json_blob(p2_seal_raw, role="phase2_gb10_seal"),
+            "holdout-seal": _parse_json_blob(p1_seal_raw, role="holdout_seal"),
+        }
+        seal_shas: dict[str, str] = {}
+        for skey, spath in _V02_SEAL_PATHS.items():
+            v02_raw, v02_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, spath)
+            main_raw, main_sha = reader.read_blob_at_commit(reader.main_pin, spath)
+            if v02_raw != main_raw or v02_sha != main_sha:
+                raise CheckError(f"k15.seal.{skey}: v0.2 tag and pinned main bytes differ")
+            seals[skey] = _parse_json_blob(v02_raw, role=f"seal.{skey}")
+            seal_shas[skey] = v02_sha
+
+        retry_v02_raw, retry_v02_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, _V02_RETRY_PATH)
+        retry_main_raw, _ = reader.read_blob_at_commit(reader.main_pin, _V02_RETRY_PATH)
+        if retry_v02_raw != retry_main_raw:
+            raise CheckError("k15.retry: v0.2 tag and pinned main bytes differ")
+        retry_obj = _parse_json_blob(retry_v02_raw, role="v02_rtx4070_gemm_retry")
+
+        plans: dict[str, dict[str, Any]] = {}
+        plan_shas: dict[str, str] = {}
+        for pkey, ppath in (
+            ("v02-gemm-holdout", "validation/v02-gemm-holdout.json"),
+            ("v02-attention-holdout", "validation/v02-attention-holdout.json"),
+            ("attention-suite", "validation/attention-suite.json"),
+        ):
+            praw, psha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, ppath)
+            plans[pkey] = _parse_json_blob(praw, role=f"plan.{pkey}")
+            plan_shas[pkey] = psha
+
+    _verify_k09_k10_v02_seals_and_retry(seals, seal_shas, retry_obj, retry_v02_sha, freeze_obj, plan_shas)
+
+    return {
+        "freeze": freeze_obj,
+        "frozen_fit": frozen_fit_obj,
+        "old_profiles": old_profiles,
+        "v03_profiles": v03_profiles,
+        "history": history_obj,
+        "ir_tsv_bytes": tsv_bytes,
+        "seals": seals,
+        "retry": retry_obj,
+        "plans": plans,
+        "plan_shas": plan_shas,
+    }
+
+
+def build_expected_historical_report_plan(git_ev: dict[str, Any]) -> dict[str, Any]:
+    """Independently derive all 261 planned historical report paths and sealed report SHA bindings."""
+    history = git_ev["history"]
+    seals = git_ev["seals"]
+    expected_paths: set[str] = set()
+    sealed_shas: dict[str, str] = {}
+    source_cases: dict[str, dict[str, Any]] = {}
+    report_slots: dict[tuple[str, str, str], list[str]] = {}
+
+    for src, spec in HISTORICAL_SOURCE_SPECS.items():
+        fam = spec["family"]
+        h_entry = history.get(fam, {}).get(spec["history_key"])
+        if type(h_entry) is not dict or type(h_entry.get("cases")) is not dict:
+            raise CheckError(f"historical_plan.{src}: missing public history cases")
+        cases_dict = h_entry["cases"]
+        if len(cases_dict) != spec["cases_count"]:
+            raise CheckError(
+                f"historical_plan.{src}: expected {spec['cases_count']} cases, got {len(cases_dict)}"
+            )
+        source_cases[src] = cases_dict
+
+        if src == "rtx4070-m2-development":
+            for cid in sorted(cases_dict.keys()):
+                for regime, rdir in (("warm", spec["warm_dir"]), ("cold", spec["cold_dir"])):
+                    slots = [f"{rdir}/{cid}-session-{n}.json" for n in (1, 2, 3)]
+                    report_slots[(src, cid, regime)] = slots
+                    expected_paths.update(slots)
+        else:
+            rdir = spec["report_dir"]
+            seal_key = spec["seal"]
+            seal_prefix = spec.get("seal_prefix", "")
+            for cid in sorted(cases_dict.keys()):
+                slots: list[str] = []
+                for n in (1, 2, 3):
+                    basename = f"{cid}-session-{n}.json"
+                    if src == "rtx4070-v02-gemm" and cid == "v02-rtx4070-prefill-1536" and n == 2:
+                        rel = RG_RETRY_REPORT_REL
+                        sealed_shas[rel] = RG_RETRY_REPORT_SHA256
+                    else:
+                        rel = f"{rdir}/{basename}"
+                        if seal_key is not None:
+                            s_entry = seals[seal_key].get("reports", {}).get(f"{seal_prefix}{basename}")
+                            if type(s_entry) is not dict or not is_sha256_hex(s_entry.get("sha256")):
+                                raise CheckError(f"historical_plan.{src}: missing seal SHA for {basename}")
+                            sealed_shas[rel] = s_entry["sha256"]
+                    slots.append(rel)
+                    expected_paths.add(rel)
+                for regime in ("warm", "cold"):
+                    report_slots[(src, cid, regime)] = slots
+
+    if len(expected_paths) != HISTORICAL_REPORT_COUNT:
+        raise CheckError(
+            f"historical_plan: expected {HISTORICAL_REPORT_COUNT} unique report paths, got {len(expected_paths)}"
+        )
+    return {
+        "expected_report_paths": frozenset(expected_paths),
+        "sealed_shas": sealed_shas,
+        "source_cases": source_cases,
+        "report_slots": report_slots,
+    }
+
+
+def load_and_verify_historical_inputs(
+    hist_root: str,
+    ir_root: str,
+    git_ev: dict[str, Any],
+    *,
+    expected_manifest_sha256: str = HISTORICAL_INPUTS_SHA256,
+    verify_sealed_shas: bool = True,
+) -> dict[str, Any]:
+    """Verify 268-member historical manifest, old indexes, sealed report SHAs, and 1,104 IR files."""
+    plan = build_expected_historical_report_plan(git_ev)
+    contents = verify_historical_manifest_and_files(
+        hist_root,
+        expected_report_paths=plan["expected_report_paths"],
+        expected_sha256=expected_manifest_sha256,
+    )
+    if verify_sealed_shas:
+        for aux_rel, exp_sha in HISTORICAL_OLD_INDEX_SHAS.items():
+            if hashlib.sha256(contents[aux_rel]).hexdigest() != exp_sha:
+                raise CheckError(f"historical_inputs.{aux_rel}: SHA-256 mismatch against pinned index")
+        for rep_rel, exp_sha in plan["sealed_shas"].items():
+            if hashlib.sha256(contents[rep_rel]).hexdigest() != exp_sha:
+                raise CheckError(f"historical_inputs.{rep_rel}: SHA-256 disagrees with public seal/retry")
+
+    old_indexes = {
+        "gemm": parse_old_training_index(contents["index/gemm-training-inputs.json"], family="gemm"),
+        "attention": parse_old_training_index(
+            contents["index/attention-training-inputs.json"], family="attention"
+        ),
+    }
+    ir_entries = verify_ir_index_and_files(ir_root, git_ev["ir_tsv_bytes"])
+    return {
+        "plan": plan,
+        "contents": contents,
+        "old_indexes": old_indexes,
+        "ir_entries": ir_entries,
+    }
+
+
 def build_independent_historical_reference(ctx: dict[str, Any]) -> dict[str, Any]:
     """Build independent Stage 1/2 reference rows and 3-session report SHAs from authorized inputs.
 
@@ -5352,32 +5769,11 @@ def build_independent_historical_reference(ctx: dict[str, Any]) -> dict[str, Any
     deployment = ctx["deployment"]
     tag_commit = ctx["tag_commit"]
 
-    with StrictOfflineGitReader(checkout, git_pin=git_pin) as reader:
-        # K15: verify v0.2-final annotated tag and freeze amendment on pinned main
-        reader.verify_k15_v02_tag_ref()
-        freeze_blob_oid = reader.find_immutable_addition(
-            K15_FREEZE_AMENDMENT_PATH,
-            expected_commit=K15_FREEZE_AMENDMENT_INTRO,
-        )
-        if freeze_blob_oid != K15_FREEZE_AMENDMENT_BLOB:
-            raise CheckError("k15.v02_freeze_amendment: blob OID mismatch")
-        for builder_path, exp_sha in HISTORICAL_BUILDER_SHAS.items():
-            _, tag_bsha = reader.read_blob_at_commit(tag_commit, builder_path)
-            _, v02_bsha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, builder_path)
-            if tag_bsha != exp_sha or v02_bsha != exp_sha:
-                raise CheckError(f"k15.builder.{builder_path}: SHA-256 mismatch")
-        for old_prof_path, exp_sha in HISTORICAL_OLD_PROFILE_SHAS.items():
-            _, actual_sha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, old_prof_path)
-            if actual_sha != exp_sha:
-                raise CheckError(f"k15.old_profile.{old_prof_path}: SHA-256 mismatch")
-        tsv_bytes, tsv_sha = reader.read_blob_at_commit(tag_commit, IR_INDEX_PATH)
-        if tsv_sha != IR_INDEX_SHA256:
-            raise CheckError("historical_ir.index: tagged TSV SHA-256 mismatch")
-
-    # Verify IR index and historical manifest on disk (exact 1,104 IRs and 268 members)
+    git_ev = load_historical_git_evidence(checkout, git_pin=git_pin, tag_commit=tag_commit)
+    hist_root = deployment["input_roots"]["historical_inputs"]["path"]
     ir_root = deployment["input_roots"]["historical_ir"]["path"]
-    verify_ir_index_and_files(ir_root, tsv_bytes)
-    raise CheckError("historical_reference: full 9-source real-data rebuild requires sealed historical copy")
+    load_and_verify_historical_inputs(hist_root, ir_root, git_ev)
+    raise CheckError("historical_reference: R/K row reconstruction step pending B1-step2/3")
 
 
 # ---------------------------------------------------------------------------

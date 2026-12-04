@@ -9361,3 +9361,79 @@ def test_p2_b2_build_receipt_guards_and_bootstrap_to_comparison_e2e(tmp_path: Pa
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "B2_E2E_OK"
+
+
+def test_p2_b1_step1_historical_git_evidence_and_268_manifest_plan(tmp_path: Path):
+    # 1. Load real public historical Git evidence (K15, K09, K10, seals, retry, plans, profiles, TSV)
+    e2e = _build_end_to_end_temp_repo(tmp_path / "b1_s1", raw_entry=True)
+    repo: Path = e2e["repo"]  # type: ignore[assignment]
+    tag_commit: str = e2e["tag_commit"]  # type: ignore[assignment]
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    git_ev = entry.load_historical_git_evidence(str(repo), git_pin=git_pin, tag_commit=tag_commit)
+    assert set(git_ev["old_profiles"].keys()) == {"gb10", "rtx4070"}
+    assert set(git_ev["v03_profiles"].keys()) == {"gb10", "rtx4070"}
+    assert hashlib.sha256(git_ev["ir_tsv_bytes"]).hexdigest() == entry.IR_INDEX_SHA256
+
+    # 2. Independently derive exact 261 planned report paths + sealed SHAs without reading private files
+    plan = entry.build_expected_historical_report_plan(git_ev)
+    expected_reports: frozenset[str] = plan["expected_report_paths"]
+    assert len(expected_reports) == 261
+    assert entry.RG_RETRY_REPORT_REL in expected_reports
+    assert (
+        "reports/results/v02-rtx4070/gemm/sealed/v02-rtx4070-prefill-1536-session-2.json"
+        not in expected_reports
+    )
+    assert plan["sealed_shas"][entry.RG_RETRY_REPORT_REL] == entry.RG_RETRY_REPORT_SHA256
+
+    # 3. Synthetic 268-member historical root passes verify_historical_manifest_and_files
+    hist_root = tmp_path / "b1_s1_hist"
+    hist_root.mkdir()
+    lines: list[str] = []
+    for rel in sorted(expected_reports):
+        fp = hist_root / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        raw = b'{"synthetic":true}\n'
+        fp.write_bytes(raw)
+        lines.append(f"{hashlib.sha256(raw).hexdigest()}  {rel}")
+    for aux in sorted(entry.HISTORICAL_AUXILIARY_NAMES):
+        fp = hist_root / aux
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        raw = b"# synthetic aux\n"
+        fp.write_bytes(raw)
+        lines.append(f"{hashlib.sha256(raw).hexdigest()}  {aux}")
+    manifest_raw = ("\n".join(lines) + "\n").encode("ascii")
+    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+    (hist_root / "SHA256SUMS").write_bytes(manifest_raw)
+
+    contents = entry.verify_historical_manifest_and_files(
+        str(hist_root),
+        expected_report_paths=expected_reports,
+        expected_sha256=manifest_sha,
+    )
+    assert len(contents) == 268
+
+    # Negative: wrong manifest SHA, extra file under reports/, tampered file byte
+    with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+        entry.verify_historical_manifest_and_files(
+            str(hist_root),
+            expected_report_paths=expected_reports,
+            expected_sha256="0" * 64,
+        )
+    extra_f = hist_root / "reports" / "results" / "extra.json"
+    extra_f.write_bytes(b"{}\n")
+    with pytest.raises(entry.CheckError, match="extra or missing files"):
+        entry.verify_historical_manifest_and_files(
+            str(hist_root),
+            expected_report_paths=expected_reports,
+            expected_sha256=manifest_sha,
+        )
+    extra_f.unlink()
+    some_rel = next(iter(expected_reports))
+    (hist_root / some_rel).write_bytes(b'{"tampered":true}\n')
+    with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+        entry.verify_historical_manifest_and_files(
+            str(hist_root),
+            expected_report_paths=expected_reports,
+            expected_sha256=manifest_sha,
+        )
