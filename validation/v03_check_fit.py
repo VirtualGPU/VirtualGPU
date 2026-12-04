@@ -5917,7 +5917,7 @@ def _check_cache_control_probe(probe: Any, *, label: str) -> None:
         for v in vec:
             if not (is_finite_float(v) or is_exact_int(v)) or v <= 0:
                 raise CheckError(f"{label}: non-positive or non-finite cache_control_ns sample")
-    if float(statistics.median(cold)) <= float(statistics.median(warm)):
+    if statistics.median(cold) <= statistics.median(warm):
         raise CheckError(f"{label}: cold probe median must exceed warm probe median")
 
 
