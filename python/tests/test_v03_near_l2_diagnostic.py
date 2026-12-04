@@ -6454,6 +6454,35 @@ def test_decisions_36_geometry_wheel_outside_checkout_cli_strictness_and_output_
         assert p_fail.stdout == ""
         assert p_fail.stderr == "Formal geometry failed: prerequisites\n"
 
+        # --- DECISIONS-36A item 1: stdout closed (fd 1) and stdin closed (fd 0) at exec ---
+        p_closed_out = subprocess.run(
+            [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), "--unknown-option"],
+            env=fx_cli["env"],
+            stdin=subprocess.DEVNULL,
+            stdout=None,
+            stderr=subprocess.PIPE,
+            preexec_fn=lambda: os.close(1),
+            text=True,
+        )
+        assert p_closed_out.returncode == 2, (p_closed_out.returncode, p_closed_out.stderr)
+        assert p_closed_out.stderr == "Formal geometry failed: usage\n"
+
+        p_closed_in = subprocess.run(
+            [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), "--unknown-option"],
+            env=fx_cli["env"],
+            stdin=None,
+            capture_output=True,
+            preexec_fn=lambda: os.close(0),
+            text=True,
+        )
+        assert p_closed_in.returncode == 2, (
+            p_closed_in.returncode,
+            p_closed_in.stdout,
+            p_closed_in.stderr,
+        )
+        assert p_closed_in.stdout == ""
+        assert p_closed_in.stderr == "Formal geometry failed: usage\n"
+
 
 def test_decisions_37_item1_geometry_publish_index_binds_self_checked_bytes():
     """DECISIONS-37 item 1: geometry publish_geometry_index requires expected SHA of self-checked bytes

@@ -13,6 +13,7 @@ if __name__ == "__main__":
 
 import argparse  # noqa: E402
 import base64  # noqa: E402
+import fcntl  # noqa: E402
 import hashlib  # noqa: E402
 import importlib.machinery  # noqa: E402
 import io  # noqa: E402
@@ -2209,7 +2210,7 @@ def _write_public_stderr(message):
 
 
 def _install_output_boundary():
-    """DECISIONS-36 item 4: save original stderr fd and redirect fd 1 and fd 2 to os.devnull."""
+    """DECISIONS-36 item 4 & DECISIONS-36A item 1: save stderr >= 3 via F_DUPFD_CLOEXEC, redirect fd 1/2 to devnull."""
     global _PUBLIC_STDERR_FD
     if _PUBLIC_STDERR_FD is not None:
         return
@@ -2219,14 +2220,17 @@ def _install_output_boundary():
                 stream.flush()
             except Exception:
                 pass
-    saved = os.dup(2)
+    saved = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
         try:
-            os.dup2(devnull, 1)
-            os.dup2(devnull, 2)
+            if devnull != 1:
+                os.dup2(devnull, 1)
+            if devnull != 2:
+                os.dup2(devnull, 2)
         finally:
-            os.close(devnull)
+            if devnull not in (1, 2):
+                os.close(devnull)
     except BaseException:
         os.close(saved)
         raise
