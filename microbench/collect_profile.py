@@ -20,8 +20,8 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 from virtualgpu.profile import validate_profile  # noqa: E402
 
 DEFAULT_BIN = Path(__file__).resolve().parent / "build" / "vgpu_bench"
-SUITE_VERSION = "0.21.0"
-PROFILE_REVISION = "0.21.0-posthoc"
+SUITE_VERSION = "0.24.0"
+PROFILE_REVISION = "0.24.0-posthoc"
 LONG_LAUNCH_REVISION = "0.23.0"
 # The timed modes build_profile reads, in its argument order after the dispatch raw.
 BUILD_MODES = (
@@ -695,7 +695,9 @@ def build_profile(
     # Measured cp.async (from L2, sm_80+ only), smem BW (128-bit read-only), latency hierarchy, and launch overhead.
     cp_async_samples = cp_async_raw["cp_async_bw_per_sm_gbps_samples"]
     cp_async_mv = (
-        make_measured(
+        None
+        if major < 8 and not cp_async_samples
+        else make_measured(
             cp_async_samples,
             unit="GB/s",
             method="cuda_ptx_cp_async_cg_16b_from_l2",
@@ -704,8 +706,6 @@ def build_profile(
             locked=False,
             throttle_events=throttle_events,
         )
-        if cp_async_samples
-        else None
     )
     smem_bw_mv = make_measured(
         cp_async_raw["smem_bw_per_sm_gbps_samples"],
@@ -1047,7 +1047,9 @@ def build_profile(
 
     min_async_samples = stage_oh_raw["min_async_roundtrip_ns_samples"]
     min_async_rt_mv = (
-        make_measured(
+        None
+        if major < 8 and not min_async_samples
+        else make_measured(
             min_async_samples,
             unit="ns",
             method="cuda_16b_hot_l2_cp_async_d1",
@@ -1056,8 +1058,6 @@ def build_profile(
             locked=False,
             throttle_events=throttle_events,
         )
-        if min_async_samples
-        else None
     )
 
     dram_closed_loop_mma: list[dict[str, Any]] = []
@@ -1612,10 +1612,10 @@ def build_profile(
         "dram_bw_by_active_sms": read_curve_points,
         "dram_bw_by_bytes_in_flight": dram_mlp_curve,
     }
-    if dram_strided_mlp:
+    if major >= 8 or dram_strided_mlp:
         memory_measured["dram_bw_by_bytes_in_flight_strided"] = dram_strided_mlp
     memory_measured["dram_closed_loop"] = dram_closed_loop
-    if dram_closed_loop_mma:
+    if major >= 8 or dram_closed_loop_mma:
         memory_measured["dram_closed_loop_mma"] = dram_closed_loop_mma
     memory_measured.update(
         {
@@ -1632,7 +1632,7 @@ def build_profile(
             "l2_closed_loop": l2_closed_loop,
         }
     )
-    if l2_merge_by_sharing:
+    if major >= 8 or l2_merge_by_sharing:
         memory_measured["l2_merge_by_sharing"] = l2_merge_by_sharing
     memory_measured.update(
         {

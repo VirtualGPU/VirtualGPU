@@ -579,6 +579,8 @@ def test_sm75_t4_build_profile_passes_check_and_predicts(tmp_path: Path) -> None
     )
 
     assert profile["identity"]["arch"] == "sm_75"
+    assert profile["provenance"]["profile_revision"] == "0.24.0-posthoc"
+    assert profile["provenance"]["suite_version"] == "0.24.0"
     assert profile["specs"]["capabilities"]["cp_async"] is False
     assert profile["specs"]["l1_size_bytes"] == 98304
     assert profile["specs"]["shared_mem_carveout_options_bytes"] == [32768, 65536]
@@ -597,12 +599,98 @@ def test_sm75_t4_build_profile_passes_check_and_predicts(tmp_path: Path) -> None
     assert errors == [], errors
     assert summary is not None and "Tesla T4, sm_75" in summary
 
-    # Verify check_profiles catches impossible DRAM bandwidth above T4's 320 GB/s GDDR6 limit.
-    inflated = copy.deepcopy(profile)
-    inflated["measured"]["memory"]["dram_bw_read_gbps"]["value"] = 335.0
-    inflated["measured"]["memory"]["dram_bw_read_gbps"]["ci95_high"] = 340.0
-    inflated["measured"]["memory"]["dram_bw_by_active_sms"][-1]["bw_gbps"]["value"] = 335.0
-    assert any("exceeds theoretical DRAM peak" in e for e in sanity_errors(inflated))
+    # Verify check_profiles catches impossible DRAM bandwidth for all three T4 SKU aliases.
+    for sku_alias in ("NVIDIA T4", "NVIDIA Tesla T4", "Tesla T4"):
+        inflated = copy.deepcopy(profile)
+        inflated["identity"]["sku"] = sku_alias
+        inflated["measured"]["memory"]["dram_bw_read_gbps"]["value"] = 335.0
+        inflated["measured"]["memory"]["dram_bw_read_gbps"]["ci95_high"] = 340.0
+        inflated["measured"]["memory"]["dram_bw_by_active_sms"][-1]["bw_gbps"]["value"] = 335.0
+        assert any("exceeds theoretical DRAM peak" in e for e in sanity_errors(inflated)), sku_alias
+
+    # Verify sm_80+ still rejects empty cp.async results instead of silently dropping or nulling.
+    import pytest
+    from virtualgpu.profile import ProfileValidationError
+
+    query_sm80 = {**query, "major": 8, "minor": 0, "name": "NVIDIA A100-SXM4-40GB"}
+    valid_sm80_raws = copy.deepcopy(raws)
+    sm80_mma_pts = [
+        {"mma_warps_per_sm": 1, "tflops_per_sm_samples": [0.8, 0.81, 0.8]},
+        {"mma_warps_per_sm": 4, "tflops_per_sm_samples": [1.55, 1.56, 1.55]},
+        {"mma_warps_per_sm": 8, "tflops_per_sm_samples": [1.56, 1.57, 1.56]},
+    ]
+    valid_sm80_raws["mma"]["mma"] = {
+        "mma.sync:f16:f16:f32:16x8x16": sm80_mma_pts,
+        "mma.sync:bf16:bf16:f32:16x8x16": sm80_mma_pts,
+    }
+    valid_sm80_raws["cp-async"]["cp_async_bw_per_sm_gbps_samples"] = [25.0, 25.2, 25.1]
+    valid_sm80_raws["stage-overhead"]["min_async_roundtrip_ns_samples"] = [150.0, 151.0, 150.5]
+    valid_sm80_raws["strided-mlp"]["dram_bw_by_bytes_in_flight_strided"] = [
+        {
+            "segment_bytes": 16,
+            "stride_bytes": 128,
+            "active_ctas": 40,
+            "bytes_per_cta": 4096,
+            "bytes_in_flight": 163840,
+            "gbps_samples": [210.0, 211.0, 210.5],
+        }
+    ]
+    valid_sm80_raws["closed-loop-mma"]["dram_closed_loop_mma"] = [
+        {
+            "ctas_per_sm": 1,
+            "active_ctas": 40,
+            "tokens": 2,
+            "num_warps": 4,
+            "stage_bytes": 4096,
+            "ldmatrix_bytes_per_stage": 0,
+            "mma_iters_per_stage": 4,
+            "solo_compute_ns": 80.0,
+            "bw_gbps_samples": [210.0, 211.0, 210.5],
+            "turnaround_ns_samples": [780.0, 782.0, 781.0],
+            "mma_tflops_per_sm_samples": [0.42, 0.43, 0.42],
+            "tensor_util_samples": [0.5, 0.51, 0.5],
+        }
+    ]
+    valid_sm80_raws["l2-merge"]["l2_merge_by_sharing"] = [
+        {
+            "active_ctas": 40,
+            "sharing": 1,
+            "bytes_per_cta": 4096,
+            "stagger_stages": 0,
+            "turnaround_ns_samples": [300.0, 302.0, 301.0],
+            "dram_unique_bw_gbps_samples": [210.0, 211.0, 210.5],
+            "l2_to_sm_bw_gbps_samples": [210.0, 211.0, 210.5],
+        }
+    ]
+
+    def run_sm80(overrides: dict[str, dict[str, object]]) -> dict[str, object]:
+        r = copy.deepcopy(valid_sm80_raws)
+        for mode, patch in overrides.items():
+            r[mode].update(patch)
+        return build_profile(
+            query_sm80,
+            r["dram-bw"],
+            {"sm_count": 40, "probes": []},
+            *[r[m] for m in BUILD_MODES[1:]],
+            [{"sm_clock_mhz": 1410.0, "mem_clock_mhz": 1215.0}],
+        )
+
+    sm80_ok = run_sm80({})
+    assert sm80_ok["identity"]["arch"] == "sm_80"
+    assert sm80_ok["measured"]["async_pipeline"]["cp_async_bw_per_sm_gbps"] is not None
+    assert sm80_ok["measured"]["pipeline"]["min_async_roundtrip_ns"] is not None
+
+    with pytest.raises(ValueError, match="no median for empty data"):
+        run_sm80({"cp-async": {"cp_async_bw_per_sm_gbps_samples": []}})
+    with pytest.raises(ValueError, match="no median for empty data"):
+        run_sm80({"stage-overhead": {"min_async_roundtrip_ns_samples": []}})
+    for mode, key in (
+        ("strided-mlp", "dram_bw_by_bytes_in_flight_strided"),
+        ("closed-loop-mma", "dram_closed_loop_mma"),
+        ("l2-merge", "l2_merge_by_sharing"),
+    ):
+        with pytest.raises(ProfileValidationError):
+            run_sm80({mode: {key: []}})
 
     # Verify vgpu-core predicts a synchronous 16x8x8 FP16 GEMM Kernel IR using the T4 profile.
     gemm_ir = json.loads((REPO_ROOT / "schemas" / "examples" / "gemm_sm89.json").read_text())

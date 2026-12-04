@@ -35,17 +35,11 @@ static inline size_t warm_l2_pow2_bytes(size_t raw_l2_bytes,
   return std::min<size_t>(default_bytes, p2);
 }
 
-static __device__ __forceinline__ void ptx_mma_f16_f32(
+static __device__ __forceinline__ void ptx_mma_f16_f32_sm75(
     float& c0, float& c1, float& c2, float& c3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if __CUDA_ARCH__ >= 800
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#elif __CUDA_ARCH__ >= 750
+#if __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
   (void)a2;
   (void)a3;
   (void)b1;
@@ -69,17 +63,10 @@ static __device__ __forceinline__ void ptx_mma_f16_f32(
 #endif
 }
 
-static __device__ __forceinline__ void ptx_mma_bf16_f32(
+static __device__ __forceinline__ void ptx_mma_bf16_f32_pre_sm80(
     float& c0, float& c1, float& c2, float& c3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-#if __CUDA_ARCH__ >= 800
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
   (void)c0;
   (void)c1;
   (void)c2;
@@ -91,8 +78,27 @@ static __device__ __forceinline__ void ptx_mma_bf16_f32(
   (void)b0;
   (void)b1;
   __trap();
-#endif
 }
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#define ptx_mma_f16_f32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1) \
+  asm volatile(                                                 \
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "      \
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" \
+      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)                  \
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+#define ptx_mma_bf16_f32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1) \
+  asm volatile(                                                  \
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "     \
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"  \
+      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)                   \
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1))
+#else
+#define ptx_mma_f16_f32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1) \
+  ptx_mma_f16_f32_sm75(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1)
+#define ptx_mma_bf16_f32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1) \
+  ptx_mma_bf16_f32_pre_sm80(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1)
+#endif
 
 static __device__ __forceinline__ void ptx_cp_async_cg_16(uint32_t smem_addr, const void* gptr) {
 #if __CUDA_ARCH__ >= 800

@@ -7,13 +7,13 @@
     "memory_type": "discrete"
   },
   "provenance": {
-    "profile_revision": "0.21.0-posthoc",
+    "profile_revision": "0.24.0-posthoc",
     "calibration_run_id": "cal-20261130T094011Z-sm_75",
     "calibration_manifest_digest": null,
     "source": "partial",
     "driver_version": "580.82.07",
     "toolkit_version": "13.0",
-    "suite_version": "0.21.0",
+    "suite_version": "0.24.0",
     "host_os": "linux",
     "is_wsl": false,
     "power_limit_w": 70.0,
