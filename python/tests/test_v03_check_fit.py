@@ -9823,3 +9823,719 @@ def test_p2_b1_full_9source_synthetic_reconstruction(tmp_path: Path):
     assert list(inspect.signature(entry.evaluate_and_publish_stage1).parameters.keys()) == ["ctx"]
     assert list(inspect.signature(entry.evaluate_and_publish_stage2).parameters.keys()) == ["ctx"]
     assert synth_tsv_sha == hashlib.sha256(synth_tsv_bytes).hexdigest()
+
+
+def test_p2_b3_producer_artifacts_and_after_recheck_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env = _build_stage1_synthetic_env(tmp_path / "b3_prod")
+    ctx = env["ctx"]  # type: ignore[assignment]
+    pub_root: Path = env["pub_root"]  # type: ignore[assignment]
+    pub_dir = ctx["public_dir"]
+    mat_auth = env["matrix_auth"]
+    mat_auth_ref = env["matrix_auth_ref"]
+    env_exp = env["env_exp"]
+    dep = ctx["deployment"]
+    try:
+        # 1. _read_verified_public_json: SHA mismatch & non-dict canonical JSON
+        arr_sha = hashlib.sha256(b"[1,2]\n").hexdigest()
+        (pub_root / "arr.json").write_bytes(b"[1,2]\n")
+        with pytest.raises(entry.CheckError, match="SHA-256 mismatch"):
+            entry._read_verified_public_json(
+                pub_dir, "arr.json", expected_sha256="0" * 64, role="test_arr"
+            )
+        with pytest.raises(entry.CheckError, match="expected canonical JSON object"):
+            entry._read_verified_public_json(
+                pub_dir, "arr.json", expected_sha256=arr_sha, role="test_arr"
+            )
+
+        # 2. validate_producer_environment_receipt (all 10 guards)
+        with pytest.raises(entry.CheckError, match="stage must be"):
+            entry.validate_producer_environment_receipt(
+                env["env_rec"],
+                expected_stage="forecast",
+                matrix_auth=mat_auth,
+                env_expectation=env_exp,
+                deployment=dep,
+            )
+        env_cases = [
+            (lambda r: r.__setitem__("stage", "fit"), "expected 'matrix'"),
+            (lambda r: r["expectation"].__setitem__("sha256", "0" * 64), "disagrees with matrix"),
+            (lambda r: r["python"].__setitem__("version", "3.11.0"), "python: disagrees"),
+            (lambda r: r["numpy"].__setitem__("version", "1.0.0"), "numpy: disagrees"),
+            (lambda r: r.__setitem__("openblas_version", "0.0"), "openblas_version: disagrees"),
+            (lambda r: r["threads"].__setitem__("openblas", 2), "threads: disagrees"),
+            (lambda r: r["libraries"].pop("openblas"), "role set disagrees"),
+            (
+                lambda r: r.__setitem__("runtime_expectation_sha256", "0" * 64),
+                "disagrees with deployment",
+            ),
+            (lambda r: r.__setitem__("private_environment_sha256", "bad"), "invalid SHA-256"),
+        ]
+        for mut, pat in env_cases:
+            bad = copy.deepcopy(env["env_rec"])
+            mut(bad)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.validate_producer_environment_receipt(
+                    bad,
+                    expected_stage="matrix",
+                    matrix_auth=mat_auth,
+                    env_expectation=env_exp,
+                    deployment=dep,
+                )
+
+        # 3. load_and_verify_producer_run (all 18 guards across run index & started marker)
+        with pytest.raises(entry.CheckError, match="stage must be"):
+            entry.load_and_verify_producer_run(
+                pub_dir,
+                expected_stage="forecast",
+                expected_auth=mat_auth,
+                expected_auth_ref=mat_auth_ref,
+                expected_deployment_sha256=mat_auth["deployment_sha256"],
+            )
+        orig_run = json.loads((pub_root / "v03-matrix-run.json").read_text(encoding="utf-8"))
+        marker_name = f".v03-matrix-{mat_auth_ref['sha256']}.started.json"
+        orig_marker = json.loads((pub_root / marker_name).read_text(encoding="utf-8"))
+
+        run_cases = [
+            (lambda r: r.__setitem__("status", "started"), "expected 'complete'"),
+            (lambda r: r.__setitem__("stage", "fit"), "expected 'matrix'"),
+            (lambda r: r.__setitem__("timestamp_utc", "bad"), "invalid UTC"),
+            (
+                lambda r: (
+                    r["identity"].__setitem__("revision", "0" * 40),
+                    r["identity"]["build"].__setitem__("commit", "0" * 40),
+                ),
+                "identity: disagrees",
+            ),
+            (
+                lambda r: r["authorization"].__setitem__("commit", "0" * 40),
+                "authorization: disagrees",
+            ),
+            (
+                lambda r: r.__setitem__("deployment_sha256", "0" * 64),
+                "deployment_sha256: disagrees",
+            ),
+            (lambda r: r.__setitem__("artifacts", []), "expected non-empty list"),
+            (
+                lambda r: r["artifacts"].append(dict(r["artifacts"][0])),
+                "duplicate artifact path",
+            ),
+            (
+                lambda r: r["artifacts"].reverse(),
+                "must be sorted and match stage outputs",
+            ),
+        ]
+        for mut, pat in run_cases:
+            bad_r = copy.deepcopy(orig_run)
+            mut(bad_r)
+            _write_canonical(pub_root / "v03-matrix-run.json", bad_r)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.load_and_verify_producer_run(
+                    pub_dir,
+                    expected_stage="matrix",
+                    expected_auth=mat_auth,
+                    expected_auth_ref=mat_auth_ref,
+                    expected_deployment_sha256=mat_auth["deployment_sha256"],
+                )
+        _write_canonical(pub_root / "v03-matrix-run.json", orig_run)
+
+        marker_cases = [
+            (lambda m: m.__setitem__("status", "complete"), "expected 'started'"),
+            (lambda m: m.__setitem__("stage", "fit"), "expected 'matrix'"),
+            (lambda m: m.__setitem__("timestamp_utc", "bad"), "invalid UTC"),
+            (
+                lambda m: (
+                    m["identity"].__setitem__("revision", "0" * 40),
+                    m["identity"]["build"].__setitem__("commit", "0" * 40),
+                ),
+                "identity: disagrees",
+            ),
+            (
+                lambda m: m["authorization"].__setitem__("commit", "0" * 40),
+                "authorization: disagrees",
+            ),
+            (
+                lambda m: m.__setitem__("deployment_sha256", "0" * 64),
+                "deployment_sha256: disagrees",
+            ),
+        ]
+        for mut, pat in marker_cases:
+            bad_m = copy.deepcopy(orig_marker)
+            mut(bad_m)
+            bad_m_sha = _write_canonical(pub_root / marker_name, bad_m)
+            patched_run = copy.deepcopy(orig_run)
+            for item in patched_run["artifacts"]:
+                if item["path"] == marker_name:
+                    item["sha256"] = bad_m_sha
+            _write_canonical(pub_root / "v03-matrix-run.json", patched_run)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.load_and_verify_producer_run(
+                    pub_dir,
+                    expected_stage="matrix",
+                    expected_auth=mat_auth,
+                    expected_auth_ref=mat_auth_ref,
+                    expected_deployment_sha256=mat_auth["deployment_sha256"],
+                )
+        _write_canonical(pub_root / marker_name, orig_marker)
+        _write_canonical(pub_root / "v03-matrix-run.json", orig_run)
+
+        # 4. Matrix & inventory family row gates + top-level gates + load_and_verify refs
+        mat_row_cases = [
+            (lambda rows: rows.pop(), "expected 3612 rows"),
+            (lambda rows: rows[0].__setitem__("source", "unregistered"), "invalid source"),
+            (
+                lambda rows: rows[0].__setitem__("source", "gb10-v02-attention"),
+                "does not belong to gemm",
+            ),
+            (lambda rows: rows[0].__setitem__("device", "rtx4070"), "device: mismatch"),
+            (
+                lambda rows: rows[0].__setitem__("original_split", "holdout"),
+                "original_split: mismatch",
+            ),
+            (lambda rows: rows[0].__setitem__("case_id", ""), "case_id: expected non-empty str"),
+            (
+                lambda rows: rows[0].__setitem__("config_id", ""),
+                "config_id: expected non-empty str",
+            ),
+            (lambda rows: rows[0].__setitem__("cache", "hot"), "cache: expected 'cold' or 'warm'"),
+            (
+                lambda rows: rows[0].__setitem__("sample_count", 29),
+                "sample_count: expected int == 30",
+            ),
+            (
+                lambda rows: rows[0].__setitem__("measured_ns", 0.0),
+                "measured_ns: expected positive",
+            ),
+            (lambda rows: rows[0]["tile"]["values"].pop(), "expected list of 13 floats"),
+            (
+                lambda rows: rows[0]["tile"]["values"].__setitem__(0, float("nan")),
+                "expected finite float",
+            ),
+            (
+                lambda rows: rows[0]["tile"].__setitem__("wave_floor_ns", 0.0),
+                "wave_floor_ns: expected positive",
+            ),
+            (lambda rows: rows[0]["tile"].__setitem__("waves", 0), "waves: expected positive int"),
+            (
+                lambda rows: rows[0]["tile"].__setitem__("launch_ns", -1.0),
+                "launch_ns: expected nonnegative",
+            ),
+        ]
+        for mut, pat in mat_row_cases:
+            rows = copy.deepcopy(env["matrix_obj"]["families"]["gemm"])
+            mut(rows)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry._validate_matrix_family_rows(rows, family="gemm")
+
+        # Per-source count mismatch despite correct total (swap one row from primary to secondary)
+        bad_counts = copy.deepcopy(env["matrix_obj"]["families"]["gemm"])
+        bad_counts[0]["source"] = "gb10-phase2-secondary"
+        bad_counts[0]["original_split"] = "holdout"
+        bad_counts[0]["case_id"] = "case-zzzz"
+        bad_counts.sort(key=lambda r: (r["source"], r["case_id"], r["config_id"], r["cache"]))
+        with pytest.raises(entry.CheckError, match="per-source row counts disagree"):
+            entry._validate_matrix_family_rows(bad_counts, family="gemm")
+
+        inv_row_cases = [
+            (lambda rows: rows.pop(), "expected 3612 rows"),
+            (
+                lambda rows: rows[0].__setitem__("source", "gb10-v02-attention"),
+                "invalid source for gemm",
+            ),
+            (lambda rows: rows[0].__setitem__("case_id", ""), "case_id: expected non-empty str"),
+            (
+                lambda rows: rows[0].__setitem__("config_id", ""),
+                "config_id: expected non-empty str",
+            ),
+            (lambda rows: rows[0].__setitem__("cache", "hot"), "cache: expected 'cold' or 'warm'"),
+            (lambda rows: rows[0].__setitem__("report_sha256", ["0" * 64]), "list of 3 SHA-256"),
+            (lambda rows: rows.__setitem__(0, copy.deepcopy(rows[1])), "strictly increasing"),
+        ]
+        for mut, pat in inv_row_cases:
+            irows = copy.deepcopy(env["inv_obj"]["families"]["gemm"])
+            mut(irows)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry._validate_inventory_family_rows(irows, family="gemm")
+
+        env_rec_ref = env["matrix_obj"]["environment_receipt"]
+        top_cases = [
+            (
+                lambda m, _i: (
+                    m["identity"].__setitem__("revision", "0" * 40),
+                    m["identity"]["build"].__setitem__("commit", "0" * 40),
+                ),
+                "matrix.identity: disagrees",
+            ),
+            (
+                lambda _m, i: (
+                    i["identity"].__setitem__("revision", "0" * 40),
+                    i["identity"]["build"].__setitem__("commit", "0" * 40),
+                ),
+                "row_inventory.identity: disagrees",
+            ),
+            (
+                lambda m, _i: m.__setitem__("historical_inputs_sha256", "0" * 64),
+                "matrix.historical_inputs_sha256",
+            ),
+            (
+                lambda _m, i: i.__setitem__("historical_inputs_sha256", "0" * 64),
+                "row_inventory.historical_inputs_sha256",
+            ),
+            (lambda m, _i: m.__setitem__("fit_code_sha256", {}), "matrix.fit_code_sha256"),
+            (
+                lambda m, _i: m["environment_receipt"].__setitem__("sha256", "0" * 64),
+                "matrix.environment_receipt",
+            ),
+            (
+                lambda m, _i: m["families"]["gemm"][0].__setitem__("case_id", "case-000"),
+                "ordered keys disagree",
+            ),
+        ]
+        for mut, pat in top_cases:
+            m_copy = copy.deepcopy(env["matrix_obj"])
+            i_copy = copy.deepcopy(env["inv_obj"])
+            mut(m_copy, i_copy)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.validate_official_matrix_and_inventory(
+                    m_copy, i_copy, matrix_auth=mat_auth, expected_env_receipt_ref=env_rec_ref
+                )
+
+        run_arts = {a["path"]: a["sha256"] for a in orig_run["artifacts"]}
+        with pytest.raises(entry.CheckError, match="matrix: reference disagrees"):
+            entry.load_and_verify_official_matrix_and_inventory(
+                pub_dir,
+                matrix_auth=mat_auth,
+                matrix_run_artifacts=run_arts,
+                expected_env_receipt_ref=env_rec_ref,
+                expected_matrix_ref={"path": "v03-fit-matrix.json", "sha256": "0" * 64},
+            )
+        with pytest.raises(entry.CheckError, match="row_inventory: reference disagrees"):
+            entry.load_and_verify_official_matrix_and_inventory(
+                pub_dir,
+                matrix_auth=mat_auth,
+                matrix_run_artifacts=run_arts,
+                expected_env_receipt_ref=env_rec_ref,
+                expected_inventory_ref={"path": "v03-fit-row-inventory.json", "sha256": "0" * 64},
+            )
+
+        # 5. _recheck_checker_runtime_after (all 4 guards exercised directly, not mocked away)
+        with monkeypatch.context() as mp:
+            bad_after = copy.deepcopy(ctx["checker_environment"])
+            bad_after["architecture"] = "aarch64"
+            mp.setattr(entry, "observe_and_verify_checker_environment", lambda _e, _d: bad_after)
+            with pytest.raises(entry.CheckError, match="after observation disagrees"):
+                entry._recheck_checker_runtime_after(ctx)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                entry,
+                "observe_and_verify_checker_environment",
+                lambda _e, _d: ctx["checker_environment"],
+            )
+            mp.setattr(entry, "verify_standard_library", lambda _s: ["/other/stdlib"])
+            with pytest.raises(entry.CheckError, match="after stdlib roots disagree"):
+                entry._recheck_checker_runtime_after(ctx)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                entry,
+                "observe_and_verify_checker_environment",
+                lambda _e, _d: ctx["checker_environment"],
+            )
+            mp.setattr(entry, "verify_standard_library", lambda _s: ctx["stdlib_roots"])
+            mp.setattr(
+                entry,
+                "verify_checker_import_paths",
+                lambda *_a, **_kw: (_ for _ in ()).throw(entry.CheckError("sentinel_after_ip")),
+            )
+            with pytest.raises(entry.CheckError, match="sentinel_after_ip"):
+                entry._recheck_checker_runtime_after(ctx)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                entry,
+                "observe_and_verify_checker_environment",
+                lambda _e, _d: ctx["checker_environment"],
+            )
+            mp.setattr(entry, "verify_standard_library", lambda _s: ctx["stdlib_roots"])
+            mp.setattr(entry, "verify_checker_import_paths", lambda *_a, **_kw: [])
+            mp.setattr(
+                entry,
+                "verify_loaded_checker_modules",
+                lambda **_kw: (_ for _ in ()).throw(entry.CheckError("sentinel_after_mods")),
+            )
+            with pytest.raises(entry.CheckError, match="sentinel_after_mods"):
+                entry._recheck_checker_runtime_after(ctx)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                entry,
+                "observe_and_verify_checker_environment",
+                lambda _e, _d: ctx["checker_environment"],
+            )
+            mp.setattr(entry, "verify_standard_library", lambda _s: ctx["stdlib_roots"])
+            mp.setattr(entry, "verify_checker_import_paths", lambda *_a, **_kw: [])
+            mp.setattr(entry, "verify_loaded_checker_modules", lambda **_kw: {})
+            assert entry._recheck_checker_runtime_after(ctx) == ctx["checker_environment"]
+
+        # 6. _run_stage_comparison unknown subcommand
+        with pytest.raises(entry.CheckError, match="unknown subcommand"):
+            entry._run_stage_comparison("stage99", ctx)
+    finally:
+        ctx["private_dir"].close()
+        ctx["public_dir"].close()
+
+
+def test_p2_b3_stage2_bundle_and_v9_crosscheck_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env = _make_stage2_synthetic_env(tmp_path / "b3_s2", monkeypatch)
+    ctx = env["ctx"]  # type: ignore[assignment]
+    pub_root: Path = env["pub_root"]  # type: ignore[assignment]
+    pub_dir = ctx["public_dir"]
+    mat_auth = env["matrix_auth"]
+    fit_auth = env["fit_auth"]
+    fit_env_ref = env["fit_env_ref"]
+    orig_s1 = json.loads((pub_root / entry.STAGE1_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+    try:
+        # 1. load_and_verify_stage1_pass_receipt (all 7 guards)
+        s1_cases = [
+            (
+                lambda r: (
+                    r.__setitem__("status", "FAIL"),
+                    r["families"]["gemm"].__setitem__("pass", False),
+                    r["families"]["gemm"].__setitem__(
+                        "failures", [{"rule": "coverage", "row_index": None, "field": None}]
+                    ),
+                ),
+                "requires Stage 1 status == 'PASS'",
+            ),
+            (
+                lambda r: (
+                    r["identity"].__setitem__("revision", "0" * 40),
+                    r["identity"]["build"].__setitem__("commit", "0" * 40),
+                ),
+                "stage1_receipt.identity: disagrees",
+            ),
+            (
+                lambda r: r["comparison_code_sha256"].__setitem__(
+                    "validation/v03_check_fit.py", "0" * 64
+                ),
+                "comparison_code_sha256: disagrees",
+            ),
+            (
+                lambda r: r["matrix_run"].__setitem__("sha256", "0" * 64),
+                "stage1_receipt.matrix_run: disagrees",
+            ),
+            (
+                lambda r: r["matrix"].__setitem__("sha256", "0" * 64),
+                "stage1_receipt.matrix: disagrees",
+            ),
+            (
+                lambda r: r["row_inventory"].__setitem__("sha256", "0" * 64),
+                "stage1_receipt.row_inventory: disagrees",
+            ),
+        ]
+        os.chmod(pub_root / entry.STAGE1_RECEIPT_FILENAME, 0o644)
+        for mut, pat in s1_cases:
+            bad_s1 = copy.deepcopy(orig_s1)
+            mut(bad_s1)
+            bad_sha = _write_canonical(pub_root / entry.STAGE1_RECEIPT_FILENAME, bad_s1)
+            fa = copy.deepcopy(fit_auth)
+            fa["stage1_receipt"] = {"path": entry.STAGE1_RECEIPT_FILENAME, "sha256": bad_sha}
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.load_and_verify_stage1_pass_receipt(
+                    pub_dir, matrix_auth=mat_auth, fit_auth=fa
+                )
+        _write_canonical(pub_root / entry.STAGE1_RECEIPT_FILENAME, orig_s1)
+
+        # 2. validate_fit_bundle (all 16 guards)
+        bundle_cases = [
+            (
+                lambda b: (
+                    b["identity"].__setitem__("revision", "0" * 40),
+                    b["identity"]["build"].__setitem__("commit", "0" * 40),
+                ),
+                "fit_bundle.identity: disagrees",
+            ),
+            (
+                lambda b: b.__setitem__("historical_inputs_sha256", "0" * 64),
+                "fit_bundle.historical_inputs_sha256",
+            ),
+            (lambda b: b.__setitem__("fit_code_sha256", {}), "fit_bundle.fit_code_sha256"),
+            (lambda b: b["matrix"].__setitem__("sha256", "0" * 64), "fit_bundle.matrix: disagrees"),
+            (
+                lambda b: b["row_inventory"].__setitem__("sha256", "0" * 64),
+                "fit_bundle.row_inventory: disagrees",
+            ),
+            (
+                lambda b: b["environment_receipt"].__setitem__("sha256", "0" * 64),
+                "fit_bundle.environment_receipt: disagrees",
+            ),
+            (
+                lambda b: b["build_receipt"].__setitem__("sha256", "0" * 64),
+                "fit_bundle.build_receipt: must byte-bind",
+            ),
+            (
+                lambda b: b["sources"]["gb10-v02-gemm"].__setitem__("rows", 999),
+                "metadata or row count mismatch",
+            ),
+            (lambda b: b["settings"].__setitem__("target", "wrong"), "settings.target: mismatch"),
+            (
+                lambda b: b["settings"].__setitem__("normalization", "wrong"),
+                "settings.normalization: mismatch",
+            ),
+            (lambda b: b["settings"].__setitem__("ridge_penalty", 1), "expected float 1.0"),
+            (lambda b: b["fits"]["gemm"]["target"].pop(), "target: wrong length"),
+            (
+                lambda b: b["fits"]["gemm"]["target"].__setitem__(0, -1.0),
+                "expected finite nonnegative float",
+            ),
+            (lambda b: b["fits"]["gemm"]["coefficients"]["center"].pop(), "center: wrong length"),
+            (
+                lambda b: b["fits"]["gemm"]["coefficients"]["weights"].__setitem__(0, float("inf")),
+                "expected finite float",
+            ),
+            (
+                lambda b: b["fits"]["gemm"]["coefficients"].__setitem__("intercept", float("nan")),
+                "intercept: expected finite float",
+            ),
+        ]
+        for mut, pat in bundle_cases:
+            bb = copy.deepcopy(env["bundle_obj"])
+            mut(bb)
+            with pytest.raises(entry.CheckError, match=pat):
+                entry.validate_fit_bundle(
+                    bb, matrix_auth=mat_auth, fit_auth=fit_auth, fit_env_receipt_ref=fit_env_ref
+                )
+
+        # 3. compare_stage1_family & compare_stage2_family v9 cross-check conflict guards
+        ref_rows = env["reference_data"]["families"]["attention"]
+        ref_inv_map = env["reference_data"]["inventory_sha256"]["attention"]
+        off_inv = [
+            {
+                "source": r["source"],
+                "case_id": r["case_id"],
+                "config_id": r["config_id"],
+                "cache": r["cache"],
+                "report_sha256": ref_inv_map[
+                    (r["source"], r["case_id"], r["config_id"], r["cache"])
+                ],
+            }
+            for r in ref_rows
+        ]
+        cand_attn = env["bundle_obj"]["fits"]["attention"]
+
+        with pytest.raises(entry.CheckError, match="invalid family"):
+            entry.compare_stage1_family(ref_rows, off_inv, ref_rows, ref_inv_map, family="bad")
+        with pytest.raises(entry.CheckError, match="row count must equal"):
+            entry.compare_stage1_family(
+                ref_rows[:-1], off_inv, ref_rows, ref_inv_map, family="attention"
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                checker,
+                "compare_feature_matrices",
+                lambda *_a, **_kw: {"checked_rows": 0, "pass": True},
+            )
+            with pytest.raises(entry.CheckError, match="v9 checked_rows implementation conflict"):
+                entry.compare_stage1_family(
+                    ref_rows, off_inv, ref_rows, ref_inv_map, family="attention"
+                )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                checker,
+                "compare_feature_matrices",
+                lambda *_a, **_kw: {"checked_rows": 1128, "pass": False},
+            )
+            with pytest.raises(entry.CheckError, match="v9 pass/fail implementation conflict"):
+                entry.compare_stage1_family(
+                    ref_rows, off_inv, ref_rows, ref_inv_map, family="attention"
+                )
+
+        with pytest.raises(entry.CheckError, match="invalid family"):
+            entry.compare_stage2_family(
+                ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="bad"
+            )
+        with pytest.raises(entry.CheckError, match="row count must equal"):
+            entry.compare_stage2_family(
+                ref_rows[:-1], off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+            )
+        bad_inv_map = dict(ref_inv_map)
+        first_k = next(iter(bad_inv_map))
+        bad_inv_map[first_k] = ["0" * 64, "1" * 64, "2" * 64]
+        with pytest.raises(entry.CheckError, match="report_sha256 mismatch"):
+            entry.compare_stage2_family(
+                ref_rows, off_inv, ref_rows, bad_inv_map, cand_attn, family="attention"
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                checker, "compute_target", lambda *_a: (_ for _ in ()).throw(ValueError("boom"))
+            )
+            with pytest.raises(entry.CheckError, match="unable to compute reference target"):
+                entry.compare_stage2_family(
+                    ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+                )
+        with monkeypatch.context() as mp:
+            mp.setattr(checker, "compute_target", lambda *_a: -1.0)
+            with pytest.raises(entry.CheckError, match="invalid computed reference target"):
+                entry.compare_stage2_family(
+                    ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+                )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                checker,
+                "compare_feature_matrices",
+                lambda *_a, **_kw: {"checked_rows": 0, "pass": True},
+            )
+            with pytest.raises(entry.CheckError, match="Class A v9 cross-check conflict"):
+                entry.compare_stage2_family(
+                    ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+                )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                checker,
+                "solve_reference_decimal",
+                lambda *_a: (_ for _ in ()).throw(ValueError("singular")),
+            )
+            with pytest.raises(entry.CheckError, match="reference Decimal solver failed"):
+                entry.compare_stage2_family(
+                    ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+                )
+
+        orig_eval = checker.evaluate_candidate_fit
+        for patch_eval, pat in (
+            (lambda c, r: {"metrics_a_to_e": None}, "returned invalid metrics"),
+            (
+                lambda c, r: {
+                    **orig_eval(c, r),
+                    "metrics_a_to_e": {
+                        **orig_eval(c, r)["metrics_a_to_e"],
+                        "a_center_max_over_scale": "999",
+                    },
+                },
+                "a..d maxima cross-check conflict",
+            ),
+            (
+                lambda c, r: {
+                    **orig_eval(c, r),
+                    "metrics_a_to_e": {**orig_eval(c, r)["metrics_a_to_e"], "e_rows_checked": 0},
+                },
+                "e_rows_checked conflict",
+            ),
+            (
+                lambda c, r: {**orig_eval(c, r), "failed_checks": ["B_a_center"]},
+                "failed_checks conflict",
+            ),
+            (
+                lambda c, r: {**orig_eval(c, r), "pass": False},
+                "Class B pass/fail conflict",
+            ),
+            (
+                lambda c, r: {
+                    **orig_eval(c, r),
+                    "metrics_a_to_e": {
+                        **orig_eval(c, r)["metrics_a_to_e"],
+                        "e_predict_max_rel": "999",
+                    },
+                },
+                "e_predict_max_rel conflict",
+            ),
+            (
+                lambda c, r: {
+                    **orig_eval(c, r),
+                    "metrics_a_to_e": {
+                        **orig_eval(c, r)["metrics_a_to_e"],
+                        "e_worst_row": {"row_idx": 9999},
+                    },
+                },
+                "e_worst_row conflict",
+            ),
+            (
+                lambda c, r: {
+                    **orig_eval(c, r),
+                    "descriptive_parameters": {"kappa_inf_ref": "bad"},
+                },
+                "kappa_inf_ref",
+            ),
+        ):
+            with monkeypatch.context() as mp:
+                mp.setattr(checker, "evaluate_candidate_fit", patch_eval)
+                with pytest.raises(entry.CheckError, match=pat):
+                    entry.compare_stage2_family(
+                        ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+                    )
+    finally:
+        ctx["private_dir"].close()
+        ctx["public_dir"].close()
+
+
+def test_p2_b3_historical_ir_r05_old_index_and_closure_guards(tmp_path: Path):
+    # 1. verify_ir_index_and_files guards
+    ir_root = tmp_path / "ir_g"
+    ir_root.mkdir()
+    tsv_bad_utf8 = b"\xff\xfe"
+    with pytest.raises(entry.CheckError, match="invalid UTF-8"):
+        entry.verify_ir_index_and_files(
+            str(ir_root),
+            tsv_bad_utf8,
+            expected_tsv_sha256=hashlib.sha256(tsv_bad_utf8).hexdigest(),
+            expected_count=0,
+        )
+    for bad_tsv, pat in (
+        (b"wrong\theader\n", "invalid header"),
+        (b"cohort\tcase\tconfiguration\tir_sha256\na\tb\n", "malformed row"),
+        (b"cohort\tcase\tconfiguration\tir_sha256\na\tb\tc\tnotsha\n", "invalid field in row"),
+        (
+            f"cohort\tcase\tconfiguration\tir_sha256\na\tb\tc\t{'1' * 64}\na\tb\tc\t{'1' * 64}\n".encode(),
+            "duplicate",
+        ),
+        (
+            f"cohort\tcase\tconfiguration\tir_sha256\na\tb\tc\t{'1' * 64}\n".encode(),
+            "expected 2 entries",
+        ),
+    ):
+        with pytest.raises(entry.CheckError, match=pat):
+            entry.verify_ir_index_and_files(
+                str(ir_root),
+                bad_tsv,
+                expected_tsv_sha256=hashlib.sha256(bad_tsv).hexdigest(),
+                expected_count=2,
+            )
+
+    # 2. parse_old_training_index guards
+    with pytest.raises(entry.CheckError, match="invalid family"):
+        entry.parse_old_training_index(b"{}", family="bad")
+
+    # 3. reconcile_attention_launch_failed guards
+    with pytest.raises(entry.CheckError, match="expected exactly 3 sessions"):
+        entry.reconcile_attention_launch_failed([{}], expected_configs={"c0"})
+    with pytest.raises(entry.CheckError, match="invalid config record"):
+        entry.reconcile_attention_launch_failed(
+            [{"c0": "bad"}, {"c0": {}}, {"c0": {}}], expected_configs={"c0"}
+        )
+    with pytest.raises(entry.CheckError, match="disallowed status"):
+        entry.reconcile_attention_launch_failed(
+            [{"c0": {"status": "unknown"}}, {"c0": {"status": "ok"}}, {"c0": {"status": "ok"}}],
+            expected_configs={"c0"},
+        )
+
+    # 4. scan_checker_closure guards (empty roots, duplicate approved sites, syntax error)
+    with pytest.raises(entry.CheckError, match="roots must be non-empty"):
+        entry.scan_checker_closure(str(REPO_ROOT), roots=[])
+    with pytest.raises(entry.CheckError, match="duplicate entry"):
+        entry.scan_checker_closure(
+            str(REPO_ROOT),
+            approved_sites=[
+                entry.APPROVED_CHECKER_LAUNCH_SITES[0],
+                entry.APPROVED_CHECKER_LAUNCH_SITES[0],
+            ],
+        )
+    syn_dir = tmp_path / "syn_err"
+    (syn_dir / "validation").mkdir(parents=True)
+    (syn_dir / "validation" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+    with pytest.raises(entry.CheckError, match="failed to parse"):
+        entry.scan_checker_closure(str(syn_dir), roots=["validation/broken.py"], approved_sites=[])
