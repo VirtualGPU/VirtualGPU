@@ -142,6 +142,8 @@ def _cmd_autotune(args: argparse.Namespace) -> int:
         cache_dir=args.cache_dir,
         use_cache=not args.no_cache,
         strict=args.strict,
+        prefilter=not args.no_prefilter,
+        tiered=args.tiered,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -276,6 +278,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--no-cache", action="store_true", help="Disable AOT compilation cache")
     p_auto.add_argument(
         "--strict", action="store_true", help="Exit with error if no config can be modeled"
+    )
+    p_auto.add_argument(
+        "--no-prefilter",
+        action="store_true",
+        help="Disable the analytic prefilter that skips configs whose capacity "
+        "math guarantees a compile failure",
+    )
+    p_auto.add_argument(
+        "--tiered",
+        action="store_true",
+        help="Ration draws across successive-halving tiers: rank all configs on "
+        "nominal values first, then promote only survivors to the full draw count "
+        "(recommended for menus of roughly 20+ configs)",
     )
     p_auto.add_argument(
         "--out", type=Path, help="Write AutotuneReport JSON to file (and print summary to stdout)"

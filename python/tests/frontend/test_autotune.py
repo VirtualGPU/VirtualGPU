@@ -311,6 +311,131 @@ def test_online_pruner_shortlists_and_falls_back_loudly_on_total_failure(tmp_pat
         strict_pruner(_TEST_CONFIGS, nargs)
 
 
+def test_autotune_offline_tiered_matches_full_and_records_tiers(tmp_path: Path) -> None:
+    """Tiered mode engages on a 12-config menu and agrees with the full run."""
+
+    class _CoreWithBatch(_DeterministicCore):
+        @staticmethod
+        def predict_batch(
+            ir_jsons: list[str],
+            profile_json: str,
+            *,
+            l2_state: str = "cold",
+            draws: int = 32,
+            seed: int = 17,
+        ) -> list[dict[str, Any]]:
+            return [
+                _DeterministicCore.predict(
+                    js, profile_json, l2_state=l2_state, draws=draws, seed=seed
+                )
+                for js in ir_jsons
+            ]
+
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8},
+            num_warps=4,
+            num_stages=3,
+        )
+        for bm in (64, 128, 256)
+        for bn in (32, 64, 128, 256)
+    ]
+    common = dict(
+        shape=(1024, 1024, 512),
+        profile=PROFILE_EXAMPLE_PATH,
+        l2_state="cold",
+        draws=8,
+        seed=17,
+        top_k=2,
+        cache_dir=tmp_path / "cache",
+        core_module=_CoreWithBatch,
+    )
+    full = autotune_offline(_autotuned_gemm, configs=configs, **common)
+    tiered = autotune_offline(_autotuned_gemm, configs=configs, tiered=True, **common)
+
+    # Tiering engaged: 12 configs > max(2*top_k, 8), and the tier plan is logged.
+    assert tiered.provenance["tiered"]["enabled"] is True
+    assert len(tiered.provenance["tiered"]["tiers"]) >= 2
+    assert not full.provenance["tiered"]["enabled"]
+    # Same menu, same verdicts, same shortlist as the full-draws run.
+    assert tiered.status == "ok"
+    assert len(tiered.ranking) == len(full.ranking) == 12
+    assert tiered.shortlist == full.shortlist
+    assert tiered.best_config_id == full.best_config_id
+    # Every tiered entry records which tier's draws it carries.
+    assert all("tier_draws" in entry for entry in tiered.ranking)
+    # The full-draws final tier covers the whole shortlist.
+    full_draw_entries = [e for e in tiered.ranking if e.get("tier_draws") == 8]
+    assert {e["config_id"] for e in full_draw_entries} >= set(tiered.shortlist)
+
+
+def test_autotune_offline_prefilter_rejects_overflow_before_compile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A config whose single-stage smem exceeds the block limit skips compilation."""
+    import sys
+
+    autotune_mod = sys.modules["virtualgpu.autotune"]
+    compiled: list[str] = []
+
+    real_extract = autotune_mod.extract_gemm_kernel_ir_batch
+
+    def recording_extract(fn: Any, *, configs: list[dict[str, int]], **kwargs: Any) -> list[Any]:
+        for flat in configs:
+            bm = flat.get("BLOCK_SIZE_M", flat.get("BLOCK_M"))
+            bn = flat.get("BLOCK_SIZE_N", flat.get("BLOCK_N"))
+            bk = flat.get("BLOCK_SIZE_K", flat.get("BLOCK_K"))
+            compiled.append(f"m{bm}n{bn}k{bk}")
+        return real_extract(fn, configs=configs, **kwargs)
+
+    monkeypatch.setattr(autotune_mod, "extract_gemm_kernel_ir_batch", recording_extract)
+
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk, "GROUP_SIZE_M": 8},
+            num_warps=4,
+            num_stages=1,
+        )
+        for bm, bn, bk in ((64, 64, 32), (128, 128, 32), (256, 256, 128))
+    ]
+    report = autotune_offline(
+        _autotuned_gemm,
+        configs=configs,
+        shape=(1024, 1024, 512),
+        profile=PROFILE_EXAMPLE_PATH,
+        draws=8,
+        top_k=2,
+        cache_dir=tmp_path / "cache",
+        core_module=_DeterministicCore,
+    )
+    # The 256x256x128 config needs 131072 B of pipeline buffers in a single
+    # stage, over the 101376 B per-block limit: rejected without compiling.
+    assert compiled == ["m64n64k32", "m128n128k32"]
+    tail = report.ranking[-1]
+    assert tail["status"] == "unsupported"
+    assert tail["reason"].startswith("prefilter: smem_overflow")
+    assert report.provenance["prefilter"]["skipped"] == 1
+    assert report.provenance["prefilter"]["enabled"] is True
+
+    # Disabling the prefilter restores the old behavior: compile it, then let
+    # the occupancy check reject it at predict time (monkeypatch restores the
+    # real extract automatically at teardown).
+    report_off = autotune_offline(
+        _autotuned_gemm,
+        configs=configs,
+        shape=(1024, 1024, 512),
+        profile=PROFILE_EXAMPLE_PATH,
+        draws=8,
+        top_k=2,
+        cache_dir=tmp_path / "cache-off",
+        core_module=_DeterministicCore,
+        prefilter=False,
+    )
+    tail_off = report_off.ranking[-1]
+    assert tail_off["status"] == "unsupported"
+    assert tail_off["reason"] == "TooMuchSharedMemory"
+
+
 def test_virtualgpu_autotune_decorator_env_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
