@@ -5748,3 +5748,195 @@ def test_decisions_32_fit_expectation_required_library_roles_unit_and_e2e():
         assert proc_ok.stdout == ""
         assert proc_ok.stderr == ""
         assert (fx_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+
+def test_decisions_34_fit_libraries_role_names_and_member_parity():
+    """DECISIONS-34: role-name regex ^[a-z][a-z0-9_]*$ and producer-identical wheel member rules."""
+    import json
+    import subprocess
+    import tempfile
+
+    def make_raw(libraries):
+        doc = {
+            "python": {
+                "implementation": "cpython",
+                "version": "3.12.3",
+                "executable_sha256": "0" * 64,
+            },
+            "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
+            "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+            "libraries": libraries,
+            "openblas_version": "0.3.29",
+            "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+            "dependency_wheels": [],
+        }
+        raw = canonical_json(doc)
+        return raw, sha256(raw)
+
+    base_libs = _synthetic_fit_libraries()
+    valid_pin = {
+        "distribution": "numpy",
+        "member": "numpy/random/_common.cpython-312-x86_64-linux-gnu.so",
+        "sha256": "6" * 64,
+    }
+
+    # Positive role names & non-shadowing member prefix.
+    for ok_role in ("a", "lib_2", "numpy_random_2"):
+        raw_ok, sha_ok = make_raw({**base_libs, ok_role: valid_pin})
+        assert diag._load_fit_dependency_wheel_pins(raw_ok, sha_ok) == {}
+    non_shadow = {
+        **base_libs,
+        "extra_role": {
+            "distribution": "numpy",
+            "member": "validation_helper/openblas.so",
+            "sha256": "6" * 64,
+        },
+    }
+    raw_ns, sha_ns = make_raw(non_shadow)
+    assert diag._load_fit_dependency_wheel_pins(raw_ns, sha_ns) == {}
+
+    # Negative role names (DECISIONS-34 item 1).
+    for bad_role in (
+        "",
+        "_bad",
+        "1bad",
+        "Bad",
+        "bad-name",
+        "bad.name",
+        "bad name",
+        "bad\n",
+        "\u00e9",
+    ):
+        raw_bad, sha_bad = make_raw({**base_libs, bad_role: valid_pin})
+        with pytest.raises(ValueError, match="library role name is invalid"):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # Negative distributions (DECISIONS-34 item 3: exact "numpy", no case folding).
+    for bad_dist in ("other", "NumPy", "NUMPY", ""):
+        libs = {
+            **base_libs,
+            "openblas": {
+                "distribution": bad_dist,
+                "member": "numpy.libs/libscipy_openblas64_-synthetic.so",
+                "sha256": "5" * 64,
+            },
+        }
+        raw_bad, sha_bad = make_raw(libs)
+        with pytest.raises(ValueError, match="library role is invalid"):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # Negative members (DECISIONS-34 item 3: producer _wheel_member literal rule + top-level validation).
+    for bad_member in (
+        "validation/openblas.so",
+        "validation.openblas.so",
+        "validation.py",
+        "validation",
+        "numpy/startup.pth",
+        "numpy.data/openblas.so",
+        "__pycache__/openblas.pyc",
+        "direct_url.json",
+        "__editable__/openblas.so",
+        "../escape.so",
+        "/abs/openblas.so",
+    ):
+        libs = {
+            **base_libs,
+            "openblas": {
+                "distribution": "numpy",
+                "member": bad_member,
+                "sha256": "5" * 64,
+            },
+        }
+        raw_bad, sha_bad = make_raw(libs)
+        with pytest.raises(ValueError):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # End-to-end -I -S -B CLI with audit hook for 11's counterexamples: empty role name,
+    # invalid role name, validation/openblas.so, and validation.openblas.so -> environment_before,
+    # ZERO wheel opens, no marker, no artifact.
+    e2e_cases = (
+        ("empty_role", {**base_libs, "": valid_pin}),
+        ("upper_role", {**base_libs, "BadRole": valid_pin}),
+        (
+            "validation_pkg_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "validation/openblas.so",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+        (
+            "validation_mod_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "validation.openblas.so",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d34-libs-") as temp:
+        base = Path(temp)
+        for label, bad_libs in e2e_cases:
+
+            def mutate_libs(fit_doc, dep_private, deps_dir, libs=bad_libs):
+                fit_doc["libraries"] = libs
+
+            fx = _build_formal_geometry_env(base / label, fit_env_mutator=mutate_libs)
+            dep_env = json.loads(fx["deployment_path"].read_bytes())["environment"]
+            watched_paths = [
+                dep_env["core"]["archive"],
+                dep_env["core"]["root"],
+                *[entry["wheel"] for entry in dep_env["dependency_wheels"]],
+                *[entry["root"] for entry in dep_env["dependency_wheels"]],
+            ]
+            watched_names = sorted({os.path.basename(p) for p in watched_paths})
+            driver = (
+                "import json, os, sys\n"
+                "entry, dep_path, paths_json, names_json = sys.argv[1:5]\n"
+                "watched_paths = set(json.loads(paths_json))\n"
+                "watched_names = set(json.loads(names_json))\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before DECISIONS-34 refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                    json.dumps(watched_paths),
+                    json.dumps(watched_names),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()

@@ -889,8 +889,20 @@ def _verify_wheel_interpreter_tag(
 
 _PEP503_RUN_RE = re.compile(r"[-_.]+")
 _PEP508_NAME_RE = re.compile(r"([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])", re.ASCII)
+_FIT_LIBRARY_ROLE_RE = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)
 _RESERVED_DEPENDENCY_DISTRIBUTIONS = frozenset({"numpy", "virtualgpu"})
 _REQUIRED_FIT_LIBRARY_ROLES = frozenset({"libm", "numpy_core", "numpy_linalg", "openblas"})
+
+
+def _validate_fit_wheel_member(member):
+    """Validate a tagged fit-environment wheel member path matching producer _wheel_member (DECISIONS-34)."""
+    if type(member) is not str:
+        raise ValueError("Noncanonical wheel member")
+    _toolchain_member_name(member)
+    top = PurePosixPath(member).parts[0]
+    if top == "validation" or top.split(".")[0] == "validation":
+        raise ValueError("Fit environment wheel member may not shadow repository validation")
+    return member
 
 
 def _normalize_distribution_name(name):
@@ -926,6 +938,10 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
             "Fit environment expectation libraries must declare libm, numpy_core, numpy_linalg, and openblas"
         )
     for role_name, pin in libraries.items():
+        if type(role_name) is not str or _FIT_LIBRARY_ROLE_RE.fullmatch(role_name) is None:
+            raise ValueError(
+                f"Fit environment expectation library role name is invalid: {role_name!r}"
+            )
         if role_name == "libm":
             continue
         if (
@@ -938,7 +954,7 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
             or _DIGEST_RE.fullmatch(pin["sha256"]) is None
         ):
             raise ValueError(f"Fit environment expectation library role is invalid: {role_name}")
-        _toolchain_member_name(pin["member"])
+        _validate_fit_wheel_member(pin["member"])
     dep_pins = record["dependency_wheels"]
     if type(dep_pins) is not list:
         raise ValueError("Fit environment expectation dependency_wheels must be a list")
@@ -992,7 +1008,7 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
                 or _DIGEST_RE.fullmatch(role["sha256"]) is None
             ):
                 raise ValueError("Dependency wheel role has invalid fields")
-            _toolchain_member_name(role["member"])
+            _validate_fit_wheel_member(role["member"])
             if role["member"] in seen_members:
                 raise ValueError("Dependency wheel roles must have unique members")
             seen_members.add(role["member"])
