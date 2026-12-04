@@ -14756,3 +14756,79 @@ def test_decisions42_builder_parity_medians_and_unknown_cache(
             _sync_report(cloned_inf, rel, obj)
         with pytest.raises(entry.CheckError, match=exp_pat):
             entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_inf)
+
+
+def test_r7_parity_cache_probe_overflow_and_sha_before_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R7 parity: cache probe finiteness/overflow guard + SHA-before-parse for attention-suite and v02-frozen-fit."""
+    # 1. Cache probe: 10**400 JSON integer overflows math.isfinite -> rejected with fixed message;
+    #    2**53 exact integer comparison remains intact.
+    with pytest.raises(
+        entry.CheckError, match="non-positive or non-finite cache_control_ns sample"
+    ):
+        entry._check_cache_control_probe({"warm": [1], "cold": [10**400]}, label="r7_overflow")
+    with pytest.raises(
+        entry.CheckError, match="non-positive or non-finite cache_control_ns sample"
+    ):
+        entry._check_cache_control_probe(
+            {"warm": [10**400], "cold": [10**401]}, label="r7_overflow2"
+        )
+    entry._check_cache_control_probe(
+        {"warm": [9007199254740992], "cold": [9007199254740993]}, label="r7_2pow53_ok"
+    )
+
+    # 2. Bound SHA-256 must be compared BEFORE strict JSON parsing for attention-suite.json and v02-frozen-fit.json
+    e2e = _build_end_to_end_temp_repo(tmp_path / "r7_sha_order", raw_entry=True)
+    repo: Path = e2e["repo"]  # type: ignore[assignment]
+    tag_commit: str = e2e["tag_commit"]  # type: ignore[assignment]
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    real_read_blob = entry.StrictOfflineGitReader.read_blob_at_commit
+    real_parse_blob = entry._parse_json_blob
+
+    # 2a. Malformed attention-suite.json (b"{") must fail on SHA mismatch BEFORE _parse_json_blob is entered
+    parsed_roles_suite: list[str] = []
+
+    def _sub_malformed_suite(self, commit_oid: str, rel_path: str):
+        if rel_path == "validation/attention-suite.json":
+            raw = b"{"
+            return raw, hashlib.sha256(raw).hexdigest()
+        return real_read_blob(self, commit_oid, rel_path)
+
+    def _spy_parse_suite(raw: bytes, *, role: str):
+        parsed_roles_suite.append(role)
+        return real_parse_blob(raw, role=role)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(entry.StrictOfflineGitReader, "read_blob_at_commit", _sub_malformed_suite)
+        mp.setattr(entry, "_parse_json_blob", _spy_parse_suite)
+        with pytest.raises(
+            entry.CheckError,
+            match=r"k09\.rtx4070-attention: manifest_sha256 disagrees with tagged plan/suite",
+        ):
+            entry.load_historical_git_evidence(str(repo), git_pin=git_pin, tag_commit=tag_commit)
+    assert "plan.attention-suite" not in parsed_roles_suite
+
+    # 2b. Substituted v02-frozen-fit.json (valid JSON b"{}" with wrong SHA) must fail BEFORE _parse_json_blob is entered
+    parsed_roles_fit: list[str] = []
+
+    def _sub_wrong_frozen_fit(self, commit_oid: str, rel_path: str):
+        if rel_path == "validation/v02-frozen-fit.json":
+            raw = b"{}"
+            return raw, hashlib.sha256(raw).hexdigest()
+        return real_read_blob(self, commit_oid, rel_path)
+
+    def _spy_parse_fit(raw: bytes, *, role: str):
+        parsed_roles_fit.append(role)
+        return real_parse_blob(raw, role=role)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(entry.StrictOfflineGitReader, "read_blob_at_commit", _sub_wrong_frozen_fit)
+        mp.setattr(entry, "_parse_json_blob", _spy_parse_fit)
+        with pytest.raises(
+            entry.CheckError,
+            match=r"k15\.v02_frozen_fit: SHA-256 disagrees with freeze amendment",
+        ):
+            entry.load_historical_git_evidence(str(repo), git_pin=git_pin, tag_commit=tag_commit)
+    assert "k15.v02_frozen_fit" not in parsed_roles_fit

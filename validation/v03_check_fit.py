@@ -5687,7 +5687,14 @@ def load_historical_git_evidence(
         ):
             raise CheckError("k15.v02_freeze_amendment: formal metadata mismatch")
 
-        frozen_fit_raw, _ = reader.read_blob_at_commit(reader.main_pin, "validation/v02-frozen-fit.json")
+        exp_fit_sha = freeze_obj.get("fit_sha256")
+        if not is_sha256_hex(exp_fit_sha):
+            raise CheckError("k15.freeze: invalid fit_sha256")
+        frozen_fit_raw, frozen_fit_sha = reader.read_blob_at_commit(
+            reader.main_pin, "validation/v02-frozen-fit.json"
+        )
+        if frozen_fit_sha != exp_fit_sha:
+            raise CheckError("k15.v02_frozen_fit: SHA-256 disagrees with freeze amendment")
         frozen_fit_obj = _parse_json_blob(frozen_fit_raw, role="k15.v02_frozen_fit")
 
         for builder_path, exp_sha in HISTORICAL_BUILDER_SHAS.items():
@@ -5742,6 +5749,12 @@ def load_historical_git_evidence(
             raise CheckError("k15.retry: v0.2 tag and pinned main bytes differ")
         retry_obj = _parse_json_blob(retry_v02_raw, role="v02_rtx4070_gemm_retry")
 
+        cohorts_meta = freeze_obj.get("cohort_inputs")
+        plan_cohort_key = {
+            "v02-gemm-holdout": "rtx4070-gemm",
+            "v02-attention-holdout": "gb10-attention",
+            "attention-suite": "rtx4070-attention",
+        }
         plans: dict[str, dict[str, Any]] = {}
         plan_shas: dict[str, str] = {}
         for pkey, ppath in (
@@ -5750,6 +5763,14 @@ def load_historical_git_evidence(
             ("attention-suite", "validation/attention-suite.json"),
         ):
             praw, psha = reader.read_blob_at_commit(K15_V02_TAG_COMMIT, ppath)
+            ckey = plan_cohort_key[pkey]
+            exp_msha = (
+                cohorts_meta[ckey].get("manifest_sha256")
+                if type(cohorts_meta) is dict and type(cohorts_meta.get(ckey)) is dict
+                else None
+            )
+            if not is_sha256_hex(exp_msha) or psha != exp_msha:
+                raise CheckError(f"k09.{ckey}: manifest_sha256 disagrees with tagged plan/suite")
             plans[pkey] = _parse_json_blob(praw, role=f"plan.{pkey}")
             plan_shas[pkey] = psha
 
@@ -5915,8 +5936,13 @@ def _check_cache_control_probe(probe: Any, *, label: str) -> None:
         raise CheckError(f"{label}: empty warm/cold cache_control_ns")
     for vec in (warm, cold):
         for v in vec:
-            if not (is_finite_float(v) or is_exact_int(v)) or v <= 0:
+            if not (is_finite_float(v) or is_exact_int(v)):
                 raise CheckError(f"{label}: non-positive or non-finite cache_control_ns sample")
+            try:
+                if not math.isfinite(v) or v <= 0:
+                    raise CheckError(f"{label}: non-positive or non-finite cache_control_ns sample")
+            except OverflowError as exc:
+                raise CheckError(f"{label}: non-positive or non-finite cache_control_ns sample") from exc
     if statistics.median(cold) <= statistics.median(warm):
         raise CheckError(f"{label}: cold probe median must exceed warm probe median")
 
