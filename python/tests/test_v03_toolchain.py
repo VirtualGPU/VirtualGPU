@@ -204,10 +204,13 @@ IDENTITY = {
 }
 
 
-def _wheel(directory, distribution, version, files):
+def _wheel(directory, distribution, version, files, *, wheel_tag="py3-none-any"):
     files = dict(files)
     files[f"{distribution}-{version}.dist-info/METADATA"] = (
         f"Name: {distribution}\nVersion: {version}\n".encode()
+    )
+    files[f"{distribution}-{version}.dist-info/WHEEL"] = (
+        f"Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: {wheel_tag}\n".encode()
     )
     record = f"{distribution}-{version}.dist-info/RECORD"
     rows = io.StringIO()
@@ -239,17 +242,14 @@ def _module(path, package=False):
 
 
 @pytest.fixture
-def bound_toolchain(tmp_path, monkeypatch):
+def bound_toolchain(tmp_path):
     """A complete synthetic expectation, private binding and matching process state."""
     import base64
-    import json
 
-    from validation import v03_toolchain
+    from validation.v03_artifacts import canonical_json
 
     tmp_path = tmp_path / SENTINEL
     tmp_path.mkdir()
-    monkeypatch.setattr(v03_toolchain, "REPO_ROOT", tmp_path / "checkout")
-    monkeypatch.setattr(v03_toolchain, "SCORE_CODE", REVIEWED)
 
     def digest(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -330,6 +330,8 @@ def bound_toolchain(tmp_path, monkeypatch):
     private["PATH"] = str(tmp_path / "sm_89")
     expectation = {
         "status": "prediction_toolchain_expected",
+        "core": {"dirty": False, "result_class": "formal"},
+        "git": {"executable": "/usr/bin/git", "sha256": "a" * 64},
         "python": {"implementation": "cpython", "version": "3.12.3"},
         "startup_flags": dict(STARTUP),
         "wheels": expected,
@@ -338,14 +340,21 @@ def bound_toolchain(tmp_path, monkeypatch):
         "environment": dict(PUBLIC_ENVIRONMENT),
     }
     binding = {
-        "nonce": "ab" * 16,
         "wheels": local,
         "core": core,
         "import_paths": paths,
+        "repository": {"root": str(repository), "revision": IDENTITY["revision"]},
+        "standard_library": {"roots": [str(library)]},
+        "reviewed_sources": [
+            {
+                "module": "validation.v03_forecast",
+                "path": REVIEWED[0],
+                "sha256": digest(repository / REVIEWED[0]),
+            }
+        ],
         "assemblers": assembler_rows,
         "native_files": [{"role": "interpreter", "path": str(interpreter)}],
         "environment": private,
-        "standard_library": [str(library)],
     }
     runtime = SimpleNamespace(
         flags=SimpleNamespace(isolated=1, no_site=1, dont_write_bytecode=1),
@@ -358,11 +367,11 @@ def bound_toolchain(tmp_path, monkeypatch):
         standard_library=[str(library)],
         assemblers=selected,
     )
-    return expectation, binding, runtime, (lambda record: json.dumps(record).encode())
+    return expectation, binding, runtime, canonical_json
 
 
 def CHECKOUT(binding):
-    return Path(binding["standard_library"][0]).parent / "checkout"
+    return Path(binding["repository"]["root"])
 
 
 def _loaded(bound_toolchain):
@@ -374,20 +383,39 @@ def _loaded(bound_toolchain):
 
 
 def test_matching_toolchain_produces_a_receipt_without_private_values(bound_toolchain):
-    from validation.v03_toolchain import observe_boundary, toolchain_receipt, verify_receipt
+    from validation.v03_toolchain import (
+        load_private_binding,
+        observe_boundary,
+        toolchain_receipt,
+        verify_receipt,
+    )
 
     expectation, binding, runtime, encode = bound_toolchain
     public_raw, private_raw = encode(expectation), encode(binding)
+    deployment_sha = hashlib.sha256(private_raw).hexdigest()
     public, toolchain, _ = _loaded(bound_toolchain)
+    assert load_private_binding(binding, public) == toolchain
     before = observe_boundary(public, toolchain, runtime)
     require_unchanged_toolchain(before, observe_boundary(public, toolchain, runtime))
     core = before[1]
     assert core == hashlib.sha256(Path(binding["core"]["archive"]).read_bytes()).hexdigest()
-    receipt = toolchain_receipt(public_raw, private_raw, "3" * 64, IDENTITY, core)
+    receipt = toolchain_receipt(public_raw, deployment_sha, "3" * 64, IDENTITY, core)
     assert verify_receipt(receipt, public_raw, IDENTITY) == receipt
+    assert (
+        verify_receipt(
+            receipt,
+            public_raw,
+            IDENTITY,
+            expected_authorization_sha256="3" * 64,
+            expected_deployment_sha256=deployment_sha,
+            expected_core_wheel_sha256=core,
+        )
+        == receipt
+    )
     published = encode(receipt).decode()
-    assert SENTINEL not in published and binding["nonce"] not in published
-    assert receipt["private_binding_sha256"] == hashlib.sha256(private_raw).hexdigest()
+    assert SENTINEL not in published
+    assert "private_binding_sha256" not in receipt
+    assert receipt["deployment_sha256"] == deployment_sha
     flags = {**receipt["observed"]["startup_flags"], "no_site": 1}
     for change in (
         {"extra": "/private/path"},
@@ -399,11 +427,19 @@ def test_matching_toolchain_produces_a_receipt_without_private_values(bound_tool
         {"build": "formal"},
         {"boundary_checks": {"before": "matched"}},
         {"core_wheel_sha256": "unknown"},
+        {"deployment_sha256": "not-a-digest"},
         {"authorization_sha256": "/private/authorization"},
         {"expectation_sha256": "4" * 64},
     ):
         with pytest.raises(ValueError, match="Toolchain receipt"):
             verify_receipt({**receipt, **change}, public_raw, IDENTITY)
+    for kw in (
+        {"expected_authorization_sha256": "4" * 64},
+        {"expected_deployment_sha256": "4" * 64},
+        {"expected_core_wheel_sha256": "4" * 64},
+    ):
+        with pytest.raises(ValueError, match="Toolchain receipt"):
+            verify_receipt(receipt, public_raw, IDENTITY, **kw)
     invalid = (
         {**IDENTITY, "tag_object": "/private/tag"},
         {**IDENTITY, "build": {**IDENTITY["build"], "dirty": 0}},
@@ -413,9 +449,11 @@ def test_matching_toolchain_produces_a_receipt_without_private_values(bound_tool
             verify_receipt(receipt, public_raw, identity)
     for identity in invalid:
         with pytest.raises(ValueError, match="Toolchain receipt"):
-            toolchain_receipt(public_raw, private_raw, "3" * 64, identity, core)
+            toolchain_receipt(public_raw, deployment_sha, "3" * 64, identity, core)
     with pytest.raises(ValueError, match="Toolchain receipt"):
-        toolchain_receipt(public_raw, private_raw, "/private/authorization", IDENTITY, core)
+        toolchain_receipt(public_raw, deployment_sha, "/private/authorization", IDENTITY, core)
+    with pytest.raises(ValueError, match="Toolchain receipt"):
+        toolchain_receipt(public_raw, "/private/deployment", "3" * 64, IDENTITY, core)
 
 
 @pytest.mark.parametrize(
@@ -520,7 +558,7 @@ def test_expectation_requires_strict_json(raw):
 @pytest.mark.parametrize(
     "change",
     (
-        "nonce",
+        "extra-nonce",
         "extra-wheel",
         "role",
         "version-output",
@@ -528,6 +566,7 @@ def test_expectation_requires_strict_json(raw):
         "modules-empty",
         "modules-short",
         "modules-duplicate",
+        "modules-unsorted",
         "module-name",
         "core-field",
         "core-without-native",
@@ -536,8 +575,13 @@ def test_expectation_requires_strict_json(raw):
         "import-path-duplicate",
         "import-path-relative",
         "import-paths-none",
+        "library-list-legacy",
         "library-empty",
         "library-relative",
+        "repository-bad-rev",
+        "reviewed-sources-empty",
+        "reviewed-sources-unsorted",
+        "reviewed-sources-main",
         "space-in-archive",
         "quote-in-root",
         "comma-in-assembler",
@@ -554,8 +598,8 @@ def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, cha
 
     expectation, binding, _, encode = bound_toolchain
     wheel, core, paths = binding["wheels"][0], binding["core"], binding["import_paths"]
-    if change == "nonce":
-        binding["nonce"] = "ab"
+    if change == "extra-nonce":
+        binding["nonce"] = "ab" * 16
     if change == "extra-wheel":
         binding["wheels"].append({**wheel, "distribution": "zzz"})
     if change == "role":
@@ -570,6 +614,8 @@ def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, cha
         wheel["modules"] = [["numpy"]]
     if change == "modules-duplicate":
         wheel["modules"] = wheel["modules"] * 2
+    if change == "modules-unsorted":
+        core["modules"] = list(reversed(core["modules"]))
     if change == "module-name":
         wheel["modules"] = [["/private/numpy", "numpy/__init__.py"]]
     if change == "core-field":
@@ -586,10 +632,24 @@ def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, cha
         paths[0] = "relative/root"
     if change == "import-paths-none":
         paths.clear()
+    if change == "library-list-legacy":
+        binding["standard_library"] = list(binding["standard_library"]["roots"])
     if change == "library-empty":
-        binding["standard_library"] = []
+        binding["standard_library"] = {"roots": []}
     if change == "library-relative":
-        binding["standard_library"] = ["lib"]
+        binding["standard_library"] = {"roots": ["lib"]}
+    if change == "repository-bad-rev":
+        binding["repository"]["revision"] = "not-a-commit"
+    if change == "reviewed-sources-empty":
+        binding["reviewed_sources"] = []
+    if change == "reviewed-sources-unsorted":
+        entry = binding["reviewed_sources"][0]
+        binding["reviewed_sources"] = [
+            {**entry, "module": "validation.z_mod"},
+            {**entry, "module": "validation.a_mod"},
+        ]
+    if change == "reviewed-sources-main":
+        binding["reviewed_sources"][0]["module"] = "__main__"
     if change == "space-in-archive":
         wheel["archive"] = "/srv/my wheels/numpy.whl"
     if change == "quote-in-root":
@@ -601,7 +661,7 @@ def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, cha
     if change == "dot-segment-in-import-path":
         paths[0] = "/srv/a/../b"
     if change == "double-slash-in-library":
-        binding["standard_library"] = ["/usr//lib"]
+        binding["standard_library"] = {"roots": ["/usr//lib"]}
     if change == "trailing-slash-in-home":
         binding["environment"]["HOME"] = "/srv/home/"
     if change == "colon-in-cache":
@@ -650,7 +710,7 @@ def test_process_that_differs_from_the_expectation_is_rejected(bound_toolchain, 
     _, binding, _, _ = bound_toolchain
     public, toolchain, runtime = _loaded(bound_toolchain)
     root = CHECKOUT(binding).parent
-    library = Path(binding["standard_library"][0])
+    library = Path(binding["standard_library"]["roots"][0])
     modules = runtime.modules
     if change == "flags":
         runtime.flags.no_site = 0
@@ -782,10 +842,12 @@ def test_toolchain_records_must_be_strict_utf8(bound_toolchain, record, encoding
     if encoding == "bom":
         raw = b"\xef\xbb\xbf" + raw
     elif encoding == "surrogate":
-        raw = raw.replace(b'"status"', b'"st\xed\xa0\x80"').replace(b'"nonce"', b'"n\xed\xa0\x80"')
+        raw = raw.replace(b'"status"', b'"st\xed\xa0\x80"').replace(
+            b'"wheels"', b'"wh\xed\xa0\x80"'
+        )
     else:
         raw = raw.decode().encode(encoding)
-    with pytest.raises(ValueError, match="Invalid JSON"):
+    with pytest.raises(ValueError, match="Invalid JSON|UTF-8|canonical"):
         if record == "expectation":
             load_expectation(raw)
         else:
@@ -798,6 +860,7 @@ PATH_FIELDS = (
     "core-archive",
     "core-root",
     "import-path",
+    "repository-root",
     "assembler",
     "native",
     "HOME",
@@ -839,6 +902,8 @@ def _set_path(binding, field, value):
         binding["core"][field.removeprefix("core-")] = value
     elif field == "import-path":
         binding["import_paths"][1] = value
+    elif field == "repository-root":
+        binding["repository"]["root"] = value
     elif field == "assembler":
         binding["assemblers"][0]["path"] = value
     elif field == "native":
@@ -848,7 +913,7 @@ def _set_path(binding, field, value):
     elif field == "PATH-last":
         binding["environment"]["PATH"] = f"/usr/bin:{value}"
     elif field == "standard-library":
-        binding["standard_library"] = [value]
+        binding["standard_library"] = {"roots": [value]}
     else:
         binding["environment"][field] = value
 
@@ -892,7 +957,7 @@ def test_a_package_directory_cannot_be_bound_as_the_standard_library(bound_toolc
     from validation.v03_toolchain import load_expectation, load_private_binding
 
     expectation, binding, _, encode = bound_toolchain
-    binding["standard_library"] = [value]
+    binding["standard_library"] = {"roots": [value]}
     with pytest.raises(ValueError, match="Private toolchain binding"):
         load_private_binding(encode(binding), load_expectation(encode(expectation)))
 
@@ -926,10 +991,10 @@ def test_standard_library_directories_are_compared_as_written(bound_toolchain, c
 
     expectation, binding, runtime, encode = bound_toolchain
     public = load_expectation(encode(expectation))
-    library = Path(binding["standard_library"][0])
+    library = Path(binding["standard_library"]["roots"][0])
     second = library.parent / "lib-dynload"
     second.mkdir()
-    binding["standard_library"] = [str(library), str(second)]
+    binding["standard_library"] = {"roots": [str(library), str(second)]}
     runtime.standard_library = [str(library), str(second)]
     if change in ("symlink-root", "symlink-ancestor"):
         real = library.parent / "real"
@@ -937,7 +1002,7 @@ def test_standard_library_directories_are_compared_as_written(bound_toolchain, c
         link = library.parent / "link"
         link.symlink_to(real / "nested" if change == "symlink-root" else real)
         bound = str(link) if change == "symlink-root" else str(link / "nested")
-        binding["standard_library"] = [str(library), bound]
+        binding["standard_library"] = {"roots": [str(library), bound]}
         runtime.standard_library = [str(library), bound]
     toolchain = load_private_binding(encode(binding), public)
     if change not in ("symlink-root", "symlink-ancestor"):
@@ -976,3 +1041,470 @@ def test_standard_library_directories_are_compared_as_written(bound_toolchain, c
     with pytest.raises(ToolchainMismatch, match="interpreter") as caught:
         observe_boundary(public, toolchain, runtime)
     assert SENTINEL not in str(caught.value)
+
+
+def test_expectation_schema_v10_core_git_canonical_and_pep508_503_names(bound_toolchain):
+    import copy
+    import json
+
+    from validation.v03_toolchain import load_expectation
+
+    expectation, _, _, encode = bound_toolchain
+    # Positive: numpy is allowed in forecast wheels, canonical bytes pass.
+    parsed = load_expectation(encode(expectation))
+    assert any(row["distribution"] == "numpy" for row in parsed["wheels"])
+
+    # Non-canonical JSON (extra whitespace / missing newline / unsorted keys) rejected.
+    non_canonical = json.dumps(expectation, indent=2).encode()
+    with pytest.raises(ValueError):
+        load_expectation(non_canonical)
+    with pytest.raises(ValueError):
+        load_expectation(encode(expectation).rstrip(b"\n"))
+
+    # Invalid core and git pins rejected.
+    bad_mutations = [
+        lambda e: e.pop("core"),
+        lambda e: e["core"].update({"dirty": True}),
+        lambda e: e["core"].update({"dirty": 0}),
+        lambda e: e["core"].update({"result_class": "dev"}),
+        lambda e: e["core"].update({"extra": 1}),
+        lambda e: e.pop("git"),
+        lambda e: e["git"].update({"executable": "/usr/local/bin/git"}),
+        lambda e: e["git"].update({"sha256": "bad"}),
+        lambda e: e["git"].update({"extra": 1}),
+    ]
+    for mutate in bad_mutations:
+        case = copy.deepcopy(expectation)
+        mutate(case)
+        with pytest.raises(ValueError, match="Toolchain expectation"):
+            load_expectation(encode(case))
+
+    # Invalid PEP 508 distribution names rejected.
+    for bad_name in ("-bad", "bad-", "bad name", "bad/name", ""):
+        case = copy.deepcopy(expectation)
+        case["wheels"][0]["distribution"] = bad_name
+        case["wheels"].sort(key=lambda r: r["distribution"])
+        with pytest.raises(ValueError):
+            load_expectation(encode(case))
+
+    # PEP 503 normalized duplicates rejected.
+    dup_case = copy.deepcopy(expectation)
+    dup_case["wheels"] = [
+        {"distribution": "Foo-Bar", "version": "1.0", "sha256": "b" * 64},
+        {"distribution": "foo_bar", "version": "1.0", "sha256": "c" * 64},
+    ]
+    with pytest.raises(ValueError, match="invalid distribution name"):
+        load_expectation(encode(dup_case))
+
+    # Reserved virtualgpu (in any PEP 503 spelling) is rejected in third-party wheels.
+    for bad_vgpu in ("virtualgpu", "VirtualGPU", "VIRTUALGPU"):
+        case = copy.deepcopy(expectation)
+        case["wheels"].append({"distribution": bad_vgpu, "version": "1.0", "sha256": "d" * 64})
+        case["wheels"].sort(key=lambda r: r["distribution"])
+        with pytest.raises(ValueError, match="invalid distribution name"):
+            load_expectation(encode(case))
+
+
+def test_private_binding_decisions29c_disjointness_and_decisions32_package_dirs(bound_toolchain):
+    import copy
+    import sys
+
+    from validation.v03_toolchain import load_expectation, load_private_binding
+
+    expectation, binding, _, encode = bound_toolchain
+    public = load_expectation(encode(expectation))
+
+    # DECISIONS-29C positive: shared prefix that is NOT component containment must be accepted.
+    prefix_ok = copy.deepcopy(binding)
+    prefix_ok["core"]["root"] = "/srv/w"
+    prefix_ok["core"]["archive"] = "/srv/w.whl"
+    prefix_ok["wheels"][0]["root"] = "/srv/w2"
+    prefix_ok["wheels"][0]["archive"] = "/srv/w2.whl"
+    prefix_ok["wheels"][1]["root"] = "/srv/w3"
+    prefix_ok["wheels"][1]["archive"] = "/srv/w3.whl"
+    prefix_ok["import_paths"] = ["/srv/w", "/srv/w2", "/srv/w3"]
+    load_private_binding(prefix_ok, public)
+
+    # DECISIONS-29C negative cases must reject with ZERO wheel file opens.
+    bad_29c = []
+    # Duplicate archive path (third-party == core)
+    c1 = copy.deepcopy(binding)
+    c1["wheels"][0]["archive"] = c1["core"]["archive"]
+    bad_29c.append(c1)
+    # Equal wheel roots
+    c2 = copy.deepcopy(binding)
+    c2["wheels"][0]["root"] = c2["core"]["root"]
+    bad_29c.append(c2)
+    # Nested wheel root (third-party inside core)
+    c3 = copy.deepcopy(binding)
+    c3["wheels"][0]["root"] = c3["core"]["root"] + "/nested"
+    bad_29c.append(c3)
+    # Archive inside a wheel root
+    c4 = copy.deepcopy(binding)
+    c4["wheels"][0]["archive"] = c4["core"]["root"] + "/numpy.whl"
+    bad_29c.append(c4)
+    # Core archive inside third-party root
+    c5 = copy.deepcopy(binding)
+    c5["core"]["archive"] = c5["wheels"][1]["root"] + "/virtualgpu.whl"
+    bad_29c.append(c5)
+
+    opened_wheels = []
+
+    def _audit(event, args):
+        if event == "open" and args and isinstance(args[0], (str, Path)):
+            if str(args[0]).endswith(".whl"):
+                opened_wheels.append(str(args[0]))
+
+    sys.addaudithook(_audit)
+    for bad in bad_29c:
+        opened_wheels.clear()
+        with pytest.raises(ValueError, match="Private toolchain binding"):
+            load_private_binding(bad, public)
+        assert opened_wheels == []
+
+    # DECISIONS-32 item 1: approved wheel roots may contain site-packages/dist-packages.
+    sp_ok = copy.deepcopy(binding)
+    sp_root = "/opt/venv/lib/python3.12/site-packages"
+    dp_root = "/opt/venv/lib/python3.12/dist-packages"
+    sp_ok["wheels"][0]["root"] = sp_root
+    sp_ok["wheels"][1]["root"] = dp_root
+    sp_ok["import_paths"] = [sp_root, dp_root, sp_ok["core"]["root"]]
+    load_private_binding(sp_ok, public)
+
+    # DECISIONS-32 item 1 negative: non-wheel import_path containing site-packages is refused.
+    sp_bad = copy.deepcopy(binding)
+    sp_bad["import_paths"].append("/usr/lib/python3/dist-packages")
+    with pytest.raises(ValueError, match="non-wheel import_path"):
+        load_private_binding(sp_bad, public)
+
+    # expected_checkout / expected_revision checks.
+    load_private_binding(
+        binding,
+        public,
+        expected_checkout=binding["repository"]["root"],
+        expected_revision=binding["repository"]["revision"],
+    )
+    with pytest.raises(ValueError, match="repository root differs"):
+        load_private_binding(binding, public, expected_checkout="/other/checkout")
+    with pytest.raises(ValueError, match="repository revision differs"):
+        load_private_binding(binding, public, expected_revision="f" * 40)
+
+
+def test_observe_boundary_x86_64_gate_audit_hook_zero_wheel_opens(bound_toolchain, monkeypatch):
+    import platform
+    import sys
+
+    from validation.v03_toolchain import (
+        ToolchainMismatch,
+        observe_boundary,
+        verify_wheel_interpreter_tag,
+    )
+
+    public, toolchain, runtime = _loaded(bound_toolchain)
+    opened_wheels = []
+
+    def _audit(event, args):
+        if event == "open" and args and isinstance(args[0], (str, Path)):
+            if str(args[0]).endswith(".whl"):
+                opened_wheels.append(str(args[0]))
+
+    sys.addaudithook(_audit)
+
+    # Simulated 32-bit CPython userspace on 64-bit x86_64 kernel: zero wheel opens.
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(sys, "maxsize", 2**31 - 1)
+    opened_wheels.clear()
+    with pytest.raises(ToolchainMismatch, match="interpreter"):
+        observe_boundary(public, toolchain, runtime)
+    assert opened_wheels == []
+    with pytest.raises(ValueError, match="64-bit x86_64 Linux interpreter"):
+        verify_wheel_interpreter_tag(str(toolchain.wheels[0].archive))
+    assert opened_wheels == []
+
+    # Simulated aarch64 64-bit host: zero wheel opens.
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(sys, "maxsize", 2**63 - 1)
+    opened_wheels.clear()
+    with pytest.raises(ToolchainMismatch, match="interpreter"):
+        observe_boundary(public, toolchain, runtime)
+    assert opened_wheels == []
+
+
+def test_observe_boundary_wheel_tags_forbidden_members_core_sha_and_tag_blobs(
+    bound_toolchain, tmp_path
+):
+    from validation.v03_toolchain import (
+        ToolchainMismatch,
+        load_expectation,
+        load_private_binding,
+        observe_boundary,
+    )
+
+    expectation, binding, runtime, encode = bound_toolchain
+    public, toolchain, _ = _loaded(bound_toolchain)
+
+    # Positive: expected_core_wheel_sha256 + tag_blobs match.
+    core_sha = hashlib.sha256(Path(binding["core"]["archive"]).read_bytes()).hexdigest()
+    checkout = Path(binding["repository"]["root"])
+    tag_blobs = {
+        "python/virtualgpu/__init__.py": b"",
+        REVIEWED[0]: (checkout / REVIEWED[0]).read_bytes(),
+    }
+    observe_boundary(
+        public,
+        toolchain,
+        runtime,
+        expected_core_wheel_sha256=core_sha,
+        tag_blobs=tag_blobs,
+        allowed_source_paths=frozenset({REVIEWED[0]}),
+    )
+
+    # Wrong expected_core_wheel_sha256 rejected.
+    with pytest.raises(ToolchainMismatch, match="wheels"):
+        observe_boundary(public, toolchain, runtime, expected_core_wheel_sha256="0" * 64)
+
+    # Tampered tagged virtualgpu Python source rejected.
+    with pytest.raises(ToolchainMismatch, match="wheels"):
+        observe_boundary(
+            public,
+            toolchain,
+            runtime,
+            tag_blobs={**tag_blobs, "python/virtualgpu/__init__.py": b"# tampered\n"},
+        )
+
+    # Incompatible wheel tags rejected.
+    for bad_tag in (
+        "cp311-cp311-linux_x86_64",
+        "cp312-cp312-manylinux_02_017_x86_64",
+        "cp312-cp312-manylinux_2_4_x86_64",
+        "cp312-cp312-win_amd64",
+    ):
+        case_dir = tmp_path / bad_tag
+        case_dir.mkdir()
+        bad_whl, bad_root = _wheel(
+            case_dir,
+            "triton",
+            "1.0",
+            {"triton/__init__.py": b"value = 1\n"},
+            wheel_tag=bad_tag,
+        )
+        exp2 = {
+            **expectation,
+            "wheels": [
+                expectation["wheels"][0],
+                {
+                    "distribution": "triton",
+                    "version": "1.0",
+                    "sha256": hashlib.sha256(bad_whl.read_bytes()).hexdigest(),
+                },
+            ],
+        }
+        bnd2 = {
+            **binding,
+            "wheels": [
+                binding["wheels"][0],
+                {
+                    "distribution": "triton",
+                    "archive": str(bad_whl),
+                    "root": str(bad_root),
+                    "modules": [["triton", "triton/__init__.py"]],
+                },
+            ],
+            "import_paths": [binding["import_paths"][0], str(bad_root), binding["import_paths"][2]],
+        }
+        p2 = load_expectation(encode(exp2))
+        t2 = load_private_binding(bnd2, p2)
+        rt2 = SimpleNamespace(**{**vars(runtime), "import_paths": list(bnd2["import_paths"])})
+        with pytest.raises(ToolchainMismatch, match="wheels"):
+            observe_boundary(p2, t2, rt2)
+
+    # Forbidden top-level packages in third-party wheels (validation, virtualgpu, sitecustomize).
+    for label, extra_member in (
+        ("validation", "validation/evil.py"),
+        ("virtualgpu", "virtualgpu/evil.py"),
+        ("sitecustomize", "sitecustomize.py"),
+    ):
+        case_dir = tmp_path / f"forbid-{label}"
+        case_dir.mkdir()
+        bad_whl, bad_root = _wheel(
+            case_dir,
+            "triton",
+            "1.0",
+            {"triton/__init__.py": b"value = 1\n", extra_member: b"x = 1\n"},
+        )
+        exp2 = {
+            **expectation,
+            "wheels": [
+                expectation["wheels"][0],
+                {
+                    "distribution": "triton",
+                    "version": "1.0",
+                    "sha256": hashlib.sha256(bad_whl.read_bytes()).hexdigest(),
+                },
+            ],
+        }
+        bnd2 = {
+            **binding,
+            "wheels": [
+                binding["wheels"][0],
+                {
+                    "distribution": "triton",
+                    "archive": str(bad_whl),
+                    "root": str(bad_root),
+                    "modules": [["triton", "triton/__init__.py"]],
+                },
+            ],
+            "import_paths": [binding["import_paths"][0], str(bad_root), binding["import_paths"][2]],
+        }
+        p2 = load_expectation(encode(exp2))
+        t2 = load_private_binding(bnd2, p2)
+        rt2 = SimpleNamespace(**{**vars(runtime), "import_paths": list(bnd2["import_paths"])})
+        with pytest.raises(ToolchainMismatch, match="wheels"):
+            observe_boundary(p2, t2, rt2)
+
+    # Forbidden top-level validation package inside core wheel rejected.
+    core_dir = tmp_path / "forbid-core-validation"
+    core_dir.mkdir()
+    bad_core_whl, bad_core_root = _wheel(
+        core_dir,
+        "virtualgpu",
+        "1.0",
+        {
+            "virtualgpu/__init__.py": b"",
+            "virtualgpu/_core.abi3.so": b"native",
+            "validation/evil.py": b"x = 1\n",
+        },
+    )
+    bnd_core = {
+        **binding,
+        "core": {
+            **binding["core"],
+            "archive": str(bad_core_whl),
+            "root": str(bad_core_root),
+        },
+        "import_paths": [*binding["import_paths"][:2], str(bad_core_root)],
+    }
+    t_core = load_private_binding(bnd_core, public)
+    rt_core = SimpleNamespace(**{**vars(runtime), "import_paths": list(bnd_core["import_paths"])})
+    with pytest.raises(ToolchainMismatch, match="wheels"):
+        observe_boundary(public, t_core, rt_core)
+
+
+def test_observe_boundary_typing_and_mp_main_rules(bound_toolchain):
+    import typing as _typing
+    from unittest.mock import patch
+
+    from validation.v03_toolchain import (
+        ToolchainMismatch,
+        load_expectation,
+        load_private_binding,
+        observe_boundary,
+    )
+
+    expectation, binding, runtime, encode = bound_toolchain
+    typing_real = Path(_typing.__file__).resolve()
+    binding["standard_library"]["roots"].append(str(typing_real.parent))
+    runtime.standard_library.append(str(typing_real.parent))
+    public = load_expectation(encode(expectation))
+    toolchain = load_private_binding(binding, public)
+
+    checkout = Path(binding["repository"]["root"])
+    entry_file = str(checkout / REVIEWED[0])
+    main_mod = SimpleNamespace(__file__=entry_file)
+    orig_refs = (_typing, _typing.io, _typing.re)
+
+    # Positive: matching __main__ == __mp_main__ and authentic bootstrap typing / typing.io / typing.re.
+    runtime.modules["__main__"] = main_mod
+    runtime.modules["__mp_main__"] = main_mod
+    runtime.modules["typing"] = _typing
+    runtime.modules["typing.io"] = _typing.io
+    runtime.modules["typing.re"] = _typing.re
+    with patch.object(_typing, "__file__", str(typing_real)):
+        observe_boundary(public, toolchain, runtime, expected_typing_refs=orig_refs)
+
+        # Spoofed typing.io / mutated typing.io rejected.
+        fake_io = SimpleNamespace(__file__=None, __spec__=None)
+        bad_rt = SimpleNamespace(
+            **{**vars(runtime), "modules": {**runtime.modules, "typing.io": fake_io}}
+        )
+        with pytest.raises(ToolchainMismatch, match="loaded-modules"):
+            observe_boundary(public, toolchain, bad_rt, expected_typing_refs=orig_refs)
+
+        with patch.object(_typing, "io", fake_io):
+            with pytest.raises(ToolchainMismatch, match="loaded-modules"):
+                observe_boundary(public, toolchain, runtime, expected_typing_refs=orig_refs)
+
+        # Spoofed __mp_main__ (distinct object, stdlib file, or built-in origin) rejected.
+        for bad_mp in (
+            SimpleNamespace(__file__=entry_file),
+            SimpleNamespace(__file__=str(typing_real)),
+            SimpleNamespace(__file__=None, __spec__=SimpleNamespace(origin="built-in")),
+        ):
+            bad_rt = SimpleNamespace(
+                **{**vars(runtime), "modules": {**runtime.modules, "__mp_main__": bad_mp}}
+            )
+            with pytest.raises(ToolchainMismatch, match="loaded-modules"):
+                observe_boundary(public, toolchain, bad_rt, expected_typing_refs=orig_refs)
+
+        # Spoofed __main__ claiming stdlib or built-in origin rejected.
+        for bad_main in (
+            SimpleNamespace(__file__=str(typing_real)),
+            SimpleNamespace(__file__=None, __spec__=SimpleNamespace(origin="built-in")),
+        ):
+            bad_rt = SimpleNamespace(
+                **{
+                    **vars(runtime),
+                    "modules": {
+                        **runtime.modules,
+                        "__main__": bad_main,
+                        "__mp_main__": bad_main,
+                    },
+                }
+            )
+            with pytest.raises(ToolchainMismatch, match="loaded-modules"):
+                observe_boundary(public, toolchain, bad_rt, expected_typing_refs=orig_refs)
+
+
+def test_observe_boundary_tool_outputs_separates_stdout_and_stderr(bound_toolchain):
+    import base64
+
+    from validation.v03_toolchain import observe_boundary
+
+    public, toolchain, runtime = _loaded(bound_toolchain)
+    captured = []
+    observe_boundary(public, toolchain, runtime, tool_outputs=captured)
+    assert len(captured) == 2
+    assert [row["tool"] for row in captured] == ["sm_121:ptxas-blackwell", "sm_89:ptxas"]
+    for row in captured:
+        assert SENTINEL not in row["tool"]
+        assert base64.b64decode(row["stdout_base64"]).endswith(SENTINEL.encode())
+        assert row["stderr_base64"] == ""
+
+
+def test_geometry_delegates_shared_checks_to_v03_toolchain():
+    from validation import v03_near_l2_diagnostic as diag
+    from validation import v03_toolchain
+
+    assert (
+        diag._require_approved_x86_64_interpreter
+        is v03_toolchain.require_approved_x86_64_interpreter
+    )
+    assert diag._host_glibc_version is v03_toolchain.host_glibc_version
+    assert (
+        diag._linux_x86_64_platform_tag_compatible
+        is v03_toolchain.linux_x86_64_platform_tag_compatible
+    )
+    assert diag._wheel_tag_compatible is v03_toolchain.wheel_tag_compatible
+    assert diag._verify_wheel_interpreter_tag is v03_toolchain.verify_wheel_interpreter_tag
+    assert diag._normalize_distribution_name is v03_toolchain.normalize_distribution_name
+    assert (
+        diag._is_valid_pep508_distribution_name is v03_toolchain.is_valid_pep508_distribution_name
+    )
+    assert diag._path_is_equal_or_inside is v03_toolchain.path_is_equal_or_inside
+    assert (
+        diag._check_wheel_path_and_root_disjointness
+        is v03_toolchain.check_wheel_path_and_root_disjointness
+    )
+    assert diag._verify_standard_library_roots is v03_toolchain.verify_standard_library_roots
+    assert diag._verify_reviewed_sources is v03_toolchain.verify_reviewed_sources
+    assert diag._verify_bootstrap_typing_refs is v03_toolchain.verify_bootstrap_typing_refs

@@ -9,6 +9,7 @@ from validation import v03_score
 from validation.holdout import sha256
 from validation.v02_inputs import DRAWS, SEED
 from validation.v02_score import CACHES, METHODS
+from validation.v03_artifacts import canonical_json
 from validation.v03_coverage import freeze_coverage
 from validation.v03_forecast_rows import SENSITIVITY_SCENARIOS
 from validation.v03_ldmatrix import transform_sha256
@@ -18,9 +19,11 @@ from validation.v03_toolchain import PUBLIC_ENVIRONMENT, toolchain_receipt
 REVISION = "1" * 40
 CODE = "2" * 40
 DIGEST = "3" * 64
-EXPECTATION = json.dumps(
+EXPECTATION = canonical_json(
     {
         "status": "prediction_toolchain_expected",
+        "core": {"dirty": False, "result_class": "formal"},
+        "git": {"executable": "/usr/bin/git", "sha256": DIGEST},
         "python": {"implementation": "cpython", "version": "3.12.3"},
         "startup_flags": {"isolated": True, "no_site": True, "dont_write_bytecode": True},
         "wheels": [{"distribution": "triton", "version": "3.9.0", "sha256": DIGEST}],
@@ -36,12 +39,12 @@ EXPECTATION = json.dumps(
         "native_files": [{"role": "interpreter", "sha256": DIGEST}],
         "environment": PUBLIC_ENVIRONMENT,
     }
-).encode()
+)
 
 
 def write_toolchain_receipt(root, freeze):
     """Publish the receipt that the forecast process writes for a matching toolchain."""
-    receipt = toolchain_receipt(EXPECTATION, b"private binding", DIGEST, freeze, DIGEST)
+    receipt = toolchain_receipt(EXPECTATION, DIGEST, DIGEST, freeze, DIGEST)
     (root / "toolchain.json").write_bytes(raw := json.dumps(receipt).encode())
     freeze["toolchain"] = {"path": "toolchain.json", "sha256": sha256(raw)}
     return receipt

@@ -35,7 +35,9 @@ def _compiler_site(owner, line, col, expression):
 
 _APPROVALS_PATH = "validation/v03_approvals.py"
 _APPROVALS_SHA256 = "7a55fe9b7ce3d598fb7083791b7260aa3236fa0a4d3976e86f7a9831d60a29ce"
-_STRICT_GIT = '["/usr/bin/git", "--no-pager", "-C", self._checkout, "-c", "core.commitGraph=false", '
+_STRICT_GIT = (
+    '["/usr/bin/git", "--no-pager", "-C", self._checkout, "-c", "core.commitGraph=false", '
+)
 
 
 def _strict_git_site(owner, line, col, arguments, stdin):
@@ -60,12 +62,13 @@ def _strict_git_site(owner, line, col, arguments, stdin):
 APPROVED_SITES = {
     DynamicSite(
         "validation/v03_ptxas.py",
-        "c820967564c47b3aa827e8fabe4aed7090f4c0c0d08da4857005a33374a98a0a",
+        "f34719db8374497dcb4923bba851d75c35462740486818bc3046edef03209a20",
         ("PtxasPin", "probe_version"),
-        (44, 14),
+        (45, 20),
         ast.dump(
             ast.parse(
-                'subprocess.check_output([os.fspath(self.path), "--version"], stderr=subprocess.STDOUT)',
+                'subprocess.run([os.fspath(self.path), "--version"], '
+                "capture_output=True, check=False)",
                 mode="eval",
             ).body,
             include_attributes=False,
@@ -136,9 +139,7 @@ def _bindings(tree):
         if isinstance(node, ast.ImportFrom):
             module = "." * node.level + (node.module or "")
             for alias in node.names:
-                targets.setdefault(alias.asname or alias.name, set()).add(
-                    f"{module}.{alias.name}"
-                )
+                targets.setdefault(alias.asname or alias.name, set()).add(f"{module}.{alias.name}")
     return targets
 
 

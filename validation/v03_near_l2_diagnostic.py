@@ -3,7 +3,6 @@
 import argparse
 import base64
 import hashlib
-import io
 import os
 import platform
 import re
@@ -11,9 +10,7 @@ import sys
 import sysconfig
 import typing as _STDLIB_TYPING
 from datetime import datetime, timedelta
-from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
-from zipfile import ZipFile
 
 _STDLIB_TYPING_REFS = (
     _STDLIB_TYPING,
@@ -22,6 +19,7 @@ _STDLIB_TYPING_REFS = (
 )
 
 if __name__ != "__main__":
+    from validation import v03_toolchain as _v03_toolchain
     from validation.holdout import sha256
     from validation.provenance import REPO_ROOT, require_formal_build
     from validation.v02_inputs import DRAWS, SEED, TARGETS
@@ -81,7 +79,53 @@ if __name__ != "__main__":
         formal_build,
         verify_imports,
     )
-    from validation.v03_toolchain import _member_name as _toolchain_member_name
+    from validation.v03_toolchain import (
+        _member_name as _toolchain_member_name,
+    )
+    from validation.v03_toolchain import (
+        check_wheel_path_and_root_disjointness as _check_wheel_path_and_root_disjointness,
+    )
+    from validation.v03_toolchain import (
+        is_valid_pep508_distribution_name as _is_valid_pep508_distribution_name,
+    )
+    from validation.v03_toolchain import (
+        load_expectation as _toolchain_load_expectation,
+    )
+    from validation.v03_toolchain import (
+        normalize_distribution_name as _normalize_distribution_name,
+    )
+    from validation.v03_toolchain import (
+        path_is_equal_or_inside as _path_is_equal_or_inside,
+    )
+    from validation.v03_toolchain import (
+        require_approved_x86_64_interpreter as _require_approved_x86_64_interpreter,
+    )
+    from validation.v03_toolchain import (
+        require_no_validation_package_members as _require_no_validation_package_members,
+    )
+    from validation.v03_toolchain import (
+        verify_bootstrap_typing_refs as _verify_bootstrap_typing_refs,
+    )
+    from validation.v03_toolchain import (
+        verify_import_paths as _toolchain_verify_import_paths,
+    )
+    from validation.v03_toolchain import (
+        verify_process_loaded_modules as _toolchain_verify_process_loaded_modules,
+    )
+    from validation.v03_toolchain import (
+        verify_reviewed_sources as _verify_reviewed_sources,
+    )
+    from validation.v03_toolchain import (
+        verify_standard_library_roots as _verify_standard_library_roots,
+    )
+    from validation.v03_toolchain import (
+        verify_wheel_interpreter_tag as _verify_wheel_interpreter_tag,
+    )
+
+    _host_glibc_version = _v03_toolchain.host_glibc_version
+    _linux_x86_64_platform_tag_compatible = _v03_toolchain.linux_x86_64_platform_tag_compatible
+    _verify_stdlib_typing_file = _v03_toolchain.verify_stdlib_typing_file
+    _wheel_tag_compatible = _v03_toolchain.wheel_tag_compatible
 
 U64_MAX = (1 << 64) - 1
 CORE_WHEEL_KEYS = frozenset({"distribution", "version", "archive", "root", "modules"})
@@ -231,33 +275,8 @@ def _require_pre_auth_isolation(checkout, modules):
 
 
 def _load_geometry_toolchain_expectation(raw):
-    """Parse canonical v03-prediction-toolchain.json via v03_toolchain.load_expectation + git/core."""
-    from validation import v03_toolchain as _v03_toolchain
-    from validation.v03_artifacts import canonical_json as _canonical_json
-    from validation.v03_artifacts import read_canonical as _read_canonical
-
-    record = _read_canonical(raw)
-    if type(record) is not dict or set(record) != TOOLCHAIN_EXPECTATION_KEYS:
-        raise ValueError("Toolchain expectation has unexpected keys")
-    git_pin = record["git"]
-    if (
-        type(git_pin) is not dict
-        or set(git_pin) != {"executable", "sha256"}
-        or git_pin["executable"] != "/usr/bin/git"
-        or type(git_pin["sha256"]) is not str
-        or _DIGEST_RE.fullmatch(git_pin["sha256"]) is None
-    ):
-        raise ValueError("Toolchain expectation git pin is invalid")
-    core_rule = record["core"]
-    if (
-        type(core_rule) is not dict
-        or set(core_rule) != {"dirty", "result_class"}
-        or core_rule["dirty"] is not False
-        or core_rule["result_class"] != "formal"
-    ):
-        raise ValueError("Toolchain expectation core rule is invalid")
-    base_fields = ("status", *_v03_toolchain.OBSERVED_FIELDS)
-    _v03_toolchain.load_expectation(_canonical_json({k: record[k] for k in base_fields}))
+    """Parse canonical v03-prediction-toolchain.json via shared v03_toolchain.load_expectation."""
+    record = _toolchain_load_expectation(raw)
     interpreter_sha = next(
         row["sha256"] for row in record["native_files"] if row["role"] == "interpreter"
     )
@@ -282,129 +301,16 @@ def _verify_real_directory(path):
         held.acquire(_open_directory, path)
 
 
-def _verify_standard_library_roots(standard_library, actual_stdlib):
-    if type(standard_library) is not dict or set(standard_library) != {"roots"}:
-        raise ValueError("StandardLibrary must contain exact key roots")
-    roots = standard_library["roots"]
-    if (
-        type(roots) is not list
-        or not roots
-        or any(type(item) is not str for item in roots)
-        or len(set(roots)) != len(roots)
-    ):
-        raise ValueError("StandardLibrary roots must be a non-empty list of unique strings")
-    for item in roots:
-        if PACKAGE_DIRECTORIES & set(item.split("/")):
-            raise ValueError("StandardLibrary root may not name a package directory")
-        _verify_real_directory(item)
-    if roots != actual_stdlib:
-        raise ValueError("StandardLibrary roots differ from the running interpreter")
-
-
 def _verify_geometry_import_paths(
     import_paths, default_sys_path, wheel_roots, checkout, actual_stdlib
 ):
-    from validation.v03_approvals import require_standard_zip
-
-    if (
-        type(import_paths) is not list
-        or not import_paths
-        or any(type(item) is not str for item in import_paths)
-        or len(set(import_paths)) != len(import_paths)
-    ):
-        raise ValueError("Geometry import_paths must be a non-empty list of unique strings")
-    if type(wheel_roots) is str:
-        roots = [wheel_roots]
-    else:
-        roots = list(wheel_roots)
-    approved_wheel_roots = set(roots)
-    for item in default_sys_path:
-        if type(item) is not str or (PACKAGE_DIRECTORIES & set(item.split("/"))):
-            raise ValueError("Default interpreter import path may not include a package directory")
-    for item in import_paths:
-        if item not in approved_wheel_roots and (PACKAGE_DIRECTORIES & set(item.split("/"))):
-            raise ValueError(
-                "Geometry import_paths outside approved wheel roots may not include a package directory"
-            )
-    require_standard_zip(default_sys_path, actual_stdlib[0])
-    zip_entry = require_standard_zip(import_paths, actual_stdlib[0])
-    if (
-        len(set(roots)) != len(roots)
-        or checkout in roots
-        or any(root in default_sys_path for root in roots)
-    ):
-        raise ValueError("Geometry wheel roots must be distinct from defaults and checkout")
-    expected_len = len(default_sys_path) + len(roots) + 1
-    if (
-        len(import_paths) != expected_len
-        or import_paths[: len(default_sys_path)] != list(default_sys_path)
-        or import_paths[-1] != checkout
-    ):
-        raise ValueError(
-            "Geometry import_paths must keep default paths first, wheel roots in the middle, and checkout last"
-        )
-    middle = import_paths[len(default_sys_path) : -1]
-    if len(middle) != len(set(middle)) or set(middle) != set(roots):
-        raise ValueError(
-            "Geometry import_paths must include the core wheel root and every dependency root once each"
-        )
-    for item in import_paths:
-        if item != zip_entry:
-            _verify_real_directory(item)
-
-
-def _verify_reviewed_sources(reviewed_sources, checkout, tag_blobs, allowed_paths):
-    from validation.v03_approvals import read_checkout_file
-
-    if type(reviewed_sources) is not list or not reviewed_sources:
-        raise ValueError("Geometry reviewed_sources must be a non-empty list")
-    by_module = {}
-    by_path = {}
-    seen_modules = []
-    for entry in reviewed_sources:
-        if type(entry) is not dict or set(entry) != {"module", "path", "sha256"}:
-            raise ValueError("ReviewedSource must contain exact keys module, path, sha256")
-        module = entry["module"]
-        rel = entry["path"]
-        digest = entry["sha256"]
-        if module in ("__main__", "__mp_main__"):
-            raise ValueError("Reserved entry module name is not allowed in reviewed_sources")
-        if (
-            type(module) is not str
-            or _MODULE_RE.fullmatch(module) is None
-            or not _repo_relative_path(rel)
-            or type(digest) is not str
-            or _DIGEST_RE.fullmatch(digest) is None
-        ):
-            raise ValueError("ReviewedSource contains invalid module, path, or digest")
-        if rel not in allowed_paths:
-            raise ValueError("ReviewedSource path is outside the approved code closure")
-        if rel not in tag_blobs:
-            raise ValueError("ReviewedSource path is absent from the tagged revision")
-        if hashlib.sha256(tag_blobs[rel]).hexdigest() != digest:
-            raise ValueError("ReviewedSource digest differs from the tagged blob")
-        working = read_checkout_file(checkout, rel)
-        if hashlib.sha256(working).hexdigest() != digest:
-            raise ValueError("ReviewedSource working tree file differs from the tagged blob")
-        seen_modules.append(module)
-        by_module[module] = (rel, digest)
-        by_path[rel] = digest
-    if seen_modules != sorted(set(seen_modules)):
-        raise ValueError("ReviewedSources must be unique and sorted by module name")
-    return by_module, by_path
-
-
-def _verify_stdlib_typing_file(typing_module, stdlib_paths):
-    parent_file = getattr(typing_module, "__file__", None)
-    if type(parent_file) is not str:
-        return False
-    parent_path = Path(parent_file)
-    return (
-        parent_path.is_absolute()
-        and parent_path.resolve() == parent_path
-        and parent_path.is_file()
-        and not (PACKAGE_DIRECTORIES & set(parent_path.parts))
-        and any(parent_path.is_relative_to(root) for root in stdlib_paths)
+    return _toolchain_verify_import_paths(
+        import_paths,
+        default_sys_path,
+        wheel_roots,
+        checkout,
+        actual_stdlib,
+        label="Geometry",
     )
 
 
@@ -420,128 +326,19 @@ def _verify_geometry_loaded_modules(
     dependency_roots=None,
     expected_typing_refs=_STDLIB_TYPING_REFS,
 ):
-    from validation.v03_approvals import read_checkout_file
-
-    expected_typing, expected_typing_io, expected_typing_re = expected_typing_refs
-    core_root_path = Path(core_root)
-    dep_root_pairs = (
-        tuple((Path(root), members) for root, members in dependency_roots.items())
-        if dependency_roots
-        else ()
+    return _toolchain_verify_process_loaded_modules(
+        modules,
+        core_root,
+        core_members,
+        checkout,
+        reviewed_by_module,
+        reviewed_by_path,
+        actual_stdlib,
+        entry_relative_path=_ENTRY_RELATIVE_PATH,
+        extra_wheel_roots=dependency_roots,
+        forbidden_top_modules=FORBIDDEN_POST_LOAD_MODULES,
+        expected_typing_refs=expected_typing_refs,
     )
-    checkout_path = Path(checkout)
-    stdlib_paths = tuple(Path(item) for item in actual_stdlib)
-    for name, module in list(modules.items()):
-        top = name.partition(".")[0]
-        if top in FORBIDDEN_POST_LOAD_MODULES:
-            raise ValueError(f"Forbidden package loaded in geometry process: {name}")
-        # Unconditionally verify reserved __main__ / __mp_main__ BEFORE any origin classification.
-        if name in ("__main__", "__mp_main__"):
-            main_mod = modules.get("__main__")
-            if name == "__mp_main__" and (main_mod is None or module is not main_mod):
-                raise ValueError(
-                    "Loaded __mp_main__ must be the exact __main__ geometry entry module"
-                )
-            entry_origin = getattr(module, "__file__", None)
-            if type(entry_origin) is not str:
-                raise ValueError(f"Entry {name} file is not an ordinary reviewed entry script")
-            entry_path = Path(entry_origin)
-            if (
-                not entry_path.is_absolute()
-                or entry_path.resolve() != entry_path
-                or not entry_path.is_file()
-                or not entry_path.is_relative_to(checkout_path)
-            ):
-                raise ValueError(f"Entry {name} file is outside the reviewed checkout")
-            rel = entry_path.relative_to(checkout_path).as_posix()
-            if rel != _ENTRY_RELATIVE_PATH or rel not in reviewed_by_path:
-                raise ValueError(f"Entry {name} file differs from the geometry script")
-            working = read_checkout_file(checkout, rel)
-            if hashlib.sha256(working).hexdigest() != reviewed_by_path[rel]:
-                raise ValueError(f"Entry {name} file changed from reviewed digest")
-            continue
-        # Verify stdlib typing and its io/re aliases against pre-wheel-load pinned references.
-        if name == "typing":
-            if (
-                module is not expected_typing
-                or expected_typing_io is None
-                or expected_typing_re is None
-                or getattr(module, "io", None) is not expected_typing_io
-                or getattr(module, "re", None) is not expected_typing_re
-            ):
-                raise ValueError(
-                    "Loaded typing module or its io/re attributes differ from bootstrap stdlib typing"
-                )
-        if name in ("typing.io", "typing.re"):
-            sub = name.partition(".")[2]
-            expected_alias = expected_typing_io if sub == "io" else expected_typing_re
-            if (
-                expected_alias is None
-                or module is not expected_alias
-                or getattr(module, "__file__", None) is not None
-                or getattr(module, "__spec__", None) is not None
-                or modules.get("typing") is not expected_typing
-                or getattr(expected_typing, sub, None) is not expected_alias
-                or not _verify_stdlib_typing_file(expected_typing, stdlib_paths)
-            ):
-                raise ValueError(f"Loaded {name} differs from bootstrap stdlib typing alias")
-            continue
-        origin = getattr(module, "__file__", None)
-        if origin is None:
-            spec_origin = getattr(getattr(module, "__spec__", None), "origin", None)
-            if name == "validation" and spec_origin is None:
-                if list(getattr(module, "__path__", ())) != [f"{checkout}/validation"]:
-                    raise ValueError("Namespace package validation path differs from checkout")
-                continue
-            if spec_origin not in BUILTIN_ORIGINS:
-                raise ValueError(f"Loaded module has no reviewed origin: {name}")
-            continue
-        if type(origin) is not str:
-            raise ValueError(f"Loaded module has non-string __file__: {name}")
-        path = Path(origin)
-        if not path.is_absolute() or path.resolve() != path or not path.is_file():
-            raise ValueError(f"Loaded module is not an ordinary absolute file: {name}")
-        if top == "virtualgpu":
-            if not path.is_relative_to(core_root_path):
-                raise ValueError(
-                    f"virtualgpu module was not loaded from the verified core wheel: {name}"
-                )
-            rel = path.relative_to(core_root_path).as_posix()
-            if rel not in core_members:
-                raise ValueError(f"virtualgpu module is absent from verified wheel members: {name}")
-            continue
-        if path.is_relative_to(core_root_path):
-            rel = path.relative_to(core_root_path).as_posix()
-            if rel not in core_members:
-                raise ValueError(f"Wheel module is absent from verified members: {name}")
-            continue
-        matched_dep = False
-        for dep_root_path, dep_members in dep_root_pairs:
-            if path.is_relative_to(dep_root_path):
-                rel = path.relative_to(dep_root_path).as_posix()
-                if rel not in dep_members:
-                    raise ValueError(
-                        f"Dependency wheel module is absent from verified members: {name}"
-                    )
-                matched_dep = True
-                break
-        if matched_dep:
-            continue
-        if path.is_relative_to(checkout_path):
-            rel = path.relative_to(checkout_path).as_posix()
-            if rel not in reviewed_by_path:
-                raise ValueError(f"Loaded repository module is not in reviewed_sources: {name}")
-            expected = reviewed_by_module.get(name)
-            if expected != (rel, reviewed_by_path[rel]):
-                raise ValueError(f"Loaded repository module mapping mismatch: {name}")
-            working = read_checkout_file(checkout, rel)
-            if hashlib.sha256(working).hexdigest() != reviewed_by_path[rel]:
-                raise ValueError(f"Loaded repository file changed from reviewed digest: {name}")
-            continue
-        if PACKAGE_DIRECTORIES & set(path.parts) or not any(
-            path.is_relative_to(root) for root in stdlib_paths
-        ):
-            raise ValueError(f"Loaded module is outside the reviewed geometry environment: {name}")
 
 
 def _verify_interpreter_and_environment(
@@ -678,6 +475,23 @@ def _load_post_auth_modules():
             "formal_build": v03_toolchain.formal_build,
             "verify_imports": v03_toolchain.verify_imports,
             "_toolchain_member_name": v03_toolchain._member_name,
+            "_toolchain_load_expectation": v03_toolchain.load_expectation,
+            "_toolchain_verify_import_paths": v03_toolchain.verify_import_paths,
+            "_toolchain_verify_process_loaded_modules": v03_toolchain.verify_process_loaded_modules,
+            "_require_approved_x86_64_interpreter": v03_toolchain.require_approved_x86_64_interpreter,
+            "_host_glibc_version": v03_toolchain.host_glibc_version,
+            "_linux_x86_64_platform_tag_compatible": v03_toolchain.linux_x86_64_platform_tag_compatible,
+            "_wheel_tag_compatible": v03_toolchain.wheel_tag_compatible,
+            "_verify_wheel_interpreter_tag": v03_toolchain.verify_wheel_interpreter_tag,
+            "_normalize_distribution_name": v03_toolchain.normalize_distribution_name,
+            "_is_valid_pep508_distribution_name": v03_toolchain.is_valid_pep508_distribution_name,
+            "_path_is_equal_or_inside": v03_toolchain.path_is_equal_or_inside,
+            "_check_wheel_path_and_root_disjointness": v03_toolchain.check_wheel_path_and_root_disjointness,
+            "_require_no_validation_package_members": v03_toolchain.require_no_validation_package_members,
+            "_verify_standard_library_roots": v03_toolchain.verify_standard_library_roots,
+            "_verify_reviewed_sources": v03_toolchain.verify_reviewed_sources,
+            "_verify_stdlib_typing_file": v03_toolchain.verify_stdlib_typing_file,
+            "_verify_bootstrap_typing_refs": v03_toolchain.verify_bootstrap_typing_refs,
             "DEVICES": _FORMAL_DEVICES,
             "INPUTS": _FORMAL_INPUTS,
         }
@@ -718,188 +532,7 @@ def _checked_core_wheel_modules(rows):
     return tuple((row[0], row[1]) for row in rows)
 
 
-_APPROVED_ARCH = "x86_64"
-_APPROVED_MAXSIZE = 2**63 - 1
-_ABI3_PY_TAG_RE = re.compile(r"cp3([2-9]|[1-9][0-9]+)")
-_MANYLINUX_2_RE = re.compile(r"manylinux_2_([5-9]|[1-9][0-9]+)_x86_64")
-_GLIBC_VERSION_RE = re.compile(r"glibc (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.[0-9]+)?")
-_UNSET = object()
-
-
-def _require_approved_x86_64_interpreter(*, plat_system=None, machine=None, maxsize=None):
-    """Require a 64-bit x86_64 Linux interpreter before any platform or wheel tag check."""
-    if plat_system is None:
-        plat_system = sys.platform
-    if machine is None:
-        machine = platform.machine()
-    if maxsize is None:
-        maxsize = sys.maxsize
-    if plat_system != "linux" or machine != _APPROVED_ARCH or maxsize != _APPROVED_MAXSIZE:
-        raise ValueError(
-            "Geometry requires a 64-bit x86_64 Linux interpreter "
-            "(platform.machine() == 'x86_64' and sys.maxsize == 2**63 - 1)"
-        )
-
-
-def _host_glibc_version():
-    try:
-        raw = os.confstr("CS_GNU_LIBC_VERSION")
-    except (AttributeError, ValueError, OSError):
-        return None
-    if type(raw) is not str:
-        return None
-    match = _GLIBC_VERSION_RE.fullmatch(raw)
-    if match is None:
-        return None
-    return int(match.group(1)), int(match.group(2))
-
-
-def _linux_x86_64_platform_tag_compatible(plat_tag, glibc_version):
-    if plat_tag == "linux_x86_64":
-        return True
-    if (
-        glibc_version is None
-        or type(glibc_version) is not tuple
-        or len(glibc_version) != 2
-        or type(glibc_version[0]) is not int
-        or type(glibc_version[1]) is not int
-        or glibc_version[0] != 2
-    ):
-        return False
-    glibc_minor = glibc_version[1]
-    legacy = {
-        "manylinux1_x86_64": 5,
-        "manylinux2010_x86_64": 12,
-        "manylinux2014_x86_64": 17,
-    }
-    if plat_tag in legacy:
-        return glibc_minor >= legacy[plat_tag]
-    ml_match = _MANYLINUX_2_RE.fullmatch(plat_tag)
-    if ml_match is not None:
-        req_minor = int(ml_match.group(1))
-        return 5 <= req_minor <= glibc_minor
-    return False
-
-
-def _wheel_tag_compatible(
-    tag,
-    *,
-    py_major=None,
-    py_minor=None,
-    is_cpython=None,
-    plat_system=None,
-    machine=None,
-    maxsize=None,
-    glibc_version=_UNSET,
-):
-    """Check one wheel Tag against the closed approved allowlist for 64-bit x86_64 Linux CPython.
-
-    Before any tag check, requires a 64-bit x86_64 Linux interpreter
-    (platform.machine() == 'x86_64' and sys.maxsize == 2**63 - 1).
-    Then accepts only:
-    - py3-none-any, py312-none-any
-    - cp312-cp312-{linux_x86_64, manylinux1_x86_64, manylinux2010_x86_64, manylinux2014_x86_64, manylinux_2_N_x86_64}
-    - cp3N-abi3-{linux_x86_64, manylinux1_x86_64, manylinux2010_x86_64, manylinux2014_x86_64, manylinux_2_N_x86_64}
-      with 2 <= N <= py_minor
-    """
-    if py_major is None:
-        py_major = sys.version_info.major
-    if py_minor is None:
-        py_minor = sys.version_info.minor
-    if is_cpython is None:
-        is_cpython = platform.python_implementation().lower() == "cpython"
-    if plat_system is None:
-        plat_system = sys.platform
-    if machine is None:
-        machine = platform.machine()
-    if maxsize is None:
-        maxsize = sys.maxsize
-    if glibc_version is _UNSET:
-        glibc_version = _host_glibc_version()
-    if (
-        plat_system != "linux"
-        or machine != _APPROVED_ARCH
-        or maxsize != _APPROVED_MAXSIZE
-        or not is_cpython
-        or type(tag) is not str
-        or tag.count("-") != 2
-    ):
-        return False
-    py_tag, abi_tag, plat_tag = tag.split("-")
-    cp_exact = f"cp{py_major}{py_minor}"
-
-    if abi_tag == "none":
-        return plat_tag == "any" and py_tag in (f"py{py_major}", f"py{py_major}{py_minor}")
-    if plat_tag == "any":
-        return False
-    if abi_tag == cp_exact:
-        return py_tag == cp_exact and _linux_x86_64_platform_tag_compatible(plat_tag, glibc_version)
-    if abi_tag == "abi3":
-        if py_major != 3:
-            return False
-        match = _ABI3_PY_TAG_RE.fullmatch(py_tag)
-        if match is None or not (2 <= int(match.group(1)) <= py_minor):
-            return False
-        return _linux_x86_64_platform_tag_compatible(plat_tag, glibc_version)
-    return False
-
-
-def _verify_wheel_interpreter_tag(
-    archive_source,
-    *,
-    py_major=None,
-    py_minor=None,
-    is_cpython=None,
-    plat_system=None,
-    machine=None,
-    maxsize=None,
-    glibc_version=_UNSET,
-):
-    """Require 64-bit x86_64 Linux interpreter and at least one compatible Tag in .dist-info/WHEEL."""
-    _require_approved_x86_64_interpreter(plat_system=plat_system, machine=machine, maxsize=maxsize)
-    zip_target = (
-        io.BytesIO(archive_source)
-        if isinstance(archive_source, (bytes, bytearray))
-        else Path(archive_source)
-    )
-    with ZipFile(zip_target) as archive:
-        names = [item.filename for item in archive.infolist() if not item.is_dir()]
-        wheels = [name for name in names if name.endswith(".dist-info/WHEEL")]
-        if len(wheels) != 1 or len(PurePosixPath(wheels[0]).parts) != 2:
-            raise ValueError("Wheel requires a unique .dist-info/WHEEL file")
-        meta = BytesHeaderParser().parsebytes(archive.read(wheels[0]))
-    tags = meta.get_all("Tag")
-    if not tags or not any(
-        _wheel_tag_compatible(
-            tag.strip(),
-            py_major=py_major,
-            py_minor=py_minor,
-            is_cpython=is_cpython,
-            plat_system=plat_system,
-            machine=machine,
-            maxsize=maxsize,
-            glibc_version=glibc_version,
-        )
-        for tag in tags
-    ):
-        raise ValueError(
-            "Wheel Python/ABI/platform tag is incompatible with the geometry interpreter"
-        )
-
-
-_PEP503_RUN_RE = re.compile(r"[-_.]+")
-_PEP508_NAME_RE = re.compile(r"([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])", re.ASCII)
 _RESERVED_DEPENDENCY_DISTRIBUTIONS = frozenset({"numpy", "virtualgpu"})
-
-
-def _normalize_distribution_name(name):
-    """PEP 503 distribution name normalization: lowercase; runs of '-', '_', '.' -> '-'."""
-    return _PEP503_RUN_RE.sub("-", name).lower()
-
-
-def _is_valid_pep508_distribution_name(name):
-    """DECISIONS-32 item 2: ASCII PEP 508 distribution name pattern."""
-    return type(name) is str and _PEP508_NAME_RE.fullmatch(name) is not None
 
 
 def _load_fit_dependency_wheel_pins(raw, expected_sha256):
@@ -978,29 +611,6 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
             "Fit environment expectation dependency_wheels must be unique and sorted by distribution"
         )
     return by_dist
-
-
-def _path_is_equal_or_inside(path_str, root_str):
-    """Return True iff normalized POSIX path_str equals or lies inside root_str (component-wise)."""
-    path_parts = PurePosixPath(path_str).parts
-    root_parts = PurePosixPath(root_str).parts
-    return len(path_parts) >= len(root_parts) and path_parts[: len(root_parts)] == root_parts
-
-
-def _check_wheel_path_and_root_disjointness(wheel_paths, wheel_roots):
-    """Enforce DECISIONS-29C item 1 on normalized POSIX wheel paths and roots (component-wise)."""
-    if len(set(wheel_paths)) != len(wheel_paths):
-        raise ValueError("Wheel archive paths must be pairwise distinct")
-    for index, root_a in enumerate(wheel_roots):
-        for root_b in wheel_roots[index + 1 :]:
-            if _path_is_equal_or_inside(root_a, root_b) or _path_is_equal_or_inside(root_b, root_a):
-                raise ValueError(
-                    "Wheel roots must not equal, contain, or lie inside another wheel root"
-                )
-    for wheel_path in wheel_paths:
-        for wheel_root in wheel_roots:
-            if _path_is_equal_or_inside(wheel_path, wheel_root):
-                raise ValueError("Wheel archive path must not equal or lie inside any wheel root")
 
 
 def _verify_geometry_wheel_path_relations(core_wheel, private_deps):
@@ -1112,12 +722,9 @@ def _verify_dependency_wheels(private_deps, pinned_by_dist, core_root, checkout)
         ).verify()
         _verify_wheel_interpreter_tag(archive_raw)
 
+        _require_no_validation_package_members(members, label="Approved dependency wheel")
         for member in members:
             top = PurePosixPath(member).parts[0]
-            if top == "validation" or top.startswith("validation."):
-                raise ValueError(
-                    "Approved dependency wheel must not contain a validation package or module"
-                )
             if top == "virtualgpu" or top.startswith("virtualgpu."):
                 raise ValueError(
                     "Approved dependency wheel must not contain a virtualgpu package or module"
@@ -1197,10 +804,7 @@ def _verify_core_wheel_archive_and_tree(
     members = pin.verify()
     _verify_wheel_interpreter_tag(archive_raw)
 
-    for member in members:
-        top = PurePosixPath(member).parts[0]
-        if top == "validation" or top.startswith("validation."):
-            raise ValueError("Approved core wheel must not contain a validation package or module")
+    _require_no_validation_package_members(members, label="Approved core wheel")
 
     if "virtualgpu/__init__.py" not in members:
         raise ValueError("Approved core wheel must include virtualgpu/__init__.py")
@@ -1807,6 +1411,8 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
 
     # 4. Pre-marker environment and core wheel verification, then load virtualgpu._core from wheel.
     def _verify_env_before():
+        # Load only stdlib-only geometry modules after authority and before setting wheel sys.path.
+        _load_post_auth_modules()
         expectation, interpreter_sha = _load_geometry_toolchain_expectation(authority.expectation)
         env = deployment["environment"]
         if type(env) is not dict or set(env) != GEOMETRY_ENVIRONMENT_KEYS:
@@ -1827,8 +1433,6 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
             expectation, interpreter_sha, interpreter_path, actual_stdlib, env["standard_library"]
         )
 
-        # Load only stdlib-only geometry modules after authority and before setting wheel sys.path.
-        _load_post_auth_modules()
         tag_blobs = authority.extra["tag_blobs"]
         allowed_paths = _GEOMETRY_REVIEWED_CLOSURE | {
             rel for rel in tag_blobs if rel.startswith("python/virtualgpu/")
@@ -1873,19 +1477,7 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
 
         # Pin bootstrap stdlib typing AND its io/re alias objects before loading any wheel.
         expected_typing_refs = _STDLIB_TYPING_REFS
-        expected_typing, expected_typing_io, expected_typing_re = expected_typing_refs
-        if (
-            sys.modules.get("typing") is not expected_typing
-            or expected_typing_io is None
-            or expected_typing_re is None
-            or getattr(expected_typing, "io", None) is not expected_typing_io
-            or getattr(expected_typing, "re", None) is not expected_typing_re
-            or ("typing.io" in sys.modules and sys.modules["typing.io"] is not expected_typing_io)
-            or ("typing.re" in sys.modules and sys.modules["typing.re"] is not expected_typing_re)
-        ):
-            raise ValueError(
-                "Stdlib typing or its io/re aliases were altered before loading wheels"
-            )
+        _verify_bootstrap_typing_refs(expected_typing_refs)
 
         # Set exact approved sys.path and load virtualgpu._core from the verified formal wheel.
         sys.path[:] = list(env["import_paths"])
