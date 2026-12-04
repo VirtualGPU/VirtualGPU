@@ -122,6 +122,11 @@ SPEC_V03_TAG_REF = "refs/tags/v0.3-final"
 SPEC_K15_V02_TAG_REF = "refs/tags/v0.2-final"
 SPEC_K15_V02_TAG_OBJECT = "ea2ced7e13023f528b859e7ad8860f9373d773e8"
 SPEC_K15_V02_TAG_COMMIT = "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a"
+SPEC_K15_FREEZE_AMENDMENT_BLOB = "f655ed69fc8b01d42d1e1b02773b55a33ca76b74"
+SPEC_K15_FREEZE_AMENDMENT_INTRO = "6d007ac5074c79e7bdf8b6ee1e988867d38943c8"
+SPEC_HISTORICAL_OLD_GB10_PROFILE_SHA256 = (
+    "6f4c9340e206cc60d05e7557a5acdffd2610e6778ac360ccc22faeb61bc542a1"
+)
 SPEC_HISTORICAL_INPUTS_SHA256 = "e0128ad31f379973ea23bc06572dd1040bf4a348670bae1c04ee05dffd26c79b"
 SPEC_SCOPE_REGISTRATION_PATH = "validation/v03-training-profile-amendment.md"
 SPEC_SCOPE_REGISTRATION_COMMIT = "df3bb765aa50a23d767a5d4ea985d182c584ddd7"
@@ -14392,3 +14397,70 @@ def test_decisions34_libraries_declaration_rules():
             entry.validate_fit_environment_expectation(env)["libraries"]["openblas"]["member"]
             == ok_edge
         )
+
+
+def test_pinned_historical_git_and_profile_constants_match_registered_literals():
+    """Protect all 6 pinned Git/profile constants even in depth-1 shallow CI checkouts."""
+    assert entry.K15_V02_TAG_OBJECT == SPEC_K15_V02_TAG_OBJECT
+    assert entry.K15_V02_TAG_COMMIT == SPEC_K15_V02_TAG_COMMIT
+    assert entry.SCOPE_REGISTRATION_COMMIT == SPEC_SCOPE_REGISTRATION_COMMIT
+    assert entry.K15_FREEZE_AMENDMENT_BLOB == SPEC_K15_FREEZE_AMENDMENT_BLOB
+    assert entry.K15_FREEZE_AMENDMENT_INTRO == SPEC_K15_FREEZE_AMENDMENT_INTRO
+    assert (
+        entry.HISTORICAL_OLD_PROFILE_SHAS["profiles/gb10.json"]
+        == SPEC_HISTORICAL_OLD_GB10_PROFILE_SHA256
+    )
+
+
+def test_pinned_historical_constants_match_full_repo_history():
+    """When running in a non-shallow repository, verify all 6 pinned constants against real Git history."""
+    is_shallow = _git(REPO_ROOT, "rev-parse", "--is-shallow-repository")
+    if is_shallow == "true":
+        pytest.skip("shallow repository checkout does not contain full v0.2-final history")
+
+    assert (
+        _git(REPO_ROOT, "rev-parse", "--verify", SPEC_K15_V02_TAG_REF) == entry.K15_V02_TAG_OBJECT
+    )
+    assert (
+        _git(REPO_ROOT, "rev-parse", "--verify", f"{SPEC_K15_V02_TAG_REF}^{{commit}}")
+        == entry.K15_V02_TAG_COMMIT
+    )
+    assert (
+        _git(
+            REPO_ROOT,
+            "log",
+            "--first-parent",
+            "--diff-filter=A",
+            "--format=%H",
+            "--",
+            SPEC_SCOPE_REGISTRATION_PATH,
+        )
+        == entry.SCOPE_REGISTRATION_COMMIT
+    )
+    assert (
+        _git(REPO_ROOT, "rev-parse", f"HEAD:{entry.K15_FREEZE_AMENDMENT_PATH}")
+        == entry.K15_FREEZE_AMENDMENT_BLOB
+    )
+    assert (
+        _git(
+            REPO_ROOT,
+            "log",
+            "--first-parent",
+            "--diff-filter=A",
+            "--format=%H",
+            "--",
+            entry.K15_FREEZE_AMENDMENT_PATH,
+        )
+        == entry.K15_FREEZE_AMENDMENT_INTRO
+    )
+    old_gb10_proc = subprocess.run(
+        [REAL_GIT, "-C", str(REPO_ROOT), "show", f"{entry.K15_V02_TAG_COMMIT}:profiles/gb10.json"],
+        check=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        timeout=10.0,
+    )
+    assert (
+        hashlib.sha256(old_gb10_proc.stdout).hexdigest()
+        == entry.HISTORICAL_OLD_PROFILE_SHAS["profiles/gb10.json"]
+    )
