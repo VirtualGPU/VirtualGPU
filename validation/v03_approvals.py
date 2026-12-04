@@ -1985,16 +1985,26 @@ def _read_outputs(directory, names):
     return contents, references
 
 
-def publish_index(root, stage, marker):
+def publish_index(root, stage, marker, expected):
     """Publish the completion index last, after every fixed output of the stage is synced.
 
-    The marker is read once and validated in full before anything is published. The
-    index repeats its identity, authorization and deployment digest and lists the
-    marker and the fixed outputs by name and SHA-256. Returns the index ref.
+    ``expected`` maps every fixed output name of the stage to the SHA-256 of the bytes
+    that the entry checked and published. The marker and the outputs are read once
+    here. The marker is validated in full, and every output must have its expected
+    digest: a file that was replaced since the entry checked it is refused, and no
+    index is written. The index repeats the marker's identity, authorization and
+    deployment digest and lists the marker and the fixed outputs by name and the
+    SHA-256 of that one reading. Returns the index ref.
     """
     _require_root(root, "public_output")
     if stage not in STAGES:
         raise AuthorityError("Index: unknown stage")
+    if (
+        type(expected) is not dict
+        or set(expected) != set(STAGE_OUTPUTS[stage])
+        or not all(_is(DIGEST, value) for value in expected.values())
+    ):
+        raise AuthorityError("Index: expected the SHA-256 of every fixed output of the stage")
     _exact(marker, ("path", "sha256"), "Index marker")
     if type(marker["path"]) is not str or not marker["path"].startswith(f".v03-{stage}-"):
         raise AuthorityError("Index: the attempt marker belongs to another attempt")
@@ -2005,6 +2015,10 @@ def publish_index(root, stage, marker):
         or _sha256(contents[marker["path"]]) != marker["sha256"]
     ):
         raise AuthorityError("Index: the attempt marker belongs to another attempt")
+    # What is listed is what was read here, and it is what the entry checked.
+    read = {row["path"]: row["sha256"] for row in references if row["path"] != marker["path"]}
+    if read != expected:
+        raise AuthorityError("Index: a stage output differs from the bytes its entry published")
     if stage == "geometry":
         # The forecast index in this root now must be the one the geometry marker names,
         # under the same authorization and identity.
