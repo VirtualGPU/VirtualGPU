@@ -1072,3 +1072,26 @@ def test_file_name_rule_is_the_one_the_readers_apply(tmp_path, name):
 @pytest.mark.parametrize("value", (None, b"result.json", 1, ["result.json"], ("result.json",)))
 def test_file_name_rule_accepts_text_only(value):
     assert artifacts.file_name(value) is False
+
+
+@pytest.mark.parametrize("write", ("create_exclusive", "publish_exclusive"))
+@pytest.mark.parametrize("name", (".", "..", "", "with space", "-leading", "a/b", None))
+def test_writers_refuse_the_names_that_the_readers_refuse(tmp_path, monkeypatch, write, name):
+    """One rule on both sides: a dot component is no more written than it is read."""
+    assert artifacts.file_name(name) is False
+    descriptor, looked_up, real = artifacts.open_directory(str(tmp_path)), [], os.stat
+
+    def stat(path, **options):
+        if options.get("dir_fd") == descriptor:
+            looked_up.append(path)
+        return real(path, **options)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(artifacts.os, "stat", stat)
+            with pytest.raises(ValueError, match="^A file name is not written canonically$"):
+                getattr(artifacts, write)(descriptor, name, b"content\n")
+    finally:
+        os.close(descriptor)
+    # Refused for the name alone: it was not looked up, and nothing was written.
+    assert looked_up == [] and os.listdir(tmp_path) == []

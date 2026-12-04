@@ -475,7 +475,7 @@ def _write_new(directory, name, raw):
 
 
 def _require_absent(directory, name):
-    if type(name) is not str or not NAME.fullmatch(name):
+    if not file_name(name):
         raise ValueError("A file name is not written canonically")
     try:
         os.stat(name, dir_fd=directory, follow_symlinks=False)
