@@ -897,13 +897,16 @@ _REQUIRED_FIT_LIBRARY_ROLES = frozenset({"libm", "numpy_core", "numpy_linalg", "
 
 
 def _validate_fit_wheel_member(member):
-    """Validate a tagged fit-environment wheel member path matching producer _wheel_member (DECISIONS-34)."""
+    """Validate a tagged fit-environment wheel member path matching producer _wheel_member (DECISIONS-34 & 38)."""
     if type(member) is not str:
         raise ValueError("Noncanonical wheel member")
     _toolchain_member_name(member)
     top = PurePosixPath(member).parts[0]
-    if top == "validation" or top.split(".")[0] == "validation":
+    top_base = top.partition(".")[0]
+    if top == "validation" or top_base == "validation":
         raise ValueError("Fit environment wheel member may not shadow repository validation")
+    if top_base in ("sitecustomize", "usercustomize"):
+        raise ValueError("Fit environment wheel member names a startup module")
     return member
 
 

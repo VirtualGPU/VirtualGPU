@@ -5795,20 +5795,27 @@ def test_decisions_34_fit_libraries_role_names_and_member_parity():
         "sha256": "6" * 64,
     }
 
-    # Positive role names & non-shadowing member prefix.
+    # Positive role names, non-shadowing prefixes, and DECISIONS-38 producer edge cases.
     for ok_role in ("a", "lib_2", "numpy_random_2"):
         raw_ok, sha_ok = make_raw({**base_libs, ok_role: valid_pin})
         assert diag._load_fit_dependency_wheel_pins(raw_ok, sha_ok) == {}
-    non_shadow = {
-        **base_libs,
-        "extra_role": {
-            "distribution": "numpy",
-            "member": "validation_helper/openblas.so",
-            "sha256": "6" * 64,
-        },
-    }
-    raw_ns, sha_ns = make_raw(non_shadow)
-    assert diag._load_fit_dependency_wheel_pins(raw_ns, sha_ns) == {}
+    for ok_member in (
+        "validation_helper/openblas.so",
+        "numpy/sitecustomize.so",
+        "numpy/.pth",
+        "sitecustomize_helper/lib.so",
+        "usercustomize_helper/lib.so",
+    ):
+        ok_libs = {
+            **base_libs,
+            "extra_role": {
+                "distribution": "numpy",
+                "member": ok_member,
+                "sha256": "6" * 64,
+            },
+        }
+        raw_ns, sha_ns = make_raw(ok_libs)
+        assert diag._load_fit_dependency_wheel_pins(raw_ns, sha_ns) == {}
 
     # Negative role names (DECISIONS-34 item 1).
     for bad_role in (
@@ -5840,12 +5847,20 @@ def test_decisions_34_fit_libraries_role_names_and_member_parity():
         with pytest.raises(ValueError, match="library role is invalid"):
             diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
 
-    # Negative members (DECISIONS-34 item 3: producer _wheel_member literal rule + top-level validation).
+    # Negative members (DECISIONS-34 & DECISIONS-38: producer _wheel_member + top-level validation/startup).
     for bad_member in (
         "validation/openblas.so",
         "validation.openblas.so",
         "validation.py",
         "validation",
+        "sitecustomize",
+        "sitecustomize.py",
+        "sitecustomize.so",
+        "sitecustomize/__init__.py",
+        "usercustomize",
+        "usercustomize.py",
+        "usercustomize.so",
+        "usercustomize/__init__.py",
         "numpy/startup.pth",
         "numpy.data/openblas.so",
         "__pycache__/openblas.pyc",
@@ -5890,6 +5905,28 @@ def test_decisions_34_fit_libraries_role_names_and_member_parity():
                 "openblas": {
                     "distribution": "numpy",
                     "member": "validation.openblas.so",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+        (
+            "sitecustomize_so_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "sitecustomize.so",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+        (
+            "usercustomize_pkg_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "usercustomize/__init__.py",
                     "sha256": "5" * 64,
                 },
             },
