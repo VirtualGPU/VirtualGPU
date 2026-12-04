@@ -1711,6 +1711,16 @@ def load_deployment(path, stage, expected_sha256, checkout):
         raise AuthorityError("Deployment: the evidence root must be outside the public root")
     if _inside(path, roots[0]):
         raise AuthorityError("Deployment: the record must be outside the public root")
+    # Every input root is apart from the outputs, the checkout and the other input roots,
+    # in both directions. Compared as written, before any of them is opened.
+    apart = [*roots, checkout]
+    for source in inputs.values():
+        if any(_inside(source["path"], other) or _inside(other, source["path"]) for other in apart):
+            raise AuthorityError(
+                "Deployment: an input root must be apart from the outputs, the checkout "
+                "and the other input roots"
+            )
+        apart.append(source["path"])
     return record
 
 

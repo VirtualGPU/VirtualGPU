@@ -5170,6 +5170,74 @@ def test_deployment_file_must_be_private_canonical_and_outside_the_roots(deploye
         approvals.load_deployment(str(alias / Path(path).name), "forecast", sha, checkout)
 
 
+# Input roots stay apart from the outputs, the checkout and each other.
+
+APART = (
+    "^Deployment: an input root must be apart from the outputs, the checkout "
+    "and the other input roots$"
+)
+INPUT_ROOT_CASES = [
+    (stage, role, other, relation)
+    for stage, roles in (
+        ("matrix", sorted(approvals.INPUT_ROLES["matrix"])),
+        ("fit", ["historical_ir"]),
+        ("forecast", ["aot"]),
+    )
+    for role in roles
+    for other in ("public", "evidence", "checkout", "input")
+    for relation in ("equal", "inside", "contains", "beside")
+    if (stage, other) != ("forecast", "input")
+]
+
+
+@pytest.mark.parametrize(("stage", "role", "other", "relation"), INPUT_ROOT_CASES)
+def test_input_root_must_be_apart_from_every_other_root(
+    deployed, monkeypatch, stage, role, other, relation
+):
+    """Each input root against each other root, in both directions, before anything is opened."""
+    write, _, _, base = deployed
+    # Every root has a parent of its own, so that a parent contains exactly one of them.
+    places = {name: base / "apart" / name / "root" for name in ("public", "evidence", "checkout")}
+    for place in places.values():
+        place.mkdir(parents=True)
+    identities = {
+        name: {
+            "path": str(places[name]),
+            "root_id_sha256": approvals.provision_root(str(places[name]), purpose),
+        }
+        for name, purpose in (("public", "public_output"), ("evidence", "private_evidence"))
+    }
+    inputs = {name: base / "apart" / name / "root" for name in approvals.INPUT_ROLES[stage]}
+    target = places[other] if other != "input" else next(inputs[n] for n in inputs if n != role)
+    inputs[role] = {
+        "equal": target,
+        "inside": target / "deeper",
+        "contains": target.parent,
+        "beside": target.parent / (target.name + "-2"),
+    }[relation]
+    path, sha, record = write(
+        stage,
+        output_root=identities["public"],
+        private_evidence_root=identities["evidence"],
+        checkout=str(places["checkout"]),
+        input_roots={name: {"path": str(place)} for name, place in inputs.items()},
+    )
+    # Nothing of this module opens a directory while the record is judged.
+    opened = []
+    monkeypatch.setattr(approvals, "open_directory", opened.append)
+
+    def load():
+        return approvals.load_deployment(path, stage, sha, str(places["checkout"]))
+
+    if relation == "beside":
+        # A name that only begins with the other one is a different directory.
+        assert load() == record
+    else:
+        with pytest.raises(approvals.AuthorityError, match=APART):
+            load()
+    assert opened == []
+
+
 @pytest.mark.parametrize(
     "name",
     (
