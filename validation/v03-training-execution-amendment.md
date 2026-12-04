@@ -11,7 +11,7 @@ separate from approval of this registration. This text records the
 and the [December 3 choice for failure reasons](https://github.com/VirtualGPU/VirtualGPU/issues/27#issuecomment-7385333998).
 Both owners approved the complete registration:
 [LukeGus](https://github.com/VirtualGPU/VirtualGPU/pull/96#pullrequestreview-6191752815)
-and ZacharyZcR (link pending).
+and [ZacharyZcR](https://github.com/VirtualGPU/VirtualGPU/pull/96#issuecomment-7418891762).
 
 Introduce this file once on the first-parent history of main using
 the path-state rule below and keep its bytes unchanged after merge.
