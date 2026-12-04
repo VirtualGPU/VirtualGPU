@@ -33,6 +33,71 @@ from validation import v03_check_fit as entry
 from validation import v03_fit_checker as checker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _rmtree_force(path: Path) -> None:
+    def _onexc(func, p: str, _exc: BaseException) -> None:
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+        except OSError:
+            pass
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+        func(p)
+
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path, onexc=_onexc)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_test_tmp_path(request: pytest.FixtureRequest):
+    tp: Path | None = (
+        request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
+    )
+    yield
+    if tp is not None and tp.is_dir():
+        for child in list(tp.iterdir()):
+            _rmtree_force(child)
+
+
+def _spec_env_libraries(libm_sha: str | None = None, **extra: object) -> dict[str, object]:
+    out: dict[str, object] = {
+        "libm": NO_SYMLINK_PROBE["libm_sha256"] if libm_sha is None else libm_sha,
+        "numpy_core": {
+            "distribution": "numpy",
+            "member": "numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "3" * 64,
+        },
+        "numpy_linalg": {
+            "distribution": "numpy",
+            "member": "numpy/linalg/_umath_linalg.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "4" * 64,
+        },
+        "openblas": {
+            "distribution": "numpy",
+            "member": "numpy.libs/libscipy_openblas64_.so",
+            "sha256": "5" * 64,
+        },
+    }
+    out.update(extra)
+    return out
+
+
+def _spec_dep_libraries(libm_path: str | None = None, **extra: str) -> dict[str, str]:
+    out: dict[str, str] = {
+        "libm": NO_SYMLINK_PROBE["libm"] if libm_path is None else libm_path,
+        "numpy_core": "/tmp/np_root/numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so",
+        "numpy_linalg": "/tmp/np_root/numpy/linalg/_umath_linalg.cpython-312-x86_64-linux-gnu.so",
+        "openblas": "/tmp/np_root/numpy.libs/libscipy_openblas64_.so",
+    }
+    out.update(extra)
+    return out
+
+
 REAL_GIT = "/usr/bin/git"
 REAL_GIT_SHA256 = hashlib.sha256(Path(REAL_GIT).read_bytes()).hexdigest()
 NO_SYMLINK_PYTHON = os.path.realpath(sys.executable)
@@ -849,7 +914,7 @@ def test_checker_environment_verification_positive_and_counterexamples(
             "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "libraries": _spec_env_libraries(),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -878,7 +943,7 @@ def test_checker_environment_verification_positive_and_counterexamples(
     cur_dep = {
         "runtime": {
             "interpreter": cur_exe,
-            "libraries": {"libm": cur_libm_path},
+            "libraries": _spec_dep_libraries(cur_libm_path),
             "dependency_wheels": [],
         }
     }
@@ -1494,7 +1559,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
             "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "libraries": _spec_env_libraries(),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -1557,7 +1622,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path) -> dict[str, object]:
                     "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
                 },
                 "dependency_wheels": [],
-                "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+                "libraries": _spec_dep_libraries(),
                 "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
                 "import_paths": producer_import_paths,
                 "expectation": str(tmp_path / SPEC_PRIVATE_RUNTIME_FILENAME),
@@ -2191,7 +2256,7 @@ def test_rb1_wheel_root_site_packages_and_wheel_member_name_rules(tmp_path: Path
             "modules": [["virtualgpu", "virtualgpu/-helper@1.py"]],
         },
         "dependency_wheels": [],
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        "libraries": _spec_dep_libraries(),
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
         "import_paths": [*NO_SYMLINK_PROBE["sys_path"], str(d_np_sp), str(d_fw_sp), str(d_repo)],
         "expectation": str(tmp_path / SPEC_PRIVATE_RUNTIME_FILENAME),
@@ -2208,14 +2273,13 @@ def test_rb1_wheel_root_site_packages_and_wheel_member_name_rules(tmp_path: Path
             "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {
-            "libm": NO_SYMLINK_PROBE["libm_sha256"],
-            "openblas": {
+        "libraries": _spec_env_libraries(
+            openblas={
                 "distribution": "numpy",
                 "member": "numpy.libs/libscipy_openblas64_@1.so",
                 "sha256": "3" * 64,
             },
-        },
+        ),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -2761,7 +2825,7 @@ def test_im04_and_im05_proc_self_exe_and_maps_dev_ino_mismatch_rejected(
             "executable_sha256": cur_py_sha,
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "libraries": _spec_env_libraries(),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -2769,7 +2833,7 @@ def test_im04_and_im05_proc_self_exe_and_maps_dev_ino_mismatch_rejected(
     cur_dep = {
         "runtime": {
             "interpreter": cur_exe,
-            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "libraries": _spec_dep_libraries(),
             "dependency_wheels": [],
         }
     }
@@ -2829,6 +2893,7 @@ def test_im08_and_im09_auth_stage_order_and_identity_mismatch_rejected(tmp_path:
             entry.load_verified_authorizations(rd1, up_to_stage="fit")
 
     # IM09: fit.json Identity differs from matrix.json Identity
+    _rmtree_force(tmp_path / "im08")
     ctx2 = _build_end_to_end_temp_repo(tmp_path / "im09")
     r2: Path = ctx2["repo"]  # type: ignore[assignment]
     _git(r2, "checkout", "main")
@@ -3183,6 +3248,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
             entry.load_verified_authorizations(rd7, up_to_stage="matrix")
 
     # K09: registration bytes in tag differ from main addition (r_intro IS ancestor of side tag)
+    _rmtree_force(tmp_path / "k07")
     ctx9 = _build_end_to_end_temp_repo(tmp_path / "k09")
     r9: Path = ctx9["repo"]  # type: ignore[assignment]
     _git(r9, "checkout", "main")
@@ -3213,6 +3279,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
             entry.load_verified_authorizations(rd9, up_to_stage="matrix")
 
     # K10: Identity execution registration commit disagrees with main introduction commit
+    _rmtree_force(tmp_path / "k09")
     ctx10 = _build_end_to_end_temp_repo(tmp_path / "k10")
     r10: Path = ctx10["repo"]  # type: ignore[assignment]
     _git(r10, "checkout", "main")
@@ -3227,6 +3294,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
             entry.load_verified_authorizations(rd10, up_to_stage="matrix")
 
     # K36: tagged profile blob SHA-256 mismatch rejected
+    _rmtree_force(tmp_path / "k10")
     ctx36 = _build_end_to_end_temp_repo(tmp_path / "k36")
     r36: Path = ctx36["repo"]  # type: ignore[assignment]
     _git(r36, "checkout", "main")
@@ -3809,14 +3877,13 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
             "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {
-            "libm": NO_SYMLINK_PROBE["libm_sha256"],
-            "openblas": {
+        "libraries": _spec_env_libraries(
+            openblas={
                 "distribution": "numpy",
                 "member": "numpy.libs/lib.so",
                 "sha256": "3" * 64,
             },
-        },
+        ),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -3828,7 +3895,7 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
         (lambda e: e["git"].__setitem__("executable", "/bin/git"), "invalid GitPin"),
         (lambda e: e["numpy"].__setitem__("version", ""), "expected non-empty str"),
         (lambda e: e["numpy"].__setitem__("wheel_sha256", "bad"), "invalid sha256"),
-        (lambda e: e.__setitem__("libraries", {}), "must be object containing 'libm'"),
+        (lambda e: e.__setitem__("libraries", {}), "must be object containing required roles"),
         (lambda e: e["libraries"].__setitem__("libm", "bad"), "invalid sha256"),
         (
             lambda e: e["libraries"].__setitem__(
@@ -3860,11 +3927,11 @@ def test_ex_env_expectation_and_checker_env_guards(monkeypatch: pytest.MonkeyPat
     cur_env = copy.deepcopy(base_env)
     cur_env["python"]["version"] = platform.python_version()
     cur_env["python"]["executable_sha256"] = hashlib.sha256(Path(cur_exe).read_bytes()).hexdigest()
-    cur_env["libraries"] = {"libm": NO_SYMLINK_PROBE["libm_sha256"]}
+    cur_env["libraries"] = _spec_env_libraries()
     cur_dep = {
         "runtime": {
             "interpreter": cur_exe,
-            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "libraries": _spec_dep_libraries(),
             "dependency_wheels": [],
         }
     }
@@ -4646,7 +4713,7 @@ def test_ex_remaining_nonredundant_guards(tmp_path: Path, monkeypatch: pytest.Mo
             "executable_sha256": hashlib.sha256(Path(cur_exe).read_bytes()).hexdigest(),
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "libraries": _spec_env_libraries(),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -4654,7 +4721,7 @@ def test_ex_remaining_nonredundant_guards(tmp_path: Path, monkeypatch: pytest.Mo
     cur_dep = {
         "runtime": {
             "interpreter": cur_exe,
-            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "libraries": _spec_dep_libraries(),
             "dependency_wheels": [],
         }
     }
@@ -5094,7 +5161,7 @@ def test_decisions29_dependency_wheels_and_import_paths(
                 "root": str(dep_b),
             },
         ],
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        "libraries": _spec_dep_libraries(),
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
         "import_paths": [
             *NO_SYMLINK_PROBE["sys_path"],
@@ -5150,7 +5217,7 @@ def test_decisions29_dependency_wheels_and_import_paths(
                 "dependency_wheels",
                 [{"distribution": "", "wheel": str(tmp_path / "a.whl"), "root": str(dep_a)}],
             ),
-            "expected non-empty str",
+            "invalid PEP 508 distribution name",
         ),
         (
             lambda r: r.__setitem__(
@@ -5491,7 +5558,7 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
                 "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
             },
             "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-            "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+            "libraries": _spec_env_libraries(),
             "dependency_wheels": [],
             "openblas_version": "0.3.34.237.2",
             "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -5499,7 +5566,7 @@ def test_b1_fault_injection_31_oserror_and_io_guards(
         dep = {
             "runtime": {
                 "interpreter": NO_SYMLINK_PYTHON,
-                "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+                "libraries": _spec_dep_libraries(),
                 "dependency_wheels": [],
             }
         }
@@ -5949,10 +6016,9 @@ def test_b2_all_bare_check_callsites(tmp_path: Path, monkeypatch: pytest.MonkeyP
             "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {
-            "libm": NO_SYMLINK_PROBE["libm_sha256"],
-            "openblas": {"distribution": "numpy", "member": "../outside.so", "sha256": "3" * 64},
-        },
+        "libraries": _spec_env_libraries(
+            openblas={"distribution": "numpy", "member": "../outside.so", "sha256": "3" * 64},
+        ),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -6384,14 +6450,13 @@ def test_b2_assigned_callsites_and_exact_keys(
             "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
         },
         "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-        "libraries": {
-            "libm": NO_SYMLINK_PROBE["libm_sha256"],
-            "openblas": {
+        "libraries": _spec_env_libraries(
+            openblas={
                 "distribution": "numpy",
                 "member": "numpy.libs/libopenblas.so",
                 "sha256": "3" * 64,
             },
-        },
+        ),
         "dependency_wheels": [],
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
@@ -6416,7 +6481,7 @@ def test_b2_assigned_callsites_and_exact_keys(
             {
                 "runtime": {
                     "interpreter": NO_SYMLINK_PYTHON,
-                    "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+                    "libraries": _spec_dep_libraries(),
                 }
             },
         )
@@ -6607,7 +6672,7 @@ def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
                 ],
             },
         ],
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "libraries": _spec_env_libraries(),
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -6621,7 +6686,7 @@ def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
         (lambda e: e["dependency_wheels"][0].__setitem__("extra", 1), "exact schema"),
         (
             lambda e: e["dependency_wheels"][0].__setitem__("distribution", ""),
-            "expected non-empty str",
+            "invalid PEP 508 distribution name",
         ),
         (lambda e: e["dependency_wheels"][0].__setitem__("version", ""), "expected non-empty str"),
         (lambda e: e["dependency_wheels"][0].__setitem__("wheel_sha256", "bad"), "invalid sha256"),
@@ -6660,7 +6725,7 @@ def test_decisions29_v3_dependency_wheels_distribution_and_env_expectation(
     cur_dep = {
         "runtime": {
             "interpreter": NO_SYMLINK_PYTHON,
-            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "libraries": _spec_dep_libraries(),
             "dependency_wheels": [
                 {"distribution": "jsonschema", "wheel": "/tmp/j.whl", "root": "/tmp/a_root"},
                 {"distribution": "attrs", "wheel": "/tmp/a.whl", "root": "/tmp/b_root"},
@@ -6778,7 +6843,7 @@ def test_r4_b1_a548_f264_and_decisions29c_wheel_disjointness(
                 "root": "/tmp/d29c/root30",
             },
         ],
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        "libraries": _spec_dep_libraries(),
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
         "import_paths": [
             *NO_SYMLINK_PROBE["sys_path"],
@@ -6922,7 +6987,7 @@ def test_decisions29d_dependency_names_pep503_and_roles(
                 ],
             },
         ],
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm_sha256"]},
+        "libraries": _spec_env_libraries(),
         "openblas_version": "0.3.34.237.2",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
     }
@@ -7031,7 +7096,7 @@ def test_decisions29d_dependency_names_pep503_and_roles(
                 "root": "/tmp/d29d/b_root",
             },
         ],
-        "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+        "libraries": _spec_dep_libraries(),
         "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
         "import_paths": [
             *NO_SYMLINK_PROBE["sys_path"],
@@ -7069,7 +7134,7 @@ def test_decisions29d_dependency_names_pep503_and_roles(
     dep_exact = {
         "runtime": {
             "interpreter": NO_SYMLINK_PYTHON,
-            "libraries": {"libm": NO_SYMLINK_PROBE["libm"]},
+            "libraries": _spec_dep_libraries(),
             "dependency_wheels": copy.deepcopy(rt_ok["dependency_wheels"]),
         }
     }
@@ -7081,3 +7146,282 @@ def test_decisions29d_dependency_names_pep503_and_roles(
         dep_norm_only["runtime"]["dependency_wheels"][0]["distribution"] = "rpds-py"
         with pytest.raises(entry.CheckError, match="distribution set disagrees"):
             entry.observe_and_verify_checker_environment(env_ok, dep_norm_only)
+
+
+def test_decisions32_pep508_names_and_required_library_roles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DECISIONS-32 item 2: PEP 508 ASCII distribution names & 4 required library roles."""
+    env_base = {
+        "git": {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256},
+        "python": {
+            "implementation": "cpython",
+            "version": platform.python_version(),
+            "executable_sha256": NO_SYMLINK_PYTHON_SHA256,
+        },
+        "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+        "dependency_wheels": [
+            {"distribution": "a", "version": "1.0", "wheel_sha256": "a" * 64, "roles": []},
+            {
+                "distribution": "jsonschema-specifications",
+                "version": "2024.10.1",
+                "wheel_sha256": "b" * 64,
+                "roles": [],
+            },
+            {
+                "distribution": "rpds_py.1",
+                "version": "0.21.0",
+                "wheel_sha256": "c" * 64,
+                "roles": [],
+            },
+        ],
+        "libraries": _spec_env_libraries(),
+        "dependency_wheels_unused": None,
+        "openblas_version": "0.3.34.237.2",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+    }
+    env_base.pop("dependency_wheels_unused")
+    # Positive: 4 required library roles and valid PEP 508 names (including single-char)
+    entry.validate_fit_environment_expectation(env_base)
+    # Positive: extra library role beyond the 4 required is accepted
+    env_extra_lib = copy.deepcopy(env_base)
+    env_extra_lib["libraries"]["extra_role"] = {
+        "distribution": "numpy",
+        "member": "numpy.libs/libextra.so",
+        "sha256": "6" * 64,
+    }
+    entry.validate_fit_environment_expectation(env_extra_lib)
+
+    # Positive: observe_and_verify_checker_environment succeeds while observing only libm locally
+    dep_ok = {
+        "runtime": {
+            "interpreter": NO_SYMLINK_PYTHON,
+            "libraries": _spec_dep_libraries(),
+            "dependency_wheels": [
+                {"distribution": "a", "wheel": "/tmp/d32/a.whl", "root": "/tmp/d32/a_root"},
+                {
+                    "distribution": "jsonschema-specifications",
+                    "wheel": "/tmp/d32/j.whl",
+                    "root": "/tmp/d32/b_root",
+                },
+                {
+                    "distribution": "rpds_py.1",
+                    "wheel": "/tmp/d32/r.whl",
+                    "root": "/tmp/d32/c_root",
+                },
+            ],
+        }
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "executable", NO_SYMLINK_PYTHON)
+        res = entry.observe_and_verify_checker_environment(env_base, dep_ok)
+        assert res["architecture"] == "x86_64"
+
+    # Negative: missing any of the 4 required library roles (including libm-only)
+    env_only_libm = copy.deepcopy(env_base)
+    env_only_libm["libraries"] = {"libm": NO_SYMLINK_PROBE["libm_sha256"]}
+    with pytest.raises(entry.CheckError, match="must be object containing required roles"):
+        entry.validate_fit_environment_expectation(env_only_libm)
+    for req_role in ("libm", "numpy_core", "numpy_linalg", "openblas"):
+        env_missing = copy.deepcopy(env_base)
+        del env_missing["libraries"][req_role]
+        with pytest.raises(entry.CheckError, match="must be object containing required roles"):
+            entry.validate_fit_environment_expectation(env_missing)
+
+    # Negative: invalid PEP 508 distribution names in BOTH tagged expectation and private runtime paths
+    rt_base = {
+        "interpreter": NO_SYMLINK_PYTHON,
+        "numpy_wheel": "/tmp/d32/np.whl",
+        "numpy_root": "/tmp/d32/np_root",
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "0.3.0",
+            "archive": "/tmp/d32/vgpu.whl",
+            "root": "/tmp/d32/fw_root",
+            "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
+        },
+        "dependency_wheels": [
+            {"distribution": "attrs", "wheel": "/tmp/d32/a.whl", "root": "/tmp/d32/a_root"},
+        ],
+        "libraries": _spec_dep_libraries(),
+        "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
+        "import_paths": [
+            *NO_SYMLINK_PROBE["sys_path"],
+            "/tmp/d32/np_root",
+            "/tmp/d32/fw_root",
+            "/tmp/d32/a_root",
+            "/tmp/d32/co",
+        ],
+        "expectation": f"/tmp/d32/{SPEC_PRIVATE_RUNTIME_FILENAME}",
+        "runtime_expectation_sha256": "4" * 64,
+    }
+    entry._validate_fit_runtime_paths(rt_base, label="rt")
+
+    bad_names = (
+        "",
+        "   ",
+        "foo bar",
+        "-foo",
+        "foo-",
+        "_foo",
+        "foo_",
+        ".foo",
+        "foo.",
+        "foo\n",
+        "café",
+        123,
+    )
+    for bad_name in bad_names:
+        be = copy.deepcopy(env_base)
+        be["dependency_wheels"] = [
+            {"distribution": bad_name, "version": "1.0", "wheel_sha256": "a" * 64, "roles": []}
+        ]
+        with pytest.raises(entry.CheckError, match="invalid PEP 508 distribution name"):
+            entry.validate_fit_environment_expectation(be)
+
+        br = copy.deepcopy(rt_base)
+        br["dependency_wheels"] = [
+            {"distribution": bad_name, "wheel": "/tmp/d32/a.whl", "root": "/tmp/d32/a_root"}
+        ]
+        with pytest.raises(entry.CheckError, match="invalid PEP 508 distribution name"):
+            entry._validate_fit_runtime_paths(br, label="rt")
+
+
+def test_decisions32a_input_roots_pairwise_disjointness(tmp_path: Path) -> None:
+    """DECISIONS-32A item 1: pairwise bidirectional lexical disjointness across stage input_roots."""
+    pub = tmp_path / "pub"
+    pub.mkdir()
+    priv = tmp_path / "priv"
+    priv.mkdir()
+    pub_rid = _write_canonical(
+        pub / SPEC_ROOT_ID_FILENAME,
+        {"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "public_output", "nonce": "a" * 32},
+    )
+    priv_rid = _write_canonical(
+        priv / SPEC_ROOT_ID_FILENAME,
+        {"schema": SPEC_ROOT_ID_SCHEMA, "purpose": "private_evidence", "nonce": "b" * 32},
+    )
+    checkout = str(tmp_path / "checkout")
+
+    def _make_dep(stage_name: str, hist_in: str, hist_ir: str, build_r: str) -> tuple[Path, str]:
+        dep_obj = {
+            "stage": stage_name,
+            "nonce": "c" * 32,
+            "output_root": {"path": str(pub), "root_id_sha256": pub_rid},
+            "private_evidence_root": {"path": str(priv), "root_id_sha256": priv_rid},
+            "checkout": checkout,
+            "input_roots": {
+                "historical_inputs": {"path": hist_in},
+                "historical_ir": {"path": hist_ir},
+                "build": {"path": build_r},
+            },
+            "runtime": {
+                "interpreter": NO_SYMLINK_PYTHON,
+                "numpy_wheel": f"{build_r}/numpy.whl",
+                "numpy_root": str(tmp_path / "np_root"),
+                "formal_wheel": {
+                    "distribution": "virtualgpu",
+                    "version": "0.3.0",
+                    "archive": f"{build_r}/virtualgpu-0.3.0.whl",
+                    "root": str(tmp_path / "fw_root"),
+                    "modules": [["virtualgpu", "virtualgpu/__init__.py"]],
+                },
+                "dependency_wheels": [],
+                "libraries": _spec_dep_libraries(),
+                "standard_library": {"roots": NO_SYMLINK_PROBE["roots"]},
+                "import_paths": [
+                    *NO_SYMLINK_PROBE["sys_path"],
+                    str(tmp_path / "np_root"),
+                    str(tmp_path / "fw_root"),
+                    checkout,
+                ],
+                "expectation": str(tmp_path / SPEC_PRIVATE_RUNTIME_FILENAME),
+                "runtime_expectation_sha256": "4" * 64,
+            },
+        }
+        dep_p = tmp_path / f"dep_{stage_name}" / f"v03-{stage_name}-deployment.json"
+        dep_sha = _write_canonical(dep_p, dep_obj)
+        return dep_p, dep_sha
+
+    # Positive: sibling names sharing a string prefix (/in, /in2, /in20) are disjoint
+    for stage_name in ("matrix", "fit"):
+        dp, dsha = _make_dep(stage_name, "/tmp/d32a/in", "/tmp/d32a/in2", "/tmp/d32a/in20")
+        rec, out_dir, priv_dir = entry.load_verified_checker_deployment(
+            str(dp),
+            expected_stage=stage_name,
+            expected_deployment_sha256=dsha,
+            expected_checkout=checkout,
+        )
+        assert rec["stage"] == stage_name
+        assert rec["input_roots"]["build"]["path"] == "/tmp/d32a/in20"
+        out_dir.close()
+        priv_dir.close()
+
+    # Negative: all 3 pairs x 3 overlap relations (equal, A inside B, B inside A) x both stages,
+    # decided lexically BEFORE opening any root (using nonexistent output_root/private_evidence_root).
+    bad_cases = (
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/a",
+            "/tmp/d32a/c",
+            "input_roots.historical_ir: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/a/sub",
+            "/tmp/d32a/c",
+            "input_roots.historical_ir: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a/sub",
+            "/tmp/d32a/a",
+            "/tmp/d32a/c",
+            "input_roots.historical_ir: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/a",
+            "input_roots.build: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/a/sub",
+            "input_roots.build: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a/sub",
+            "/tmp/d32a/b",
+            "/tmp/d32a/a",
+            "input_roots.build: must not overlap input_roots.historical_inputs",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/b",
+            "input_roots.build: must not overlap input_roots.historical_ir",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b",
+            "/tmp/d32a/b/sub",
+            "input_roots.build: must not overlap input_roots.historical_ir",
+        ),
+        (
+            "/tmp/d32a/a",
+            "/tmp/d32a/b/sub",
+            "/tmp/d32a/b",
+            "input_roots.build: must not overlap input_roots.historical_ir",
+        ),
+    )
+    for stage_name in ("matrix", "fit"):
+        for hist_in, hist_ir, build_r, expected_msg in bad_cases:
+            dp, dsha = _make_dep(stage_name, hist_in, hist_ir, build_r)
+            with pytest.raises(entry.CheckError, match=expected_msg):
+                entry.load_verified_checker_deployment(
+                    str(dp),
+                    expected_stage=stage_name,
+                    expected_deployment_sha256=dsha,
+                    expected_checkout=checkout,
+                )

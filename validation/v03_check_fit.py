@@ -890,7 +890,9 @@ def verify_git_pin(git_pin: Any) -> str:
 
 
 _PEP503_RUN_RE = re.compile(r"[-_.]+")
+_PEP508_NAME_RE = re.compile(r"\A(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])\Z", re.ASCII)
 _RESERVED_DEP_DIST_NORMS = frozenset({"numpy", "virtualgpu"})
+REQUIRED_ENV_LIBRARY_ROLES = frozenset({"libm", "numpy_core", "numpy_linalg", "openblas"})
 
 
 def _normalize_pep503_name(name: str) -> str:
@@ -945,9 +947,9 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
             frozenset({"distribution", "version", "wheel_sha256", "roles"}),
             label=f"environment_expectation.dependency_wheels[{idx}]",
         )
-        if type(dw["distribution"]) is not str or not dw["distribution"]:
+        if type(dw["distribution"]) is not str or _PEP508_NAME_RE.fullmatch(dw["distribution"]) is None:
             raise CheckError(
-                f"environment_expectation.dependency_wheels[{idx}].distribution: expected non-empty str"
+                f"environment_expectation.dependency_wheels[{idx}].distribution: invalid PEP 508 distribution name"
             )
         norm_dist = _normalize_pep503_name(dw["distribution"])
         if norm_dist in _RESERVED_DEP_DIST_NORMS:
@@ -1001,8 +1003,11 @@ def validate_fit_environment_expectation(obj: Any) -> dict[str, Any]:
         seen_norm_dists.add(norm_dist)
 
     libs = rec["libraries"]
-    if type(libs) is not dict or "libm" not in libs:
-        raise CheckError("environment_expectation.libraries: must be object containing 'libm'")
+    if type(libs) is not dict or not REQUIRED_ENV_LIBRARY_ROLES.issubset(libs.keys()):
+        raise CheckError(
+            "environment_expectation.libraries: must be object containing required roles "
+            "(libm, numpy_core, numpy_linalg, openblas)"
+        )
     if not is_sha256_hex(libs["libm"]):
         raise CheckError("environment_expectation.libraries.libm: invalid sha256")
     for role_name, role_val in libs.items():
@@ -3471,8 +3476,10 @@ def _validate_fit_runtime_paths(obj: Any, *, label: str) -> dict[str, Any]:
             frozenset({"distribution", "wheel", "root"}),
             label=f"{label}.dependency_wheels[{idx}]",
         )
-        if type(dw["distribution"]) is not str or not dw["distribution"]:
-            raise CheckError(f"{label}.dependency_wheels[{idx}].distribution: expected non-empty str")
+        if type(dw["distribution"]) is not str or _PEP508_NAME_RE.fullmatch(dw["distribution"]) is None:
+            raise CheckError(
+                f"{label}.dependency_wheels[{idx}].distribution: invalid PEP 508 distribution name"
+            )
         norm_dist = _normalize_pep503_name(dw["distribution"])
         if norm_dist in _RESERVED_DEP_DIST_NORMS:
             raise CheckError(
@@ -3625,6 +3632,7 @@ def load_verified_checker_deployment(
         frozenset({"historical_inputs", "historical_ir", "build"}),
         label=f"deployment.{expected_stage}.input_roots",
     )
+    input_root_items: list[tuple[str, str]] = []
     for role_name in ("historical_inputs", "historical_ir", "build"):
         sr = _validate_source_root(in_roots[role_name], label=f"deployment.input_roots.{role_name}")
         if _paths_overlap(sr["path"], expected_checkout):
@@ -3633,6 +3641,12 @@ def load_verified_checker_deployment(
             raise CheckError(f"deployment.input_roots.{role_name}: must not overlap output_root")
         if _paths_overlap(sr["path"], priv_id["path"]):
             raise CheckError(f"deployment.input_roots.{role_name}: must not overlap private_evidence_root")
+        for prev_role, prev_path in input_root_items:
+            if _paths_overlap(sr["path"], prev_path):
+                raise CheckError(
+                    f"deployment.input_roots.{role_name}: must not overlap input_roots.{prev_role}"
+                )
+        input_root_items.append((role_name, sr["path"]))
 
     rt = _validate_fit_runtime_paths(rec["runtime"], label=f"deployment.{expected_stage}.runtime")
 
