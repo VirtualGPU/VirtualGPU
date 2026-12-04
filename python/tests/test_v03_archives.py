@@ -9,6 +9,7 @@ from validation import v03_score
 from validation.holdout import sha256
 from validation.v02_inputs import DRAWS, SEED
 from validation.v02_score import CACHES, METHODS
+from validation.v03_artifacts import canonical_json
 from validation.v03_coverage import freeze_coverage
 from validation.v03_forecast_rows import SENSITIVITY_SCENARIOS
 from validation.v03_ldmatrix import transform_sha256
@@ -18,9 +19,19 @@ from validation.v03_toolchain import PUBLIC_ENVIRONMENT, toolchain_receipt
 REVISION = "1" * 40
 CODE = "2" * 40
 DIGEST = "3" * 64
-EXPECTATION = json.dumps(
+AUTH_DIGEST = "a" * 64
+DEPLOY_DIGEST = "b" * 64
+CORE_DIGEST = "c" * 64
+EXPECTED_RECEIPT_BINDINGS = {
+    "expected_authorization_sha256": AUTH_DIGEST,
+    "expected_deployment_sha256": DEPLOY_DIGEST,
+    "expected_core_wheel_sha256": CORE_DIGEST,
+}
+EXPECTATION = canonical_json(
     {
         "status": "prediction_toolchain_expected",
+        "core": {"dirty": False, "result_class": "formal"},
+        "git": {"executable": "/usr/bin/git", "sha256": DIGEST},
         "python": {"implementation": "cpython", "version": "3.12.3"},
         "startup_flags": {"isolated": True, "no_site": True, "dont_write_bytecode": True},
         "wheels": [{"distribution": "triton", "version": "3.9.0", "sha256": DIGEST}],
@@ -36,12 +47,12 @@ EXPECTATION = json.dumps(
         "native_files": [{"role": "interpreter", "sha256": DIGEST}],
         "environment": PUBLIC_ENVIRONMENT,
     }
-).encode()
+)
 
 
 def write_toolchain_receipt(root, freeze):
     """Publish the receipt that the forecast process writes for a matching toolchain."""
-    receipt = toolchain_receipt(EXPECTATION, b"private binding", DIGEST, freeze, DIGEST)
+    receipt = toolchain_receipt(EXPECTATION, DEPLOY_DIGEST, AUTH_DIGEST, freeze, CORE_DIGEST)
     (root / "toolchain.json").write_bytes(raw := json.dumps(receipt).encode())
     freeze["toolchain"] = {"path": "toolchain.json", "sha256": sha256(raw)}
     return receipt
@@ -263,6 +274,7 @@ def test_invalid_archives_stop_before_first_report_open(
             DIGEST,
             release,
             inputs,
+            **EXPECTED_RECEIPT_BINDINGS,
         )
     assert not list(tmp_path.glob(".v03-score-*"))
 
@@ -291,7 +303,16 @@ def test_run_uses_only_official_rows_and_rejects_second_output(
     monkeypatch.setattr(v03_score, "score_collection", score)
     result = tmp_path / "result.json"
     v03_score.run_scoring(
-        "main", tmp_path, tmp_path, result, freeze, DIGEST, DIGEST, release, inputs
+        "main",
+        tmp_path,
+        tmp_path,
+        result,
+        freeze,
+        DIGEST,
+        DIGEST,
+        release,
+        inputs,
+        **EXPECTED_RECEIPT_BINDINGS,
     )
     first_result = result.read_bytes()
     with pytest.raises(FileExistsError):
@@ -305,6 +326,7 @@ def test_run_uses_only_official_rows_and_rejects_second_output(
             DIGEST,
             release,
             inputs,
+            **EXPECTED_RECEIPT_BINDINGS,
         )
     assert result.read_bytes() == first_result
     assert json.loads(result.read_bytes())["devices"] == {"gb10": True, "rtx4070": True}
@@ -333,7 +355,16 @@ def test_control_failure_keeps_published_score_and_blocks_reentry(
     monkeypatch.setattr(v03_score, "ldmatrix_report", control)
     with pytest.raises(ValueError, match="injected control failure"):
         v03_score.run_scoring(
-            "main", tmp_path, tmp_path, result, freeze, DIGEST, DIGEST, release, inputs
+            "main",
+            tmp_path,
+            tmp_path,
+            result,
+            freeze,
+            DIGEST,
+            DIGEST,
+            release,
+            inputs,
+            **EXPECTED_RECEIPT_BINDINGS,
         )
     assert result.read_bytes() == unchanged["bytes"]
     with pytest.raises(FileExistsError):
@@ -347,6 +378,7 @@ def test_control_failure_keeps_published_score_and_blocks_reentry(
             DIGEST,
             release,
             inputs,
+            **EXPECTED_RECEIPT_BINDINGS,
         )
 
 
@@ -592,7 +624,14 @@ def test_produced_bundle_passes_the_archive_verifier(tmp_path, produced_freeze):
     assert official["core"]["compile_failed"]["stage"] == "capture_aot"
     assert official["neusight_style"]["over_limit"]["status"] == "unsupported"
     destination = tmp_path / "freeze.json"
-    publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+    publish_verified_freeze(
+        tmp_path,
+        destination,
+        freeze,
+        inputs,
+        release["inputs"],
+        **EXPECTED_RECEIPT_BINDINGS,
+    )
     assert json.loads(destination.read_bytes()) == freeze
     rows = json.loads((tmp_path / "geometry.json").read_bytes())["rows"]["gemm"]["fixture"]
     assert rows["compile_failed"]["warm"]["w1"] == {
@@ -646,7 +685,14 @@ def test_produced_bundle_with_changed_identity_or_reference_is_rejected(
         )
     destination = tmp_path / "freeze.json"
     with pytest.raises(ValueError) as caught:
-        publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+        publish_verified_freeze(
+            tmp_path,
+            destination,
+            freeze,
+            inputs,
+            release["inputs"],
+            **EXPECTED_RECEIPT_BINDINGS,
+        )
     assert str(caught.value) == error
     assert not destination.exists()
 
@@ -756,7 +802,16 @@ def test_sessions_from_one_source_commit_reach_scoring(
     monkeypatch.setattr(v03_score, "score_collection", score)
     result = tmp_path / "result.json"
     v03_score.run_scoring(
-        "main", tmp_path, aot_directory, result, freeze, DIGEST, DIGEST, release, inputs
+        "main",
+        tmp_path,
+        aot_directory,
+        result,
+        freeze,
+        DIGEST,
+        DIGEST,
+        release,
+        inputs,
+        **EXPECTED_RECEIPT_BINDINGS,
     )
     assert len(verified) == 1 and result.is_file()
 
@@ -792,7 +847,16 @@ def test_mixed_source_commits_stop_before_marker_and_reports(
     result = tmp_path / "result.json"
     with pytest.raises(ValueError, match="one valid source commit"):
         v03_score.run_scoring(
-            "main", tmp_path, aot_directory, result, freeze, DIGEST, DIGEST, release, inputs
+            "main",
+            tmp_path,
+            aot_directory,
+            result,
+            freeze,
+            DIGEST,
+            DIGEST,
+            release,
+            inputs,
+            **EXPECTED_RECEIPT_BINDINGS,
         )
     assert not list(tmp_path.glob(".v03-score-*")) and not result.exists()
     assert not list(tmp_path.glob("v03-control-*"))
@@ -847,6 +911,7 @@ def test_receipts_need_integer_sessions_and_attempts(
             DIGEST,
             release,
             inputs,
+            **EXPECTED_RECEIPT_BINDINGS,
         )
     assert not list(tmp_path.glob(".v03-score-*"))
 
@@ -890,6 +955,133 @@ def test_produced_bundle_with_fields_outside_its_role_is_rejected(
     write()
     destination = tmp_path / "freeze.json"
     with pytest.raises(ValueError) as caught:
-        publish_verified_freeze(tmp_path, destination, freeze, inputs, release["inputs"])
+        publish_verified_freeze(
+            tmp_path,
+            destination,
+            freeze,
+            inputs,
+            release["inputs"],
+            **EXPECTED_RECEIPT_BINDINGS,
+        )
     assert str(caught.value) == error
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("swap", ("authorization", "deployment", "core", "all-three"))
+def test_archive_verification_rejects_swapped_toolchain_receipt_bindings(
+    tmp_path, produced_freeze, swap
+):
+    from validation.v03_predict import publish_verified_freeze
+
+    inputs, release, freeze, _bundle, write = produced_freeze
+    write()
+    receipt = json.loads((tmp_path / "toolchain.json").read_bytes())
+    other = "9" * 64
+    if swap in ("authorization", "all-three"):
+        receipt["authorization_sha256"] = other
+    if swap in ("deployment", "all-three"):
+        receipt["deployment_sha256"] = other
+    if swap in ("core", "all-three"):
+        receipt["core_wheel_sha256"] = other
+    raw = json.dumps(receipt).encode()
+    (tmp_path / "toolchain.json").write_bytes(raw)
+    freeze["toolchain"]["sha256"] = sha256(raw)
+
+    destination = tmp_path / "freeze.json"
+    with pytest.raises(ValueError, match="differs from expected"):
+        publish_verified_freeze(
+            tmp_path,
+            destination,
+            freeze,
+            inputs,
+            release["inputs"],
+            **EXPECTED_RECEIPT_BINDINGS,
+        )
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "missing_kw",
+    (
+        "expected_authorization_sha256",
+        "expected_deployment_sha256",
+        "expected_core_wheel_sha256",
+    ),
+)
+def test_verify_archives_rejects_none_expected_receipt_sha(tmp_path, produced_freeze, missing_kw):
+    from validation.v03_archives import verify_archives
+    from validation.v03_score import CONTROL_IDS
+
+    inputs, release, freeze, _bundle, write = produced_freeze
+    write()
+    kwargs = dict(EXPECTED_RECEIPT_BINDINGS)
+    kwargs[missing_kw] = None
+    with pytest.raises(ValueError, match="SHA-256"):
+        verify_archives(tmp_path, freeze, inputs, release["inputs"], CONTROL_IDS, **kwargs)
+
+
+@pytest.mark.parametrize("swap", ("authorization", "deployment", "core", "all-three"))
+def test_run_scoring_rejects_swapped_toolchain_receipt_bindings(
+    tmp_path, monkeypatch, frozen_archives, swap
+):
+    inputs, release, freeze, _archives, write = frozen_archives
+    write()
+    receipt = json.loads((tmp_path / "toolchain.json").read_bytes())
+    other = "9" * 64
+    if swap in ("authorization", "all-three"):
+        receipt["authorization_sha256"] = other
+    if swap in ("deployment", "all-three"):
+        receipt["deployment_sha256"] = other
+    if swap in ("core", "all-three"):
+        receipt["core_wheel_sha256"] = other
+    raw = json.dumps(receipt).encode()
+    (tmp_path / "toolchain.json").write_bytes(raw)
+    freeze["toolchain"]["sha256"] = sha256(raw)
+
+    monkeypatch.setattr(v03_score, "verify_reports", lambda *a: pytest.fail("opened a report"))
+    with pytest.raises(ValueError, match="differs from expected"):
+        v03_score.run_scoring(
+            "main",
+            tmp_path,
+            tmp_path,
+            tmp_path / "result.json",
+            freeze,
+            DIGEST,
+            DIGEST,
+            release,
+            inputs,
+            **EXPECTED_RECEIPT_BINDINGS,
+        )
+    assert not list(tmp_path.glob(".v03-score-*"))
+
+
+def test_v03_score_main_passes_three_expected_receipt_shas_from_authority(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    authority = SimpleNamespace(
+        authorization={"sha256": AUTH_DIGEST},
+        record={"deployments": {"forecast": DEPLOY_DIGEST}},
+        identity={"build": {"wheel_sha256": CORE_DIGEST}},
+    )
+    captured = {}
+
+    monkeypatch.setattr(v03_score, "published_main", lambda: "main")
+    monkeypatch.setattr(v03_score, "load_plan", lambda _m: ({}, DIGEST, {}))
+    monkeypatch.setattr(
+        v03_score,
+        "_verified_freeze_with_authority",
+        lambda *args: ({"stub": True}, DIGEST, DIGEST, authority),
+    )
+
+    def fake_run_scoring(*args, **kwargs):
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(v03_score, "run_scoring", fake_run_scoring)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["v03_score.py", str(tmp_path), str(tmp_path), str(tmp_path / "out.json")],
+    )
+    v03_score.main()
+    assert captured["kwargs"] == EXPECTED_RECEIPT_BINDINGS

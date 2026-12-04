@@ -437,47 +437,12 @@ def load_authorized_fit(directory, authority, read_stage_run):
     return bundle
 
 
-def verify_fit_prerequisites(directory, authority, read_stage_run):
-    """Verify the fit index, bundle and Stage 2 PASS against their authorizations.
-
-    Checks canonical bytes, exact SHAs, identical Identity, PASS status, complete Class A/B
-    schema, and the full binding graph between matrix, fit, and prediction authorizations
-    without recalculating coefficients.
-    """
+def verify_stage2_receipt(directory, authority, fit_env_ref):
+    """Verify v03-fit-stage2-receipt.json PASS status, schema, and binding graph without opening bundles."""
     pred_record = authority.record
     matrix_record, _ = authority.authorizations["matrix"]
     fit_record, fit_auth_ref = authority.authorizations["fit"]
     identity = authority.identity
-
-    fit_run = read_stage_run("fit", pred_record["fit_run"]["sha256"])
-    require_bound_run(fit_run, fit_auth_ref, fit_record["deployment_sha256"], identity)
-    if fit_run.reference != pred_record["fit_run"]:
-        raise AuthorityError("Fit run reference differs from the prediction authorization")
-
-    if FIT_BUNDLE_NAME not in fit_run.outputs:
-        raise AuthorityError("Fit run is missing the fit bundle")
-    bundle_raw = fit_run.outputs[FIT_BUNDLE_NAME]
-    if pred_record["fits"]["path"] != FIT_BUNDLE_NAME:
-        raise AuthorityError("Fit bundle path differs from the prediction authorization")
-    bundle = load_fit_bundle(bundle_raw, pred_record["fits"]["sha256"], identity=identity)
-    fit_env_refs = [
-        entry
-        for entry in fit_run.index["artifacts"]
-        if entry["path"] == FIT_ENVIRONMENT_RECEIPT_NAME
-    ]
-    if len(fit_env_refs) != 1:
-        raise AuthorityError("Fit run is missing the fit environment receipt reference")
-    fit_env_ref = fit_env_refs[0]
-
-    if (
-        bundle["historical_inputs_sha256"] != matrix_record["historical_inputs_sha256"]
-        or bundle["fit_code_sha256"] != matrix_record["fit_code_sha256"]
-        or bundle["matrix"] != fit_record["matrix"]
-        or bundle["row_inventory"] != fit_record["row_inventory"]
-        or bundle["environment_receipt"] != fit_env_ref
-        or bundle["build_receipt"] != matrix_record["build_receipt"]
-    ):
-        raise AuthorityError("Fit bundle metadata differs from the bound authorizations")
 
     stage2_ref = pred_record["stage2_receipt"]
     if stage2_ref["path"] != STAGE2_RECEIPT_NAME:
@@ -520,4 +485,50 @@ def verify_fit_prerequisites(directory, authority, read_stage_run):
         raise AuthorityError("Stage 2 receipt families differ from the registered set")
     for family in FAMILIES:
         _verify_stage2_family_pass(family, families[family], epsilon_dec)
+    return receipt
+
+
+def verify_fit_prerequisites(directory, authority, read_stage_run):
+    """Verify the fit index, bundle and Stage 2 PASS against their authorizations.
+
+    Checks canonical bytes, exact SHAs, identical Identity, PASS status, complete Class A/B
+    schema, and the full binding graph between matrix, fit, and prediction authorizations
+    without recalculating coefficients.
+    """
+    pred_record = authority.record
+    matrix_record, _ = authority.authorizations["matrix"]
+    fit_record, fit_auth_ref = authority.authorizations["fit"]
+    identity = authority.identity
+
+    fit_run = read_stage_run("fit", pred_record["fit_run"]["sha256"])
+    require_bound_run(fit_run, fit_auth_ref, fit_record["deployment_sha256"], identity)
+    if fit_run.reference != pred_record["fit_run"]:
+        raise AuthorityError("Fit run reference differs from the prediction authorization")
+
+    if FIT_BUNDLE_NAME not in fit_run.outputs:
+        raise AuthorityError("Fit run is missing the fit bundle")
+    bundle_raw = fit_run.outputs[FIT_BUNDLE_NAME]
+    if pred_record["fits"]["path"] != FIT_BUNDLE_NAME:
+        raise AuthorityError("Fit bundle path differs from the prediction authorization")
+    bundle = load_fit_bundle(bundle_raw, pred_record["fits"]["sha256"], identity=identity)
+    fit_env_refs = [
+        entry
+        for entry in fit_run.index["artifacts"]
+        if entry["path"] == FIT_ENVIRONMENT_RECEIPT_NAME
+    ]
+    if len(fit_env_refs) != 1:
+        raise AuthorityError("Fit run is missing the fit environment receipt reference")
+    fit_env_ref = fit_env_refs[0]
+
+    if (
+        bundle["historical_inputs_sha256"] != matrix_record["historical_inputs_sha256"]
+        or bundle["fit_code_sha256"] != matrix_record["fit_code_sha256"]
+        or bundle["matrix"] != fit_record["matrix"]
+        or bundle["row_inventory"] != fit_record["row_inventory"]
+        or bundle["environment_receipt"] != fit_env_ref
+        or bundle["build_receipt"] != matrix_record["build_receipt"]
+    ):
+        raise AuthorityError("Fit bundle metadata differs from the bound authorizations")
+
+    receipt = verify_stage2_receipt(directory, authority, fit_env_ref)
     return fit_run, bundle, receipt

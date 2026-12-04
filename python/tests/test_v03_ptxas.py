@@ -1,5 +1,6 @@
 """Validate the toolchain pin with a local synthetic executable."""
 
+import base64
 from dataclasses import replace
 
 import pytest
@@ -69,3 +70,45 @@ def test_identity_check_distinguishes_same_bytes_replacement(tmp_path, pinned):
     replacement.chmod(0o700)
     replacement.replace(pinned.path)
     assert pinned.file_identity() != identity
+
+
+def test_probe_version_preserves_merged_stream_order_and_single_output_field(tmp_path):
+    """DECISIONS-35 item 3: merged stderr->stdout real order is preserved and recorded as one field."""
+    # Interleaved stderr/stdout/stderr (E, O, F) must yield real merged order b"EOF", not b"OEF".
+    tool = tmp_path / "ptxas"
+    raw = b"#!/bin/sh\nprintf 'E' >&2\nprintf 'O'\nprintf 'F' >&2\n"
+    tool.write_bytes(raw)
+    tool.chmod(0o700)
+    pin = PtxasPin(tool, sha256(raw), b"EOF", "sm_89")
+    captured = []
+    stamp = pin.probe_version(tool_outputs=captured)
+    assert stamp == pin.file_identity()
+    assert captured == [
+        {
+            "tool": "sm_89:ptxas",
+            "output_base64": base64.b64encode(b"EOF").decode("ascii"),
+        }
+    ]
+    assert str(tmp_path) not in captured[0]["tool"]
+
+    # Reordered stdout+stderr concatenation ("OEF") must be rejected against real merged stream ("EOF").
+    wrong_order_pin = PtxasPin(tool, sha256(raw), b"OEF", "sm_89")
+    with pytest.raises(ValueError, match="complete ptxas version"):
+        wrong_order_pin.probe_version()
+
+    fail_raw = b"#!/bin/sh\nprintf 'E' >&2\nprintf 'O'\nexit 7\n"
+    fail_dir = tmp_path / "faildir"
+    fail_dir.mkdir()
+    reg_fail = fail_dir / "ptxas"
+    reg_fail.write_bytes(fail_raw)
+    reg_fail.chmod(0o700)
+    fail_pin = PtxasPin(reg_fail, sha256(fail_raw), b"EO", "sm_89")
+    fail_captured = []
+    with pytest.raises(ValueError, match="--version command failed"):
+        fail_pin.probe_version(tool_outputs=fail_captured)
+    assert fail_captured == [
+        {
+            "tool": "sm_89:ptxas",
+            "output_base64": base64.b64encode(b"EO").decode("ascii"),
+        }
+    ]

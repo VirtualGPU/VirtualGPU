@@ -813,11 +813,20 @@ def test_geometry_rejects_unbound_or_incomplete_artifacts(tmp_path, geometry_pac
 def test_freeze_is_never_published_without_geometry(tmp_path, monkeypatch):
     from validation import v03_predict
 
-    def rejected(*args):
+    def rejected(*args, **kwargs):
         raise ValueError("The freeze has no independent near-L2 artifact")
 
     monkeypatch.setattr(v03_predict, "verify_archives", rejected)
     destination = tmp_path / "freeze.json"
     with pytest.raises(ValueError, match="no independent"):
-        v03_predict.publish_verified_freeze(tmp_path, destination, {}, {}, {})
+        v03_predict.publish_verified_freeze(
+            tmp_path,
+            destination,
+            {},
+            {},
+            {},
+            expected_authorization_sha256=DIGEST,
+            expected_deployment_sha256=DIGEST,
+            expected_core_wheel_sha256=DIGEST,
+        )
     assert not destination.exists()

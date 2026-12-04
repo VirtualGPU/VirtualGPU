@@ -271,7 +271,26 @@ def _store_case(archive, cohort, key, forecasts, ir):
     archive["ir"].setdefault(cohort, {})[key] = ir
 
 
-def publish_verified_freeze(root, destination, freeze, inputs, manifest_inputs):
+def publish_verified_freeze(
+    root,
+    destination,
+    freeze,
+    inputs,
+    manifest_inputs,
+    *,
+    expected_authorization_sha256,
+    expected_deployment_sha256,
+    expected_core_wheel_sha256,
+):
     """Publish the local freeze receipt only after validating every bound archive."""
-    verify_archives(root, freeze, inputs, manifest_inputs, CONTROL_IDS)
+    verify_archives(
+        root,
+        freeze,
+        inputs,
+        manifest_inputs,
+        CONTROL_IDS,
+        expected_authorization_sha256=expected_authorization_sha256,
+        expected_deployment_sha256=expected_deployment_sha256,
+        expected_core_wheel_sha256=expected_core_wheel_sha256,
+    )
     publish_result(destination, freeze)

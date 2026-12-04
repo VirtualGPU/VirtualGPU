@@ -1,5 +1,6 @@
 """Validate a private ptxas pin and the registered argument templates."""
 
+import base64
 import hashlib
 import os
 import stat
@@ -39,10 +40,25 @@ class PtxasPin:
             raise ValueError("Frozen ptxas SHA-256 mismatch")
         return identity
 
-    def probe_version(self):
+    def probe_version(self, *, tool_outputs=None):
         identity = self.file_identity()
-        raw = subprocess.check_output([os.fspath(self.path), "--version"], stderr=subprocess.STDOUT)
-        self.check_version(raw)
+        completed = subprocess.run(
+            [os.fspath(self.path), "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        output = completed.stdout
+        if tool_outputs is not None:
+            tool_outputs.append(
+                {
+                    "tool": f"{self.target}:{self.path.name}",
+                    "output_base64": base64.b64encode(output).decode("ascii"),
+                }
+            )
+        if completed.returncode != 0:
+            raise ValueError("The frozen ptxas --version command failed")
+        self.check_version(output)
         if self.file_identity() != identity:
             raise ValueError("The frozen ptxas changed while probing its version")
         return identity

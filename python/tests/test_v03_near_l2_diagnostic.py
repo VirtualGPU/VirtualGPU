@@ -1824,7 +1824,7 @@ def _seed_forecast_run(
         root, "forecast", identity, forecast_deployment_sha, auth_ref
     )
     official_raw = canonical_json(official_payload)
-    expected = {}
+    expected_forecast = {}
     for name, raw in (
         (OFFICIAL_PREDICTIONS_NAME, official_raw),
         ("v03-sensitivity.json", canonical_json({"role": "sensitivity"})),
@@ -1832,8 +1832,8 @@ def _seed_forecast_run(
         ("v03-prediction-toolchain-receipt.json", canonical_json({"status": "observed"})),
     ):
         (out_dir / name).write_bytes(raw)
-        expected[name] = sha256(raw)
-    v03_approvals.publish_index(root, "forecast", forecast_marker, expected)
+        expected_forecast[name] = sha256(raw)
+    v03_approvals.publish_index(root, "forecast", forecast_marker, expected_forecast)
     return v03_approvals.read_run(root, "forecast"), sha256(official_raw)
 
 
@@ -1883,9 +1883,12 @@ def test_geometry_forecast_authorization_and_identity_binding_lifecycle():
                 prediction_authorization=prediction_auth,
             )
             # 2. Canonical artifact publication + completion index publication succeeds.
-            diag.publish_geometry_artifact(root, artifact)
+            artifact_ref = diag.publish_geometry_artifact(root, artifact)
             index_ref = publish_geometry_index(
-                root, marker, prediction_authorization=prediction_auth
+                root,
+                marker,
+                prediction_authorization=prediction_auth,
+                expected_artifact_sha256=artifact_ref["sha256"],
             )
             # 3. Completed run reading succeeds and returns verified artifact.
             geom_run, read_forecast, read_artifact = read_geometry_run(
@@ -1994,7 +1997,12 @@ def test_decisions_19_geometry_forecast_mismatch_rejected_at_create_publish_and_
             marker_ref = {"path": marker_name, "sha256": sha256(marker_raw)}
 
             with pytest.raises(v03_approvals.AuthorityError, match=expected_error):
-                publish_geometry_index(root, marker_ref, prediction_authorization=prediction_auth)
+                publish_geometry_index(
+                    root,
+                    marker_ref,
+                    prediction_authorization=prediction_auth,
+                    expected_artifact_sha256=sha256(artifact_raw),
+                )
             assert not (out_dir / "v03-geometry-run.json").exists()
 
             # C. Bypass publication too by writing a hand-crafted valid canonical completion index:
@@ -2052,14 +2060,14 @@ def test_publish_and_read_geometry_reject_noncanonical_or_mismatched_official_sh
             non_canon = (json.dumps(artifact, indent=2, sort_keys=True) + "\n").encode("ascii")
             (out_dir / GEOMETRY_ARTIFACT_NAME).write_bytes(non_canon)
             with pytest.raises(v03_approvals.AuthorityError, match="not canonical"):
-                publish_geometry_index(root, marker)
+                publish_geometry_index(root, marker, expected_artifact_sha256=sha256(non_canon))
 
             # 2. Mismatched official_predictions_sha256 rejected at publish and read.
             wrong_art = _minimal_geometry_payload(identity, "0" * 64)
             wrong_raw = canonical_json(wrong_art)
             (out_dir / GEOMETRY_ARTIFACT_NAME).write_bytes(wrong_raw)
             with pytest.raises(ValueError, match="official_predictions_sha256 differs"):
-                publish_geometry_index(root, marker)
+                publish_geometry_index(root, marker, expected_artifact_sha256=sha256(wrong_raw))
 
             # Bypass publish and write valid index pointing to wrong_raw -> read_geometry_run rejects.
             marker_raw = (out_dir / marker["path"]).read_bytes()
@@ -2357,6 +2365,27 @@ def _real_virtualgpu_sources() -> dict[str, bytes]:
     }
 
 
+def _synthetic_fit_libraries():
+    return {
+        "libm": "2" * 64,
+        "numpy_core": {
+            "distribution": "numpy",
+            "member": "numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "3" * 64,
+        },
+        "numpy_linalg": {
+            "distribution": "numpy",
+            "member": "numpy/linalg/_umath_linalg.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "4" * 64,
+        },
+        "openblas": {
+            "distribution": "numpy",
+            "member": "numpy.libs/libscipy_openblas64_-synthetic.so",
+            "sha256": "5" * 64,
+        },
+    }
+
+
 def _build_formal_geometry_env(
     base: Path,
     *,
@@ -2636,7 +2665,7 @@ def _build_formal_geometry_env(
         },
         "git": {"executable": "/usr/bin/git", "sha256": git_sha},
         "numpy": {"version": "2.5.5", "wheel_sha256": "1" * 64},
-        "libraries": {"libm": "2" * 64},
+        "libraries": _synthetic_fit_libraries(),
         "openblas_version": "0.3.29",
         "threads": {"openblas": 1, "omp_num_threads_env": "1"},
         "dependency_wheels": dep_pins,
@@ -4004,14 +4033,26 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
         assert missing_arg.stdout == ""
         assert missing_arg.stderr == "Formal geometry failed: usage\n"
 
-    for exc_name, exc_arg, expected_code, secret in (
-        ("KeyboardInterrupt", "'secret-interrupt-payload'", 130, "secret-interrupt-payload"),
-        ("SystemExit", "'secret-exit-payload'", 1, "secret-exit-payload"),
-        ("SystemExit", "0", 1, None),
-        ("SystemExit", "256", 1, None),
-        ("SystemExit", "-1", 1, None),
-        ("SystemExit", "23", 23, None),
-        ("SystemExit", "255", 255, None),
+    for exc_name, exc_arg, expected_code, expected_stderr, secret in (
+        (
+            "KeyboardInterrupt",
+            "'secret-interrupt-payload'",
+            130,
+            "Formal geometry failed: interrupted\n",
+            "secret-interrupt-payload",
+        ),
+        (
+            "SystemExit",
+            "'secret-exit-payload'",
+            1,
+            "Formal geometry failed: unexpected\n",
+            "secret-exit-payload",
+        ),
+        ("SystemExit", "0", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "256", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "-1", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "23", 1, "Formal geometry failed: unexpected\n", None),
+        ("SystemExit", "255", 1, "Formal geometry failed: unexpected\n", None),
     ):
         program = (
             "from validation import v03_near_l2_diagnostic as entry\n"
@@ -4028,12 +4069,12 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
         )
         assert proc.returncode == expected_code, (exc_name, exc_arg, proc.returncode)
         assert proc.stdout == ""
-        assert proc.stderr == "Formal geometry failed: interrupted\n"
+        assert proc.stderr == expected_stderr
         if secret is not None:
             assert secret not in proc.stderr
         assert "Traceback" not in proc.stderr
 
-    # Callable execution layer (_step) still propagates KeyboardInterrupt/SystemExit with cause intact.
+    # DECISIONS-33 item 3: _step converts SystemExit to fixed failure while preserving KeyboardInterrupt.
     cause = ValueError("internal cause")
     with pytest.raises(KeyboardInterrupt) as ki_info:
 
@@ -4042,6 +4083,9 @@ def test_formal_geometry_cli_usage_and_interrupt_boundaries():
 
         diag._step("authority", _raise_ki)
     assert ki_info.value.__cause__ is cause
+
+    with pytest.raises(diag.GeometryRuleError, match="Formal geometry failed: authority"):
+        diag._step("authority", lambda: (_ for _ in ()).throw(SystemExit(0)))
 
 
 def test_read_canonical_ir_file_releases_fds_and_preserves_first_error_on_close_eio():
@@ -4504,7 +4548,7 @@ def test_formal_geometry_decisions_29c_rejects_before_opening_any_wheel_and_allo
             "import sys\n"
             "checkout, dep_path = sys.argv[1], sys.argv[2]\n"
             "entry = f'{checkout}/validation/v03_near_l2_diagnostic.py'\n"
-            "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+            "src = open(entry, 'r', encoding='utf-8').read().rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
             "ns = {'__name__': '__main__', '__file__': entry}\n"
             "exec(compile(src, entry, 'exec'), ns)\n"
             "opened = []\n"
@@ -4618,7 +4662,7 @@ def test_decisions_29d_dependency_names_and_roles_unit():
             },
             "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
             "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-            "libraries": {"libm": "3" * 64},
+            "libraries": _synthetic_fit_libraries(),
             "openblas_version": "0.3.29",
             "threads": {"openblas": 1, "omp_num_threads_env": "1"},
             "dependency_wheels": dep_rows,
@@ -4967,7 +5011,7 @@ def test_geometry_requires_64bit_x86_64_interpreter_and_rejects_32bit_userspace(
             driver = (
                 "import platform, sys\n"
                 "entry, dep_path = sys.argv[1], sys.argv[2]\n"
-                "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+                "src = open(entry, 'r', encoding='utf-8').read().rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
                 "ns = {'__name__': '__main__', '__file__': entry}\n"
                 "exec(compile(src, entry, 'exec'), ns)\n"
                 + patch_snippet
@@ -5192,7 +5236,7 @@ def test_width_gate_rejects_before_any_wheel_open_on_all_call_paths_audit_hook()
             "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
             "            opened.append(p)\n"
             "sys.addaudithook(hook)\n"
-            "src = open(entry, 'r', encoding='utf-8').read().split('\\nif __name__ == \"__main__\":')[0]\n"
+            "src = open(entry, 'r', encoding='utf-8').read().rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
             "ns = {'__name__': '__main__', '__file__': entry}\n"
             "exec(compile(src, entry, 'exec'), ns)\n"
             "sys.maxsize = 2**31 - 1\n"
@@ -5403,7 +5447,7 @@ def test_decisions_32_pep508_dependency_names_unit_and_e2e():
             },
             "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
             "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
-            "libraries": {"libm": "3" * 64},
+            "libraries": _synthetic_fit_libraries(),
             "openblas_version": "0.3.29",
             "threads": {"openblas": 1, "omp_num_threads_env": "1"},
             "dependency_wheels": dep_rows,
@@ -5554,3 +5598,984 @@ def test_decisions_32_pep508_dependency_names_unit_and_e2e():
                 base / f"bad_priv_{idx}", deployment_env_mutator=mutate_priv
             )
             _assert_zero_open_refusal(fx_priv)
+
+
+def test_decisions_32_fit_expectation_required_library_roles_unit_and_e2e():
+    """DECISIONS-32 item 2: geometry requires libm, numpy_core, numpy_linalg, openblas in tagged fit expectation."""
+    import json
+    import subprocess
+    import tempfile
+
+    def make_raw(libraries):
+        doc = {
+            "python": {
+                "implementation": "cpython",
+                "version": "3.12.3",
+                "executable_sha256": "0" * 64,
+            },
+            "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
+            "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+            "libraries": libraries,
+            "openblas_version": "0.3.29",
+            "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+            "dependency_wheels": [],
+        }
+        raw = canonical_json(doc)
+        return raw, sha256(raw)
+
+    # Positive unit: exact 4 required roles, and 4 required + valid extra numpy role.
+    base_libs = _synthetic_fit_libraries()
+    raw_ok, sha_ok = make_raw(base_libs)
+    assert diag._load_fit_dependency_wheel_pins(raw_ok, sha_ok) == {}
+    extra_libs = {
+        **base_libs,
+        "numpy_random": {
+            "distribution": "numpy",
+            "member": "numpy/random/_common.cpython-312-x86_64-linux-gnu.so",
+            "sha256": "6" * 64,
+        },
+    }
+    raw_extra, sha_extra = make_raw(extra_libs)
+    assert diag._load_fit_dependency_wheel_pins(raw_extra, sha_extra) == {}
+
+    # Negative unit: libm-only (11's counterexample), missing any single required role, bad types/digests/members.
+    missing_cases = [
+        {"libm": "2" * 64},
+        {k: v for k, v in base_libs.items() if k != "libm"},
+        {k: v for k, v in base_libs.items() if k != "numpy_core"},
+        {k: v for k, v in base_libs.items() if k != "numpy_linalg"},
+        {k: v for k, v in base_libs.items() if k != "openblas"},
+        ["libm", "numpy_core", "numpy_linalg", "openblas"],
+        {**base_libs, "libm": "not-a-digest"},
+    ]
+    for bad_libs in missing_cases:
+        raw_bad, sha_bad = make_raw(bad_libs)
+        with pytest.raises(
+            ValueError, match="must declare libm, numpy_core, numpy_linalg, and openblas"
+        ):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    bad_role_cases = [
+        {**base_libs, "openblas": "5" * 64},
+        {
+            **base_libs,
+            "openblas": {
+                "distribution": "scipy",
+                "member": "numpy.libs/libscipy_openblas64_-synthetic.so",
+                "sha256": "5" * 64,
+            },
+        },
+        {
+            **base_libs,
+            "numpy_core": {
+                "distribution": "numpy",
+                "member": "numpy/_core/_multiarray_umath.so",
+                "sha256": "bad-sha",
+            },
+        },
+        {
+            **base_libs,
+            "numpy_linalg": {
+                "distribution": "numpy",
+                "member": "../escape.so",
+                "sha256": "4" * 64,
+            },
+        },
+        {
+            **base_libs,
+            "numpy_core": {
+                "distribution": "numpy",
+                "member": "numpy/_core/_multiarray_umath.so",
+                "sha256": "3" * 64,
+                "extra": "nope",
+            },
+        },
+    ]
+    for bad_libs in bad_role_cases:
+        raw_bad, sha_bad = make_raw(bad_libs)
+        with pytest.raises(ValueError):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # End-to-end -I -S -B CLI with audit hook: 11's libm-only counterexample and each missing required
+    # library role fail with environment_before and ZERO wheel opens (no marker, no artifact).
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d32-libs-") as temp:
+        base = Path(temp)
+        for label, bad_libs in (
+            ("libm_only", {"libm": "2" * 64}),
+            ("missing_openblas", {k: v for k, v in base_libs.items() if k != "openblas"}),
+            ("missing_numpy_core", {k: v for k, v in base_libs.items() if k != "numpy_core"}),
+            ("missing_numpy_linalg", {k: v for k, v in base_libs.items() if k != "numpy_linalg"}),
+        ):
+
+            def mutate_libs(fit_doc, dep_private, deps_dir, libs=bad_libs):
+                fit_doc["libraries"] = libs
+
+            fx = _build_formal_geometry_env(base / label, fit_env_mutator=mutate_libs)
+            dep_env = json.loads(fx["deployment_path"].read_bytes())["environment"]
+            watched_paths = [
+                dep_env["core"]["archive"],
+                dep_env["core"]["root"],
+                *[entry["wheel"] for entry in dep_env["dependency_wheels"]],
+                *[entry["root"] for entry in dep_env["dependency_wheels"]],
+            ]
+            watched_names = sorted({os.path.basename(p) for p in watched_paths})
+            driver = (
+                "import json, os, sys\n"
+                "entry, dep_path, paths_json, names_json = sys.argv[1:5]\n"
+                "watched_paths = set(json.loads(paths_json))\n"
+                "watched_names = set(json.loads(names_json))\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before libraries refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                    json.dumps(watched_paths),
+                    json.dumps(watched_names),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+        # Positive e2e -I -S -B CLI with all 4 required roles + valid extra role succeeds cleanly.
+        def add_extra_lib_role(fit_doc, dep_private, deps_dir):
+            fit_doc["libraries"] = extra_libs
+
+        fx_ok = _build_formal_geometry_env(base / "ok_extra", fit_env_mutator=add_extra_lib_role)
+        proc_ok = _run_formal_cli(fx_ok)
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        assert proc_ok.stdout == ""
+        assert proc_ok.stderr == ""
+        assert (fx_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+
+def test_decisions_34_fit_libraries_role_names_and_member_parity():
+    """DECISIONS-34: role-name regex ^[a-z][a-z0-9_]*$ and producer-identical wheel member rules."""
+    import json
+    import subprocess
+    import tempfile
+
+    def make_raw(libraries):
+        doc = {
+            "python": {
+                "implementation": "cpython",
+                "version": "3.12.3",
+                "executable_sha256": "0" * 64,
+            },
+            "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
+            "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+            "libraries": libraries,
+            "openblas_version": "0.3.29",
+            "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+            "dependency_wheels": [],
+        }
+        raw = canonical_json(doc)
+        return raw, sha256(raw)
+
+    base_libs = _synthetic_fit_libraries()
+    valid_pin = {
+        "distribution": "numpy",
+        "member": "numpy/random/_common.cpython-312-x86_64-linux-gnu.so",
+        "sha256": "6" * 64,
+    }
+
+    # Positive role names, non-shadowing prefixes, and DECISIONS-38 producer edge cases.
+    for ok_role in ("a", "lib_2", "numpy_random_2"):
+        raw_ok, sha_ok = make_raw({**base_libs, ok_role: valid_pin})
+        assert diag._load_fit_dependency_wheel_pins(raw_ok, sha_ok) == {}
+    for ok_member in (
+        "validation_helper/openblas.so",
+        "numpy/sitecustomize.so",
+        "numpy/.pth",
+        "sitecustomize_helper/lib.so",
+        "usercustomize_helper/lib.so",
+    ):
+        ok_libs = {
+            **base_libs,
+            "extra_role": {
+                "distribution": "numpy",
+                "member": ok_member,
+                "sha256": "6" * 64,
+            },
+        }
+        raw_ns, sha_ns = make_raw(ok_libs)
+        assert diag._load_fit_dependency_wheel_pins(raw_ns, sha_ns) == {}
+
+    # Negative role names (DECISIONS-34 item 1).
+    for bad_role in (
+        "",
+        "_bad",
+        "1bad",
+        "Bad",
+        "bad-name",
+        "bad.name",
+        "bad name",
+        "bad\n",
+        "\u00e9",
+    ):
+        raw_bad, sha_bad = make_raw({**base_libs, bad_role: valid_pin})
+        with pytest.raises(ValueError, match="library role name is invalid"):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # Negative distributions (DECISIONS-34 item 3: exact "numpy", no case folding).
+    for bad_dist in ("other", "NumPy", "NUMPY", ""):
+        libs = {
+            **base_libs,
+            "openblas": {
+                "distribution": bad_dist,
+                "member": "numpy.libs/libscipy_openblas64_-synthetic.so",
+                "sha256": "5" * 64,
+            },
+        }
+        raw_bad, sha_bad = make_raw(libs)
+        with pytest.raises(ValueError, match="library role is invalid"):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # Negative members (DECISIONS-34 & DECISIONS-38: producer _wheel_member + top-level validation/startup).
+    for bad_member in (
+        "validation/openblas.so",
+        "validation.openblas.so",
+        "validation.py",
+        "validation",
+        "sitecustomize",
+        "sitecustomize.py",
+        "sitecustomize.so",
+        "sitecustomize/__init__.py",
+        "usercustomize",
+        "usercustomize.py",
+        "usercustomize.so",
+        "usercustomize/__init__.py",
+        "numpy/startup.pth",
+        "numpy.data/openblas.so",
+        "__pycache__/openblas.pyc",
+        "direct_url.json",
+        "__editable__/openblas.so",
+        "../escape.so",
+        "/abs/openblas.so",
+    ):
+        libs = {
+            **base_libs,
+            "openblas": {
+                "distribution": "numpy",
+                "member": bad_member,
+                "sha256": "5" * 64,
+            },
+        }
+        raw_bad, sha_bad = make_raw(libs)
+        with pytest.raises(ValueError):
+            diag._load_fit_dependency_wheel_pins(raw_bad, sha_bad)
+
+    # End-to-end -I -S -B CLI with audit hook for 11's counterexamples: empty role name,
+    # invalid role name, validation/openblas.so, and validation.openblas.so -> environment_before,
+    # ZERO wheel opens, no marker, no artifact.
+    e2e_cases = (
+        ("empty_role", {**base_libs, "": valid_pin}),
+        ("upper_role", {**base_libs, "BadRole": valid_pin}),
+        (
+            "validation_pkg_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "validation/openblas.so",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+        (
+            "validation_mod_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "validation.openblas.so",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+        (
+            "sitecustomize_so_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "sitecustomize.so",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+        (
+            "usercustomize_pkg_member",
+            {
+                **base_libs,
+                "openblas": {
+                    "distribution": "numpy",
+                    "member": "usercustomize/__init__.py",
+                    "sha256": "5" * 64,
+                },
+            },
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d34-libs-") as temp:
+        base = Path(temp)
+        for label, bad_libs in e2e_cases:
+
+            def mutate_libs(fit_doc, dep_private, deps_dir, libs=bad_libs):
+                fit_doc["libraries"] = libs
+
+            fx = _build_formal_geometry_env(base / label, fit_env_mutator=mutate_libs)
+            dep_env = json.loads(fx["deployment_path"].read_bytes())["environment"]
+            watched_paths = [
+                dep_env["core"]["archive"],
+                dep_env["core"]["root"],
+                *[entry["wheel"] for entry in dep_env["dependency_wheels"]],
+                *[entry["root"] for entry in dep_env["dependency_wheels"]],
+            ]
+            watched_names = sorted({os.path.basename(p) for p in watched_paths})
+            driver = (
+                "import json, os, sys\n"
+                "entry, dep_path, paths_json, names_json = sys.argv[1:5]\n"
+                "watched_paths = set(json.loads(paths_json))\n"
+                "watched_names = set(json.loads(names_json))\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before DECISIONS-34 refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                    json.dumps(watched_paths),
+                    json.dumps(watched_names),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+def test_decisions_33_validation_shadowing_and_system_exit_refusal():
+    """DECISIONS-33 & DECISIONS-33A: pre-auth module shadow checks (marker-file proofs per suffix family) and early SIGINT."""
+    import ast
+    import importlib.machinery
+    import py_compile
+    import subprocess
+    import tempfile
+
+    ext_suffix = importlib.machinery.EXTENSION_SUFFIXES[0]
+
+    # --- DECISIONS-33A item 2: AST check that ONLY os and signal precede early SIGINT install ---
+    entry_path = Path(diag.__file__)
+    tree = ast.parse(entry_path.read_text(encoding="utf-8"))
+    seen_imports = []
+    found_early_sigint = False
+    for node in tree.body:
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if isinstance(node, ast.Import):
+            seen_imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            seen_imports.append(node.module or "")
+        elif isinstance(node, ast.FunctionDef) and node.name == "_early_sigint_handler":
+            continue
+        elif isinstance(node, ast.If):
+            if (
+                isinstance(node.test, ast.Compare)
+                and isinstance(node.test.left, ast.Name)
+                and node.test.left.id == "__name__"
+            ):
+                found_early_sigint = True
+                break
+    assert found_early_sigint, "Missing early if __name__ == '__main__' SIGINT handler install"
+    assert seen_imports == ["_signal", "posix"], seen_imports
+    assert all(name in sys.builtin_module_names for name in seen_imports), seen_imports
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d33-") as temp:
+        base = Path(temp)
+
+        # Unit check on validation/ and every pre-authorization repository module.
+        clean_dir = base / "unit_clean"
+        (clean_dir / "validation").mkdir(parents=True)
+        for mod_name in diag._PRE_AUTH_REPO_MODULE_NAMES:
+            (clean_dir / "validation" / f"{mod_name}.py").write_bytes(b"# ok\n")
+        diag._reject_validation_shadowing(str(clean_dir))
+        for unit_shadow in (
+            "validation.py",
+            "validation/__init__.py",
+            "validation/__init__.pyc",
+            f"validation/__init__{ext_suffix}",
+        ):
+            shadow_path = clean_dir / unit_shadow
+            shadow_path.write_bytes(b"")
+            with pytest.raises(ValueError, match="validation package shadowing entry"):
+                diag._reject_validation_shadowing(str(clean_dir))
+            shadow_path.unlink()
+
+        for mod_name in diag._PRE_AUTH_REPO_MODULE_NAMES:
+            py_file = clean_dir / "validation" / f"{mod_name}.py"
+            saved = py_file.read_bytes()
+            py_file.unlink()
+            with pytest.raises(FileNotFoundError):
+                diag._reject_validation_shadowing(str(clean_dir))
+            real_target = base / f"real_{mod_name}.py"
+            real_target.write_bytes(saved)
+            py_file.symlink_to(real_target)
+            with pytest.raises(ValueError, match="not a regular file"):
+                diag._reject_validation_shadowing(str(clean_dir))
+            py_file.unlink()
+            py_file.write_bytes(saved)
+            pkg_dir = clean_dir / "validation" / mod_name
+            pkg_dir.mkdir()
+            with pytest.raises(ValueError, match="pre-authorization module shadowing entry"):
+                diag._reject_validation_shadowing(str(clean_dir))
+            pkg_dir.rmdir()
+            for suf in (".pyc", ext_suffix):
+                extra = clean_dir / "validation" / f"{mod_name}{suf}"
+                extra.write_bytes(b"")
+                with pytest.raises(ValueError, match="pre-authorization module shadowing entry"):
+                    diag._reject_validation_shadowing(str(clean_dir))
+                extra.unlink()
+
+        sym_dir = base / "unit_sym_val"
+        real_val = base / "real_val_target"
+        sym_dir.mkdir()
+        real_val.mkdir()
+        (sym_dir / "validation").symlink_to(real_val)
+        with pytest.raises(ValueError, match="validation directory must be a real directory"):
+            diag._reject_validation_shadowing(str(sym_dir))
+
+        # Positive e2e -I -S -B control succeeds when no shadowing entry exists.
+        fx_clean = _build_formal_geometry_env(base / "clean_e2e")
+        proc_clean = _run_formal_cli(fx_clean)
+        assert proc_clean.returncode == 0, proc_clean.stderr
+        assert (fx_clean["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+        def _compile_marker_pyc(marker_path: Path, dst_pyc: Path) -> None:
+            src_file = base / f"_src_{dst_pyc.name}.py"
+            src_file.write_text(
+                f"from pathlib import Path\nPath({str(marker_path)!r}).write_text('RAN')\n",
+                encoding="utf-8",
+            )
+            py_compile.compile(str(src_file), cfile=str(dst_pyc), doraise=True)
+
+        # DECISIONS-33A item 3: real -I -S -B tests where planted files write a marker file
+        # (NOT sys.exit(0)), covering every suffix family for validation and pre-auth repo modules.
+        shadow_cases = (
+            ("validation_py_marker", "validation.py", "py_marker"),
+            ("validation_init_py_marker", "validation/__init__.py", "py_marker"),
+            ("validation_pyc_marker", "validation.pyc", "pyc_marker"),
+            ("validation_init_pyc_marker", "validation/__init__.pyc", "pyc_marker"),
+            ("validation_ext_so", f"validation{ext_suffix}", "ext_so"),
+            ("validation_init_ext_so", f"validation/__init__{ext_suffix}", "ext_so"),
+            ("validation_py_symlink_marker", "validation.py", "symlink_marker"),
+            ("validation_py_dangling_link", "validation.py", "dangling_link"),
+            ("preauth_pkg_approvals", "validation/v03_approvals/__init__.py", "pkg_marker"),
+            ("preauth_pkg_artifacts", "validation/v03_artifacts/__init__.py", "pkg_marker"),
+            ("preauth_pkg_holdout", "validation/holdout/__init__.py", "pkg_marker"),
+            ("preauth_pkg_score_code", "validation/v03_score_code/__init__.py", "pkg_marker"),
+            ("preauth_pyc_approvals", "validation/v03_approvals.pyc", "pyc_marker"),
+            ("preauth_ext_approvals", f"validation/v03_approvals{ext_suffix}", "ext_so"),
+            ("preauth_symlink_approvals", "validation/v03_approvals.py", "replace_symlink_marker"),
+            ("preauth_dangling_ext", f"validation/v03_artifacts{ext_suffix}", "dangling_link"),
+        )
+        for label, rel_path, kind in shadow_cases:
+            fx = _build_formal_geometry_env(base / label)
+            marker_file = base / f"marker-{label}.txt"
+            marker_py = (
+                f"from pathlib import Path\nPath({str(marker_file)!r}).write_text('SHADOW_RAN')\n"
+            ).encode()
+            target = fx["checkout"] / rel_path
+            if kind == "py_marker":
+                target.write_bytes(marker_py)
+            elif kind == "pkg_marker":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(marker_py)
+            elif kind == "pyc_marker":
+                _compile_marker_pyc(marker_file, target)
+            elif kind == "ext_so":
+                target.write_bytes(b"\x7fELF")
+            elif kind == "symlink_marker":
+                ext_target = base / f"ext-{label}.py"
+                ext_target.write_bytes(marker_py)
+                target.symlink_to(ext_target)
+            elif kind == "replace_symlink_marker":
+                ext_target = base / f"ext-{label}.py"
+                ext_target.write_bytes(marker_py)
+                target.unlink()
+                target.symlink_to(ext_target)
+            elif kind == "dangling_link":
+                target.symlink_to(base / f"nonexistent-{label}")
+
+            proc = _run_formal_cli(fx)
+            assert proc.returncode == 1, (label, proc.returncode, proc.stdout, proc.stderr)
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: bootstrap\n"
+            assert not marker_file.exists(), f"{label}: planted file executed!"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+            if label in (
+                "validation_py_marker",
+                "validation_init_py_marker",
+                "preauth_pkg_approvals",
+            ):
+                driver = (
+                    "import os, sys\n"
+                    "entry, dep_path, forbidden = sys.argv[1:4]\n"
+                    "opened = []\n"
+                    "def hook(event, args):\n"
+                    "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                    "        if os.fsdecode(args[0]) == forbidden:\n"
+                    "            opened.append(os.fsdecode(args[0]))\n"
+                    "sys.addaudithook(hook)\n"
+                    "sys.argv = [entry, '--deployment', dep_path]\n"
+                    "__file__ = entry\n"
+                    "rc = None\n"
+                    "try:\n"
+                    "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                    "except SystemExit as exc:\n"
+                    "    rc = exc.code\n"
+                    "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                    "assert not opened, f'shadowing file was opened: {opened}'\n"
+                )
+                hook_proc = subprocess.run(
+                    [
+                        fx["interpreter"],
+                        "-I",
+                        "-S",
+                        "-B",
+                        "-c",
+                        driver,
+                        str(fx["entry"]),
+                        str(fx["deployment_path"]),
+                        str(target),
+                    ],
+                    env=fx["env"],
+                    capture_output=True,
+                    text=True,
+                )
+                assert hook_proc.returncode == 0, hook_proc.stdout + hook_proc.stderr
+                assert hook_proc.stdout == ""
+                assert hook_proc.stderr == "Formal geometry failed: bootstrap\n"
+                assert not marker_file.exists()
+
+        # --- DECISIONS-33A item 2: real -I -S -B early SIGINT exits 130 with empty output,
+        # and main() restores signal.default_int_handler at its start ---
+        early_sigint_driver = (
+            "import _signal, posix, sys\n"
+            "entry = sys.argv[1]\n"
+            "src = open(entry, 'rb').read().decode('utf-8')\n"
+            "prefix = src.split('import argparse')[0]\n"
+            "before = set(sys.modules)\n"
+            "ns = {'__name__': '__main__', '__file__': entry}\n"
+            "exec(compile(prefix, entry, 'exec'), ns)\n"
+            "loaded = set(sys.modules) - before\n"
+            "assert not loaded, f'early SIGINT prefix imported extra modules: {sorted(loaded)}'\n"
+            "for forbidden in ('signal', 'enum', 'functools', 'collections'):\n"
+            "    assert forbidden not in sys.modules, forbidden\n"
+            "assert _signal.getsignal(_signal.SIGINT) is ns['_early_sigint_handler']\n"
+            "posix.kill(posix.getpid(), _signal.SIGINT)\n"
+        )
+        p_early = subprocess.run(
+            [
+                fx_clean["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                early_sigint_driver,
+                str(fx_clean["entry"]),
+            ],
+            env=fx_clean["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_early.returncode == 130, (p_early.returncode, p_early.stdout, p_early.stderr)
+        assert p_early.stdout == ""
+        assert p_early.stderr == ""
+
+        restore_driver = (
+            "import signal, sys, types\n"
+            "entry, dep_path = sys.argv[1:3]\n"
+            "mod = types.ModuleType('__main__')\n"
+            "mod.__file__ = entry\n"
+            "sys.modules['__main__'] = mod\n"
+            "src = open(entry, 'rb').read().decode('utf-8').rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
+            "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
+            "assert signal.getsignal(signal.SIGINT) is mod._early_sigint_handler\n"
+            "seen = []\n"
+            "def fake_run(*a, **kw):\n"
+            "    seen.append(signal.getsignal(signal.SIGINT) is signal.default_int_handler)\n"
+            "mod.run_formal_geometry = fake_run\n"
+            "rc = mod.main(['--deployment', dep_path])\n"
+            "assert rc == 0 and seen == [True], (rc, seen)\n"
+        )
+        p_restore = subprocess.run(
+            [
+                fx_clean["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                restore_driver,
+                str(fx_clean["entry"]),
+                str(fx_clean["deployment_path"]),
+            ],
+            env=fx_clean["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p_restore.returncode == 0, p_restore.stdout + p_restore.stderr
+        assert p_restore.stdout == ""
+        assert p_restore.stderr == ""
+
+
+def test_decisions_36_geometry_wheel_outside_checkout_cli_strictness_and_output_boundary():
+    """DECISIONS-36 items 2-4 in geometry: wheel outside checkout (zero wheel opens), strict CLI, and fd 1/2 output boundary."""
+    import subprocess
+    import tempfile
+
+    # Unit check on lexical component-wise _check_wheel_paths_outside_checkout.
+    diag._check_wheel_paths_outside_checkout(
+        "/opt/work/checkout",
+        ["/opt/work/checkout-wheels/core.whl"],
+        ["/opt/work/checkout-wheels/core-root"],
+    )
+    for bad_archives, bad_roots in (
+        (["/opt/work/checkout/core.whl"], ["/opt/wheels/core-root"]),
+        (["/opt/wheels/core.whl"], ["/opt/work/checkout/vendor/core-root"]),
+        (["/opt/wheels/core.whl"], ["/opt/work/checkout"]),
+        (["/opt/wheels/core.whl"], ["/opt/work"]),
+    ):
+        with pytest.raises(ValueError, match="outside the checkout"):
+            diag._check_wheel_paths_outside_checkout("/opt/work/checkout", bad_archives, bad_roots)
+    with pytest.raises(ValueError, match="outside the checkout"):
+        diag._verify_geometry_wheel_paths_outside_checkout(
+            {
+                "distribution": "virtualgpu",
+                "version": "0.24.0",
+                "archive": "/opt/work/checkout/core.whl",
+                "root": "/opt/wheels/core-root",
+                "modules": [["virtualgpu._core", "virtualgpu/_core.py"]],
+            },
+            [],
+            "/opt/work/checkout",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d36-") as temp:
+        base = Path(temp)
+
+        # --- Item 2 real -I -S -B: wheel root or archive inside checkout refused with ZERO wheel opens ---
+        def run_zero_wheel_open(fx):
+            driver = (
+                "import os, sys\n"
+                "entry, dep_path = sys.argv[1:3]\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        bn = os.path.basename(p)\n"
+                "        if p.endswith('.whl') or 'wheel' in bn or bn == 'v03-score-approval.json':\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before outside-checkout refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+        def mutate_core_root_in_checkout(env_doc, b):
+            inside = f"{b}/checkout/vendor/core-root"
+            old_root = env_doc["core"]["root"]
+            env_doc["core"]["root"] = inside
+            env_doc["import_paths"] = [
+                inside if p == old_root else p for p in env_doc["import_paths"]
+            ]
+
+        def mutate_core_archive_in_checkout(env_doc, b):
+            env_doc["core"]["archive"] = f"{b}/checkout/validation/v03-score-approval.json"
+
+        def mutate_dep_root_in_checkout(env_doc, b):
+            inside = f"{b}/checkout/vendor/dep-root"
+            old_root = env_doc["dependency_wheels"][0]["root"]
+            env_doc["dependency_wheels"][0]["root"] = inside
+            env_doc["import_paths"] = [
+                inside if p == old_root else p for p in env_doc["import_paths"]
+            ]
+
+        def mutate_dep_archive_in_checkout(env_doc, b):
+            env_doc["dependency_wheels"][0]["wheel"] = f"{b}/checkout/vendor/jsonschema.whl"
+
+        for label, mutator in (
+            ("core_root_in", mutate_core_root_in_checkout),
+            ("core_archive_in", mutate_core_archive_in_checkout),
+            ("dep_root_in", mutate_dep_root_in_checkout),
+            ("dep_archive_in", mutate_dep_archive_in_checkout),
+        ):
+            fx_bad = _build_formal_geometry_env(base / label, deployment_env_mutator=mutator)
+            run_zero_wheel_open(fx_bad)
+
+        # --- Item 3 real -I -S -B: --dep abbreviation and repeated --deployment refused with usage / exit 2 ---
+        fx_cli = _build_formal_geometry_env(base / "cli_strict")
+        for bad_args in (
+            ["--dep", str(fx_cli["deployment_path"])],
+            ["--deployment", "/missing/file.json", "--deployment", str(fx_cli["deployment_path"])],
+            [
+                f"--deployment={fx_cli['deployment_path']}",
+                f"--deployment={fx_cli['deployment_path']}",
+            ],
+        ):
+            p_cli = subprocess.run(
+                [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), *bad_args],
+                env=fx_cli["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert p_cli.returncode == 2, (bad_args, p_cli.returncode, p_cli.stdout, p_cli.stderr)
+            assert p_cli.stdout == ""
+            assert p_cli.stderr == "Formal geometry failed: usage\n"
+            assert not list(fx_cli["out_dir"].glob(".v03-geometry-*.started.json"))
+
+        # --- Item 4 real -I -S -B: verified synthetic wheel printing via print() and os.write(1/2) leaves ZERO trace ---
+        noisy_jsonschema = (
+            b"import os as _os, sys as _sys\n"
+            b"print('GEOM_LEAK_PRINT_STDOUT', flush=True)\n"
+            b"print('GEOM_LEAK_PRINT_STDERR', file=_sys.stderr, flush=True)\n"
+            b"_os.write(1, b'GEOM_LEAK_FD1_RAW\\n')\n"
+            b"_os.write(2, b'GEOM_LEAK_FD2_RAW\\n')\n"
+            b"class Draft202012Validator:\n"
+            b"    def __init__(self, schema):\n"
+            b"        self.schema = schema\n"
+            b"    def validate(self, instance):\n"
+            b"        return None\n"
+        )
+        # Success path: zero bytes on stdout and zero bytes on stderr.
+        fx_noisy_ok = _build_formal_geometry_env(
+            base / "noisy_ok", dep_wheel_extra_files={"jsonschema/__init__.py": noisy_jsonschema}
+        )
+        p_ok = _run_formal_cli(fx_noisy_ok)
+        assert p_ok.returncode == 0, p_ok.stdout + p_ok.stderr
+        # DECISIONS-33A item 3: four separate assertions (print/os.write x fd 1/fd 2).
+        assert "GEOM_LEAK_PRINT_STDOUT" not in p_ok.stdout
+        assert "GEOM_LEAK_PRINT_STDERR" not in p_ok.stderr
+        assert "GEOM_LEAK_FD1_RAW" not in p_ok.stdout
+        assert "GEOM_LEAK_FD2_RAW" not in p_ok.stderr
+        assert p_ok.stdout == ""
+        assert p_ok.stderr == ""
+        assert (fx_noisy_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+        # Failure path (after wheel import, failing at prerequisites): ONLY fixed public line on stderr, zero leak.
+        fx_noisy_fail = _build_formal_geometry_env(
+            base / "noisy_fail",
+            dep_wheel_extra_files={"jsonschema/__init__.py": noisy_jsonschema},
+        )
+        (fx_noisy_fail["out_dir"] / "v03-forecast-run.json").unlink()
+        p_fail = _run_formal_cli(fx_noisy_fail)
+        assert p_fail.returncode == 1
+        assert "GEOM_LEAK_PRINT_STDOUT" not in p_fail.stdout
+        assert "GEOM_LEAK_PRINT_STDERR" not in p_fail.stderr
+        assert "GEOM_LEAK_FD1_RAW" not in p_fail.stdout
+        assert "GEOM_LEAK_FD2_RAW" not in p_fail.stderr
+        assert p_fail.stdout == ""
+        assert p_fail.stderr == "Formal geometry failed: prerequisites\n"
+
+        # --- DECISIONS-36A item 1: stdout closed (fd 1) and stdin closed (fd 0) at exec ---
+        p_closed_out = subprocess.run(
+            [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), "--unknown-option"],
+            env=fx_cli["env"],
+            stdin=subprocess.DEVNULL,
+            stdout=None,
+            stderr=subprocess.PIPE,
+            preexec_fn=lambda: os.close(1),
+            text=True,
+        )
+        assert p_closed_out.returncode == 2, (p_closed_out.returncode, p_closed_out.stderr)
+        assert p_closed_out.stderr == "Formal geometry failed: usage\n"
+
+        p_closed_in = subprocess.run(
+            [fx_cli["interpreter"], "-I", "-S", "-B", str(fx_cli["entry"]), "--unknown-option"],
+            env=fx_cli["env"],
+            stdin=None,
+            capture_output=True,
+            preexec_fn=lambda: os.close(0),
+            text=True,
+        )
+        assert p_closed_in.returncode == 2, (
+            p_closed_in.returncode,
+            p_closed_in.stdout,
+            p_closed_in.stderr,
+        )
+        assert p_closed_in.stdout == ""
+        assert p_closed_in.stderr == "Formal geometry failed: usage\n"
+
+
+def test_decisions_37_item1_geometry_publish_index_binds_self_checked_bytes():
+    """DECISIONS-37 item 1: geometry publish_geometry_index requires expected SHA of self-checked bytes
+    and refuses disk substitution between artifact publication and index publication."""
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d37-1-") as temp:
+        base = Path(temp)
+        out_dir = base / "unit_out"
+        out_dir.mkdir()
+        root_id_sha = v03_approvals.provision_root(str(out_dir), "public_output")
+        root = v03_approvals.open_root(
+            {"path": str(out_dir), "root_id_sha256": root_id_sha}, "public_output"
+        )
+        try:
+            dummy_marker = {"path": f".v03-geometry-{'1' * 64}.started.json", "sha256": "2" * 64}
+            with pytest.raises(TypeError):
+                publish_geometry_index(root, dummy_marker)
+            for bad_sha in (None, "", "not-a-digest", "A" * 64):
+                with pytest.raises(v03_approvals.AuthorityError, match="expected the SHA-256"):
+                    publish_geometry_index(root, dummy_marker, expected_artifact_sha256=bad_sha)
+        finally:
+            root.close()
+
+        # Real -I -S -B counterexample: overwrite v03-near-l2-geometry.json with {}\n right before
+        # publish_geometry_index runs -> refused with publication, no index written, marker kept.
+        fx = _build_formal_geometry_env(base / "tamper")
+        info_file = base / "tamper_info.json"
+        driver = (
+            "import hashlib, json, sys, types\n"
+            "from pathlib import Path\n"
+            "entry, dep_path, out_dir, info_path = sys.argv[1:5]\n"
+            "mod = types.ModuleType('__main__')\n"
+            "mod.__file__ = entry\n"
+            "sys.modules['__main__'] = mod\n"
+            "src = open(entry, 'rb').read().decode('utf-8').rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
+            "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
+            "orig_load = mod._load_post_auth_modules\n"
+            "seen = {}\n"
+            "def wrapped_load():\n"
+            "    loaded = orig_load()\n"
+            "    real_pub = mod.publish_geometry_index\n"
+            "    def tamper_pub(root, marker, *, expected_artifact_sha256, prediction_authorization=None):\n"
+            "        import os\n"
+            "        art_path = Path(out_dir) / 'v03-near-l2-geometry.json'\n"
+            "        orig_raw = art_path.read_bytes()\n"
+            "        seen['expected'] = expected_artifact_sha256\n"
+            "        seen['orig_sha'] = hashlib.sha256(orig_raw).hexdigest()\n"
+            "        doc = json.loads(orig_raw.decode('utf-8'))\n"
+            "        doc['tampered_payload'] = True\n"
+            "        tampered = (json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\\n').encode('ascii')\n"
+            "        tmp_path = Path(out_dir) / '.tamper-geom.tmp'\n"
+            "        tmp_path.write_bytes(tampered)\n"
+            "        os.replace(tmp_path, art_path)\n"
+            "        seen['called_real_pub'] = True\n"
+            "        try:\n"
+            "            return real_pub(root, marker, expected_artifact_sha256=expected_artifact_sha256, prediction_authorization=prediction_authorization)\n"
+            "        except BaseException as exc:\n"
+            "            seen['pub_exc'] = [type(exc).__name__, str(exc)]\n"
+            "            raise\n"
+            "    mod.publish_geometry_index = tamper_pub\n"
+            "    return loaded\n"
+            "mod._load_post_auth_modules = wrapped_load\n"
+            "rc = mod.main(['--deployment', dep_path])\n"
+            "Path(info_path).write_text(json.dumps(seen), encoding='utf-8')\n"
+            "raise SystemExit(rc)\n"
+        )
+        proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                driver,
+                str(fx["entry"]),
+                str(fx["deployment_path"]),
+                str(fx["out_dir"]),
+                str(info_file),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal geometry failed: publication\n"
+        seen = json.loads(info_file.read_text(encoding="utf-8"))
+        assert seen["expected"] == seen["orig_sha"]
+        assert seen["called_real_pub"] is True
+        assert seen["pub_exc"][0] == "AuthorityError", seen
+        assert "published digest" in seen["pub_exc"][1], seen
+        assert not (fx["out_dir"] / "v03-geometry-run.json").exists()
+        assert list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
