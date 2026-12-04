@@ -805,17 +805,10 @@ class ForecastPrerequisites:
 
 
 def _is_valid_aot_basename(name):
-    """Exact AOT case basename accepted by read_regular/os.open: canonical ASCII, no NUL/slashes."""
-    return (
-        type(name) is str
-        and bool(name)
-        and "\x00" not in name
-        and name not in (".", "..")
-        and "/" not in name
-        and "\\" not in name
-        and _NAME_RE.fullmatch(name) is not None
-        and Path(name).name == name
-    )
+    """Exact AOT case basename accepted by v03_artifacts.read_regular (DECISIONS-37 item 3)."""
+    from validation.v03_artifacts import file_name as _file_name
+
+    return _file_name(name)
 
 
 def verify_aot_input_root(aot_root_path):
@@ -1305,11 +1298,13 @@ def execute_and_publish_forecast(
             ),
             ("v03-prediction-toolchain-receipt.json", v03_artifacts.canonical_json(receipt)),
         )
-        for _name, raw in fixed_outputs:
+        expected_outputs = {}
+        for name, raw in fixed_outputs:
             v03_artifacts.read_canonical(raw)
-        return receipt, fixed_outputs
+            expected_outputs[name] = hashlib.sha256(raw).hexdigest()
+        return receipt, fixed_outputs, expected_outputs
 
-    receipt, fixed_outputs = _step("archive_validation", _validate_archives)
+    receipt, fixed_outputs, expected_outputs = _step("archive_validation", _validate_archives)
 
     def _publish():
         public_root.recheck()
@@ -1317,7 +1312,7 @@ def execute_and_publish_forecast(
         for name, raw in fixed_outputs:
             public_root.recheck()
             v03_artifacts.publish_exclusive(public_root.descriptor, name, raw)
-        index_ref = v03_approvals.publish_index(public_root, "forecast", marker)
+        index_ref = v03_approvals.publish_index(public_root, "forecast", marker, expected_outputs)
         return index_ref
 
     index_ref = _step("publication", _publish)

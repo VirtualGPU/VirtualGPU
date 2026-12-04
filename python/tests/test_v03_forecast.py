@@ -3671,3 +3671,133 @@ def test_decisions_39_private_failure_evidence_interrupts_and_system_exit():
         assert priv4["rule"] == "unexpected"
         assert priv4["exception_type"] == "SystemExit"
         assert not (fx4["out_dir"] / "v03-forecast-run.json").exists()
+
+
+def test_decisions_37_items_1_and_3_expected_outputs_and_file_name_delegation(monkeypatch):
+    """DECISIONS-37 items 1 & 3: publish_index binds self-checked bytes (refusing disk substitution)
+    and _is_valid_aot_basename delegates directly to v03_artifacts.file_name."""
+    import json
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from validation import v03_artifacts, v03_forecast
+    from validation.v03_artifacts import read_canonical
+    from validation.v03_forecast import PRIVATE_FAILURE_FILENAME
+
+    # --- Item 3: exact agreement AND direct delegation to v03_artifacts.file_name ---
+    samples = [
+        "case_01.json",
+        "a+b-c.0",
+        "",
+        ".",
+        "..",
+        "bad\x00name.json",
+        "bad name.json",
+        "sub/case.json",
+        "sub\\case.json",
+        "-leading.json",
+        "+leading.json",
+        "case\n.json",
+        "café.json",
+        123,
+        None,
+    ]
+    for sample in samples:
+        assert v03_forecast._is_valid_aot_basename(sample) is v03_artifacts.file_name(sample), (
+            sample
+        )
+
+    called = []
+    real_file_name = v03_artifacts.file_name
+
+    def spy_file_name(value):
+        called.append(value)
+        return real_file_name(value)
+
+    monkeypatch.setattr(v03_artifacts, "file_name", spy_file_name)
+    assert v03_forecast._is_valid_aot_basename("ok_case.json") is True
+    assert v03_forecast._is_valid_aot_basename("bad\x00.json") is False
+    assert called == ["ok_case.json", "bad\x00.json"]
+    monkeypatch.undo()
+
+    # --- Item 1: real -I -S -B counterexample: replacing v03-sensitivity.json between
+    # publish_exclusive and publish_index is refused, no index written, marker kept, evidence written ---
+    with tempfile.TemporaryDirectory(prefix="v03-fc-d37-1-") as temp:
+        base = Path(temp)
+        fx = _build_formal_forecast_env(base / "tamper")
+        info_file = base / "tamper_info.json"
+        driver = (
+            "import hashlib, json, os, sys, types\n"
+            "from pathlib import Path\n"
+            "entry, dep_path, out_dir, info_path = sys.argv[1:5]\n"
+            "mod = types.ModuleType('__main__')\n"
+            "mod.__file__ = entry\n"
+            "sys.modules['__main__'] = mod\n"
+            "src = open(entry, 'rb').read().decode('utf-8').rsplit('\\nif __name__ == \"__main__\":', 1)[0]\n"
+            "exec(compile(src, entry, 'exec'), mod.__dict__)\n"
+            "orig_exec = mod.execute_and_publish_forecast\n"
+            "seen = {}\n"
+            "def wrapped_exec(*a, **kw):\n"
+            "    import validation.v03_approvals as app\n"
+            "    real_pub = app.publish_index\n"
+            "    def tamper_pub(root, stage, mk, expected):\n"
+            "        sens_path = Path(out_dir) / 'v03-sensitivity.json'\n"
+            "        seen['stage'] = stage\n"
+            "        seen['expected'] = dict(expected)\n"
+            "        seen['orig_sens_sha'] = hashlib.sha256(sens_path.read_bytes()).hexdigest()\n"
+            "        tmp_path = Path(out_dir) / '.tamper-sens.tmp'\n"
+            "        tmp_path.write_bytes(b'{}\\n')\n"
+            "        os.replace(tmp_path, sens_path)\n"
+            "        seen['called_real_pub'] = True\n"
+            "        try:\n"
+            "            return real_pub(root, stage, mk, expected)\n"
+            "        except BaseException as exc:\n"
+            "            seen['pub_exc'] = [type(exc).__name__, str(exc)]\n"
+            "            raise\n"
+            "    app.publish_index = tamper_pub\n"
+            "    try:\n"
+            "        return orig_exec(*a, **kw)\n"
+            "    finally:\n"
+            "        app.publish_index = real_pub\n"
+            "mod.execute_and_publish_forecast = wrapped_exec\n"
+            "rc = mod.main(['--deployment', dep_path])\n"
+            "Path(info_path).write_text(json.dumps(seen), encoding='utf-8')\n"
+            "raise SystemExit(rc)\n"
+        )
+        proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                driver,
+                str(fx["entry"]),
+                str(fx["deployment_path"]),
+                str(fx["out_dir"]),
+                str(info_file),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+        assert proc.stdout == ""
+        assert proc.stderr == "Formal forecast failed: publication\n"
+        seen = json.loads(info_file.read_text(encoding="utf-8"))
+        assert seen["stage"] == "forecast"
+        assert set(seen["expected"]) == {
+            "v03-predictions.json",
+            "v03-sensitivity.json",
+            "v03-ldmatrix-control.json",
+            "v03-prediction-toolchain-receipt.json",
+        }
+        assert seen["expected"]["v03-sensitivity.json"] == seen["orig_sens_sha"]
+        assert seen["called_real_pub"] is True
+        assert seen["pub_exc"][0] == "AuthorityError", seen
+        assert "v03-sensitivity.json" in seen["pub_exc"][1] or "differ" in seen["pub_exc"][1], seen
+        assert not (fx["out_dir"] / "v03-forecast-run.json").exists()
+        assert list(fx["out_dir"].glob(".v03-forecast-*.started.json"))
+        priv = read_canonical((fx["ev_dir"] / PRIVATE_FAILURE_FILENAME).read_bytes())
+        assert priv["rule"] == "publication"
