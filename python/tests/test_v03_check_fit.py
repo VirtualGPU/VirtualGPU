@@ -33,6 +33,37 @@ from validation import v03_check_fit as entry
 from validation import v03_fit_checker as checker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _rmtree_force(path: Path) -> None:
+    def _onexc(func, p: str, _exc: BaseException) -> None:
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+        except OSError:
+            pass
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+        func(p)
+
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path, onexc=_onexc)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_test_tmp_path(request: pytest.FixtureRequest):
+    tp: Path | None = (
+        request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
+    )
+    yield
+    if tp is not None and tp.is_dir():
+        for child in list(tp.iterdir()):
+            _rmtree_force(child)
+
+
 REAL_GIT = "/usr/bin/git"
 REAL_GIT_SHA256 = hashlib.sha256(Path(REAL_GIT).read_bytes()).hexdigest()
 NO_SYMLINK_PYTHON = os.path.realpath(sys.executable)
@@ -2829,6 +2860,7 @@ def test_im08_and_im09_auth_stage_order_and_identity_mismatch_rejected(tmp_path:
             entry.load_verified_authorizations(rd1, up_to_stage="fit")
 
     # IM09: fit.json Identity differs from matrix.json Identity
+    _rmtree_force(tmp_path / "im08")
     ctx2 = _build_end_to_end_temp_repo(tmp_path / "im09")
     r2: Path = ctx2["repo"]  # type: ignore[assignment]
     _git(r2, "checkout", "main")
@@ -3183,6 +3215,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
             entry.load_verified_authorizations(rd7, up_to_stage="matrix")
 
     # K09: registration bytes in tag differ from main addition (r_intro IS ancestor of side tag)
+    _rmtree_force(tmp_path / "k07")
     ctx9 = _build_end_to_end_temp_repo(tmp_path / "k09")
     r9: Path = ctx9["repo"]  # type: ignore[assignment]
     _git(r9, "checkout", "main")
@@ -3213,6 +3246,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
             entry.load_verified_authorizations(rd9, up_to_stage="matrix")
 
     # K10: Identity execution registration commit disagrees with main introduction commit
+    _rmtree_force(tmp_path / "k09")
     ctx10 = _build_end_to_end_temp_repo(tmp_path / "k10")
     r10: Path = ctx10["repo"]  # type: ignore[assignment]
     _git(r10, "checkout", "main")
@@ -3227,6 +3261,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
             entry.load_verified_authorizations(rd10, up_to_stage="matrix")
 
     # K36: tagged profile blob SHA-256 mismatch rejected
+    _rmtree_force(tmp_path / "k10")
     ctx36 = _build_end_to_end_temp_repo(tmp_path / "k36")
     r36: Path = ctx36["repo"]  # type: ignore[assignment]
     _git(r36, "checkout", "main")
