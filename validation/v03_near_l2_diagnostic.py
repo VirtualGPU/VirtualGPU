@@ -313,15 +313,21 @@ def _verify_geometry_import_paths(
         or len(set(import_paths)) != len(import_paths)
     ):
         raise ValueError("Geometry import_paths must be a non-empty list of unique strings")
-    for item in import_paths:
-        if PACKAGE_DIRECTORIES & set(item.split("/")):
-            raise ValueError("Geometry import_paths may not include a package directory")
-    require_standard_zip(default_sys_path, actual_stdlib[0])
-    zip_entry = require_standard_zip(import_paths, actual_stdlib[0])
     if type(wheel_roots) is str:
         roots = [wheel_roots]
     else:
         roots = list(wheel_roots)
+    approved_wheel_roots = set(roots)
+    for item in default_sys_path:
+        if type(item) is not str or (PACKAGE_DIRECTORIES & set(item.split("/"))):
+            raise ValueError("Default interpreter import path may not include a package directory")
+    for item in import_paths:
+        if item not in approved_wheel_roots and (PACKAGE_DIRECTORIES & set(item.split("/"))):
+            raise ValueError(
+                "Geometry import_paths outside approved wheel roots may not include a package directory"
+            )
+    require_standard_zip(default_sys_path, actual_stdlib[0])
+    zip_entry = require_standard_zip(import_paths, actual_stdlib[0])
     if (
         len(set(roots)) != len(roots)
         or checkout in roots
@@ -882,12 +888,18 @@ def _verify_wheel_interpreter_tag(
 
 
 _PEP503_RUN_RE = re.compile(r"[-_.]+")
+_PEP508_NAME_RE = re.compile(r"([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])", re.ASCII)
 _RESERVED_DEPENDENCY_DISTRIBUTIONS = frozenset({"numpy", "virtualgpu"})
 
 
 def _normalize_distribution_name(name):
     """PEP 503 distribution name normalization: lowercase; runs of '-', '_', '.' -> '-'."""
     return _PEP503_RUN_RE.sub("-", name).lower()
+
+
+def _is_valid_pep508_distribution_name(name):
+    """DECISIONS-32 item 2: ASCII PEP 508 distribution name pattern."""
+    return type(name) is str and _PEP508_NAME_RE.fullmatch(name) is not None
 
 
 def _load_fit_dependency_wheel_pins(raw, expected_sha256):
@@ -921,8 +933,7 @@ def _load_fit_dependency_wheel_pins(raw, expected_sha256):
         digest = row["wheel_sha256"]
         roles = row["roles"]
         if (
-            type(dist) is not str
-            or not dist.strip()
+            not _is_valid_pep508_distribution_name(dist)
             or type(ver) is not str
             or not ver.strip()
             or type(digest) is not str
@@ -1039,8 +1050,7 @@ def _verify_dependency_wheel_metadata(private_deps, pinned_by_dist, core_root, c
         wheel = entry["wheel"]
         root = entry["root"]
         if (
-            type(dist) is not str
-            or not dist.strip()
+            not _is_valid_pep508_distribution_name(dist)
             or not private_path(wheel)
             or not private_path(root)
         ):

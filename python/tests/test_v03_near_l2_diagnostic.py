@@ -5220,3 +5220,334 @@ def test_width_gate_rejects_before_any_wheel_open_on_all_call_paths_audit_hook()
         assert proc_cli.stderr == "Formal geometry failed: environment_before\n"
         assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
         assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+# --- DECISIONS-32 tests: site-packages/dist-packages in wheel roots & PEP 508 dependency names ---
+
+
+def test_decisions_32_site_packages_in_wheel_roots_unit_and_e2e():
+    """DECISIONS-32 item 1: approved wheel roots may contain site-packages/dist-packages; stdlib/defaults/rest may not."""
+    import shutil
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d32-sp-") as temp:
+        base = Path(temp)
+        stdlib = base / "stdlib"
+        stdlib_zip = base / "python312.zip"
+        stdlib_dyn = base / "lib-dynload"
+        core_sp = base / "venv" / "lib" / "python3.12" / "site-packages"
+        dep_dp = base / "venv" / "lib" / "python3.12" / "dist-packages"
+        dep_sp_sub = base / "other" / "site-packages" / "dep_root"
+        checkout = base / "checkout"
+        bad_sp = base / "unapproved" / "site-packages"
+        bad_dp = base / "unapproved" / "dist-packages"
+        bad_checkout = base / "site-packages" / "repo"
+        for d in (
+            stdlib,
+            stdlib_dyn,
+            core_sp,
+            dep_dp,
+            dep_sp_sub,
+            checkout,
+            bad_sp,
+            bad_dp,
+            bad_checkout,
+        ):
+            d.mkdir(parents=True)
+        defaults = [str(stdlib_zip), str(stdlib), str(stdlib_dyn)]
+        actual_stdlib = [str(stdlib), str(stdlib_dyn)]
+
+        # Positive unit: core root and dependency roots with site-packages/dist-packages components pass.
+        diag._verify_geometry_import_paths(
+            [*defaults, str(core_sp), str(dep_dp), str(dep_sp_sub), str(checkout)],
+            defaults,
+            [str(core_sp), str(dep_dp), str(dep_sp_sub)],
+            str(checkout),
+            actual_stdlib,
+        )
+
+        # Negative unit 1: stdlib root containing site-packages or dist-packages is refused.
+        for bad_root in (bad_sp, bad_dp):
+            with pytest.raises(ValueError, match="StandardLibrary root may not name a package"):
+                diag._verify_standard_library_roots({"roots": [str(bad_root)]}, [str(bad_root)])
+
+        # Negative unit 2: default_sys_path containing site-packages/dist-packages is refused
+        # even if the same path is also listed among wheel roots.
+        for bad_default in (bad_sp, bad_dp):
+            bad_defaults = [*defaults, str(bad_default)]
+            with pytest.raises(ValueError, match="Default interpreter import path"):
+                diag._verify_geometry_import_paths(
+                    [*bad_defaults, str(core_sp), str(checkout)],
+                    bad_defaults,
+                    [str(bad_default), str(core_sp)],
+                    str(checkout),
+                    actual_stdlib,
+                )
+
+        # Negative unit 3: remaining sys.path after removing approved wheel roots cannot include
+        # site-packages/dist-packages (extra unapproved path OR checkout inside site-packages).
+        with pytest.raises(ValueError, match="outside approved wheel roots"):
+            diag._verify_geometry_import_paths(
+                [*defaults, str(core_sp), str(bad_sp), str(checkout)],
+                defaults,
+                [str(core_sp)],
+                str(checkout),
+                actual_stdlib,
+            )
+        with pytest.raises(ValueError, match="outside approved wheel roots"):
+            diag._verify_geometry_import_paths(
+                [*defaults, str(core_sp), str(bad_checkout)],
+                defaults,
+                [str(core_sp)],
+                str(bad_checkout),
+                actual_stdlib,
+            )
+
+        # Positive e2e -I -S -B CLI: core root under site-packages and dependency roots under
+        # site-packages & dist-packages pass full formal geometry end-to-end.
+        def move_roots_to_package_dirs(env, env_base):
+            core = env["core"]
+            deps = env["dependency_wheels"]
+            new_core_root = env_base / "venv" / "lib" / "python3.12" / "site-packages" / "core"
+            new_core_root.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(core["root"], new_core_root)
+            core["root"] = str(new_core_root)
+
+            targets = [
+                env_base / "venv" / "lib" / "python3.12" / "site-packages" / "dep_js",
+                env_base / "venv" / "lib" / "python3.12" / "dist-packages",
+            ]
+            for item, target in zip(deps, targets, strict=True):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(item["root"], target)
+                item["root"] = str(target)
+            deps.sort(key=lambda item: item["root"])
+            old_tail = env["import_paths"][-1]
+            default_prefix = env["import_paths"][: -(1 + len(deps) + 1)]
+            env["import_paths"] = [
+                *default_prefix,
+                core["root"],
+                *[item["root"] for item in deps],
+                old_tail,
+            ]
+
+        fx_ok = _build_formal_geometry_env(
+            base / "e2e_ok", deployment_env_mutator=move_roots_to_package_dirs
+        )
+        proc_ok = _run_formal_cli(fx_ok)
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        assert proc_ok.stdout == ""
+        assert proc_ok.stderr == ""
+        assert (fx_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+        # Negative e2e -I -S -B CLI: unapproved extra site-packages directory in import_paths is refused.
+        def inject_unapproved_sp(env, env_base):
+            rogue = env_base / "rogue" / "site-packages"
+            rogue.mkdir(parents=True, exist_ok=True)
+            env["import_paths"].insert(-1, str(rogue))
+
+        fx_bad = _build_formal_geometry_env(
+            base / "e2e_bad", deployment_env_mutator=inject_unapproved_sp
+        )
+        proc_bad = _run_formal_cli(fx_bad)
+        assert proc_bad.returncode == 1
+        assert proc_bad.stdout == ""
+        assert proc_bad.stderr == "Formal geometry failed: environment_before\n"
+        assert not list(fx_bad["out_dir"].glob(".v03-geometry-*.started.json"))
+        assert not (fx_bad["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+
+def test_decisions_32_pep508_dependency_names_unit_and_e2e():
+    """DECISIONS-32 item 2: dependency names must match ASCII PEP 508 pattern in both pin and private records."""
+    import json
+    import subprocess
+    import tempfile
+
+    valid_names = ("a", "0", "A9", "jsonschema", "rpds-py", "Acme_Tools.2", "x--y..z__1")
+    invalid_names = (
+        "",
+        "   ",
+        " jsonschema",
+        "jsonschema ",
+        "foo bar",
+        "foo\n",
+        "-",
+        "_",
+        ".",
+        "-foo",
+        "foo-",
+        "_foo",
+        "foo_",
+        ".foo",
+        "foo.",
+        "foo/bar",
+        "foo@1",
+        "n\u00e4me",
+        123,
+    )
+
+    for name in valid_names:
+        assert diag._is_valid_pep508_distribution_name(name), name
+    for bad in invalid_names:
+        assert not diag._is_valid_pep508_distribution_name(bad), repr(bad)
+
+    def make_fit_env_raw(dep_rows):
+        doc = {
+            "python": {
+                "implementation": "cpython",
+                "version": "3.12.3",
+                "executable_sha256": "0" * 64,
+            },
+            "git": {"executable": "/usr/bin/git", "sha256": "1" * 64},
+            "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+            "libraries": {"libm": "3" * 64},
+            "openblas_version": "0.3.29",
+            "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+            "dependency_wheels": dep_rows,
+        }
+        raw = canonical_json(doc)
+        return raw, sha256(raw)
+
+    def pin_row(dist):
+        return {
+            "distribution": dist,
+            "version": "1.0.0",
+            "wheel_sha256": "a" * 64,
+            "roles": [],
+        }
+
+    # Positive unit: all valid PEP 508 names accepted in both pin and private metadata.
+    ok_pins_raw, ok_pins_sha = make_fit_env_raw(
+        sorted([pin_row(name) for name in valid_names], key=lambda r: r["distribution"])
+    )
+    parsed = diag._load_fit_dependency_wheel_pins(ok_pins_raw, ok_pins_sha)
+    assert set(parsed) == set(valid_names)
+    diag._verify_dependency_wheel_metadata(
+        [
+            {
+                "distribution": name,
+                "wheel": f"/nonexistent/w_{idx}.whl",
+                "root": f"/nonexistent/r_{idx:02d}",
+            }
+            for idx, name in enumerate(valid_names)
+        ],
+        parsed,
+        "/nonexistent/core",
+        "/nonexistent/checkout",
+    )
+
+    # Negative unit: every invalid PEP 508 name rejected in both tagged pins AND private metadata.
+    for bad in invalid_names:
+        bad_raw, bad_sha = make_fit_env_raw([pin_row(bad)])
+        with pytest.raises(ValueError, match="invalid distribution"):
+            diag._load_fit_dependency_wheel_pins(bad_raw, bad_sha)
+        with pytest.raises(ValueError, match="invalid distribution"):
+            diag._verify_dependency_wheel_metadata(
+                [
+                    {
+                        "distribution": bad,
+                        "wheel": "/nonexistent/w.whl",
+                        "root": "/nonexistent/r",
+                    }
+                ],
+                {bad: pin_row(bad)} if isinstance(bad, str) else {},
+                "/nonexistent/core",
+                "/nonexistent/checkout",
+            )
+
+    # Positive e2e -I -S -B CLI: single-char 'a' and dotted 'acme.tools-2' pass full formal geometry.
+    def add_valid_pep508_deps(fit_doc, dep_private, deps_dir):
+        for dist, pkg_dir in (("a", "pkg_a"), ("acme.tools-2", "acme_tools_2")):
+            extra_pin, extra_priv = _build_synthetic_dependency_wheel(
+                deps_dir / pkg_dir,
+                distribution=dist,
+                version="1.0.0",
+                files={f"{pkg_dir}/__init__.py": b"OK = 1\n"},
+            )
+            fit_doc["dependency_wheels"].append(extra_pin)
+            dep_private.append(extra_priv)
+        fit_doc["dependency_wheels"].sort(key=lambda r: r["distribution"])
+
+    with tempfile.TemporaryDirectory(prefix="v03-geom-d32-508-") as temp:
+        base = Path(temp)
+        fx_ok = _build_formal_geometry_env(base / "ok", fit_env_mutator=add_valid_pep508_deps)
+        proc_ok = _run_formal_cli(fx_ok)
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        assert proc_ok.stdout == ""
+        assert proc_ok.stderr == ""
+        assert (fx_ok["out_dir"] / GEOMETRY_ARTIFACT_NAME).is_file()
+
+        # Negative e2e -I -S -B CLI with audit hook: invalid PEP 508 names in pin OR private record
+        # fail with environment_before and ZERO wheel opens.
+        def _assert_zero_open_refusal(fx):
+            dep_env = json.loads(fx["deployment_path"].read_bytes())["environment"]
+            watched_paths = [
+                dep_env["core"]["archive"],
+                dep_env["core"]["root"],
+                *[entry["wheel"] for entry in dep_env["dependency_wheels"]],
+                *[entry["root"] for entry in dep_env["dependency_wheels"]],
+            ]
+            watched_names = sorted({os.path.basename(p) for p in watched_paths})
+            driver = (
+                "import json, os, sys\n"
+                "entry, dep_path, paths_json, names_json = sys.argv[1:5]\n"
+                "watched_paths = set(json.loads(paths_json))\n"
+                "watched_names = set(json.loads(names_json))\n"
+                "opened = []\n"
+                "def hook(event, args):\n"
+                "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+                "        p = os.fsdecode(args[0])\n"
+                "        if p in watched_paths or os.path.basename(p) in watched_names:\n"
+                "            opened.append(p)\n"
+                "sys.addaudithook(hook)\n"
+                "sys.argv = [entry, '--deployment', dep_path]\n"
+                "__file__ = entry\n"
+                "rc = None\n"
+                "try:\n"
+                "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+                "except SystemExit as exc:\n"
+                "    rc = exc.code\n"
+                "assert rc == 1, f'expected rc=1, got {rc}'\n"
+                "assert not opened, f'wheel opened before PEP 508 refusal: {opened}'\n"
+            )
+            proc = subprocess.run(
+                [
+                    fx["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    driver,
+                    str(fx["entry"]),
+                    str(fx["deployment_path"]),
+                    json.dumps(watched_paths),
+                    json.dumps(watched_names),
+                ],
+                env=fx["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert proc.stdout == ""
+            assert proc.stderr == "Formal geometry failed: environment_before\n"
+            assert not list(fx["out_dir"].glob(".v03-geometry-*.started.json"))
+            assert not (fx["out_dir"] / GEOMETRY_ARTIFACT_NAME).exists()
+
+        for idx, bad_pin_name in enumerate(("-bad", "foo bar")):
+
+            def mutate_pin(fit_doc, dep_private, deps_dir, bad_name=bad_pin_name):
+                fit_doc["dependency_wheels"][0]["distribution"] = bad_name
+                fit_doc["dependency_wheels"].sort(key=lambda r: r["distribution"])
+
+            fx_pin = _build_formal_geometry_env(base / f"bad_pin_{idx}", fit_env_mutator=mutate_pin)
+            _assert_zero_open_refusal(fx_pin)
+
+        for idx, bad_priv_name in enumerate(("bad-", " jsonschema", "n\u00e4me")):
+
+            def mutate_priv(env, env_base, bad_name=bad_priv_name):
+                env["dependency_wheels"][0]["distribution"] = bad_name
+
+            fx_priv = _build_formal_geometry_env(
+                base / f"bad_priv_{idx}", deployment_env_mutator=mutate_priv
+            )
+            _assert_zero_open_refusal(fx_priv)
