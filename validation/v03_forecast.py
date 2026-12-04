@@ -726,6 +726,20 @@ class ForecastPrerequisites:
     stage2_receipt: dict
 
 
+def _is_valid_aot_basename(name):
+    """Exact AOT case basename accepted by read_regular/os.open: canonical ASCII, no NUL/slashes."""
+    return (
+        type(name) is str
+        and bool(name)
+        and "\x00" not in name
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and _NAME_RE.fullmatch(name) is not None
+        and Path(name).name == name
+    )
+
+
 def verify_aot_input_root(aot_root_path):
     """Verify the bound AOT input root is a canonical real directory without opening any AOT file."""
     _verify_real_directory(aot_root_path)
@@ -800,12 +814,7 @@ def parse_forecast_tagged_inputs(authority):
                 aot_file = row.get("aot_file")
                 aot_sha = row.get("aot_sha256")
                 if (
-                    type(aot_file) is not str
-                    or not aot_file
-                    or aot_file in (".", "..")
-                    or "/" in aot_file
-                    or "\\" in aot_file
-                    or Path(aot_file).name != aot_file
+                    not _is_valid_aot_basename(aot_file)
                     or type(aot_sha) is not str
                     or _DIGEST_RE.fullmatch(aot_sha) is None
                 ):
@@ -1048,12 +1057,7 @@ def read_bound_aot_case(aot_root, inputs, device, family, case):
     aot_file = row["aot_file"]
     aot_sha = row["aot_sha256"]
     if (
-        type(aot_file) is not str
-        or not aot_file
-        or aot_file in (".", "..")
-        or "/" in aot_file
-        or "\\" in aot_file
-        or Path(aot_file).name != aot_file
+        not _is_valid_aot_basename(aot_file)
         or type(aot_sha) is not str
         or _DIGEST_RE.fullmatch(aot_sha) is None
     ):

@@ -2185,14 +2185,20 @@ def test_formal_forecast_part2_pre_marker_zero_body_opens_and_marker_reservation
         )
         run_with_body_audit(fx_extra_cohort, "prerequisites", expect_marker=False)
 
-        # Negative 9: AOT audit entry with traversal aot_file -> prerequisites, no marker.
-        fx_bad_aot_name = _build_formal_forecast_env(
-            base / "bad_aot_name",
-            aot_audit_mutator=lambda d: d["cohorts"]["gb10-gemm"]["cases"][
-                "gb10-gemm-case0"
-            ].update({"aot_file": "../escape.json"}),
-        )
-        run_with_body_audit(fx_bad_aot_name, "prerequisites", expect_marker=False)
+        # Negative 9: AOT audit entry with traversal, embedded NUL (\u0000), or non-canonical characters -> prerequisites, no marker, zero body opens.
+        for label, bad_aot_file in (
+            ("bad_aot_traversal", "../escape.json"),
+            ("bad_aot_nul", "impossible\x00name.json"),
+            ("bad_aot_leading_dash", "-leading.json"),
+            ("bad_aot_space", "bad name.json"),
+        ):
+            fx_bad_aot_name = _build_formal_forecast_env(
+                base / label,
+                aot_audit_mutator=lambda d, name=bad_aot_file: d["cohorts"]["gb10-gemm"]["cases"][
+                    "gb10-gemm-case0"
+                ].update({"aot_file": name}),
+            )
+            run_with_body_audit(fx_bad_aot_name, "prerequisites", expect_marker=False)
 
         # Negative 10 (marker): pre-existing forecast marker blocks reservation without overwrite.
         fx_prev_marker = _build_formal_forecast_env(base / "prev_marker")
