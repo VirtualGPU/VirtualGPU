@@ -20,6 +20,7 @@ To add your GPU, see [contributing a profile](../docs/guides/contributing-a-prof
 | [`rtx4090.json`](rtx4090.json) | NVIDIA GeForce RTX 4090 | `sm_89` | Discrete (GDDR6X) | `0.21.0-posthoc` | `partial` | Unlocked (Windows, 2610 to 2790 MHz SM / 10501 MHz Mem) | `621.24` / `13.5` |
 | [`rtxpro5000-72gb.json`](rtxpro5000-72gb.json) | NVIDIA RTX PRO 5000 72GB Blackwell | `sm_120` | Discrete (GDDR7) | `0.21.0-posthoc` | `partial` | Unlocked (Linux, 2370 to 2640 MHz SM / 13365 to 14001 MHz Mem) | `615.78.08` / `13.5` |
 | [`rtxpro6000.json`](rtxpro6000.json) | NVIDIA RTX PRO 6000 Blackwell Server Edition | `sm_120` | Discrete (GDDR7) | `0.21.0-posthoc` | `partial` | Locked with `nvidia-smi` on native Linux (1702 to 1710 MHz SM / 12481 MHz Mem). The collector still records `locked: false` | `580.82.07` / `13.0` |
+| [`t4.json`](t4.json) | Tesla T4 | `sm_75` | Discrete (GDDR6) | `0.21.0-posthoc` | `partial` | Locked with `nvidia-smi` on native Linux (1215 MHz SM / 5000 MHz Mem). The collector still records `locked: false` | `580.82.07` / `13.0` |
 
 Only the RTX 4070, GB10, and Huawei Ascend 910B3 ([`docs/results/ascend910b3-holdout.md`](../docs/results/ascend910b3-holdout.md), passed all 4 GEMM and Attention warm/cold cohorts on `0.3.2-ascend`) profiles have passed a formal sealed holdout. The other profiles are measured but not validated yet; any other unvalidated Ascend architecture continues to carry the `unvalidated_feature` flag and `unvalidated_target_ascend` diagnostic.
 

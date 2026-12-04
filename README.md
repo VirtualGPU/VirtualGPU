@@ -122,6 +122,7 @@ Bundled profiles:
 | `rtx4090` | NVIDIA GeForce RTX 4090 | Not yet |
 | `rtxpro5000-72gb` | NVIDIA RTX PRO 5000 72GB Blackwell | Not yet |
 | `rtxpro6000` | NVIDIA RTX PRO 6000 Blackwell Server Edition | Not yet |
+| `t4` | NVIDIA Tesla T4 | Not yet |
 | `ascend910b3` | Huawei Ascend 910B3 | Not yet |
 
 How well it does right now: in the latest test (v0.2), when VirtualGPU said one config was faster than another, the real RTX 4070 and GB10 agreed 87% to 94% of the time. The simple baselines we compare against agreed 54% to 76% of the time. The shortlist isn't good enough yet to skip measuring altogether, so v0.2 didn't pass all of its own targets. The numbers are in [docs/results/v0.2.md](docs/results/v0.2.md), and the known gaps are in [design.md](docs/design.md#9-known-limits).
