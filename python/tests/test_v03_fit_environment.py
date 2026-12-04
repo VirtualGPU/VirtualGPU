@@ -103,15 +103,28 @@ def test_absent_thread_environment_rejected_before_opening_mappings(monkeypatch)
         environment.observe_runtime()
 
 
-def test_runtime_prototype_rejects_ambiguous_blas_library_mapping(monkeypatch):
-    from numpy import _core, linalg
+def test_runtime_prototype_rejects_ambiguous_blas_library_mapping(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    core = tmp_path / "_multiarray_umath.so"
+    linalg = tmp_path / "_umath_linalg.so"
+    core.touch()
+    linalg.touch()
+    monkeypatch.setitem(
+        environment.sys.modules,
+        "numpy",
+        SimpleNamespace(
+            _core=SimpleNamespace(_multiarray_umath=SimpleNamespace(__file__=str(core))),
+            linalg=SimpleNamespace(_umath_linalg=SimpleNamespace(__file__=str(linalg))),
+        ),
+    )
 
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     paths = {
         Path(environment.sys.executable).resolve(),
-        Path(_core._multiarray_umath.__file__).resolve(),
-        Path(linalg._umath_linalg.__file__).resolve(),
+        core.resolve(),
+        linalg.resolve(),
         Path("libm.so.6"),
         Path("numpy.libs/libscipy_openblas64_fixture.so"),
         Path("numpy/linalg/lapack_lite.fixture.so"),
@@ -122,3 +135,1402 @@ def test_runtime_prototype_rejects_ambiguous_blas_library_mapping(monkeypatch):
     )
     with pytest.raises(ValueError, match="^Expected one mapped library for BLAS/LAPACK$"):
         environment.observe_runtime()
+
+
+def test_exact_wheel_paths_and_record(tmp_path):
+    import base64
+    from zipfile import ZipFile
+
+    wheel_path = tmp_path / "numpy.whl"
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir()
+    record = "numpy-2.5.5.dist-info/RECORD"
+    files = {
+        "numpy/__init__.py": b"# synthetic\n",
+        "numpy-2.5.5.dist-info/METADATA": b"Name: numpy\nVersion: 2.5.5\n",
+    }
+    rows = []
+    for path, value in files.items():
+        digest = base64.urlsafe_b64encode(sha256(value).digest()).rstrip(b"=").decode("ascii")
+        rows.append(f"{path},sha256={digest},{len(value)}\n")
+    files[record] = ("".join(rows) + f"{record},,\n").encode()
+    with ZipFile(wheel_path, "w") as wheel:
+        for path, value in files.items():
+            wheel.writestr(path, value)
+            destination = unpacked / path
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(value)
+    identity = sha256(wheel_path.read_bytes()).hexdigest()
+    members = environment._wheel_archive(str(wheel_path), identity, "numpy", "2.5.5")
+    environment._require_extraction(str(unpacked), members)
+    extra = unpacked / "validation.py"
+    extra.write_text("# shadow")
+    with pytest.raises(ValueError, match="shadow"):
+        environment._require_extraction(str(unpacked), members)
+    extra.unlink()
+    with ZipFile(wheel_path, "a") as wheel:
+        wheel.writestr("validation/__init__.py", "")
+    with pytest.raises(ValueError, match="archive SHA"):
+        environment._wheel_archive(str(wheel_path), identity, "numpy", "2.5.5")
+    with pytest.raises(ValueError, match="shadow"):
+        environment._wheel_archive(
+            str(wheel_path), sha256(wheel_path.read_bytes()).hexdigest(), "numpy", "2.5.5"
+        )
+
+
+@pytest.mark.parametrize(
+    "member", ["foo/../x.py", "numpy.pth", "validation.so", "a/__pycache__/x.pyc"]
+)
+def test_wheel_members_refuse_overrides(member):
+    with pytest.raises(ValueError):
+        environment._wheel_member(member)
+
+
+def test_import_list_accepts_only_two_wheel_roots_and_checkout_last(monkeypatch):
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/example/stdlib"])
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    default = ["/example/stdlib", "/example/stdlib/lib-dynload"]
+    wheel = "/private/numpy"
+    formal = "/private/formal"
+    checkout = "/private/checkout"
+    for order in [(wheel, formal), (formal, wheel)]:
+        approved = [*default, *order, checkout]
+        assert environment._import_paths(approved, default, wheel, formal, checkout) == approved
+    for rejected in (
+        [checkout, *default, wheel, formal],
+        [*reversed(default), wheel, formal, checkout],
+        [*default, wheel, wheel, checkout],
+        [*default, wheel, formal, "/private/unapproved", checkout],
+    ):
+        with pytest.raises(ValueError, match="import paths"):
+            environment._import_paths(rejected, default, wheel, formal, checkout)
+
+
+def test_private_observation_public_receipt_does_not_copy_private_paths():
+    import json
+
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    runtime.baseline = {"private": "/private/fixture", "cpu_dispatch": "private-fixture"}
+    runtime.expectation_ref = {"path": "validation/v03-fit-environment.json", "sha256": "1" * 64}
+    runtime.expected = {
+        "python": {},
+        "numpy": {},
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "libraries": {"libm": "2" * 64, "openblas": {"sha256": "3" * 64}},
+        "openblas_version": "fixture",
+    }
+    runtime.runtime = {"runtime_expectation_sha256": "4" * 64}
+    private, public = runtime.receipts("matrix", runtime.baseline, runtime.baseline)
+    assert b"/private/fixture" in private and b"private-fixture" in private
+    assert b"/private/fixture" not in public and b"private-fixture" not in public
+    receipt = json.loads(public)
+    assert receipt["private_environment_sha256"] == sha256(private).hexdigest()
+    runtime.require_receipt(receipt, "matrix")
+    receipt["runtime_expectation_sha256"] = "9" * 64
+    with pytest.raises(ValueError, match="upstream producer environment"):
+        runtime.require_receipt(receipt, "matrix")
+    with pytest.raises(ValueError, match="observations differ"):
+        runtime.receipts("fit", runtime.baseline, {**runtime.baseline, "cpu_dispatch": "new"})
+
+
+def test_isolated_file_entry_loads_no_numerical_modules_before_authority(tmp_path):
+    import subprocess
+    import sys
+
+    repo = tmp_path / "checkout"
+    validation = repo / "validation"
+    validation.mkdir(parents=True)
+    entry = validation / "v03_fit_historical.py"
+    real = Path(__file__).resolve().parents[2] / "validation" / entry.name
+    entry.write_bytes(real.read_bytes())
+    (repo / "json.py").write_text("raise RuntimeError('checkout shadow was imported')\n")
+    (validation / "v03_fit_environment.py").write_text(
+        "import json\n"
+        "import sys\n"
+        "def run_producer(checkout, stage, deployment, default_paths):\n"
+        "    assert stage == 'matrix'\n"
+        "    assert sys.path == [*default_paths, checkout]\n"
+        "    assert not any(name.split('.')[0] in ('numpy', 'virtualgpu', 'torch', 'triton')\n"
+        "                   for name in sys.modules)\n"
+        "    assert not json.__file__.startswith(checkout)\n"
+        "    print('synthetic authority boundary reached')\n"
+    )
+    process = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(entry), "matrix", "/private/deployment.json"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        0,
+        "synthetic authority boundary reached\n",
+        "",
+    )
+    invalid = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            str(entry),
+            "matrix",
+            "/private/deployment.json",
+            "/private/secret",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert invalid.returncode == 2
+    assert "/private/" not in invalid.stdout + invalid.stderr
+
+
+def test_tagged_source_binding_detects_missing_import_or_changed_checkout(tmp_path):
+    checkout = str(tmp_path)
+    contents = {
+        "validation/v03_fit_environment.py": b"from validation import dependency\n",
+        "validation/v03_fit_historical.py": b"",
+        "validation/v03_historical_fit.py": b"",
+        "validation/dependency.py": b"LIMIT = 1\n",
+        "validation/legal_independent.py": b"",
+    }
+    for name, raw in contents.items():
+        target = tmp_path / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(raw)
+    hashes = {name: sha256(raw).hexdigest() for name, raw in contents.items()}
+    fit = {name: digest for name, digest in hashes.items() if "independent" not in name}
+    comparison = {"validation/legal_independent.py": hashes["validation/legal_independent.py"]}
+
+    class History:
+        pin = "main"
+
+        def entry(self, revision, path):
+            assert revision == "tag"
+            return (b"100644", "synthetic") if path in contents else None
+
+        def blob(self, revision, path):
+            if revision == "main" and path == "validation/v03-approvals/matrix.json":
+                return environment.canonical_json(
+                    {"fit_code_sha256": fit, "comparison_code_sha256": comparison}
+                )
+            assert revision == "tag"
+            return contents[path]
+
+    history = History()
+    assert environment._tagged_source_bindings(checkout, history, "tag")["fit"] == fit
+    name = "validation/dependency.py"
+    omitted = fit.pop(name)
+    with pytest.raises(ValueError, match="recursive closure"):
+        environment._tagged_source_bindings(checkout, history, "tag")
+    fit[name] = omitted
+    (tmp_path / name).write_bytes(b"LIMIT = 2\n")
+    with pytest.raises(ValueError, match="running checkout"):
+        environment._tagged_source_bindings(checkout, history, "tag")
+
+
+@pytest.mark.parametrize(
+    "where", ["authorization", "deployment", "runtime", "interruption", "existing", "write_fails"]
+)
+def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeypatch, where):
+    import json
+    from types import SimpleNamespace
+
+    from validation.v03_approvals import provision_root
+
+    private = tmp_path / "evidence"
+    private.mkdir()
+    identity = {
+        "path": str(private),
+        "root_id_sha256": provision_root(str(private), "private_evidence"),
+    }
+    marker = private / "v03-matrix-failure.json"
+    original = (
+        KeyboardInterrupt("/private/interrupt")
+        if where == "interruption"
+        else ValueError("/private/first failure")
+    )
+    authority = SimpleNamespace(
+        authorizations={"matrix": ({"fit_code_sha256": {}, "comparison_code_sha256": {}}, {})},
+        deployment_sha256="a" * 64,
+        extra={"fit": {}, "comparison": {}},
+    )
+
+    def verify_authority(*_, **kwargs):
+        if where == "authorization":
+            raise original
+        return authority
+
+    def verify_deployment(*_):
+        if where == "deployment":
+            raise original
+        return {"private_evidence_root": identity}
+
+    def fail_runtime(*_):
+        try:
+            raise OSError("synthetic original cause")
+        except OSError as cause:
+            raise original from cause
+
+    monkeypatch.setattr(environment, "Authority", SimpleNamespace)
+    monkeypatch.setattr(environment, "read_authority", verify_authority)
+    monkeypatch.setattr(environment, "load_deployment", verify_deployment)
+    monkeypatch.setattr(environment, "_run_deployment", fail_runtime)
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/std"])
+    monkeypatch.setattr(environment, "_stdlib_module", lambda *_: None)
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    monkeypatch.setattr(environment.sys, "path", ["/std", "/checkout"])
+    if where == "existing":
+        marker.write_bytes(b"earlier failure")
+    if where == "write_fails":
+
+        def cannot_write(*_):
+            raise OSError("private publication failed")
+
+        monkeypatch.setattr(environment, "write_private_evidence", cannot_write)
+    with pytest.raises(type(original)) as caught:
+        environment.run_producer("/checkout", "matrix", "/private/deployment", ["/std"])
+    assert caught.value is original
+    if where in ("authorization", "deployment", "write_fails"):
+        assert not marker.exists()
+    elif where == "existing":
+        assert marker.read_bytes() == b"earlier failure"
+    else:
+        raw = marker.read_bytes()
+        record = json.loads(raw)
+        assert raw == environment.canonical_json(record)
+        assert record.keys() == {"stage", "public_reason", "exception"}
+        assert record["stage"] == "matrix"
+        assert "/private/" not in record["public_reason"]
+        assert str(original) in "".join(record["exception"])
+        assert "synthetic original cause" in "".join(record["exception"])
+
+
+def test_command_line_interruption_hides_private_traceback(tmp_path):
+    import subprocess
+    import sys
+
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "v03_fit_historical.py"
+    entry.write_bytes(
+        (Path(__file__).resolve().parents[2] / "validation" / entry.name).read_bytes()
+    )
+    (validation / "v03_fit_environment.py").write_text(
+        "def run_producer(*args):\n    raise KeyboardInterrupt('/private/sensitive')\n"
+    )
+    process = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(entry), "matrix", "/private/deployment"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert process.returncode in (130, -2)
+    assert process.stdout == ""
+    assert process.stderr == environment.PUBLIC_FAILURE + "\n"
+
+
+def _test_wheel(parent, directory, distribution, version, content):
+    """Write an exact synthetic archive and its own complete extraction."""
+    import base64
+    from zipfile import ZipFile
+
+    root = parent / directory
+    root.mkdir()
+    archive = parent / (directory + ".whl")
+    record = f"{directory}-1.dist-info/RECORD"
+    files = {
+        **content,
+        record.removesuffix("RECORD")
+        + "METADATA": f"Name: {distribution}\nVersion: {version}\n".encode(),
+    }
+    rows = []
+    for name, data in files.items():
+        digest = base64.urlsafe_b64encode(sha256(data).digest()).decode().rstrip("=")
+        rows.append(f"{name},sha256={digest},{len(data)}\n")
+    files[record] = ("".join(rows) + f"{record},,\n").encode()
+    with ZipFile(archive, "w") as wheel:
+        for name, data in files.items():
+            wheel.writestr(name, data)
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+    return str(archive), str(root), sha256(archive.read_bytes()).hexdigest()
+
+
+def test_producer_dependency_gate_with_real_package_sources(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    checkout = Path(__file__).resolve().parents[2]
+    package = {
+        member.relative_to(checkout / "python").as_posix(): member.read_bytes()
+        for member in (checkout / "python/virtualgpu").rglob("*.py")
+    }
+    package["virtualgpu/_core.py"] = b"__version__ = 'fixture'\n"
+    formal_wheel, formal_root, formal_sha = _test_wheel(
+        tmp_path, "formal", "virtualgpu", "1", package
+    )
+    json_wheel, json_root, json_sha = _test_wheel(
+        tmp_path,
+        "jsonschema",
+        "jsonschema",
+        "1",
+        {"jsonschema/__init__.py": b"class Draft202012Validator: pass\n"},
+    )
+    numpy_content = {
+        "numpy/core.so": b"fixture core",
+        "numpy/linalg.so": b"fixture linalg",
+        "numpy/openblas.so": b"fixture OpenBLAS",
+    }
+    np_wheel, np_root, np_sha = _test_wheel(tmp_path, "numpy", "numpy", "2.5.5", numpy_content)
+    libs = {
+        role: {
+            "distribution": "numpy",
+            "member": f"numpy/{name}.so",
+            "sha256": sha256(numpy_content[f"numpy/{name}.so"]).hexdigest(),
+        }
+        for role, name in (
+            ("numpy_core", "core"),
+            ("numpy_linalg", "linalg"),
+            ("openblas", "openblas"),
+        )
+    }
+    expectation = {
+        "python": {"version": "3.12.3", "implementation": "cpython", "executable_sha256": "1" * 64},
+        "git": {},
+        "numpy": {"version": "2.5.5", "wheel_sha256": np_sha},
+        "libraries": {"libm": "2" * 64, **libs},
+        "openblas_version": "fixture",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "dependency_wheels": [
+            {"distribution": "jsonschema", "version": "1", "wheel_sha256": json_sha, "roles": []}
+        ],
+    }
+    authority = SimpleNamespace(
+        identity={"build": {"wheel_sha256": formal_sha}},
+        expectation=environment.canonical_json(expectation),
+        authorizations={"matrix": ({"environment_expectation": {}}, {})},
+        extra={
+            "tagged_sources": {
+                f"python/{name}": sha256(data).hexdigest() for name, data in package.items()
+            }
+        },
+    )
+    modules = sorted(
+        [name.removesuffix(".py").removesuffix("/__init__").replace("/", "."), name]
+        for name in package
+    )
+    default = ["/fixture/stdlib"]
+    runtime = {
+        "interpreter": "/fixture/python",
+        "numpy_wheel": np_wheel,
+        "numpy_root": np_root,
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "1",
+            "archive": formal_wheel,
+            "root": formal_root,
+            "modules": modules,
+        },
+        "dependency_wheels": [],
+        "libraries": {
+            "libm": "/fixture/libm.so",
+            **{role: f"{np_root}/{pin['member']}" for role, pin in libs.items()},
+        },
+        "standard_library": {"roots": default},
+        "import_paths": [*default, formal_root, np_root, str(checkout)],
+        "expectation": str(tmp_path / "v03-fit-private-runtime.json"),
+        "runtime_expectation_sha256": "3" * 64,
+    }
+    deployment = {
+        "checkout": str(checkout),
+        "runtime": runtime,
+        "input_roots": {"build": {"path": str(tmp_path)}},
+        "output_root": {"path": str(tmp_path / "output")},
+        "private_evidence_root": {"path": str(tmp_path / "evidence")},
+    }
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    monkeypatch.setattr(environment, "_stdlib", lambda *_: default)
+    monkeypatch.setattr(environment.ProducerRuntime, "_interpreter", lambda *_: None)
+    monkeypatch.setattr(environment.ProducerRuntime, "_baseline", lambda *_: {})
+    with pytest.raises(
+        ValueError, match="^The deployed dependency wheels differ from the tagged pins$"
+    ):
+        environment.ProducerRuntime(authority, deployment, default)
+
+    runtime["dependency_wheels"] = [
+        {"distribution": "jsonschema", "wheel": json_wheel, "root": json_root}
+    ]
+    runtime["import_paths"].insert(-1, json_root)
+    verified = environment.ProducerRuntime(authority, deployment, default)
+    assert set(verified.dependency_members) == {json_root}
+    assert list(verified.paths) == runtime["import_paths"]
+
+    # Use the real checkout package bytes carried inside the synthetic wheel.
+    # Only the native extension and the separately provided test dependency
+    # are substitutes. Import succeeds with no ambient site-packages.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            "import sys; sys.path.extend(sys.argv[1:]); "
+            "from virtualgpu import _core; import jsonschema; "
+            "assert _core.__version__ == 'fixture'; print(jsonschema.__file__)",
+            formal_root,
+            json_root,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (probe.returncode, probe.stdout.strip()) == (0, f"{json_root}/jsonschema/__init__.py")
+    Path(json_root, "jsonschema/__init__.py").write_text("modified\n")
+    with pytest.raises(ValueError, match="Unpacked numerical wheel differs"):
+        verified._wheels()
+
+
+def test_dependency_native_members_are_checked_as_an_exact_set(tmp_path):
+    member = "fixture/native.so"
+    data = b"\x7fELFsynthetic"
+    wheel, root, digest = _test_wheel(tmp_path, "dependency", "fixture", "1", {member: data})
+    good = {member: sha256(data).hexdigest()}
+    archive = environment._wheel_archive(wheel, digest, "fixture", "1", native_roles=good)
+    environment._require_extraction(root, archive)
+    for roles in ({}, {member: "2" * 64}, {**good, "fixture/extra.so": "3" * 64}):
+        with pytest.raises(ValueError, match="native members differ"):
+            environment._wheel_archive(wheel, digest, "fixture", "1", native_roles=roles)
+    with pytest.raises(ValueError, match="archive SHA-256 differs"):
+        environment._wheel_archive(wheel, "4" * 64, "fixture", "1", native_roles=good)
+
+
+def test_dependency_roles_check_actual_mapped_identity(tmp_path):
+    module = tmp_path / "native.so"
+    module.write_bytes(b"fixture")
+    status = module.stat()
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    runtime.dependency_members = {str(tmp_path): {"native.so": ()}}
+    runtime.dependency_native = {str(module): sha256(b"fixture").hexdigest()}
+    mappings = {(module, status.st_dev, status.st_ino)}
+    runtime._dependency_mappings(mappings, {str(module)})
+    with pytest.raises(ValueError, match="no verified file mapping"):
+        runtime._dependency_mappings(set(), {str(module)})
+    module.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="native member differs"):
+        runtime._dependency_mappings(mappings, {str(module)})
+
+
+def test_dependency_wheels_cannot_shadow_another_wheel_or_the_checkout():
+    with pytest.raises(ValueError, match="shadowing importable"):
+        environment._require_disjoint_wheel_modules(
+            {
+                "/formal": {"virtualgpu/__init__.py": ()},
+                "/dependency": {"virtualgpu.py": ()},
+            }
+        )
+    with pytest.raises(ValueError, match="shadow repository"):
+        environment._wheel_member("validation/__init__.py")
+
+
+def test_dependency_pin_and_deployment_sets_are_exact_and_independently_ordered():
+    pins = [
+        {"distribution": name, "version": "1", "wheel_sha256": "a" * 64, "roles": []}
+        for name in ("alpha", "beta")
+    ]
+    private = [
+        {"distribution": "beta", "wheel": "/wheels/beta.whl", "root": "/extract/a"},
+        {"distribution": "alpha", "wheel": "/wheels/alpha.whl", "root": "/extract/b"},
+    ]
+    ordered = environment._dependency_pins(pins)
+    assert environment._dependency_paths(private, ordered) == (
+        (private[0], pins[1]),
+        (private[1], pins[0]),
+    )
+    with pytest.raises(ValueError, match="pins are not ordered"):
+        environment._dependency_pins(list(reversed(pins)))
+    with pytest.raises(ValueError, match="pin is invalid"):
+        environment._dependency_pins([pins[0], pins[0]])
+    with pytest.raises(ValueError, match="roots are not unique and ordered"):
+        environment._dependency_paths(list(reversed(private)), ordered)
+    with pytest.raises(ValueError, match="roots are not unique and ordered"):
+        environment._dependency_paths(
+            [private[0], {**private[1], "root": private[0]["root"]}], ordered
+        )
+    with pytest.raises(ValueError, match="differ from the tagged pins"):
+        environment._dependency_paths(
+            [private[0], {**private[1], "distribution": "gamma"}], ordered
+        )
+
+
+def test_dependency_path_order_requires_every_wheel_root_once(monkeypatch):
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    default = ["/stdlib"]
+    wheel, formal, checkout = "/numpy", "/formal", "/checkout"
+    deps = ("/dep-a", "/dep-b")
+    good = [*default, deps[1], wheel, deps[0], formal, checkout]
+    assert environment._import_paths(good, default, wheel, formal, checkout, deps) == good
+    with pytest.raises(ValueError, match="approved import paths|Approved import paths"):
+        environment._import_paths(good[1:], default, wheel, formal, checkout, deps)
+    with pytest.raises(ValueError, match="Approved import paths"):
+        environment._import_paths(
+            [*good[:-1], "/other", checkout], default, wheel, formal, checkout, deps
+        )
+    with pytest.raises(ValueError, match="aliased wheel extraction roots"):
+        environment._import_paths(good, default, wheel, formal, checkout, ("/formal/child",))
+
+
+def _dependency_pin(distribution, roles=()):
+    return {
+        "distribution": distribution,
+        "version": "1",
+        "wheel_sha256": "a" * 64,
+        "roles": list(roles),
+    }
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("Sample", "sample"),
+        ("sample-pkg", "sample_pkg"),
+        ("sample-pkg", "sample.__--pkg"),
+        ("Example.__--Package", "example_package"),
+    ],
+)
+def test_dependency_pin_rejects_pep503_aliases(names):
+    with pytest.raises(ValueError, match="dependency wheel pin is invalid"):
+        environment._dependency_pins([_dependency_pin(name) for name in sorted(names)])
+
+
+@pytest.mark.parametrize("name", ["numpy", "NumPy", "virtualgpu", "VirtualGPU"])
+def test_dependency_pin_rejects_reserved_names_after_normalization(name):
+    with pytest.raises(ValueError, match="dependency wheel pin is invalid"):
+        environment._dependency_pins([_dependency_pin(name)])
+
+
+def test_dependency_paths_still_match_exact_declared_names():
+    names = ["Example__Package", "example-other"]
+    pins = environment._dependency_pins([_dependency_pin(name) for name in names])
+    rows = [
+        {"distribution": name, "wheel": f"/wheels/wheel-{i}.whl", "root": f"/extract/root-{i}"}
+        for i, name in enumerate(names)
+    ]
+    assert list(pins) == names
+    assert environment._dependency_paths(rows, pins) == tuple(
+        (row, pins[name]) for row, name in zip(rows, names)
+    )
+    with pytest.raises(ValueError, match="differ from the tagged pins"):
+        environment._dependency_paths(
+            [{**rows[0], "distribution": "example-package"}, rows[1]], pins
+        )
+
+
+def test_private_dependency_paths_reject_duplicate_distributions():
+    pins = environment._dependency_pins([_dependency_pin("example")])
+    rows = [
+        {"distribution": "example", "wheel": f"/wheels/wheel-{i}.whl", "root": f"/extract/root-{i}"}
+        for i in range(2)
+    ]
+    with pytest.raises(ValueError, match="differ from the tagged pins"):
+        environment._dependency_paths(rows, pins)
+
+
+@pytest.mark.parametrize("fault", [None, "role-alias", "role-repeat", "member-repeat"])
+def test_tagged_dependency_roles_match_distribution_and_unique_members(fault):
+    distribution = "Sample__Package"
+    first = {"distribution": distribution, "member": "sample/one.so", "sha256": "b" * 64}
+    second = {"distribution": distribution, "member": "sample/two.so", "sha256": "c" * 64}
+    choices = {
+        None: (first, second),
+        "role-alias": ({**first, "distribution": "sample-package"}, second),
+        "role-repeat": (first, first.copy()),
+        "member-repeat": (first, {**first, "sha256": "c" * 64}),
+    }
+    pin = _dependency_pin(distribution, choices[fault])
+    if fault is None:
+        assert environment._dependency_pins([pin]) == {distribution: pin}
+    else:
+        with pytest.raises(ValueError, match="dependency native role is invalid"):
+            environment._dependency_pins([pin])
+
+
+def test_dependency_cannot_shadow_standard_library():
+    with pytest.raises(ValueError, match="shadowing importable"):
+        environment._require_disjoint_wheel_modules({"/dependency": {"argparse.py": ()}})
+
+
+def _provisioning_expectation():
+    libraries = {
+        role: {"distribution": "numpy", "member": f"numpy/{role}.so", "sha256": "3" * 64}
+        for role in ("numpy_core", "numpy_linalg", "openblas")
+    }
+    return {
+        "python": {"version": "3.12.3", "implementation": "cpython", "executable_sha256": "1" * 64},
+        "git": {},
+        "numpy": {"version": "2.5.5", "wheel_sha256": "2" * 64},
+        "libraries": {"libm": "4" * 64, **libraries},
+        "openblas_version": "fixture",
+        "threads": {"openblas": 1, "omp_num_threads_env": "1"},
+        "dependency_wheels": [],
+    }
+
+
+def _provisioning_tag(extra):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        tag_identity={
+            "revision": "a" * 40,
+            "tag_object": "b" * 40,
+            "profiles": {},
+            "registrations": {},
+        },
+        expectation=environment.canonical_json(_provisioning_expectation()),
+        extra=extra,
+    )
+
+
+def _real_formal_fixture(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "python"
+    content = {
+        file.relative_to(source).as_posix(): file.read_bytes()
+        for file in (source / "virtualgpu").rglob("*.py")
+    }
+    native = "virtualgpu/_core.abi3.so"
+    content[native] = b"synthetic native extension"
+    content["formal-1.dist-info/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: fixture\n"
+    archive, root, digest = _test_wheel(tmp_path, "formal", "virtualgpu", "1", content)
+    modules = sorted(
+        [name.removesuffix(".py").removesuffix("/__init__").replace("/", "."), name]
+        for name in content
+        if name.endswith(".py")
+    )
+    modules.append(["virtualgpu._core", native])
+    modules.sort()
+    tagged = {
+        "python/" + path: sha256(raw).hexdigest()
+        for path, raw in content.items()
+        if path.endswith(".py")
+    }
+    result = {
+        "distribution": "virtualgpu",
+        "version": "1",
+        "archive": archive,
+        "root": root,
+        "modules": modules,
+    }
+    return result, digest, tagged
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "wrong-wheel", "wrong-source", "wrong-metadata", "missing-core", "existing"]
+)
+def test_build_receipt_extends_verified_tag_identity_atomically(tmp_path, monkeypatch, fault):
+    import json
+
+    from validation.v03_approvals import provision_root
+
+    wheel, wheel_sha, tagged = _real_formal_fixture(tmp_path)
+    output = tmp_path / "output"
+    output.mkdir()
+    identity = {"path": str(output), "root_id_sha256": provision_root(str(output), "public_output")}
+    tag = _provisioning_tag(tagged)
+    path = tmp_path / "v03-fit-build-private.json"
+    record = {
+        "nonce": "6" * 32,
+        "output_root": identity,
+        "wheel": wheel,
+        "expectation_sha256": sha256(tag.expectation).hexdigest(),
+        "interpreter": "/private/python",
+    }
+    raw = environment.canonical_json(record)
+    path.write_bytes(raw)
+    receipt_path = output / "v03-fit-build-receipt.json"
+
+    monkeypatch.setattr(environment, "_require_interpreter", lambda *_: None)
+    if fault == "existing":
+        receipt_path.write_bytes(b"prior receipt")
+    if fault == "wrong-source":
+        tagged["python/virtualgpu/profile.py"] = "f" * 64
+    if fault == "wrong-metadata":
+        Path(wheel["root"], "formal-1.dist-info/WHEEL").write_bytes(b"Changed build metadata\n")
+    if fault == "missing-core":
+        wheel["modules"] = [row for row in wheel["modules"] if row[0] != "virtualgpu._core"]
+        path.write_bytes(environment.canonical_json(record))
+    supplied = "/private/another.whl" if fault == "wrong-wheel" else wheel["archive"]
+
+    def provision():
+        environment._build_receipt(tag, "/checkout", str(output), supplied, str(path))
+
+    if fault:
+        reason = {
+            "wrong-wheel": "private build record differs",
+            "wrong-source": "source bytes differ",
+            "wrong-metadata": "Unpacked numerical wheel differs",
+            "missing-core": "Formal wheel module inventory differs",
+            "existing": "exists",
+        }[fault]
+        expected = FileExistsError if fault == "existing" else ValueError
+        with pytest.raises(expected, match=reason):
+            provision()
+        if fault == "existing":
+            assert receipt_path.read_bytes() == b"prior receipt"
+        else:
+            assert not receipt_path.exists()
+        return
+    provision()
+    receipt = json.loads(receipt_path.read_bytes())
+    native = {
+        "commit": "a" * 40,
+        "dirty": False,
+        "result_class": "formal",
+        "wheel_sha256": wheel_sha,
+    }
+    assert receipt == {
+        "identity": {**tag.tag_identity, "build": native},
+        "environment_expectation": {
+            "path": environment.EXPECTATION_PATH,
+            "sha256": sha256(tag.expectation).hexdigest(),
+        },
+        "python": _provisioning_expectation()["python"],
+        "private_build_sha256": sha256(raw).hexdigest(),
+    }
+    assert sorted(member.name for member in output.iterdir()) == [
+        ".v03-root-id.json",
+        "v03-fit-build-receipt.json",
+    ]
+
+
+def test_observe_runtime_is_tag_only_and_write_once(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from validation import v03_fit_historical
+
+    checkout = str(Path(v03_fit_historical.__file__).parent.parent)
+    wheel, wheel_sha, tagged = _real_formal_fixture(tmp_path)
+    tag = _provisioning_tag(tagged)
+    args = SimpleNamespace(
+        command="observe-runtime",
+        interpreter="/private/python",
+        numpy_wheel="/private/numpy.whl",
+        numpy_root="/private/numpy",
+        formal_wheel=wheel["archive"],
+        formal_root=wheel["root"],
+        module=wheel["modules"],
+        dependency_wheel=[],
+        library=[["libm", "/private/libm"]],
+        private_output=str(tmp_path),
+    )
+    observed = {"fixture": "observation of approved wheels"}
+
+    class Snapshot:
+        def __init__(self, identity, root, runtime, expected, sources, default, entry):
+            assert root == checkout and runtime["formal_wheel"] == wheel and sources == tagged
+            assert expected == _provisioning_expectation()
+            assert identity["build"] == {
+                "commit": tag.tag_identity["revision"],
+                "dirty": False,
+                "result_class": "formal",
+                "wheel_sha256": wheel_sha,
+            }
+            assert entry == "validation/v03_fit_environment.py"
+            self.paths = runtime["import_paths"]
+
+        def snapshot(self):
+            return observed
+
+    monkeypatch.setattr(environment, "_check_bootstrap", lambda *_: None)
+    monkeypatch.setattr(environment, "TagAuthority", SimpleNamespace)
+    monkeypatch.setattr(environment, "_require_provision_entry", lambda *_: None)
+    monkeypatch.setattr(environment, "read_tag", lambda _checkout, *, reader: tag)
+    monkeypatch.setattr(
+        environment, "read_authority", lambda *_: pytest.fail("stage approval was read")
+    )
+    monkeypatch.setattr(environment, "_RuntimeChecks", Snapshot)
+    original = environment.sys.path[:]
+    environment.run_provisioning(checkout, ["/stdlib"], args)
+    assert environment.sys.path == original
+    path = tmp_path / "v03-fit-private-runtime.json"
+    raw = path.read_bytes()
+    record = json.loads(raw)
+    assert record == {
+        "nonce": record["nonce"],
+        "revision": "a" * 40,
+        "formal_wheel_sha256": wheel_sha,
+        "environment_expectation": {
+            "path": environment.EXPECTATION_PATH,
+            "sha256": sha256(tag.expectation).hexdigest(),
+        },
+        "observation": observed,
+    }
+    assert raw == environment.canonical_json(record)
+    assert len(record["nonce"]) == 32
+    with pytest.raises(FileExistsError):
+        environment.run_provisioning(checkout, ["/stdlib"], args)
+    assert path.read_bytes() == raw
+
+
+def test_provisioning_requires_tag_authority_kind(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(environment, "_check_bootstrap", lambda *_: None)
+    monkeypatch.setattr(
+        environment, "read_tag", lambda *_args, **_kwargs: SimpleNamespace(tag_identity={})
+    )
+    with pytest.raises(ValueError, match="tag-only authority"):
+        environment._tagged_provision_context("/checkout", ["/stdlib"])
+
+
+def test_provision_file_bootstrap_uses_stdlib_before_checkout(tmp_path):
+    import subprocess
+    import sys
+
+    repo = tmp_path / "checkout"
+    validation = repo / "validation"
+    validation.mkdir(parents=True)
+    entry = validation / "entry.py"
+    entry.write_bytes(
+        (Path(__file__).resolve().parents[2] / "validation/v03_fit_environment.py").read_bytes()
+    )
+    (repo / "csv.py").write_text("raise RuntimeError('shadowed standard library')\n")
+    (validation / "v03_fit_environment.py").write_text(
+        "import csv\nimport sys\n"
+        "def run_provisioning(checkout, paths, args):\n"
+        "    assert args.command == 'build-receipt'\n"
+        "    assert sys.path == [*paths, checkout]\n"
+        "    assert not csv.__file__.startswith(checkout)\n"
+        "    assert not any(name.split('.')[0] in ('numpy', 'virtualgpu') for name in sys.modules)\n"
+        "    print('synthetic tag callback boundary')\n"
+    )
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            str(entry),
+            "build-receipt",
+            "--public-output",
+            "/private/output",
+            "--formal-wheel",
+            "/private/wheel",
+            "--private-build",
+            "/private/build",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        0,
+        "synthetic tag callback boundary\n",
+        "",
+    )
+
+
+def test_formal_wheel_cannot_select_between_two_members_with_the_same_import_name():
+    members = {
+        "virtualgpu/__init__.py": (),
+        "virtualgpu/_core.abi3.so": (),
+        "virtualgpu/_core.so": (),
+    }
+    declared = [
+        ["virtualgpu", "virtualgpu/__init__.py"],
+        ["virtualgpu._core", "virtualgpu/_core.abi3.so"],
+    ]
+    with pytest.raises(ValueError, match="shadowing module members"):
+        environment._core_modules(declared, members)
+
+
+def test_matrix_producer_rejects_a_tag_only_result_before_deployment(monkeypatch):
+    monkeypatch.setattr(environment, "_check_bootstrap", lambda *_: None)
+    monkeypatch.setattr(
+        environment, "read_authority", lambda *_args, **_kwargs: _provisioning_tag({})
+    )
+    monkeypatch.setattr(
+        environment, "load_deployment", lambda *_args: pytest.fail("deployment opened")
+    )
+    with pytest.raises(ValueError, match="requires a stage authority"):
+        environment.run_producer(
+            "/checkout", "matrix", "/private/v03-matrix-deployment.json", ["/stdlib"]
+        )
+
+
+def test_isolated_build_receipt_publishes_without_importing_any_wheel(tmp_path):
+    import subprocess
+    import sys
+
+    from validation.v03_approvals import provision_root
+
+    # The real bootstrap rejects symlinked standard-library ancestors. A uv
+    # venv launcher can select a symlinked installation prefix even under -I.
+    interpreter = str(Path(sys.executable).resolve(strict=True))
+    checkout = Path(__file__).resolve().parents[2]
+    entry = checkout / "validation/v03_fit_environment.py"
+    wheel, _, tagged = _real_formal_fixture(tmp_path)
+    tagged["validation/v03_fit_environment.py"] = sha256(entry.read_bytes()).hexdigest()
+    output = tmp_path / "output"
+    output.mkdir()
+    root = {"path": str(output), "root_id_sha256": provision_root(str(output), "public_output")}
+    expectation = _provisioning_expectation()
+    expectation["dependency_wheels"] = [
+        {"distribution": name, "version": "fixture", "wheel_sha256": "5" * 64, "roles": []}
+        for name in (
+            "attrs",
+            "jsonschema",
+            "jsonschema-specifications",
+            "referencing",
+            "rpds-py",
+            "typing_extensions",
+        )
+    ]
+    expectation_raw = environment.canonical_json(expectation)
+    private = tmp_path / "v03-fit-build-private.json"
+    private.write_bytes(
+        environment.canonical_json(
+            {
+                "nonce": "6" * 32,
+                "output_root": root,
+                "wheel": wheel,
+                "expectation_sha256": sha256(expectation_raw).hexdigest(),
+                "interpreter": interpreter,
+            }
+        )
+    )
+    checkout_fixture = tmp_path / "checked-tag.json"
+    checkout_fixture.write_bytes(
+        environment.canonical_json({"tagged": tagged, "expectation": expectation})
+    )
+    script = """
+import json
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+checkout, entry, output, wheel, private, case = sys.argv[1:]
+fixture = json.loads(Path(case).read_bytes())
+sys.path.append(checkout)
+from validation import v03_fit_environment as env
+sys.path.pop()
+
+banned = {
+    'virtualgpu', '_core', 'numpy', 'attrs', 'attr', 'jsonschema', 'jsonschema_specifications',
+    'referencing', 'rpds', 'typing_extensions',
+}
+attempts = []
+class NoWheelImport:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition('.')[0] in banned:
+            attempts.append(fullname)
+            raise AssertionError('A wheel import was attempted')
+
+sys.meta_path.insert(0, NoWheelImport())
+env.TagAuthority = SimpleNamespace
+env.read_tag = lambda checkout, reader: SimpleNamespace(
+    tag_identity={'revision': 'a' * 40, 'tag_object': 'b' * 40, 'profiles': {}, 'registrations': {}},
+    expectation=env.canonical_json(fixture['expectation']), extra=fixture['tagged'],
+)
+# The isolated runtime test substitutes prior tag/interpreter verification only.
+env._require_interpreter = lambda *args: None
+sys.argv = [entry, 'build-receipt', '--public-output', output, '--formal-wheel', wheel, '--private-build', private]
+runpy.run_path(entry, run_name='__main__')
+assert not attempts
+assert banned.isdisjoint(name.partition('.')[0] for name in sys.modules)
+assert (Path(output) / 'v03-fit-build-receipt.json').is_file()
+print('static build receipt; no wheel imports')
+"""
+    process = subprocess.run(
+        [
+            interpreter,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            script,
+            str(checkout),
+            str(entry),
+            str(output),
+            wheel["archive"],
+            str(private),
+            str(checkout_fixture),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        0,
+        "static build receipt; no wheel imports\n",
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"commit": "9" * 40},
+        {"dirty": True},
+        {"dirty": 0},
+        {"result_class": "diagnostic"},
+        {"wheel_sha256": "2" * 64},
+        "missing",
+    ],
+)
+def test_producer_observe_compares_loaded_build_with_bound_receipt(monkeypatch, change):
+    from types import SimpleNamespace
+
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    expected = {"commit": "a" * 40, "dirty": False, "result_class": "formal"}
+    runtime.identity = {"revision": "a" * 40, "build": {**expected, "wheel_sha256": "1" * 64}}
+    runtime.expectation_ref = {"path": environment.EXPECTATION_PATH, "sha256": "2" * 64}
+    runtime.expected = {"python": {"implementation": "cpython"}}
+    receipt = {
+        "identity": runtime.identity,
+        "environment_expectation": runtime.expectation_ref,
+        "python": runtime.expected["python"],
+        "private_build_sha256": "3" * 64,
+    }
+    runtime.require_build(receipt)
+    native = dict(expected)
+    if change == "missing":
+        native.pop("result_class")
+    elif change is not None:
+        native.update(change)
+    module = SimpleNamespace(_core=SimpleNamespace(build_info=lambda: native))
+    monkeypatch.setitem(environment.sys.modules, "virtualgpu", module)
+    runtime._interpreter = lambda: None
+    runtime._wheels = lambda: None
+    runtime._loaded_modules = set
+    runtime.paths = tuple(environment.sys.path)
+    runtime.stdlib = ["/stdlib"]
+    runtime.runtime = {"standard_library": {}}
+    monkeypatch.setattr(environment, "_stdlib", lambda _: runtime.stdlib)
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+
+    class ReachedNativeMapping(Exception):
+        pass
+
+    def mappings():
+        if change is not None:
+            pytest.fail("An invalid build reached mapping verification")
+        raise ReachedNativeMapping
+
+    monkeypatch.setattr(environment, "_mapped_files", mappings)
+    if change is None:
+        with pytest.raises(ReachedNativeMapping):
+            runtime.observe()
+    else:
+        with pytest.raises(
+            ValueError, match="^Loaded formal build differs from the approved build$"
+        ):
+            runtime.observe()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"commit": "9" * 40},
+        {"dirty": 0},
+        {"result_class": "diagnostic"},
+        {"wheel_sha256": "9" * 64},
+    ],
+)
+def test_authorized_runtime_rejects_build_receipt_identity_drift(change):
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    build = {"commit": "a" * 40, "dirty": False, "result_class": "formal", "wheel_sha256": "1" * 64}
+    runtime.identity = {"revision": "a" * 40, "build": build}
+    runtime.expectation_ref = {"path": environment.EXPECTATION_PATH, "sha256": "2" * 64}
+    runtime.expected = {"python": {"implementation": "cpython"}}
+    receipt = {
+        "identity": {**runtime.identity, "build": {**build, **change}},
+        "environment_expectation": runtime.expectation_ref,
+        "python": runtime.expected["python"],
+        "private_build_sha256": "3" * 64,
+    }
+    with pytest.raises(ValueError, match="approved build receipt bindings differ"):
+        runtime.require_build(receipt)
+
+
+@pytest.mark.parametrize(
+    "native_build",
+    [
+        {"commit": "9" * 40, "dirty": False, "result_class": "formal"},
+        {"commit": "a" * 40, "dirty": True, "result_class": "formal"},
+        {"commit": "a" * 40, "dirty": 0, "result_class": "formal"},
+        {"commit": "a" * 40, "dirty": False, "result_class": "diagnostic"},
+        {"commit": "a" * 40, "dirty": False},
+        {"commit": "a" * 40, "dirty": False, "result_class": "formal", "extra": False},
+    ],
+    ids=["commit", "dirty", "dirty-type", "result-class", "missing", "extra"],
+)
+def test_observe_runtime_rejects_native_build_drift_before_publication(
+    tmp_path, monkeypatch, native_build
+):
+    from types import SimpleNamespace
+
+    from validation import v03_fit_historical
+
+    checkout = str(Path(v03_fit_historical.__file__).parent.parent)
+    wheel, _, tagged = _real_formal_fixture(tmp_path)
+    tag = _provisioning_tag(tagged)
+    args = SimpleNamespace(
+        interpreter="/private/python",
+        numpy_wheel="/private/numpy.whl",
+        numpy_root="/private/numpy",
+        formal_wheel=wheel["archive"],
+        formal_root=wheel["root"],
+        module=wheel["modules"],
+        dependency_wheel=[],
+        library=[
+            [role, f"/private/{role}.so"]
+            for role in ("libm", "numpy_core", "numpy_linalg", "openblas")
+        ],
+        private_output=str(tmp_path),
+    )
+    module = SimpleNamespace(_core=SimpleNamespace(build_info=lambda: native_build))
+    monkeypatch.setitem(environment.sys.modules, "virtualgpu", module)
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/stdlib"])
+    monkeypatch.setattr(environment, "_stdlib", lambda _: ["/stdlib"])
+    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
+    monkeypatch.setattr(environment._RuntimeChecks, "_interpreter", lambda self: None)
+    monkeypatch.setattr(environment._RuntimeChecks, "_wheels", lambda self: None)
+    monkeypatch.setattr(environment._RuntimeChecks, "_loaded_modules", lambda self: set())
+    monkeypatch.setattr(
+        environment,
+        "_mapped_files",
+        lambda: pytest.fail("An invalid build reached mapping verification"),
+    )
+    previous = environment.sys.path[:]
+    with pytest.raises(ValueError, match="^Loaded formal build differs from the approved build$"):
+        environment._observe_provisioning(tag, checkout, ["/stdlib"], args)
+    assert environment.sys.path == previous
+    assert not (tmp_path / "v03-fit-private-runtime.json").exists()
+
+
+@pytest.fixture
+def approved_build_runtime():
+    runtime = environment.ProducerRuntime.__new__(environment.ProducerRuntime)
+    runtime.identity = {
+        "revision": "a" * 40,
+        "build": {
+            "commit": "a" * 40,
+            "dirty": False,
+            "result_class": "formal",
+            "wheel_sha256": "1" * 64,
+        },
+    }
+    runtime.expectation_ref = {"path": environment.EXPECTATION_PATH, "sha256": "2" * 64}
+    runtime.expected = {"python": _provisioning_expectation()["python"]}
+    return runtime
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"identity": {"revision": "b" * 40}},
+        {
+            "environment_expectation": {
+                "path": "validation/v03-fit-environment.json",
+                "sha256": "4" * 64,
+            }
+        },
+        {
+            "python": {
+                "implementation": "cpython",
+                "version": "3.12.4",
+                "executable_sha256": "1" * 64,
+            }
+        },
+        {"private_build_sha256": "invalid"},
+    ],
+    ids=["valid", "identity", "expectation", "python", "private-digest"],
+)
+def test_require_build_checks_each_receipt_binding(approved_build_runtime, change):
+    runtime = approved_build_runtime
+    receipt = {
+        "identity": runtime.identity,
+        "environment_expectation": runtime.expectation_ref,
+        "python": runtime.expected["python"],
+        "private_build_sha256": "3" * 64,
+    }
+    if change is None:
+        runtime.require_build(receipt)
+    else:
+        if "identity" in change:
+            change = {"identity": {**runtime.identity, **change["identity"]}}
+        with pytest.raises(ValueError, match="^The approved build receipt bindings differ$"):
+            runtime.require_build({**receipt, **change})
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        (None, None),
+        ("filename", "Wrong private runtime expectation reference"),
+        ("sha", "Private runtime expectation SHA-256 differs"),
+        ("nonce", "Private runtime expectation build identity differs"),
+        ("revision", "Private runtime expectation build identity differs"),
+        ("environment_expectation", "Private runtime expectation build identity differs"),
+        ("formal_wheel_sha256", "Private runtime expectation build identity differs"),
+        ("noncanonical", "JSON bytes are not canonical"),
+    ],
+)
+def test_baseline_checks_bound_file_and_every_identity_field(
+    tmp_path, approved_build_runtime, fault, reason
+):
+    runtime = approved_build_runtime
+    record = {
+        "nonce": "6" * 32,
+        "revision": runtime.identity["revision"],
+        "environment_expectation": runtime.expectation_ref,
+        "formal_wheel_sha256": runtime.identity["build"]["wheel_sha256"],
+        "observation": {"architecture": "x86_64"},
+    }
+    replacements = {
+        "nonce": "6" * 31,
+        "revision": "b" * 40,
+        "environment_expectation": {"path": environment.EXPECTATION_PATH, "sha256": "4" * 64},
+        "formal_wheel_sha256": "5" * 64,
+    }
+    if fault in replacements:
+        record[fault] = replacements[fault]
+    raw = environment.canonical_json(record)
+    if fault == "noncanonical":
+        raw = b" " + raw
+    name = "v03-other-runtime.json" if fault == "filename" else "v03-fit-private-runtime.json"
+    path = tmp_path / name
+    path.write_bytes(raw)
+    runtime.runtime = {
+        "expectation": str(path),
+        "runtime_expectation_sha256": "7" * 64 if fault == "sha" else sha256(raw).hexdigest(),
+    }
+    if reason is None:
+        assert runtime._baseline() == record["observation"]
+    else:
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            runtime._baseline()
+
+
+@pytest.fixture
+def separate_wheel_locations():
+    return {
+        "numpy_wheel": "/extract/numpy-archives/numpy.whl",
+        "numpy_root": "/extract/numpy",
+        "formal_wheel": {
+            "distribution": "virtualgpu",
+            "version": "1",
+            "archive": "/archives/formal.whl",
+            "root": "/extract/formal",
+            "modules": [],
+        },
+        "dependency_wheels": [
+            {"distribution": "alpha", "wheel": "/archives/alpha.whl", "root": "/extract/alpha"},
+            {"distribution": "beta", "wheel": "/archives/beta.whl", "root": "/extract/beta"},
+        ],
+    }
+
+
+def test_wheel_locations_allow_separate_paths_with_a_shared_string_prefix(separate_wheel_locations):
+    environment._require_wheel_locations(separate_wheel_locations)
+
+
+@pytest.mark.parametrize(
+    ("path_fields", "path", "reason"),
+    [
+        (
+            ("formal_wheel", "archive"),
+            "/extract/numpy-archives/numpy.whl",
+            "duplicate wheel archive",
+        ),
+        (("dependency_wheels", 0, "wheel"), "/archives/formal.whl", "duplicate wheel archive"),
+        (("dependency_wheels", 1, "wheel"), "/archives/alpha.whl", "duplicate wheel archive"),
+        (("formal_wheel", "root"), "/extract/numpy", "aliased wheel extraction roots"),
+        (("formal_wheel", "root"), "/extract/numpy/child", "aliased wheel extraction roots"),
+        (("dependency_wheels", 0, "root"), "/extract", "aliased wheel extraction roots"),
+        (
+            ("dependency_wheels", 1, "root"),
+            "/extract/alpha/nested",
+            "aliased wheel extraction roots",
+        ),
+        (("numpy_wheel",), "/extract/numpy", "lies within a wheel extraction root"),
+        (("numpy_wheel",), "/extract/numpy/archive.whl", "lies within a wheel extraction root"),
+        (
+            ("formal_wheel", "archive"),
+            "/extract/alpha/subdir/formal.whl",
+            "lies within a wheel extraction root",
+        ),
+        (
+            ("dependency_wheels", 1, "wheel"),
+            "/extract/formal",
+            "lies within a wheel extraction root",
+        ),
+        (
+            ("dependency_wheels", 0, "wheel"),
+            "/extract/alpha/subdir/../alpha.whl",
+            "Invalid or duplicate wheel",
+        ),
+    ],
+)
+def test_wheel_locations_reject_aliases_and_containment(
+    separate_wheel_locations, path_fields, path, reason
+):
+    owner = separate_wheel_locations
+    for field in path_fields[:-1]:
+        owner = owner[field]
+    owner[path_fields[-1]] = path
+    with pytest.raises(ValueError, match=reason):
+        environment._require_wheel_locations(separate_wheel_locations)
+
+
+def test_bound_runtime_refuses_archive_under_a_dependency_root(
+    separate_wheel_locations, monkeypatch
+):
+    runtime = separate_wheel_locations
+    runtime["formal_wheel"]["archive"] = "/extract/alpha/formal.whl"
+    expected = {
+        "dependency_wheels": [
+            {"distribution": name, "version": "1", "wheel_sha256": "a" * 64, "roles": []}
+            for name in ("alpha", "beta")
+        ],
+    }
+    monkeypatch.setattr(
+        environment,
+        "read_private_file",
+        lambda *_: pytest.fail("A wheel was opened before path validation"),
+    )
+    with pytest.raises(ValueError, match="lies within a wheel extraction root"):
+        environment._RuntimeChecks({}, "/checkout", runtime, expected, {}, [], "fixture")
+
+
+@pytest.mark.parametrize("conflict", ["archive", "root"])
+def test_runtime_provisioning_checks_locations_before_opening_formal_wheel(monkeypatch, conflict):
+    from types import SimpleNamespace
+
+    archive, root = "/archives/formal.whl", "/extract/formal"
+    args = SimpleNamespace(
+        interpreter="/private/python",
+        private_output="/private/evidence",
+        numpy_wheel=archive if conflict == "archive" else "/archives/numpy.whl",
+        numpy_root=root + "/numpy" if conflict == "root" else "/extract/numpy",
+        formal_wheel=archive,
+        formal_root=root,
+        module=[],
+        dependency_wheel=[],
+        library=[],
+    )
+    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/stdlib"])
+    monkeypatch.setattr(
+        environment,
+        "read_private_file",
+        lambda *_: pytest.fail("The formal wheel was opened before path validation"),
+    )
+    with pytest.raises(ValueError, match="duplicate wheel archive|aliased wheel extraction roots"):
+        environment._observe_provisioning(None, "/checkout", ["/stdlib"], args)
