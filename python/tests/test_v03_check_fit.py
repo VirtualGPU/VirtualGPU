@@ -9492,10 +9492,10 @@ def test_p2_b4_closure_wildcard_import_guard(tmp_path: Path):
         entry.scan_checker_closure(str(loc), roots=["validation/entry_mod.py"], approved_sites=[])
 
 
-def test_p2_b1_full_9source_synthetic_reconstruction(
+def _build_synthetic_9source_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """End-to-end synthetic 9-source reconstruction: 268 members + 1,104 IRs -> 3,612 + 1,128 rows."""
+) -> dict[str, object]:
+    """Build a complete synthetic 9-source historical env (268 members + 1,104 IRs) and load it."""
     e2e = _build_end_to_end_temp_repo(tmp_path / "b1_full_repo", raw_entry=True)
     repo: Path = e2e["repo"]  # type: ignore[assignment]
     tag_commit: str = e2e["tag_commit"]  # type: ignore[assignment]
@@ -9697,6 +9697,7 @@ def test_p2_b1_full_9source_synthetic_reconstruction(
                         rep_obj["frozen_revision"] = entry.K05_FROZEN_REVISION
                         rep_obj["prediction_archive_sha256"] = entry.K06_PREDICTION_ARCHIVE_SHA256
                         rep_obj["source"] = {"commit": next(iter(entry.K06_HARNESS_COMMITS))}
+                        rep_obj["complete_blocks"] = 10
                     if is_ir and seal_obj is not None:
                         rep_obj["manifest_sha256"] = seal_obj["manifest_sha256"]
                         rep_obj["aot_sha256"] = seal_obj["aot_sha256_by_case"][cid]
@@ -9843,7 +9844,32 @@ def test_p2_b1_full_9source_synthetic_reconstruction(
         str(ir_root),
         git_ev_synth,
     )
-    rebuilt = entry.reconstruct_reference_from_verified_inputs(git_ev_synth, loaded_hist)
+    return {
+        "e2e": e2e,
+        "repo": repo,
+        "tag_commit": tag_commit,
+        "git_pin": git_pin,
+        "hist_root": hist_root,
+        "ir_root": ir_root,
+        "git_ev": git_ev_synth,
+        "loaded_hist": loaded_hist,
+        "manifest_sha": manifest_sha,
+        "synth_tsv_sha": synth_tsv_sha,
+        "synth_tsv_bytes": synth_tsv_bytes,
+        "synth_old_index_shas": synth_old_index_shas,
+        "synth_retry_sha": synth_retry_sha,
+    }
+
+
+def test_p2_b1_full_9source_synthetic_reconstruction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """End-to-end synthetic 9-source reconstruction: 268 members + 1,104 IRs -> 3,612 + 1,128 rows."""
+    synth = _build_synthetic_9source_env(tmp_path, monkeypatch)
+    rebuilt = entry.reconstruct_reference_from_verified_inputs(
+        synth["git_ev"],  # type: ignore[arg-type]
+        synth["loaded_hist"],  # type: ignore[arg-type]
+    )
     assert len(rebuilt["families"]["gemm"]) == 3612
     assert len(rebuilt["families"]["attention"]) == 1128
     assert len(rebuilt["inventory_sha256"]["gemm"]) == 3612
@@ -9851,7 +9877,7 @@ def test_p2_b1_full_9source_synthetic_reconstruction(
     # Confirm production Stage 1/2 entry signatures no longer carry reference_data bypass
     assert list(inspect.signature(entry.evaluate_and_publish_stage1).parameters.keys()) == ["ctx"]
     assert list(inspect.signature(entry.evaluate_and_publish_stage2).parameters.keys()) == ["ctx"]
-    assert synth_tsv_sha == hashlib.sha256(synth_tsv_bytes).hexdigest()
+    assert synth["synth_tsv_sha"] == hashlib.sha256(synth["synth_tsv_bytes"]).hexdigest()  # type: ignore[arg-type]
 
 
 def test_p2_b3_producer_artifacts_and_after_recheck_guards(
@@ -11484,3 +11510,171 @@ def test_p2_a2_n1_n5_builtin_early_sigint_and_no_bypass_params(
         assert _signal.getsignal(_signal.SIGINT) is _signal.default_int_handler
     finally:
         _signal.signal(_signal.SIGINT, prev_handler)
+
+
+def test_p2_a1_20_historical_bad_inputs_and_n7(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A1 (20 bad inputs from Review 14 r3) + N7 (AD session 2 resource mismatch)."""
+    synth = _build_synthetic_9source_env(tmp_path, monkeypatch)
+    git_ev: dict[str, object] = synth["git_ev"]  # type: ignore[assignment]
+    base_loaded: dict[str, object] = synth["loaded_hist"]  # type: ignore[assignment]
+    plan: dict[str, object] = base_loaded["plan"]  # type: ignore[assignment]
+    slots: dict[tuple[str, str, str], list[str]] = plan["report_slots"]  # type: ignore[assignment]
+    src_cases: dict[str, dict[str, object]] = plan["source_cases"]  # type: ignore[assignment]
+
+    def _first_slot(src: str, regime: str = "warm", sess_idx: int = 0) -> str:
+        cid = sorted(src_cases[src].keys())[0]
+        return slots[(src, cid, regime)][sess_idx]
+
+    def _mutated_report(rel: str, mutator) -> dict[str, object]:
+        cloned = {
+            "plan": base_loaded["plan"],
+            "contents": dict(base_loaded["contents"]),  # type: ignore[arg-type]
+            "old_indexes": base_loaded["old_indexes"],
+            "ir_entries": base_loaded["ir_entries"],
+        }
+        obj = json.loads(cloned["contents"][rel].decode("utf-8"))
+        mutator(obj)
+        cloned["contents"][rel] = (
+            json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        return cloned
+
+    # 1-4: Shape mismatches on P1, RG, GA, AD
+    for src, pattern in (
+        ("rtx4070-phase1-workload", r"r03\.p1\..*shape mismatch"),
+        ("rtx4070-v02-gemm", r"k11\.rtx4070-v02-gemm\..*shape mismatch"),
+        ("gb10-v02-attention", r"k11\.gb10-v02-attention\..*shape mismatch"),
+        ("rtx4070-attention-development", r"k08\.ad\..*shape mismatch"),
+    ):
+        rel = _first_slot(src)
+        bad = _mutated_report(rel, lambda o: o.__setitem__("shape", {"M": 1, "N": 1, "K": 1}))
+        with pytest.raises(entry.CheckError, match=pattern):
+            entry.reconstruct_reference_from_verified_inputs(git_ev, bad)
+
+    # 5-6: M2 kernel_sha256 & GPU mismatch across sessions
+    m2_s2_warm = _first_slot("rtx4070-m2-development", "warm", 1)
+    bad_m2_ksha = _mutated_report(m2_s2_warm, lambda o: o.__setitem__("kernel_sha256", "0" * 64))
+    with pytest.raises(entry.CheckError, match=r"k01\.m2\..*inconsistent GPU or kernel_sha256"):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_m2_ksha)
+
+    bad_m2_gpu = _mutated_report(
+        m2_s2_warm, lambda o: o.__setitem__("gpu", {"arch": "sm_89", "uuid": "GPU-DIFF"})
+    )
+    with pytest.raises(entry.CheckError, match=r"k01\.m2\..*inconsistent GPU or kernel_sha256"):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_m2_gpu)
+
+    # 7-10: M2 clock_policy, timer, l2_bytes within regime; cold eviction_bytes across sessions
+    for field, val in (
+        ("clock_policy", "unlocked"),
+        ("timer", "cuda_event"),
+        ("l2_bytes", 16777216),
+    ):
+        bad_m2_proto = _mutated_report(
+            m2_s2_warm, lambda o, f=field, v=val: o["protocol"].__setitem__(f, v)
+        )
+        with pytest.raises(entry.CheckError, match=r"k02\.m2\..*inconsistent session protocol"):
+            entry.reconstruct_reference_from_verified_inputs(git_ev, bad_m2_proto)
+
+    m2_s2_cold = _first_slot("rtx4070-m2-development", "cold", 1)
+    bad_m2_ev = _mutated_report(
+        m2_s2_cold, lambda o: o["protocol"].__setitem__("eviction_bytes", 200 * 1024 * 1024)
+    )
+    with pytest.raises(entry.CheckError, match=r"k02\.m2\..*inconsistent session protocol"):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_m2_ev)
+
+    # 11: M2 session 2 has an extra ok config not in session 1
+    bad_m2_extra_cfg = _mutated_report(
+        m2_s2_warm,
+        lambda o: o["configs"].__setitem__(
+            "extra_unexpected_cfg",
+            {"status": "ok", "registers_per_thread": 64, "shared_bytes": 4096},
+        ),
+    )
+    with pytest.raises(entry.CheckError, match=r"inconsistent status across sessions"):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_m2_extra_cfg)
+
+    # 12: P1 session 2 artifact_hash_version != "2"
+    p1_s2 = _first_slot("rtx4070-phase1-workload", "warm", 1)
+    bad_p1_ahv = _mutated_report(
+        p1_s2,
+        lambda o: next(iter(o["configs"].values())).__setitem__("artifact_hash_version", "1"),
+    )
+    with pytest.raises(entry.CheckError, match=r"k04\.p1\..*invalid JIT artifact hash"):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_p1_ahv)
+
+    # 13-15: P2D timer, cache_states, complete_blocks
+    p2d_s1 = _first_slot("gb10-phase2-primary", "warm", 0)
+    for mut in (
+        lambda o: o["protocol"].__setitem__("timer", "cuda_event"),
+        lambda o: o["protocol"].__setitem__("cache_states", ["warm"]),
+        lambda o: o.__setitem__("complete_blocks", 9),
+    ):
+        bad_p2d = _mutated_report(p2d_s1, mut)
+        with pytest.raises(
+            entry.CheckError, match=r"k07\.gb10-phase2-primary\..*protocol check failed"
+        ):
+            entry.reconstruct_reference_from_verified_inputs(git_ev, bad_p2d)
+
+    # 16-17: GG timer, cache_states
+    gg_s1 = _first_slot("gb10-v02-gemm", "warm", 0)
+    for mut in (
+        lambda o: o["protocol"].__setitem__("timer", "wall_clock"),
+        lambda o: o["protocol"].__setitem__("cache_states", ["warm"]),
+    ):
+        bad_gg = _mutated_report(gg_s1, mut)
+        with pytest.raises(entry.CheckError, match=r"k14\.gb10-v02-gemm\..*protocol policy failed"):
+            entry.reconstruct_reference_from_verified_inputs(git_ev, bad_gg)
+
+    # 18: GG session 2 ptx_sha256 disagrees with IR
+    gg_s2 = _first_slot("gb10-v02-gemm", "warm", 1)
+    bad_gg_ptx = _mutated_report(
+        gg_s2,
+        lambda o: next(iter(o["configs"].values())).__setitem__("ptx_sha256", "f" * 64),
+    )
+    with pytest.raises(entry.CheckError, match=r"r05\.artifact.*ptx_sha256"):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_gg_ptx)
+
+    # 19: GA session 3 registers_per_thread disagrees with IR
+    ga_s3 = _first_slot("gb10-v02-attention", "warm", 2)
+
+    def _mutate_first_ok_regs(o: dict[str, object]) -> None:
+        for v in o["configs"].values():  # type: ignore[union-attr]
+            if v.get("status") == "ok":
+                v["registers_per_thread"] = 128
+                return
+
+    bad_ga_regs = _mutated_report(ga_s3, _mutate_first_ok_regs)
+    with pytest.raises(entry.CheckError, match=r"r05\.artifact.*registers_per_thread"):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_ga_regs)
+
+    # 20: Old GEMM index has an extra row not in reconstructed reports
+    cloned_extra_old = {
+        "plan": base_loaded["plan"],
+        "contents": base_loaded["contents"],
+        "old_indexes": {
+            "gemm": {
+                **base_loaded["old_indexes"]["gemm"],  # type: ignore[index]
+                "rows": [
+                    *base_loaded["old_indexes"]["gemm"]["rows"],  # type: ignore[index]
+                    {
+                        **base_loaded["old_indexes"]["gemm"]["rows"][0],  # type: ignore[index]
+                        "config_id": "extra_old_index_cfg",
+                    },
+                ],
+            },
+            "attention": base_loaded["old_indexes"]["attention"],  # type: ignore[index]
+        },
+        "ir_entries": base_loaded["ir_entries"],
+    }
+    with pytest.raises(
+        entry.CheckError, match=r"r04\.gemm: old training index contains 1 unexpected extra"
+    ):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, cloned_extra_old)
+
+    # N7: AD session 2 registers_per_thread differs from session 1
+    ad_s2 = _first_slot("rtx4070-attention-development", "warm", 1)
+    bad_ad_regs = _mutated_report(ad_s2, _mutate_first_ok_regs)
+    with pytest.raises(
+        entry.CheckError, match=r"r04\.rtx4070-attention-development\..*inconsistent resources"
+    ):
+        entry.reconstruct_reference_from_verified_inputs(git_ev, bad_ad_regs)

@@ -5946,6 +5946,7 @@ def reconstruct_reference_from_verified_inputs(
     p2_session_ids: set[str] = set()
     ir_session_ids: set[str] = set()
     ir_device_uuids: dict[str, str] = {}
+    seen_old_keys: dict[str, set[tuple[str, str, str, str]]] = {"gemm": set(), "attention": set()}
 
     # Pre-index attention suite cases by case_id for AD & RA
     attn_suite = plans["attention-suite"]
@@ -6001,6 +6002,7 @@ def reconstruct_reference_from_verified_inputs(
                 else [(("warm", "cold"), plan["report_slots"][(src, cid, "warm")])]
             )
 
+            m2_case_gpu_kernel_ref: tuple[Any, Any] | None = None
             for regimes, slot_paths in regime_groups:
                 reps = [parsed_reports[p][0] for p in slot_paths]
                 rep_shas = [parsed_reports[p][1] for p in slot_paths]
@@ -6010,6 +6012,7 @@ def reconstruct_reference_from_verified_inputs(
 
                 # Source-specific K01..K14 report-level checks
                 m2_sids: set[str] = set()
+                m2_regime_proto_ref: tuple[Any, ...] | None = None
                 p1_proto_ref: tuple[Any, ...] | None = None
                 for ordinal, (rep, rpath) in enumerate(zip(reps, slot_paths), start=1):
                     if rep.get("case_id") != cid:
@@ -6028,6 +6031,11 @@ def reconstruct_reference_from_verified_inputs(
                         if not sid or sid in m2_sids:
                             raise CheckError(f"k01.m2.{cid}: missing or duplicate session_id")
                         m2_sids.add(sid)
+                        m2_gk = (rep.get("gpu"), rep.get("kernel_sha256"))
+                        if m2_case_gpu_kernel_ref is None:
+                            m2_case_gpu_kernel_ref = m2_gk
+                        elif m2_gk != m2_case_gpu_kernel_ref:
+                            raise CheckError(f"k01.m2.{cid}: inconsistent GPU or kernel_sha256 across sessions")
                         cstates = proto.get("cache_states", ("warm", "cold"))
                         if cstates is None or not set(regimes).issubset(set(cstates)):
                             raise CheckError(f"k02.m2.{cid}: protocol.cache_states missing requested regime")
@@ -6043,6 +6051,16 @@ def reconstruct_reference_from_verified_inputs(
                                 or evb < 2 * l2b
                             ):
                                 raise CheckError(f"k02.m2.{cid}: invalid cold eviction policy")
+                        m2_reg_sig = (
+                            proto.get("clock_policy"),
+                            proto.get("timer"),
+                            proto.get("l2_bytes"),
+                            proto.get("eviction_bytes") if regimes == ("cold",) else None,
+                        )
+                        if m2_regime_proto_ref is None:
+                            m2_regime_proto_ref = m2_reg_sig
+                        elif m2_reg_sig != m2_regime_proto_ref:
+                            raise CheckError(f"k02.m2.{cid}: inconsistent session protocol metadata within regime")
 
                     elif src == "rtx4070-phase1-workload":
                         # K03 & K04
@@ -6055,6 +6073,8 @@ def reconstruct_reference_from_verified_inputs(
                             raise CheckError(f"k03.p1.{cid}: split or manifest_sha256 mismatch")
                         if rep.get("manifest_sha256") != expected_manifest_sha:
                             raise CheckError(f"k03.p1.{cid}: manifest_sha256 disagrees with novelty history")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"r03.p1.{cid}: shape mismatch")
                         p_sig = (
                             rep.get("gpu"),
                             rep.get("kernel_sha256"),
@@ -6101,6 +6121,9 @@ def reconstruct_reference_from_verified_inputs(
                         if (
                             proto.get("order_seed") != 100 + ordinal
                             or proto.get("blocks") != 10
+                            or proto.get("cache_states") != ["warm", "cold"]
+                            or proto.get("timer") not in ("cuda_graph", "cuda_graph_single_launch")
+                            or rep.get("complete_blocks") != 10
                             or proto.get("cold_flush") != "read_cg"
                             or not is_exact_int(l2b)
                             or l2b <= 0
@@ -6114,6 +6137,8 @@ def reconstruct_reference_from_verified_inputs(
                         # K08
                         if rep.get("split") != "development" or rep.get("manifest_sha256") != git_ev["plan_shas"]["attention-suite"]:
                             raise CheckError(f"k08.ad.{cid}: split or suite SHA mismatch")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"k08.ad.{cid}: shape mismatch")
                         if proto.get("order_seed") != 100 + ordinal or proto.get("blocks") != 10 or proto.get("warmup_s", 0) < 2:
                             raise CheckError(f"k08.ad.{cid}: seed/blocks/warmup check failed")
 
@@ -6131,6 +6156,8 @@ def reconstruct_reference_from_verified_inputs(
                             raise CheckError(f"k11.{src}.{cid}: timestamp_utc disagrees with receipt")
                         if rep.get("split") != "holdout" or rep.get("manifest_sha256") != seal_obj.get("manifest_sha256"):
                             raise CheckError(f"k11.{src}.{cid}: split or manifest_sha256 mismatch")
+                        if rep.get("shape") != cases_dict[cid]:
+                            raise CheckError(f"k11.{src}.{cid}: shape mismatch")
                         if rep.get("aot_sha256") != seal_obj.get("aot_sha256_by_case", {}).get(cid):
                             raise CheckError(f"k11.{src}.{cid}: aot_sha256 disagrees with seal")
                         gpu = rep.get("gpu")
@@ -6166,6 +6193,8 @@ def reconstruct_reference_from_verified_inputs(
                         if (
                             proto.get("order_seed") != 100 + ordinal
                             or proto.get("blocks") != 10
+                            or proto.get("cache_states") != ["warm", "cold"]
+                            or proto.get("timer") not in ("cuda_graph", "cuda_graph_single_launch")
                             or proto.get("cold_flush") != "read_cg"
                             or not is_exact_int(l2b)
                             or l2b <= 0
@@ -6180,7 +6209,7 @@ def reconstruct_reference_from_verified_inputs(
                 rep_cfgs = [r.get("configs") for r in reps]
                 if any(type(rc) is not dict for rc in rep_cfgs):
                     raise CheckError(f"historical.{src}.{cid}: missing configs mapping")
-                all_cfg_ids = set(rep_cfgs[0].keys())
+                all_cfg_ids = set().union(*(rc.keys() for rc in rep_cfgs))
                 if fam == "attention":
                     # Per-case reconciliation; cohort total excluded checked after case loop
                     case_elig: set[str] = set()
@@ -6225,10 +6254,11 @@ def reconstruct_reference_from_verified_inputs(
                 ]
 
                 for cfg_id in sorted(eligible_cfgs):
-                    jit0 = rep_cfgs[0][cfg_id]
+                    jits = [rc[cfg_id] for rc in rep_cfgs]
                     if src == "rtx4070-phase1-workload":
-                        if jit0.get("artifact_hash_version") != "2" or not jit0.get("ptx_sha256"):
-                            raise CheckError(f"k04.p1.{cid}.{cfg_id}: invalid JIT artifact hash metadata")
+                        for jit_s in jits:
+                            if jit_s.get("artifact_hash_version") != "2" or not jit_s.get("ptx_sha256"):
+                                raise CheckError(f"k04.p1.{cid}.{cfg_id}: invalid JIT artifact hash metadata")
 
                     if fam == "gemm":
                         tile_dims, nw, ns, gm = _decode_gemm_cfg_id(cfg_id)
@@ -6238,7 +6268,9 @@ def reconstruct_reference_from_verified_inputs(
                             if ir_key not in ir_entries:
                                 raise CheckError(f"r05.{src}.{cid}.{cfg_id}: missing IR entry")
                             ir_obj, _ = ir_entries[ir_key]
-                            mma_shapes, regs, smem = check_r05_artifact_match(jit0, ir_obj)
+                            mma_shapes, regs, smem = check_r05_artifact_match(jits[0], ir_obj)
+                            for jit_s in jits[1:]:
+                                check_r05_artifact_match(jit_s, ir_obj)
                             if cfg_id in v02_gemm_cfgs:
                                 mcfg = v02_gemm_cfgs[cfg_id]
                                 if (
@@ -6249,13 +6281,18 @@ def reconstruct_reference_from_verified_inputs(
                                 ):
                                     raise CheckError(f"r05.{src}.{cid}.{cfg_id}: manifest config mismatch")
                         else:
-                            mma_shapes = jit0.get("mma_shapes")
-                            if mma_shapes != ["16x8x16"]:
-                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}: mma_shapes must be ['16x8x16']")
-                            regs = jit0.get("registers_per_thread")
-                            smem = jit0.get("shared_bytes")
-                            if not is_exact_int(regs) or not is_exact_int(smem):
-                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                            mma_shapes = jits[0].get("mma_shapes")
+                            regs = jits[0].get("registers_per_thread")
+                            smem = jits[0].get("shared_bytes")
+                            for jit_s in jits:
+                                if jit_s.get("mma_shapes") != ["16x8x16"]:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: mma_shapes must be ['16x8x16']")
+                                r_s = jit_s.get("registers_per_thread")
+                                s_s = jit_s.get("shared_bytes")
+                                if not is_exact_int(r_s) or not is_exact_int(s_s):
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                                if r_s != regs or s_s != smem:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: inconsistent resources across sessions")
                         cfg_dict = {
                             "tile": tile_dims,
                             "num_warps": nw,
@@ -6272,6 +6309,7 @@ def reconstruct_reference_from_verified_inputs(
                                 old_rec = old_row_maps["gemm"].get((src, cid, cfg_id, reg))
                                 if old_rec is None:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old GEMM index")
+                                seen_old_keys["gemm"].add((src, cid, cfg_id, reg))
                                 if float(old_rec["measured_ns"]) != med:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
                                 old_tile = fc.gemm_tile_features(shape, cfg_dict, old_prof, reg)
@@ -6306,13 +6344,20 @@ def reconstruct_reference_from_verified_inputs(
                             if ir_key not in ir_entries:
                                 raise CheckError(f"r05.{src}.{cid}.{cfg_id}: missing IR entry")
                             ir_obj, _ = ir_entries[ir_key]
-                            mma_shapes, regs, smem = check_r05_artifact_match(jit0, ir_obj)
+                            mma_shapes, regs, smem = check_r05_artifact_match(jits[0], ir_obj)
+                            for jit_s in jits[1:]:
+                                check_r05_artifact_match(jit_s, ir_obj)
                         else:
                             mma_shapes = ["16x8x16"]
-                            regs = jit0.get("registers_per_thread")
-                            smem = jit0.get("shared_bytes")
-                            if not is_exact_int(regs) or not is_exact_int(smem):
-                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                            regs = jits[0].get("registers_per_thread")
+                            smem = jits[0].get("shared_bytes")
+                            for jit_s in jits:
+                                r_s = jit_s.get("registers_per_thread")
+                                s_s = jit_s.get("shared_bytes")
+                                if not is_exact_int(r_s) or not is_exact_int(s_s):
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: missing integer resources")
+                                if r_s != regs or s_s != smem:
+                                    raise CheckError(f"r04.{src}.{cid}.{cfg_id}: inconsistent resources across sessions")
                         cfg_dict = {
                             "block_m": bm,
                             "block_n": bn,
@@ -6329,6 +6374,7 @@ def reconstruct_reference_from_verified_inputs(
                                 old_rec = old_row_maps["attention"].get((src, cid, cfg_id, reg))
                                 if old_rec is None:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old attention index")
+                                seen_old_keys["attention"].add((src, cid, cfg_id, reg))
                                 if float(old_rec["measured_ns"]) != med:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
                                 old_tile = fc.attention_tile_features(case_obj, cfg_dict, old_prof, reg)
@@ -6355,6 +6401,14 @@ def reconstruct_reference_from_verified_inputs(
         if fam == "attention" and attn_excluded_total != 40:
             raise CheckError(
                 f"attention.reconcile.{src}: expected 40 launch_failed configs, got {attn_excluded_total}"
+            )
+
+    # R04 reverse check: old indexes must not contain any extra rows beyond reconstructed old-source rows
+    for fam_name in ("gemm", "attention"):
+        extra_old = set(old_row_maps[fam_name].keys()) - seen_old_keys[fam_name]
+        if extra_old:
+            raise CheckError(
+                f"r04.{fam_name}: old training index contains {len(extra_old)} unexpected extra row(s)"
             )
 
     # K05: order-independent UUID check across all 54 Phase 2 reports
