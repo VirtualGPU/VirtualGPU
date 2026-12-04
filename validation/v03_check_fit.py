@@ -38,6 +38,7 @@ checks are intentionally NOT exposed in Part 1.
 from __future__ import annotations
 
 import _imp
+import ast
 from collections import deque
 import copy
 from datetime import datetime, timezone
@@ -6166,6 +6167,281 @@ def evaluate_and_publish_stage2(
         role="stage2_receipt",
     )
     return EXIT_PASS if overall_pass else EXIT_FAIL
+
+
+# ---------------------------------------------------------------------------
+# §10 Checker-owned static AST closure scanner & Git launch site registry
+# ---------------------------------------------------------------------------
+
+_CHECKER_CONTROLLED_TARGETS: frozenset[str] = frozenset(
+    {
+        "subprocess.Popen",
+        "subprocess.run",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.call",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+        "os.system",
+        "os.popen",
+        "os.posix_spawn",
+        "os.posix_spawnp",
+        "os.execl",
+        "os.execle",
+        "os.execlp",
+        "os.execlpe",
+        "os.execv",
+        "os.execve",
+        "os.execvp",
+        "os.execvpe",
+        "os.spawnl",
+        "os.spawnle",
+        "os.spawnlp",
+        "os.spawnlpe",
+        "os.spawnv",
+        "os.spawnve",
+        "os.spawnvp",
+        "os.spawnvpe",
+        "posix.execv",
+        "posix.execve",
+        "posix.posix_spawn",
+        "posix.posix_spawnp",
+        "posix.system",
+        "_posixsubprocess.fork_exec",
+        "asyncio.create_subprocess_exec",
+        "asyncio.create_subprocess_shell",
+        "asyncio.subprocess.create_subprocess_exec",
+        "asyncio.subprocess.create_subprocess_shell",
+        "pty.spawn",
+        "importlib.import_module",
+        "importlib.__import__",
+        "importlib.util.spec_from_file_location",
+        "importlib.util.spec_from_loader",
+        "runpy.run_module",
+        "runpy.run_path",
+        "builtins.exec",
+        "builtins.eval",
+        "builtins.__import__",
+    }
+)
+
+_BARE_CONTROLLED_BUILTINS: frozenset[str] = frozenset({"exec", "eval", "__import__"})
+
+APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
+    {
+        "path": "validation/v03_check_fit.py",
+        "scope": ("_run_capped_git",),
+        "lineno": 2054,
+        "col_offset": 15,
+        "call": (
+            "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
+            "'-c', 'core.commitGraph=false', *git_args], bufsize=0, stdin=subprocess.DEVNULL, "
+            "stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_strict_git_env(), "
+            "close_fds=True, start_new_session=True)"
+        ),
+    },
+    {
+        "path": "validation/v03_check_fit.py",
+        "scope": ("_CatFileBatch", "__init__"),
+        "lineno": 2183,
+        "col_offset": 25,
+        "call": (
+            "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
+            "'-c', 'core.commitGraph=false', 'cat-file', '--batch'], bufsize=0, "
+            "stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, "
+            "env=_strict_git_env(), close_fds=True, start_new_session=True)"
+        ),
+    },
+)
+
+
+def _resolve_local_module_paths(checkout: str, module_name: str) -> list[str]:
+    """Resolve a dotted module name to existing local repo-relative .py paths (including __init__.py)."""
+    if not module_name:
+        return []
+    parts = module_name.split(".")
+    if any(not p or p in (".", "..") for p in parts):
+        return []
+    found: list[str] = []
+    # Check enclosing packages for __init__.py
+    for depth in range(1, len(parts)):
+        init_rel = "/".join(parts[:depth]) + "/__init__.py"
+        if os.path.isfile(f"{checkout}/{init_rel}"):
+            found.append(init_rel)
+    mod_rel = "/".join(parts) + ".py"
+    pkg_init_rel = "/".join(parts) + "/__init__.py"
+    if os.path.isfile(f"{checkout}/{mod_rel}"):
+        found.append(mod_rel)
+    elif os.path.isfile(f"{checkout}/{pkg_init_rel}"):
+        found.append(pkg_init_rel)
+    return found
+
+
+def _collect_import_bindings_and_local_deps(
+    checkout: str,
+    rel_path: str,
+    tree: ast.AST,
+) -> tuple[dict[str, set[str]], list[str]]:
+    """Collect conservative name -> possible target sets and local module dependencies from AST."""
+    bindings: dict[str, set[str]] = {}
+    local_deps: list[str] = []
+    pkg_parts = rel_path[:-3].split("/")[:-1] if rel_path.endswith(".py") else []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    bindings.setdefault(alias.asname, set()).add(alias.name)
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    bindings.setdefault(top, set()).add(top)
+                local_deps.extend(_resolve_local_module_paths(checkout, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                dots = "." * node.level
+                mod_suffix = node.module or ""
+                base_target = f"{dots}{mod_suffix}"
+                if node.level - 1 <= len(pkg_parts):
+                    base_pkg = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                    resolved_mod = ".".join([*base_pkg, *([mod_suffix] if mod_suffix else [])])
+                    if resolved_mod:
+                        local_deps.extend(_resolve_local_module_paths(checkout, resolved_mod))
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local_name = alias.asname or alias.name
+                    target = f"{base_target}.{alias.name}" if mod_suffix else f"{dots}{alias.name}"
+                    bindings.setdefault(local_name, set()).add(target)
+                    if node.level - 1 <= len(pkg_parts):
+                        base_pkg = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                        cand_mod = ".".join(
+                            [*base_pkg, *([mod_suffix] if mod_suffix else []), alias.name]
+                        )
+                        local_deps.extend(_resolve_local_module_paths(checkout, cand_mod))
+            else:
+                mod_name = node.module or ""
+                if mod_name:
+                    local_deps.extend(_resolve_local_module_paths(checkout, mod_name))
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local_name = alias.asname or alias.name
+                    target = f"{mod_name}.{alias.name}" if mod_name else alias.name
+                    bindings.setdefault(local_name, set()).add(target)
+                    if mod_name:
+                        local_deps.extend(_resolve_local_module_paths(checkout, f"{mod_name}.{alias.name}"))
+    return bindings, local_deps
+
+
+def _call_candidate_targets(func_node: ast.AST, bindings: dict[str, set[str]]) -> set[str]:
+    """Expand a call target expression into all conservatively possible qualified targets."""
+    attrs: list[str] = []
+    cur = func_node
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return set()
+    root_name = cur.id
+    suffix = ".".join(reversed(attrs))
+    candidates: set[str] = set()
+    if not attrs and root_name in _BARE_CONTROLLED_BUILTINS:
+        candidates.add(f"builtins.{root_name}")
+    for bound in bindings.get(root_name, ()):
+        candidates.add(f"{bound}.{suffix}" if suffix else bound)
+    return candidates
+
+
+def scan_checker_closure(
+    checkout: str,
+    *,
+    roots: tuple[str, ...] | list[str] | None = None,
+    approved_sites: tuple[dict[str, Any], ...] | list[dict[str, Any]] | None = None,
+    expected_file_shas: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Statically scan checker local import closure and enforce exact Git launch registrations (§10)."""
+    validate_private_abs_path(checkout, label="closure.checkout")
+    root_list = list(sorted(CHECKER_REQUIRED_CODE_PATHS)) if roots is None else list(roots)
+    if not root_list:
+        raise CheckError("closure: roots must be non-empty")
+    sites_list = list(APPROVED_CHECKER_LAUNCH_SITES) if approved_sites is None else list(approved_sites)
+
+    approved_index: dict[tuple[str, tuple[str, ...], int, int, str], int] = {}
+    for idx, site in enumerate(sites_list):
+        key = (
+            site["path"],
+            tuple(site["scope"]),
+            int(site["lineno"]),
+            int(site["col_offset"]),
+            site["call"],
+        )
+        if key in approved_index:
+            raise CheckError("closure: duplicate entry in approved launch sites")
+        approved_index[key] = idx
+    matched_site_indices: set[int] = set()
+
+    closure: dict[str, str] = {}
+    queue: deque[str] = deque(root_list)
+    seen: set[str] = set()
+
+    while queue:
+        rel_path = queue.popleft()
+        validate_repo_relative_path(rel_path, label="closure.path")
+        if _is_test_path(rel_path):
+            raise CheckError(f"closure: test path not allowed in runtime closure: {rel_path}")
+        if rel_path in seen:
+            continue
+        seen.add(rel_path)
+
+        raw, file_sha = read_regular_bytes(f"{checkout}/{rel_path}", role=f"closure.{rel_path}")
+        if expected_file_shas is not None:
+            if rel_path not in expected_file_shas or expected_file_shas[rel_path] != file_sha:
+                raise CheckError(f"closure: SHA-256 mismatch or unexpected file {rel_path}")
+        closure[rel_path] = file_sha
+
+        try:
+            tree = ast.parse(raw.decode("utf-8"), filename=rel_path)
+        except (UnicodeDecodeError, SyntaxError) as exc:
+            raise CheckError(f"closure: failed to parse {rel_path}") from exc
+
+        bindings, local_deps = _collect_import_bindings_and_local_deps(checkout, rel_path, tree)
+        for dep in local_deps:
+            if dep not in seen:
+                queue.append(dep)
+
+        def _audit_calls(node: ast.AST, scope: tuple[str, ...]) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    _audit_calls(child, (*scope, child.name))
+                else:
+                    if isinstance(child, ast.Call):
+                        targets = _call_candidate_targets(child.func, bindings)
+                        if targets & _CHECKER_CONTROLLED_TARGETS:
+                            site_key = (
+                                rel_path,
+                                scope,
+                                child.lineno,
+                                child.col_offset,
+                                ast.unparse(child),
+                            )
+                            if site_key not in approved_index:
+                                raise CheckError(
+                                    f"closure: unapproved launch or dynamic import at "
+                                    f"{rel_path}:{child.lineno}:{child.col_offset}"
+                                )
+                            matched_site_indices.add(approved_index[site_key])
+                    _audit_calls(child, scope)
+
+        _audit_calls(tree, ())
+
+    for site_key, idx in approved_index.items():
+        if site_key[0] in closure and idx not in matched_site_indices:
+            raise CheckError(f"closure: stale or unmatched launch registration for {site_key[0]}:{site_key[2]}")
+
+    if expected_file_shas is not None and set(closure.keys()) != set(expected_file_shas.keys()):
+        raise CheckError("closure: scanned closure differs from expected_file_shas key set")
+
+    return dict(sorted(closure.items()))
 
 
 def _write_private_failure_once(

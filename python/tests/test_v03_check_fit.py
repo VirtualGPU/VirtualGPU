@@ -8758,3 +8758,132 @@ def test_p2_c4_private_failure_evidence_and_boundary(
     assert f2.is_file()
     obj2 = json.loads(f2.read_text(encoding="utf-8"))
     assert obj2["stage"] == "stage2"
+
+
+def test_p2_c5_checker_closure_scanner_and_launch_registry(tmp_path: Path):
+    # 1. Real checker roots pass with exact two-file closure and both registered Popen sites
+    real_closure = entry.scan_checker_closure(str(REPO_ROOT))
+    assert list(real_closure.keys()) == [
+        "validation/v03_check_fit.py",
+        "validation/v03_fit_checker.py",
+    ]
+    assert (
+        entry.scan_checker_closure(str(REPO_ROOT), expected_file_shas=real_closure) == real_closure
+    )
+
+    # Missing or mismatched expected_file_shas rejected
+    with pytest.raises(entry.CheckError, match="SHA-256 mismatch or unexpected file"):
+        entry.scan_checker_closure(
+            str(REPO_ROOT),
+            expected_file_shas={
+                "validation/v03_check_fit.py": real_closure["validation/v03_check_fit.py"]
+            },
+        )
+    with pytest.raises(entry.CheckError, match="differs from expected_file_shas"):
+        entry.scan_checker_closure(
+            str(REPO_ROOT),
+            expected_file_shas={**real_closure, "validation/extra.py": "0" * 64},
+        )
+
+    # 2. Line-shift or call-expression mutation invalidates checker launch registration
+    shifted = tmp_path / "shifted"
+    (shifted / "validation").mkdir(parents=True)
+    orig_src = (REPO_ROOT / "validation" / "v03_check_fit.py").read_text(encoding="utf-8")
+    shutil.copy2(
+        REPO_ROOT / "validation" / "v03_fit_checker.py",
+        shifted / "validation" / "v03_fit_checker.py",
+    )
+    (shifted / "validation" / "v03_check_fit.py").write_text(
+        "# comment shift\n" + orig_src, encoding="utf-8"
+    )
+    with pytest.raises(entry.CheckError, match="unapproved launch or dynamic import"):
+        entry.scan_checker_closure(str(shifted))
+
+    mut_call = tmp_path / "mut_call"
+    (mut_call / "validation").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "validation" / "v03_fit_checker.py",
+        mut_call / "validation" / "v03_fit_checker.py",
+    )
+    (mut_call / "validation" / "v03_check_fit.py").write_text(
+        orig_src.replace("start_new_session=True", "start_new_session=False", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(entry.CheckError, match="unapproved launch or dynamic import"):
+        entry.scan_checker_closure(str(mut_call))
+
+    # 3. Unregistered launches, dynamic imports, bare builtins, and multi-target shadowing all rejected
+    unapproved_snippets = [
+        "import subprocess\nsubprocess.Popen(['/usr/bin/git', 'status'])\n",
+        "import subprocess\nsubprocess.run(['git', 'status'])\n",
+        "import os\nos.system('true')\n",
+        "import posix\nposix.execve('/bin/true', ['true'], {})\n",
+        "import _posixsubprocess\n_posixsubprocess.fork_exec()\n",
+        "import asyncio.subprocess\nasyncio.subprocess.create_subprocess_exec('true')\n",
+        "import pty\npty.spawn('sh')\n",
+        "import importlib\nimportlib.import_module('json')\n",
+        "import runpy\nrunpy.run_path('x.py')\n",
+        "def f():\n    from . import eval\n    eval('1')\n",
+        "def f():\n    exec('pass')\n",
+        "def f():\n    __import__('os')\n",
+        (
+            "def a():\n    from subprocess import Popen as runner\n"
+            "def b():\n    from . import helper as runner\n    runner(['git'])\n"
+        ),
+    ]
+    for idx, snippet in enumerate(unapproved_snippets):
+        case_dir = tmp_path / f"unapproved_{idx}"
+        (case_dir / "validation").mkdir(parents=True)
+        (case_dir / "validation" / "helper.py").write_text("x = 1\n", encoding="utf-8")
+        (case_dir / "validation" / "target.py").write_text(snippet, encoding="utf-8")
+        with pytest.raises(entry.CheckError, match="unapproved launch or dynamic import"):
+            entry.scan_checker_closure(
+                str(case_dir),
+                roots=["validation/target.py"],
+                approved_sites=[],
+            )
+
+    # 4. Recursive local lazy/relative import discovered and audited; test paths rejected
+    rec_dir = tmp_path / "rec_closure"
+    (rec_dir / "validation").mkdir(parents=True)
+    (rec_dir / "validation" / "root_mod.py").write_text(
+        "def lazy():\n    from . import leaf_mod\n    return leaf_mod.X\n",
+        encoding="utf-8",
+    )
+    (rec_dir / "validation" / "leaf_mod.py").write_text("X = 42\n", encoding="utf-8")
+    rec_res = entry.scan_checker_closure(
+        str(rec_dir), roots=["validation/root_mod.py"], approved_sites=[]
+    )
+    assert list(rec_res.keys()) == ["validation/leaf_mod.py", "validation/root_mod.py"]
+
+    (rec_dir / "validation" / "leaf_mod.py").write_text(
+        "import os\nos.popen('id')\n", encoding="utf-8"
+    )
+    with pytest.raises(entry.CheckError, match="unapproved launch or dynamic import"):
+        entry.scan_checker_closure(
+            str(rec_dir), roots=["validation/root_mod.py"], approved_sites=[]
+        )
+
+    # Stale registration rejected
+    with pytest.raises(entry.CheckError, match="stale or unmatched launch registration"):
+        entry.scan_checker_closure(
+            str(REPO_ROOT),
+            approved_sites=[
+                *entry.APPROVED_CHECKER_LAUNCH_SITES,
+                {
+                    "path": "validation/v03_fit_checker.py",
+                    "scope": ("fake",),
+                    "lineno": 1,
+                    "col_offset": 0,
+                    "call": "subprocess.Popen([])",
+                },
+            ],
+        )
+
+    # Test file in closure rejected
+    with pytest.raises(entry.CheckError, match="test path not allowed"):
+        entry.scan_checker_closure(
+            str(REPO_ROOT),
+            roots=["python/tests/test_v03_check_fit.py"],
+            approved_sites=[],
+        )
