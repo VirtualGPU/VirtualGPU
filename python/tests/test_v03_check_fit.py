@@ -14478,10 +14478,14 @@ def test_decisions42_builder_parity_medians_and_unknown_cache(
     )
     assert ext[("c0", "warm")][0] == n1 and type(ext[("c0", "warm")][0]) is int
 
-    # 1b. _check_cache_control_probe computes median on raw values before binary64 conversion
+    # 1b. P1: _check_cache_control_probe compares raw medians without float()
     entry._check_cache_control_probe(
         {"warm": [9007199254740992, 9007199254740992], "cold": [n1, n2]},
         label="d42_probe",
+    )
+    entry._check_cache_control_probe(
+        {"warm": [9007199254740992], "cold": [9007199254740993]},
+        label="d42_probe_p1_int",
     )
 
     # 1c & 2. Full 9-source reconstruction tests
@@ -14656,3 +14660,99 @@ def test_decisions42_builder_parity_medians_and_unknown_cache(
         entry.CheckError, match=r"k08\.ad\..*invalid declared config_ids in attention-suite"
     ):
         entry.reconstruct_reference_from_verified_inputs(ge_bad_suite_cfg, base_loaded)
+
+    # T2: extra undeclared key ONLY in session 2, and separately ONLY in session 3 -> both rejected
+    for sess_idx, sess_tag in ((1, "s2"), (2, "s3")):
+        cloned_ad_sx = _clone_loaded()
+        obj_sx = json.loads(cloned_ad_sx["contents"][ad_slots[sess_idx]].decode("utf-8"))  # type: ignore[index]
+        obj_sx["configs"]["extra-undeclared-cfg"] = {"status": "launch_failed"}
+        _sync_report(cloned_ad_sx, ad_slots[sess_idx], obj_sx)
+        with pytest.raises(
+            entry.CheckError,
+            match=rf"k08\.ad\..*\.{sess_tag}: report configs keys disagree with attention-suite config_ids",
+        ):
+            entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_ad_sx)
+
+    # T1: 15 x 9007199254740995 + 15 x 9007199254740997 -> median 9007199254740996.0;
+    # old index integer 9007199254740995 (whose float() == 9007199254740996.0) MUST be rejected
+    # for BOTH GEMM (M2) and attention (AD).
+    t1_lo = 9007199254740995
+    t1_hi = 9007199254740997
+    t1_med = 9007199254740996.0
+
+    # T1 GEMM (M2)
+    cloned_t1_g = _clone_loaded()
+    for s_idx, rel in enumerate(m2_w_slots):
+        obj = json.loads(cloned_t1_g["contents"][rel].decode("utf-8"))  # type: ignore[index]
+        for smp in obj["samples"]:
+            if smp["config_id"] == m2_cfg0 and smp["cache"] == "warm":
+                smp["latency_ns"] = (
+                    t1_lo if (s_idx == 0 or (s_idx == 1 and smp["block"] < 5)) else t1_hi
+                )
+        _sync_report(cloned_t1_g, rel, obj)
+    _set_m2_old_measured(cloned_t1_g, t1_med)
+    assert (
+        len(
+            entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_t1_g)["families"][
+                "gemm"
+            ]
+        )
+        == 3612
+    )
+    cloned_t1_g_bad = copy.deepcopy(cloned_t1_g)
+    _set_m2_old_measured(cloned_t1_g_bad, t1_lo)
+    with pytest.raises(entry.CheckError, match=r"measured_ns disagrees with old index"):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_t1_g_bad)
+
+    # T1 Attention (AD)
+    ad_ok_cfg = next(k for k, v in ad_rep0["configs"].items() if v.get("status") == "ok")
+    cloned_t1_a = _clone_loaded()
+    for s_idx, rel in enumerate(ad_slots):
+        obj = json.loads(cloned_t1_a["contents"][rel].decode("utf-8"))  # type: ignore[index]
+        for smp in obj["samples"]:
+            if smp["config_id"] == ad_ok_cfg and smp["cache"] == "warm":
+                smp["latency_ns"] = (
+                    t1_lo if (s_idx == 0 or (s_idx == 1 and smp["block"] < 5)) else t1_hi
+                )
+        _sync_report(cloned_t1_a, rel, obj)
+
+    def _set_ad_old_measured(cloned: dict[str, object], val: object) -> None:
+        for row in cloned["old_indexes"]["attention"]["rows"]:  # type: ignore[index]
+            if (
+                row["source"] == "rtx4070-attention-development"
+                and row["case_id"] == ad_cid
+                and row["config_id"] == ad_ok_cfg
+                and row["cache"] == "warm"
+            ):
+                row["measured_ns"] = val
+                return
+        raise AssertionError("ad row not found")
+
+    _set_ad_old_measured(cloned_t1_a, t1_med)
+    assert (
+        len(
+            entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_t1_a)["families"][
+                "attention"
+            ]
+        )
+        == 1128
+    )
+    cloned_t1_a_bad = copy.deepcopy(cloned_t1_a)
+    _set_ad_old_measured(cloned_t1_a_bad, t1_lo)
+    with pytest.raises(entry.CheckError, match=r"measured_ns disagrees with old index"):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_t1_a_bad)
+
+    # Non-finite median guard (30 finite samples of 1e308 overflow (1e308 + 1e308) / 2 to inf)
+    for fam_slots, fam_cfg, exp_pat in (
+        (rg_slots, rg_cfg0, r"r04\.rtx4070-v02-gemm\..*non-finite median"),
+        (ad_slots, ad_ok_cfg, r"r04\.rtx4070-attention-development\..*non-finite median"),
+    ):
+        cloned_inf = _clone_loaded()
+        for rel in fam_slots:
+            obj = json.loads(cloned_inf["contents"][rel].decode("utf-8"))  # type: ignore[index]
+            for smp in obj["samples"]:
+                if smp["config_id"] == fam_cfg and smp["cache"] == "warm":
+                    smp["latency_ns"] = 1e308
+            _sync_report(cloned_inf, rel, obj)
+        with pytest.raises(entry.CheckError, match=exp_pat):
+            entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_inf)
