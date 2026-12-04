@@ -9730,15 +9730,9 @@ def _build_synthetic_9source_env(
                     excl_cfgs = all_ir[:5]
                     elig_cfgs = all_ir[5:]
                 else:
-                    # AD: 8 cases, 188 ok (4 cases*24 + 4 cases*23 = 188) + 40 launch_failed (5/case) = 228
-                    n_ok = 24 if c_idx < 4 else 23
-                    all_ad = [
-                        f"m{bm}n{bn}-w{w}-s{s}"
-                        for bm in (64, 128)
-                        for bn in (32, 64, 128)
-                        for w in (4, 8)
-                        for s in (2, 3, 4)
-                    ][: n_ok + 5]
+                    # AD: use exact per-case config_ids declared in SHA-bound validation/attention-suite.json
+                    # (8 cases summing to 228 configs: 5 excluded/case = 40 launch_failed, 188 ok -> 376 rows)
+                    all_ad = sorted(suite_cases_by_id[cid]["config_ids"])
                     excl_cfgs = all_ad[:5]
                     elig_cfgs = all_ad[5:]
 
@@ -13749,7 +13743,7 @@ def test_p2_b1_reconstruct_reference_all_57_rejection_points_and_n3(
                 return
 
     with pytest.raises(entry.CheckError, match=r"expected 40 launch_failed configs"):
-        _run_with_all_3_mut("rtx4070-attention-development", _drop_one_excl)
+        _run_with_all_3_mut("rtx4070-attention-holdout", _drop_one_excl)
 
     # C281: K05 Phase 2 UUID pool check invoked (put 1 mismatched UUID -> 53 vs 1 rejected)
     with pytest.raises(entry.CheckError, match=r"k05\.uuid: unequal truthy GPU UUIDs"):
@@ -14464,3 +14458,201 @@ def test_pinned_historical_constants_match_full_repo_history():
         hashlib.sha256(old_gb10_proc.stdout).hexdigest()
         == entry.HISTORICAL_OLD_PROFILE_SHAS["profiles/gb10.json"]
     )
+
+
+def test_decisions42_builder_parity_medians_and_unknown_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """DECISIONS-42: raw-value median + single binary64 conversion, exact old measured_ns, and unknown cache rejection."""
+    # 1a. _extract_session_samples preserves raw int values without early float conversion
+    n1 = 9007199254740993  # 2**53 + 1 (not representable as binary64; float(n1) == 2**53)
+    n2 = 9007199254740994  # 2**53 + 2
+    rep_int = {
+        "samples": [
+            {"config_id": "c0", "cache": "warm", "block": b, "latency_ns": n1 if b < 5 else n2}
+            for b in range(10)
+        ]
+    }
+    ext = entry._extract_session_samples(
+        rep_int, eligible_configs={"c0"}, regimes=("warm",), label="d42_raw"
+    )
+    assert ext[("c0", "warm")][0] == n1 and type(ext[("c0", "warm")][0]) is int
+
+    # 1b. _check_cache_control_probe computes median on raw values before binary64 conversion
+    entry._check_cache_control_probe(
+        {"warm": [9007199254740992, 9007199254740992], "cold": [n1, n2]},
+        label="d42_probe",
+    )
+
+    # 1c & 2. Full 9-source reconstruction tests
+    env = _build_synthetic_9source_env(tmp_path / "d42_env", monkeypatch)
+    base_git_ev = env["git_ev"]
+    base_loaded = env["loaded_hist"]
+    base_plan = base_loaded["plan"]  # type: ignore[index]
+
+    def _clone_loaded() -> dict[str, object]:
+        return {
+            **base_loaded,
+            "contents": dict(base_loaded["contents"]),  # type: ignore[arg-type]
+            "old_indexes": copy.deepcopy(base_loaded["old_indexes"]),
+        }
+
+    def _sync_report(cloned: dict[str, object], rel: str, obj: dict[str, object]) -> None:
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+        cloned["contents"][rel] = raw  # type: ignore[index]
+        idx_key = rel[len("reports/") :]
+        rsha = hashlib.sha256(raw).hexdigest()
+        for fam_k in ("gemm", "attention"):
+            if idx_key in cloned["old_indexes"][fam_k]["historical_file_sha256"]:  # type: ignore[index]
+                cloned["old_indexes"][fam_k]["historical_file_sha256"][idx_key] = rsha  # type: ignore[index]
+
+    # Item 1 counterexample (DECISIONS-42 §1): 15 x 9007199254740993 + 15 x 9007199254740994
+    # Raw median is (n1 + n2) / 2 == 9007199254740994.0 (early float would give 9007199254740992.0)
+    rg_cid = sorted(base_plan["source_cases"]["rtx4070-v02-gemm"].keys())[0]
+    rg_slots = base_plan["report_slots"][("rtx4070-v02-gemm", rg_cid, "warm")]
+    rg_cfg0 = sorted(
+        json.loads(base_loaded["contents"][rg_slots[0]].decode("utf-8"))["configs"].keys()  # type: ignore[index]
+    )[0]
+    cloned_med_ir = _clone_loaded()
+    for s_idx, rel in enumerate(rg_slots):
+        obj = json.loads(cloned_med_ir["contents"][rel].decode("utf-8"))  # type: ignore[index]
+        for smp in obj["samples"]:
+            if smp["config_id"] == rg_cfg0 and smp["cache"] == "warm":
+                # 10 + 5 = 15 of n1, 5 + 10 = 15 of n2
+                if s_idx == 0 or (s_idx == 1 and smp["block"] < 5):
+                    smp["latency_ns"] = n1
+                else:
+                    smp["latency_ns"] = n2
+        _sync_report(cloned_med_ir, rel, obj)
+    ref_ir = entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_med_ir)
+    rg_row = next(
+        r
+        for r in ref_ir["families"]["gemm"]
+        if r["source"] == "rtx4070-v02-gemm"
+        and r["case_id"] == rg_cid
+        and r["config_id"] == rg_cfg0
+        and r["cache"] == "warm"
+    )
+    assert rg_row["measured_ns"] == 9007199254740994.0
+
+    # Old index measured_ns exactness (no early float) on M2 warm
+    m2_cid = sorted(base_plan["source_cases"]["rtx4070-m2-development"].keys())[0]
+    m2_w_slots = base_plan["report_slots"][("rtx4070-m2-development", m2_cid, "warm")]
+    m2_c_slots = base_plan["report_slots"][("rtx4070-m2-development", m2_cid, "cold")]
+    m2_cfg0 = sorted(
+        json.loads(base_loaded["contents"][m2_w_slots[0]].decode("utf-8"))["configs"].keys()  # type: ignore[index]
+    )[0]
+    cloned_med_old = _clone_loaded()
+    for s_idx, rel in enumerate(m2_w_slots):
+        obj = json.loads(cloned_med_old["contents"][rel].decode("utf-8"))  # type: ignore[index]
+        for smp in obj["samples"]:
+            if smp["config_id"] == m2_cfg0 and smp["cache"] == "warm":
+                smp["latency_ns"] = n1 if (s_idx == 0 or (s_idx == 1 and smp["block"] < 5)) else n2
+        _sync_report(cloned_med_old, rel, obj)
+
+    def _set_m2_old_measured(cloned: dict[str, object], val: object) -> None:
+        for row in cloned["old_indexes"]["gemm"]["rows"]:  # type: ignore[index]
+            if (
+                row["source"] == "rtx4070-m2-development"
+                and row["case_id"] == m2_cid
+                and row["config_id"] == m2_cfg0
+                and row["cache"] == "warm"
+            ):
+                row["measured_ns"] = val
+                return
+        raise AssertionError("m2 row not found")
+
+    # Exact binary64 result 9007199254740994.0 accepted
+    _set_m2_old_measured(cloned_med_old, 9007199254740994.0)
+    ref_old = entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_med_old)
+    assert len(ref_old["families"]["gemm"]) == 3612
+
+    # Wrong early-float median 9007199254740992.0 and exact int 9007199254740993 rejected
+    for wrong_med in (9007199254740992.0, n1):
+        cloned_bad_med = copy.deepcopy(cloned_med_old)
+        _set_m2_old_measured(cloned_bad_med, wrong_med)
+        with pytest.raises(entry.CheckError, match=r"measured_ns disagrees with old index"):
+            entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_bad_med)
+
+    # Item 2 counterexample (DECISIONS-42 §2): complete v0.2 warm/cold grid + cache="extra" rejected
+    cloned_extra_v02 = _clone_loaded()
+    obj_rg = json.loads(cloned_extra_v02["contents"][rg_slots[0]].decode("utf-8"))  # type: ignore[index]
+    obj_rg["samples"].append(
+        {"config_id": rg_cfg0, "cache": "extra", "block": 0, "latency_ns": 100.0}
+    )
+    _sync_report(cloned_extra_v02, rg_slots[0], obj_rg)
+    with pytest.raises(entry.CheckError, match=r"unexpected cache regime 'extra'"):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_extra_v02)
+
+    # Item 2 positive: M2 original warm report MAY skip explicitly excluded cache="cold" samples
+    cloned_m2_skip_cold = _clone_loaded()
+    obj_m2w = json.loads(cloned_m2_skip_cold["contents"][m2_w_slots[0]].decode("utf-8"))  # type: ignore[index]
+    obj_m2w["samples"].append(
+        {"config_id": m2_cfg0, "cache": "cold", "block": 0, "latency_ns": 150.0}
+    )
+    _sync_report(cloned_m2_skip_cold, m2_w_slots[0], obj_m2w)
+    ref_m2_skip = entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_m2_skip_cold)
+    assert len(ref_m2_skip["families"]["gemm"]) == 3612
+
+    # Item 2 negative: M2 warm report rejects cache="extra", and M2 cold report rejects cache="warm"
+    cloned_m2w_extra = _clone_loaded()
+    obj_m2w2 = json.loads(cloned_m2w_extra["contents"][m2_w_slots[0]].decode("utf-8"))  # type: ignore[index]
+    obj_m2w2["samples"].append(
+        {"config_id": m2_cfg0, "cache": "extra", "block": 0, "latency_ns": 100.0}
+    )
+    _sync_report(cloned_m2w_extra, m2_w_slots[0], obj_m2w2)
+    with pytest.raises(entry.CheckError, match=r"unexpected cache regime 'extra'"):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_m2w_extra)
+
+    cloned_m2c_warm = _clone_loaded()
+    obj_m2c = json.loads(cloned_m2c_warm["contents"][m2_c_slots[0]].decode("utf-8"))  # type: ignore[index]
+    obj_m2c["samples"].append(
+        {"config_id": m2_cfg0, "cache": "warm", "block": 0, "latency_ns": 120.0}
+    )
+    _sync_report(cloned_m2c_warm, m2_c_slots[0], obj_m2c)
+    with pytest.raises(entry.CheckError, match=r"unexpected cache regime 'warm'"):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_m2c_warm)
+
+    # Item 5 (DECISIONS-42 §5): Phase 4 development attention per-case config census from attention-suite.json
+    # Counterexample: suite declares {ok..., failed-key}, all 3 reports supply {ok..., extra-key: launch_failed}
+    # (40 excluded / 376 retained counts unchanged, yet MUST be rejected)
+    ad_cid = sorted(base_plan["source_cases"]["rtx4070-attention-development"].keys())[0]
+    ad_slots = base_plan["report_slots"][("rtx4070-attention-development", ad_cid, "warm")]
+    ad_rep0 = json.loads(base_loaded["contents"][ad_slots[0]].decode("utf-8"))  # type: ignore[index]
+    failed_key = next(
+        k for k, v in ad_rep0["configs"].items() if v.get("status") == "launch_failed"
+    )
+
+    cloned_ad_sub = _clone_loaded()
+    for rel in ad_slots:
+        obj = json.loads(cloned_ad_sub["contents"][rel].decode("utf-8"))  # type: ignore[index]
+        del obj["configs"][failed_key]
+        obj["configs"]["extra-undeclared-cfg"] = {"status": "launch_failed"}
+        _sync_report(cloned_ad_sub, rel, obj)
+    with pytest.raises(
+        entry.CheckError,
+        match=r"k08\.ad\..*report configs keys disagree with attention-suite config_ids",
+    ):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_ad_sub)
+
+    # Also reject adding an extra undeclared launch_failed key alongside all declared keys
+    cloned_ad_extra = _clone_loaded()
+    obj_ad1 = json.loads(cloned_ad_extra["contents"][ad_slots[0]].decode("utf-8"))  # type: ignore[index]
+    obj_ad1["configs"]["extra-undeclared-cfg"] = {"status": "launch_failed"}
+    _sync_report(cloned_ad_extra, ad_slots[0], obj_ad1)
+    with pytest.raises(
+        entry.CheckError,
+        match=r"k08\.ad\..*report configs keys disagree with attention-suite config_ids",
+    ):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_ad_extra)
+
+    # Also reject suite declaring an unknown config_id not in attention-suite.json["configs"]
+    ge_bad_suite_cfg = copy.deepcopy(base_git_ev)
+    for cobj in ge_bad_suite_cfg["plans"]["attention-suite"]["cases"]:  # type: ignore[index]
+        if cobj["case_id"] == ad_cid:
+            cobj["config_ids"] = [*cobj["config_ids"], "not-in-suite-configs"]
+            break
+    with pytest.raises(
+        entry.CheckError, match=r"k08\.ad\..*invalid declared config_ids in attention-suite"
+    ):
+        entry.reconstruct_reference_from_verified_inputs(ge_bad_suite_cfg, base_loaded)

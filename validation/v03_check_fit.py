@@ -5915,9 +5915,9 @@ def _check_cache_control_probe(probe: Any, *, label: str) -> None:
         raise CheckError(f"{label}: empty warm/cold cache_control_ns")
     for vec in (warm, cold):
         for v in vec:
-            if not (is_finite_float(v) or is_exact_int(v)) or float(v) <= 0.0:
+            if not (is_finite_float(v) or is_exact_int(v)) or v <= 0:
                 raise CheckError(f"{label}: non-positive or non-finite cache_control_ns sample")
-    if statistics.median(float(x) for x in cold) <= statistics.median(float(x) for x in warm):
+    if float(statistics.median(cold)) <= float(statistics.median(warm)):
         raise CheckError(f"{label}: cold probe median must exceed warm probe median")
 
 
@@ -5926,20 +5926,23 @@ def _extract_session_samples(
     *,
     eligible_configs: set[str] | frozenset[str],
     regimes: tuple[str, ...],
+    allowed_skip_caches: frozenset[str] = frozenset(),
     label: str,
-) -> dict[tuple[str, str], list[float]]:
-    """Extract unique (config_id, cache, block 0..9) finite positive samples for selected regimes (R01)."""
+) -> dict[tuple[str, str], list[int | float]]:
+    """Extract unique (config_id, cache, block 0..9) finite positive raw samples for selected regimes (R01, DECISIONS-42)."""
     raw_samples = report_obj.get("samples")
     if type(raw_samples) is not list or not raw_samples:
         raise CheckError(f"{label}: missing or empty samples list")
-    grid: dict[tuple[str, str], dict[int, float]] = {}
+    grid: dict[tuple[str, str], dict[int, int | float]] = {}
     regime_set = set(regimes)
     for item in raw_samples:
         if type(item) is not dict:
             raise CheckError(f"{label}: sample entry must be dict")
         cache = item.get("cache")
         if cache not in regime_set:
-            continue
+            if cache in allowed_skip_caches:
+                continue
+            raise CheckError(f"{label}: unexpected cache regime {cache!r}")
         cfg = item.get("config_id")
         if cfg not in eligible_configs:
             raise CheckError(f"{label}: unexpected config_id in selected regime samples")
@@ -5947,15 +5950,15 @@ def _extract_session_samples(
         if not is_exact_int(blk) or blk < 0 or blk >= 10:
             raise CheckError(f"{label}: sample block must be int in 0..9")
         val = item.get("latency_ns")
-        if not (is_finite_float(val) or is_exact_int(val)) or float(val) <= 0.0:
+        if not (is_finite_float(val) or is_exact_int(val)) or val <= 0:
             raise CheckError(f"{label}: sample latency must be positive finite number")
         key = (cfg, cache)
         per_blk = grid.setdefault(key, {})
         if blk in per_blk:
             raise CheckError(f"{label}: duplicate sample block for {key}")
-        per_blk[blk] = float(val)
+        per_blk[blk] = val
 
-    out: dict[tuple[str, str], list[float]] = {}
+    out: dict[tuple[str, str], list[int | float]] = {}
     for cfg in eligible_configs:
         for reg in regimes:
             per_blk = grid.get((cfg, reg))
@@ -6025,12 +6028,17 @@ def reconstruct_reference_from_verified_inputs(
     ir_device_uuids: dict[str, str] = {}
     seen_old_keys: dict[str, set[tuple[str, str, str, str]]] = {"gemm": set(), "attention": set()}
 
-    # Pre-index attention suite cases by case_id for AD & RA
+    # Pre-index attention suite cases & declared configs by id for AD & RA
     attn_suite = plans["attention-suite"]
     suite_cases_by_id: dict[str, dict[str, Any]] = {}
     for cobj in attn_suite.get("cases", []):
         if type(cobj) is dict and type(cobj.get("case_id")) is str:
             suite_cases_by_id[cobj["case_id"]] = cobj
+    suite_cfg_ids: set[str] = {
+        cobj["config_id"]
+        for cobj in attn_suite.get("configs", [])
+        if type(cobj) is dict and type(cobj.get("config_id")) is str
+    }
 
     v02_attn_plan = plans["v02-attention-holdout"]
     rtx_attn_dev = v02_attn_plan.get("devices", {}).get("rtx4070")
@@ -6389,10 +6397,28 @@ def reconstruct_reference_from_verified_inputs(
                     raise CheckError(f"historical.{src}.{cid}: missing configs mapping")
                 all_cfg_ids = set().union(*(rc.keys() for rc in rep_cfgs))
                 if fam == "attention":
+                    if src == "rtx4070-attention-development":
+                        # DECISIONS-42 §5: AD per-case config census comes from SHA-bound attention-suite.json
+                        raw_decl = suite_cases_by_id[cid].get("config_ids")
+                        if (
+                            type(raw_decl) is not list
+                            or not raw_decl
+                            or not all(type(x) is str and x in suite_cfg_ids for x in raw_decl)
+                            or len(set(raw_decl)) != len(raw_decl)
+                        ):
+                            raise CheckError(f"k08.ad.{cid}: invalid declared config_ids in attention-suite")
+                        expected_attn_cfgs = set(raw_decl)
+                        for s_idx, rc in enumerate(rep_cfgs, start=1):
+                            if set(rc.keys()) != expected_attn_cfgs:
+                                raise CheckError(
+                                    f"k08.ad.{cid}.s{s_idx}: report configs keys disagree with attention-suite config_ids"
+                                )
+                    else:
+                        expected_attn_cfgs = all_cfg_ids
                     # Per-case reconciliation via reconcile_attention_launch_failed (N4); cohort total checked below
                     case_elig, case_excl = reconcile_attention_launch_failed(
                         rep_cfgs,
-                        expected_configs=all_cfg_ids,
+                        expected_configs=expected_attn_cfgs,
                         expected_excluded=None,
                     )
                     attn_excluded_total += len(case_excl)
@@ -6412,12 +6438,18 @@ def reconstruct_reference_from_verified_inputs(
                         if sts[0] == "ok":
                             eligible_cfgs.add(cfg_id)
 
-                # Extract 30 samples per (config_id, regime)
+                # Extract 30 raw samples per (config_id, regime); only M2 warm reports may skip excluded cold samples (DECISIONS-42)
+                skip_caches = (
+                    frozenset({"cold"})
+                    if src == "rtx4070-m2-development" and regimes == ("warm",)
+                    else frozenset()
+                )
                 per_sess = [
                     _extract_session_samples(
                         rep,
                         eligible_configs=eligible_cfgs,
                         regimes=regimes,
+                        allowed_skip_caches=skip_caches,
                         label=f"historical.{src}.{cid}.s{i}",
                     )
                     for i, rep in enumerate(reps, start=1)
@@ -6476,12 +6508,14 @@ def reconstruct_reference_from_verified_inputs(
                         for reg in regimes:
                             s30 = per_sess[0][(cfg_id, reg)] + per_sess[1][(cfg_id, reg)] + per_sess[2][(cfg_id, reg)]
                             med = float(statistics.median(s30))
+                            if not is_finite_float(med):
+                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: non-finite median")
                             if is_old:
                                 old_rec = old_row_maps["gemm"].get((src, cid, cfg_id, reg))
                                 if old_rec is None:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old GEMM index")
                                 seen_old_keys["gemm"].add((src, cid, cfg_id, reg))
-                                if float(old_rec["measured_ns"]) != med:
+                                if old_rec["measured_ns"] != med:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
                                 old_tile = fc.gemm_tile_features(shape, cfg_dict, old_prof, reg)
                                 _legacy_tile_numeric_equal(
@@ -6545,12 +6579,14 @@ def reconstruct_reference_from_verified_inputs(
                         for reg in regimes:
                             s30 = per_sess[0][(cfg_id, reg)] + per_sess[1][(cfg_id, reg)] + per_sess[2][(cfg_id, reg)]
                             med = float(statistics.median(s30))
+                            if not is_finite_float(med):
+                                raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: non-finite median")
                             if is_old:
                                 old_rec = old_row_maps["attention"].get((src, cid, cfg_id, reg))
                                 if old_rec is None:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: absent from old attention index")
                                 seen_old_keys["attention"].add((src, cid, cfg_id, reg))
-                                if float(old_rec["measured_ns"]) != med:
+                                if old_rec["measured_ns"] != med:
                                     raise CheckError(f"r04.{src}.{cid}.{cfg_id}.{reg}: measured_ns disagrees with old index")
                                 old_tile = fc.attention_tile_features(case_obj, cfg_dict, old_prof, reg)
                                 _legacy_tile_numeric_equal(
