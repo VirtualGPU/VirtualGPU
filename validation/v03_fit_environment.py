@@ -1,11 +1,12 @@
 """Verify the approved numerical runtime at the historical producer boundaries."""
 
 # ruff: noqa: E402
-import os
-import signal
+import _signal
+from posix import _exit
 
+# Both os and signal can still be unloaded at isolated startup.
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, lambda *_: os._exit(130))
+    _signal.signal(_signal.SIGINT, lambda *_: _exit(130))
 
 import argparse
 import base64
@@ -13,8 +14,10 @@ import csv
 import ctypes
 import fcntl
 import io
+import os
 import platform
 import re
+import signal
 import stat
 import sys
 import sysconfig

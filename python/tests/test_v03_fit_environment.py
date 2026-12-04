@@ -2512,3 +2512,83 @@ def test_isolated_producer_keeps_first_failure_and_records_once(
         "cause_is_first": write_kind == "interrupt",
         "first_cause_preserved": phase != "cleanup",
     }
+
+
+_COLD_IMPORT_PROBE = """
+import sys
+from posix import read, write
+
+module, ready, release, *command = sys.argv[1:]
+assert module not in sys.modules
+
+class HoldImport:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == module:
+            write(int(ready), b"1")
+            read(int(release), 1)
+
+with open(command[0], "rb") as source:
+    entry = compile(source.read(), command[0], "exec")
+sys.meta_path.insert(0, HoldImport())
+sys.argv = command
+exec(entry, {"__name__": "__main__", "__file__": command[0]})
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("module", ("os", "signal"))
+def test_isolated_entry_interrupts_during_cold_import(tmp_path, stage, module):
+    import random
+    import select
+    import signal
+    import time
+
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    (validation / "v03_fit_environment.py").write_text(
+        "def run_producer(*args): pass\ndef run_provisioning(*args): pass\n"
+    )
+    command = _isolated_command(entry, stage, tmp_path)
+    delays = random.Random(33)
+
+    for attempt in range(16):
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        try:
+            with subprocess.Popen(
+                [
+                    *command[:4],
+                    "-c",
+                    _COLD_IMPORT_PROBE,
+                    module,
+                    str(ready_write),
+                    str(release_read),
+                    *command[4:],
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=(ready_write, release_read),
+            ) as process:
+                try:
+                    assert select.select([ready_read], [], [], 5)[0]
+                    assert os.read(ready_read, 1) == b"1"
+                    if attempt == 0:
+                        os.write(release_write, b"1")
+                    else:
+                        time.sleep(delays.uniform(0.0, 0.03))
+                        process.send_signal(signal.SIGINT)
+                    stdout, stderr = process.communicate(timeout=5)
+                    assert (process.returncode, stdout, stderr) == (
+                        0 if attempt == 0 else 130,
+                        b"",
+                        b"",
+                    )
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        finally:
+            for descriptor in (ready_read, ready_write, release_read, release_write):
+                os.close(descriptor)

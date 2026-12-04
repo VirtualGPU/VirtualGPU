@@ -5,17 +5,20 @@ authority and environment checks run before the commands use their inputs.
 """
 
 # ruff: noqa: E402
-import os
-import signal
+import _signal
+from posix import _exit
 
+# Both os and signal can still be unloaded at isolated startup.
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, lambda *_: os._exit(130))
+    _signal.signal(_signal.SIGINT, lambda *_: _exit(130))
 
 import argparse
 import fcntl
 import json
 import math
+import os
 import re
+import signal
 import stat
 import sys
 from collections import Counter
