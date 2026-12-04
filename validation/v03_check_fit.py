@@ -904,16 +904,21 @@ _STARTUP_MODULE_STEMS = ("sitecustomize", "usercustomize")
 
 
 def _validate_library_wheel_member(path: Any, *, label: str) -> tuple[str, ...]:
-    """Validate tagged libraries wheel member per DECISIONS-34 & DECISIONS-17B."""
+    """Validate tagged libraries wheel member per DECISIONS-34/38 & DECISIONS-17B."""
     parts = validate_wheel_member_path(path, label=label)
     top = parts[0]
     leaf = parts[-1]
     if top == "validation" or top.startswith("validation."):
         raise CheckError(f"{label}: top-level validation module or package rejected")
     if (
-        leaf.endswith(".pth")
+        (leaf.endswith(".pth") and len(leaf) > 4)
         or leaf.endswith(".egg-link")
-        or top.endswith(".data")
+        or leaf.endswith(".pyc")
+        or leaf.endswith(".pyo")
+        or leaf == "direct_url.json"
+        or any(part.endswith(".data") for part in parts)
+        or any(part.startswith("__editable__") for part in parts)
+        or "__pycache__" in parts
         or top in _STARTUP_MODULE_STEMS
         or any(top.startswith(f"{stem}.") for stem in _STARTUP_MODULE_STEMS)
     ):

@@ -7483,7 +7483,7 @@ def test_decisions34_libraries_declaration_rules():
         with pytest.raises(entry.CheckError, match="top-level validation"):
             entry.validate_fit_environment_expectation(env)
 
-    # Startup or relocation files rejected
+    # Startup or relocation files rejected (DECISIONS-34 & DECISIONS-38 §2)
     for bad_startup in (
         "hook.pth",
         "numpy/hook.pth",
@@ -7492,9 +7492,23 @@ def test_decisions34_libraries_declaration_rules():
         "usercustomize.py",
         "usercustomize/mod.so",
         "numpy-2.5.5.data/purelib/openblas.so",
+        "numpy/other.data/openblas.so",
+        "numpy/__editable__hook.so",
+        "numpy/__pycache__/openblas.so",
+        "numpy/openblas.pyc",
+        "numpy/direct_url.json",
         "pkg.egg-link",
     ):
         env = copy.deepcopy(base_env)
         env["libraries"]["openblas"]["member"] = bad_startup
         with pytest.raises(entry.CheckError, match="startup or relocation"):
             entry.validate_fit_environment_expectation(env)
+
+    # DECISIONS-38 §2: literal numpy/.pth and nested numpy/sitecustomize.so are accepted (matching producer)
+    for ok_edge in ("numpy/.pth", "numpy/sitecustomize.so"):
+        env = copy.deepcopy(base_env)
+        env["libraries"]["openblas"]["member"] = ok_edge
+        assert (
+            entry.validate_fit_environment_expectation(env)["libraries"]["openblas"]["member"]
+            == ok_edge
+        )
