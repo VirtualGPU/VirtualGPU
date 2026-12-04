@@ -7,6 +7,7 @@ from subprocess import check_output, run
 from validation.holdout import sha256
 from validation.provenance import COMMIT_SHA, REPO_ROOT
 from validation.v02_score import require_timestamp
+from validation.v03_score_code import SCORE_CODE as SCORE_CODE
 
 PLAN = "validation/v03-manifest-release.json"
 OPEN = "validation/v03-label-release.json"
@@ -19,22 +20,6 @@ INPUTS = {
     **{family: f"validation/v03-{family}-holdout.json" for family in FAMILIES},
 }
 CAPTURE_CODE = ("python", ":(glob)validation/*.py", "microbench", "schemas")
-SCORE_CODE = tuple(f"validation/{name}.py" for name in (
-    "attention", "attention_baseline", "attention_runner", "baseline", "experiment",
-    "holdout", "neusight", "pair_precision", "posthoc", "provenance", "runner", "score",
-    "v02_inputs", "v02_score", "v03_approvals", "v03_archives", "v03_artifacts", "v03_controls",
-    "v03_dependencies", "v03_aot_identity", "v03_coverage", "v03_fits", "v03_forecast", "v03_forecast_rows", "v03_geometry",
-    "v03_ldmatrix", "v03_near_l2_diagnostic",
-    "v03_method_predictions", "v03_plan", "v03_predict", "v03_ptxas", "v03_score", "v03_toolchain",
-)) + (
-    "python/virtualgpu/__init__.py", "python/virtualgpu/api.py", "python/virtualgpu/autotune.py",
-    "python/virtualgpu/profile.py", "python/virtualgpu/frontend/__init__.py",
-    "python/virtualgpu/frontend/ascend_compiler.py", "python/virtualgpu/frontend/compiler.py",
-    "python/virtualgpu/frontend/hivm.py", "python/virtualgpu/frontend/scalar_eval.py",
-    "python/virtualgpu/frontend/triton_ascend_attention.py", "python/virtualgpu/frontend/triton_ascend_gemm.py",
-    "python/virtualgpu/frontend/triton_attention.py", "python/virtualgpu/frontend/triton_gemm.py",
-    "python/virtualgpu/frontend/ttgir.py",
-)
 
 
 def git(*args):

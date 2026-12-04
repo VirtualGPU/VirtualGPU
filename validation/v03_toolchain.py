@@ -15,9 +15,9 @@ from zipfile import ZipFile
 
 from validation.provenance import REPO_ROOT
 from validation.v03_artifacts import strict_json
-from validation.v03_plan import SCORE_CODE
 from validation.v03_ptxas import TARGETS as PTXAS_TARGETS
 from validation.v03_ptxas import PtxasPin
+from validation.v03_score_code import SCORE_CODE
 
 # Empty private directories, the in-wheel backend, and ordinary process settings.
 # An explicit freeze must still supply and match each value used by the runner.
