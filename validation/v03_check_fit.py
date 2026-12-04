@@ -42,16 +42,16 @@ Formal Stage 1/2 comparison entry points follow SCHEMAS-v10, DECISIONS-17A/19B/2
 
 from __future__ import annotations
 
-import os
-import signal
+import _signal
+import posix
 
 
 def _early_sigint_handler(_signum: int, _frame: object) -> None:
-    os._exit(130)
+    posix._exit(130)
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, _early_sigint_handler)
+    _signal.signal(_signal.SIGINT, _early_sigint_handler)
 
 import _imp
 import ast
@@ -63,10 +63,12 @@ import hashlib
 import importlib.machinery
 import json
 import math
+import os
 import platform
 import re
 import secrets
 import selectors
+import signal
 import stat
 import statistics
 import struct
@@ -5770,25 +5772,20 @@ def load_and_verify_historical_inputs(
     hist_root: str,
     ir_root: str,
     git_ev: dict[str, Any],
-    *,
-    expected_manifest_sha256: str = HISTORICAL_INPUTS_SHA256,
-    expected_tsv_sha256: str = IR_INDEX_SHA256,
-    verify_sealed_shas: bool = True,
 ) -> dict[str, Any]:
     """Verify 268-member historical manifest, old indexes, sealed report SHAs, and 1,104 IR files."""
     plan = build_expected_historical_report_plan(git_ev)
     contents = verify_historical_manifest_and_files(
         hist_root,
         expected_report_paths=plan["expected_report_paths"],
-        expected_sha256=expected_manifest_sha256,
+        expected_sha256=HISTORICAL_INPUTS_SHA256,
     )
-    if verify_sealed_shas:
-        for aux_rel, exp_sha in HISTORICAL_OLD_INDEX_SHAS.items():
-            if hashlib.sha256(contents[aux_rel]).hexdigest() != exp_sha:
-                raise CheckError(f"historical_inputs.{aux_rel}: SHA-256 mismatch against pinned index")
-        for rep_rel, exp_sha in plan["sealed_shas"].items():
-            if hashlib.sha256(contents[rep_rel]).hexdigest() != exp_sha:
-                raise CheckError(f"historical_inputs.{rep_rel}: SHA-256 disagrees with public seal/retry")
+    for aux_rel, exp_sha in HISTORICAL_OLD_INDEX_SHAS.items():
+        if hashlib.sha256(contents[aux_rel]).hexdigest() != exp_sha:
+            raise CheckError(f"historical_inputs.{aux_rel}: SHA-256 mismatch against pinned index")
+    for rep_rel, exp_sha in plan["sealed_shas"].items():
+        if hashlib.sha256(contents[rep_rel]).hexdigest() != exp_sha:
+            raise CheckError(f"historical_inputs.{rep_rel}: SHA-256 disagrees with public seal/retry")
 
     old_indexes = {
         "gemm": parse_old_training_index(contents["index/gemm-training-inputs.json"], family="gemm"),
@@ -5797,7 +5794,7 @@ def load_and_verify_historical_inputs(
         ),
     }
     ir_entries = verify_ir_index_and_files(
-        ir_root, git_ev["ir_tsv_bytes"], expected_tsv_sha256=expected_tsv_sha256
+        ir_root, git_ev["ir_tsv_bytes"], expected_tsv_sha256=IR_INDEX_SHA256
     )
     return {
         "plan": plan,
@@ -7302,7 +7299,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_run_capped_git",),
-        "lineno": 2068,
+        "lineno": 2070,
         "col_offset": 15,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7314,7 +7311,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_CatFileBatch", "__init__"),
-        "lineno": 2197,
+        "lineno": 2199,
         "col_offset": 25,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7613,8 +7610,8 @@ def _write_public_error(
 
 def main(argv: list[str] | None = None, *, redirect_stdio: bool | None = None) -> int:
     """Formal CLI entry point for ``python -I -S -B <checkout>/validation/v03_check_fit.py``."""
-    if signal.getsignal(signal.SIGINT) is _early_sigint_handler:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+    if _signal.getsignal(_signal.SIGINT) is _early_sigint_handler:
+        _signal.signal(_signal.SIGINT, _signal.default_int_handler)
     do_redirect = (argv is None) if redirect_stdio is None else bool(redirect_stdio)
     saved_stderr_fd: int | None = None
     use_saved_fd = False

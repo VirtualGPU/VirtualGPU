@@ -9492,7 +9492,9 @@ def test_p2_b4_closure_wildcard_import_guard(tmp_path: Path):
         entry.scan_checker_closure(str(loc), roots=["validation/entry_mod.py"], approved_sites=[])
 
 
-def test_p2_b1_full_9source_synthetic_reconstruction(tmp_path: Path):
+def test_p2_b1_full_9source_synthetic_reconstruction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """End-to-end synthetic 9-source reconstruction: 268 members + 1,104 IRs -> 3,612 + 1,128 rows."""
     e2e = _build_end_to_end_temp_repo(tmp_path / "b1_full_repo", raw_entry=True)
     repo: Path = e2e["repo"]  # type: ignore[assignment]
@@ -9538,8 +9540,9 @@ def test_p2_b1_full_9source_synthetic_reconstruction(tmp_path: Path):
 
     synth_tsv_bytes = ("\n".join(new_tsv_lines) + "\n").encode("utf-8")
     synth_tsv_sha = hashlib.sha256(synth_tsv_bytes).hexdigest()
-    git_ev_synth = dict(git_ev)
+    git_ev_synth = copy.deepcopy(git_ev)
     git_ev_synth["ir_tsv_bytes"] = synth_tsv_bytes
+    synth_retry_sha: str | None = None
 
     # Build all 261 synthetic reports + synthetic old GEMM/attention indexes
     hist_root = tmp_path / "synth_hist_root"
@@ -9713,7 +9716,16 @@ def test_p2_b1_full_9source_synthetic_reconstruction(tmp_path: Path):
                         + b"\n"
                     )
                     fp.write_bytes(raw)
-                    file_digests.append((rpath, hashlib.sha256(raw).hexdigest()))
+                    rsha = hashlib.sha256(raw).hexdigest()
+                    file_digests.append((rpath, rsha))
+                    if seal_key is not None:
+                        if rpath == entry.RG_RETRY_REPORT_REL:
+                            synth_retry_sha = rsha
+                            git_ev_synth["retry"]["retry_receipt"]["sha256"] = rsha
+                        else:
+                            git_ev_synth["seals"][seal_key]["reports"][f"{seal_prefix}{bname}"][
+                                "sha256"
+                            ] = rsha
 
                 # Populate matching synthetic old index rows for R04 replay
                 if is_old:
@@ -9779,6 +9791,7 @@ def test_p2_b1_full_9source_synthetic_reconstruction(tmp_path: Path):
 
     old_gemm_rows.sort(key=lambda r: (r["source"], r["case_id"], r["config_id"], r["cache"]))
     old_attn_rows.sort(key=lambda r: (r["source"], r["case_id"], r["config_id"], r["cache"]))
+    synth_old_index_shas: dict[str, str] = {}
     for aux in sorted(entry.HISTORICAL_AUXILIARY_NAMES):
         fp = hist_root / aux
         fp.parent.mkdir(parents=True, exist_ok=True)
@@ -9807,7 +9820,10 @@ def test_p2_b1_full_9source_synthetic_reconstruction(tmp_path: Path):
         else:
             raw = b"# synthetic aux\n"
         fp.write_bytes(raw)
-        file_digests.append((aux, hashlib.sha256(raw).hexdigest()))
+        aux_sha = hashlib.sha256(raw).hexdigest()
+        file_digests.append((aux, aux_sha))
+        if aux in entry.HISTORICAL_OLD_INDEX_SHAS:
+            synth_old_index_shas[aux] = aux_sha
 
     manifest_raw = ("\n".join(f"{sha}  {rel}" for rel, sha in sorted(file_digests)) + "\n").encode(
         "ascii"
@@ -9815,14 +9831,17 @@ def test_p2_b1_full_9source_synthetic_reconstruction(tmp_path: Path):
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
     (hist_root / "SHA256SUMS").write_bytes(manifest_raw)
 
-    # Execute full verification + 9-source R01-R07 & K01-K15 reconstruction
+    assert synth_retry_sha is not None
+    monkeypatch.setattr(entry, "HISTORICAL_INPUTS_SHA256", manifest_sha)
+    monkeypatch.setattr(entry, "IR_INDEX_SHA256", synth_tsv_sha)
+    monkeypatch.setattr(entry, "HISTORICAL_OLD_INDEX_SHAS", synth_old_index_shas)
+    monkeypatch.setattr(entry, "RG_RETRY_REPORT_SHA256", synth_retry_sha)
+
+    # Execute full verification + 9-source R01-R07 & K01-K15 reconstruction (no bypass parameters)
     loaded_hist = entry.load_and_verify_historical_inputs(
         str(hist_root),
         str(ir_root),
         git_ev_synth,
-        expected_manifest_sha256=manifest_sha,
-        expected_tsv_sha256=synth_tsv_sha,
-        verify_sealed_shas=False,
     )
     rebuilt = entry.reconstruct_reference_from_verified_inputs(git_ev_synth, loaded_hist)
     assert len(rebuilt["families"]["gemm"]) == 3612
@@ -11402,3 +11421,66 @@ def test_p2_decisions39_failure_evidence_interrupts_and_sysexit(
     obj_sub2 = json.loads(f_sub2.read_text(encoding="utf-8"))
     assert obj_sub2["stage"] == "stage1"
     assert "KeyboardInterrupt: subproc-post-auth-ki" in "".join(obj_sub2["exception"])
+
+
+def test_p2_a2_n1_n5_builtin_early_sigint_and_no_bypass_params(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A2: only builtin modules before early SIGINT install; N1: no bypass params; N5: main restores SIGINT."""
+    import _signal
+
+    # A2: every import before the __main__ early SIGINT handler install must be a C builtin (or __future__)
+    src = Path(entry.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    install_lineno: int | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.If) and "_early_sigint_handler" in ast.unparse(stmt):
+            install_lineno = stmt.lineno
+            break
+    assert install_lineno is not None
+    pre_install_imports: list[str] = []
+    for stmt in tree.body:
+        if stmt.lineno >= install_lineno:
+            break
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                pre_install_imports.append(alias.name)
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+            pre_install_imports.append(stmt.module)
+    assert pre_install_imports == ["__future__", "_signal", "posix"]
+    for mod_name in pre_install_imports:
+        if mod_name != "__future__":
+            assert mod_name in sys.builtin_module_names
+
+    # N1: load_and_verify_historical_inputs has no bypass parameters
+    assert list(inspect.signature(entry.load_and_verify_historical_inputs).parameters.keys()) == [
+        "hist_root",
+        "ir_root",
+        "git_ev",
+    ]
+
+    # N5: main() restores default_int_handler when _early_sigint_handler was installed
+    prev_handler = _signal.getsignal(_signal.SIGINT)
+    observed_handler: list[object] = []
+    monkeypatch.setattr(
+        entry, "prepare_entry_sys_path", lambda: (str(REPO_ROOT), ["/usr/lib/python3.12"])
+    )
+    monkeypatch.setattr(
+        entry,
+        "bootstrap_checker_context",
+        lambda **_kw: {"public_dir": None, "private_dir": None},
+    )
+
+    def _check_handler(_sub: str, _ctx: object) -> int:
+        observed_handler.append(_signal.getsignal(_signal.SIGINT))
+        raise KeyboardInterrupt("restored-default-int")
+
+    monkeypatch.setattr(entry, "_run_stage_comparison", _check_handler)
+    try:
+        _signal.signal(_signal.SIGINT, entry._early_sigint_handler)
+        with pytest.raises(KeyboardInterrupt, match="restored-default-int"):
+            entry.main(["stage1", "--deployment", "/opt/v03/v03-matrix-deployment.json"])
+        assert observed_handler == [_signal.default_int_handler]
+        assert _signal.getsignal(_signal.SIGINT) is _signal.default_int_handler
+    finally:
+        _signal.signal(_signal.SIGINT, prev_handler)
