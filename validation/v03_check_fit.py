@@ -36,10 +36,12 @@ Formal Stage 1/2 comparison entry points follow SCHEMAS-v10, DECISIONS-17A/19B/2
     comparison failure when the comparison receipt has been published); 2 = CLI, bootstrap,
     input-gate, environment, or implementation-conflict error (no receipt published);
     130 = KeyboardInterrupt.
-  - Limitation: SIGINT arriving during CPython interpreter startup or at module line 0
-    before the first Python statement executes cannot be intercepted by Python code and
-    may print a single-line traceback referencing this entry path.
+  - Limitation: SIGINT arriving during CPython startup, at module line 0, or during
+    ``from __future__ import annotations`` before ``_signal.signal`` installs cannot be
+    intercepted in Python and may emit a single-line ``KeyboardInterrupt`` (no path).
 """
+
+from __future__ import annotations
 
 import _signal
 import posix
@@ -5321,6 +5323,7 @@ def parse_old_training_index(raw_bytes: bytes, *, family: str) -> dict[str, Any]
     for k, v in top["historical_file_sha256"].items():
         if type(k) is not str or not k or not is_sha256_hex(v):
             raise CheckError(f"old_index.{family}.historical_file_sha256: invalid entry")
+        validate_repo_relative_path(k, label=f"old_index.{family}.historical_file_sha256")
     rows = top["rows"]
     if type(rows) is not list or not rows:
         raise CheckError(f"old_index.{family}.rows: expected non-empty list")
@@ -6015,20 +6018,56 @@ def reconstruct_reference_from_verified_inputs(
         if type(cobj) is dict and type(cobj.get("case_id")) is str:
             gb10_attn_cases_by_id[cobj["case_id"]] = cobj
 
-    # R04: every historical_file_sha256 key maps to "reports/" + key in loaded contents;
-    # reject empty mappings, any unmatched key, or any SHA-256 mismatch.
+    # R04 (DECISIONS-41 E1): every old-training-source report read for a family must appear
+    # in that family's historical_file_sha256 under its historical key (member path without
+    # leading "reports/") with equal SHA-256; missing or cross-family report keys are rejected.
+    # Non-report keys (manifests, session hashes, AOT IR, captures) are allowed if valid
+    # relative paths with lowercase 64-hex SHA-256 values.
+    _OLD_TRAINING_SOURCES: dict[str, frozenset[str]] = {
+        "gemm": frozenset(
+            {
+                "rtx4070-m2-development",
+                "rtx4070-phase1-workload",
+                "gb10-phase2-primary",
+                "gb10-phase2-secondary",
+            }
+        ),
+        "attention": frozenset({"rtx4070-attention-development"}),
+    }
+    old_source_report_keys: dict[str, set[str]] = {"gemm": set(), "attention": set()}
+    for (slot_src, _slot_cid, _slot_reg), slot_paths in plan["report_slots"].items():
+        for fam_name, src_set in _OLD_TRAINING_SOURCES.items():
+            if slot_src in src_set:
+                for sp in slot_paths:
+                    if not sp.startswith("reports/"):
+                        raise CheckError(f"r04.{fam_name}: unexpected report path prefix {sp!r}")
+                    old_source_report_keys[fam_name].add(sp[len("reports/") :])
+
     for fam_name in ("gemm", "attention"):
+        other_fam = "attention" if fam_name == "gemm" else "gemm"
         h_map = old_indexes[fam_name]["historical_file_sha256"]
         if type(h_map) is not dict or not h_map:
             raise CheckError(f"r04.{fam_name}.historical_file_sha256: empty mapping")
         for h_rel, h_sha in h_map.items():
-            member_rel = f"reports/{h_rel}"
+            if type(h_rel) is not str or not h_rel or not is_sha256_hex(h_sha):
+                raise CheckError(f"r04.{fam_name}.historical_file_sha256: invalid entry")
+            validate_repo_relative_path(h_rel, label=f"r04.{fam_name}.historical_file_sha256")
+            if h_rel in old_source_report_keys[other_fam]:
+                raise CheckError(
+                    f"r04.{fam_name}.historical_file_sha256: cross-family report key {h_rel!r} rejected"
+                )
+        for rep_key in sorted(old_source_report_keys[fam_name]):
+            if rep_key not in h_map:
+                raise CheckError(
+                    f"r04.{fam_name}.historical_file_sha256: missing required report key {rep_key!r}"
+                )
+            member_rel = f"reports/{rep_key}"
             if member_rel not in contents:
                 raise CheckError(
-                    f"r04.{fam_name}.historical_file_sha256: key {h_rel!r} does not match any loaded member"
+                    f"r04.{fam_name}.historical_file_sha256: required report {member_rel!r} not loaded"
                 )
-            if hashlib.sha256(contents[member_rel]).hexdigest() != h_sha:
-                raise CheckError(f"r04.{fam_name}.historical_file_sha256: SHA mismatch for {h_rel}")
+            if hashlib.sha256(contents[member_rel]).hexdigest() != h_map[rep_key]:
+                raise CheckError(f"r04.{fam_name}.historical_file_sha256: SHA mismatch for {rep_key}")
 
     v02_gemm_plan = plans["v02-gemm-holdout"]
     v02_gemm_cfgs: dict[str, dict[str, Any]] = {}
@@ -7480,7 +7519,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_run_capped_git",),
-        "lineno": 2070,
+        "lineno": 2072,
         "col_offset": 15,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7492,7 +7531,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_CatFileBatch", "__init__"),
-        "lineno": 2199,
+        "lineno": 2201,
         "col_offset": 25,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "

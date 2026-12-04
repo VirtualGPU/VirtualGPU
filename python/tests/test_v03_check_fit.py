@@ -11540,7 +11540,7 @@ def test_p2_a2_n1_n5_builtin_early_sigint_and_no_bypass_params(
                 pre_install_imports.append(alias.name)
         elif isinstance(stmt, ast.ImportFrom) and stmt.module:
             pre_install_imports.append(stmt.module)
-    assert pre_install_imports == ["_signal", "posix"]
+    assert pre_install_imports == ["__future__", "_signal", "posix"]
     for mod_name in pre_install_imports:
         if mod_name != "__future__":
             assert mod_name in sys.builtin_module_names
@@ -13662,14 +13662,20 @@ def test_p2_b1_reconstruct_reference_all_57_rejection_points_and_n3(
         extra_p2_rel
     }  # type: ignore[index]
     cloned_r280_plan["report_slots"][("gb10-phase2-primary", p2_cid0, "warm")].append(extra_p2_rel)  # type: ignore[index]
+    extra_p2_raw = (json.dumps(p2_rep4, sort_keys=True, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+    cloned_r280_old_idx = copy.deepcopy(base_loaded["old_indexes"])
+    cloned_r280_old_idx["gemm"]["historical_file_sha256"][extra_p2_rel[len("reports/") :]] = (
+        hashlib.sha256(extra_p2_raw).hexdigest()
+    )
     cloned_r280 = {
         **base_loaded,
         "plan": cloned_r280_plan,
+        "old_indexes": cloned_r280_old_idx,
         "contents": {
             **base_loaded["contents"],  # type: ignore[arg-type]
-            extra_p2_rel: (
-                json.dumps(p2_rep4, sort_keys=True, separators=(",", ":")) + "\n"
-            ).encode("utf-8"),
+            extra_p2_rel: extra_p2_raw,
         },
     }
     with pytest.raises(entry.CheckError, match=r"k05\.uuid: expected 54 Phase 2 reports, got 55"):
@@ -13902,15 +13908,19 @@ def test_p2_c1_c4_and_decisions36a_legacy_format_and_closed_stdio(
 
 def test_p2_d1_d2_n2_n5_final_review_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """D1 (M2 session_id across warm+cold), D2 (R171/R284/R306), N2 (strict historical_file_sha256), N3 (AD/RA workload), N4 (CLOEXEC), N5 (no future annotations)."""
-    # N5: no `from __future__ import annotations` and no stdlib import before `_signal.signal(...)`
+    # E2 (DECISIONS-41): from __future__ import annotations retained; only __future__/_signal/posix before SIGINT
     entry_src = (REPO_ROOT / "validation" / "v03_check_fit.py").read_text(encoding="utf-8")
-    assert "from __future__ import annotations" not in entry_src
+    assert "from __future__ import annotations" in entry_src
     sig_pos = entry_src.index("_signal.signal(_signal.SIGINT, _early_sigint_handler)")
     preamble = entry_src[:sig_pos]
     for line in preamble.splitlines():
         s = line.strip()
         if s.startswith("import ") or s.startswith("from "):
-            assert s in ("import _signal", "import posix"), f"unexpected pre-SIGINT import: {s!r}"
+            assert s in (
+                "from __future__ import annotations",
+                "import _signal",
+                "import posix",
+            ), f"unexpected pre-SIGINT import: {s!r}"
 
     # N4: saved stderr fd from _redirect_stdio_to_devnull() carries FD_CLOEXEC
     entry_script = str(REPO_ROOT / "validation" / "v03_check_fit.py")
@@ -14083,17 +14093,49 @@ def test_p2_d1_d2_n2_n5_final_review_fixes(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(entry.CheckError, match=r"r02\.m2: expected 255 warm and 255 cold rows"):
         entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_r306)
 
-    # N2: historical_file_sha256 rejects unmatched key and empty mapping (never silently skipped)
-    cloned_n2_unmatched = {
+    # E1 (DECISIONS-41): historical_file_sha256 rules:
+    #   1) Missing one required old-source report key -> rejected
+    m2_w1_key = m2_w1[len("reports/") :]
+    cloned_e1_missing = {
         **base_loaded,
         "old_indexes": copy.deepcopy(base_loaded["old_indexes"]),
     }
-    cloned_n2_unmatched["old_indexes"]["gemm"]["historical_file_sha256"][
-        "results/nonexistent.json"
-    ] = "0" * 64
-    with pytest.raises(entry.CheckError, match=r"does not match any loaded member"):
-        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_n2_unmatched)
+    del cloned_e1_missing["old_indexes"]["gemm"]["historical_file_sha256"][m2_w1_key]
+    with pytest.raises(
+        entry.CheckError, match=r"r04\.gemm\.historical_file_sha256: missing required report key"
+    ):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_e1_missing)
 
+    #   2) Required report key placed in the wrong (other) family -> rejected
+    ad_s1_key = _slot("rtx4070-attention-development", "warm", 0)[len("reports/") :]
+    cloned_e1_cross = {
+        **base_loaded,
+        "old_indexes": copy.deepcopy(base_loaded["old_indexes"]),
+    }
+    cloned_e1_cross["old_indexes"]["gemm"]["historical_file_sha256"][ad_s1_key] = base_loaded[
+        "old_indexes"
+    ]["attention"]["historical_file_sha256"][ad_s1_key]  # type: ignore[index]
+    with pytest.raises(
+        entry.CheckError, match=r"r04\.gemm\.historical_file_sha256: cross-family report key"
+    ):
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_e1_cross)
+
+    #   3) Extra non-report key (e.g. manifest / AOT IR / capture) with valid relative path + 64-hex SHA -> accepted
+    cloned_e1_nonrep = {
+        **base_loaded,
+        "old_indexes": copy.deepcopy(base_loaded["old_indexes"]),
+    }
+    cloned_e1_nonrep["old_indexes"]["gemm"]["historical_file_sha256"][
+        "manifests/v02-gemm-plan.json"
+    ] = "a" * 64
+    cloned_e1_nonrep["old_indexes"]["attention"]["historical_file_sha256"][
+        "aot/attention-ir.json"
+    ] = "b" * 64
+    ref_e1_ok = entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_e1_nonrep)
+    assert len(ref_e1_ok["families"]["gemm"]) == 3612
+    assert len(ref_e1_ok["families"]["attention"]) == 1128
+
+    #   4) Empty historical_file_sha256 still rejected
     cloned_n2_empty = {
         **base_loaded,
         "old_indexes": copy.deepcopy(base_loaded["old_indexes"]),
