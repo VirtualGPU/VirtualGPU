@@ -901,6 +901,13 @@ def _normalize_pep503_name(name: str) -> str:
 
 _ENV_LIBRARY_ROLE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _STARTUP_MODULE_STEMS = ("sitecustomize", "usercustomize")
+_REJECTED_LIBRARY_MEMBER_SUFFIXES = frozenset({".pyc", ".pth", ".egg-link"})
+
+
+def _posix_suffix(name: str) -> str:
+    """Match PurePosixPath(name).suffix without importing pathlib."""
+    dot = name.rfind(".")
+    return name[dot:] if 0 < dot < len(name) - 1 else ""
 
 
 def _validate_library_wheel_member(path: Any, *, label: str) -> tuple[str, ...]:
@@ -911,10 +918,7 @@ def _validate_library_wheel_member(path: Any, *, label: str) -> tuple[str, ...]:
     if top == "validation" or top.startswith("validation."):
         raise CheckError(f"{label}: top-level validation module or package rejected")
     if (
-        (leaf.endswith(".pth") and len(leaf) > 4)
-        or leaf.endswith(".egg-link")
-        or leaf.endswith(".pyc")
-        or leaf.endswith(".pyo")
+        _posix_suffix(leaf) in _REJECTED_LIBRARY_MEMBER_SUFFIXES
         or leaf == "direct_url.json"
         or any(part.endswith(".data") for part in parts)
         or any(part.startswith("__editable__") for part in parts)

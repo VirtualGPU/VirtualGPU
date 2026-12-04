@@ -7496,6 +7496,9 @@ def test_decisions34_libraries_declaration_rules():
         "numpy/__editable__hook.so",
         "numpy/__pycache__/openblas.so",
         "numpy/openblas.pyc",
+        "numpy/module.pyc",
+        "numpy/module.pth",
+        "numpy/module.egg-link",
         "numpy/direct_url.json",
         "pkg.egg-link",
     ):
@@ -7504,8 +7507,15 @@ def test_decisions34_libraries_declaration_rules():
         with pytest.raises(entry.CheckError, match="startup or relocation"):
             entry.validate_fit_environment_expectation(env)
 
-    # DECISIONS-38 §2: literal numpy/.pth and nested numpy/sitecustomize.so are accepted (matching producer)
-    for ok_edge in ("numpy/.pth", "numpy/sitecustomize.so"):
+    # DECISIONS-38 §2: PurePosixPath.suffix semantics (literal dotfiles have empty suffix) and no .pyo rule
+    for ok_edge in (
+        "numpy/.pth",
+        "numpy/.egg-link",
+        "numpy/.pyc",
+        "numpy/openblas.pyo",
+        "numpy/.pyo",
+        "numpy/sitecustomize.so",
+    ):
         env = copy.deepcopy(base_env)
         env["libraries"]["openblas"]["member"] = ok_edge
         assert (
