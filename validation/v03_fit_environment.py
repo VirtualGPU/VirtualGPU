@@ -1,12 +1,18 @@
 """Verify the approved numerical runtime at the historical producer boundaries."""
 
+# ruff: noqa: E402
+import os
+import signal
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, lambda *_: os._exit(130))
+
 import argparse
 import base64
 import csv
 import ctypes
 import fcntl
 import io
-import os
 import platform
 import re
 import stat
@@ -1433,13 +1439,32 @@ def _require_validation_namespace(checkout):
     validation = Path(checkout) / "validation"
     if not stat.S_ISDIR(validation.lstat().st_mode):
         raise ValueError("Expected a real validation directory")
-    for stem in (validation, validation / "__init__"):
-        for suffix in all_suffixes():
-            try:
-                stem.with_name(stem.name + suffix).lstat()
-            except FileNotFoundError:
-                continue
-            raise ValueError("The validation namespace is shadowed")
+    # Fixed transitive imports used by the two fitting authorization paths.
+    modules = (
+        "v03_fit_environment",
+        "v03_approvals",
+        "v03_artifacts",
+        "v03_fit_closure",
+        "v03_dependencies",
+        "holdout",
+    )
+    suffixes = all_suffixes()
+    alternatives = [
+        stem.with_name(stem.name + suffix)
+        for stem in (validation, validation / "__init__")
+        for suffix in suffixes
+    ]
+    for name in modules:
+        if not stat.S_ISREG((validation / (name + ".py")).lstat().st_mode):
+            raise ValueError("Expected a regular pre-authorization module")
+        alternatives.append(validation / name)
+        alternatives.extend(validation / (name + suffix) for suffix in suffixes if suffix != ".py")
+    for alternative in alternatives:
+        try:
+            alternative.lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("The validation namespace is shadowed")
 
 
 def _silence_output():
@@ -1453,6 +1478,7 @@ def _silence_output():
 
 
 def _main():
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     parser = _provisioning_arguments()
     args = parser.parse_args()
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):

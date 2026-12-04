@@ -11,6 +11,21 @@ import pytest
 
 from validation import v03_fit_environment as environment
 
+_PRE_AUTHORIZATION = (
+    "v03_fit_environment",
+    "v03_approvals",
+    "v03_artifacts",
+    "v03_fit_closure",
+    "v03_dependencies",
+    "holdout",
+)
+
+
+def _stand_in_pre_authorization_modules(directory):
+    """Supply regular placeholder sources for entry tests with a stub authority."""
+    for module in _PRE_AUTHORIZATION:
+        (directory / (module + ".py")).touch()
+
 
 def dispatch_table():
     return {
@@ -246,6 +261,7 @@ def test_isolated_file_entry_loads_no_numerical_modules_before_authority(tmp_pat
     entry = validation / "v03_fit_historical.py"
     real = Path(__file__).resolve().parents[2] / "validation" / entry.name
     entry.write_bytes(real.read_bytes())
+    _stand_in_pre_authorization_modules(validation)
     (repo / "json.py").write_text("raise RuntimeError('checkout shadow was imported')\n")
     (validation / "v03_fit_environment.py").write_text(
         "import json\n"
@@ -419,6 +435,7 @@ def test_command_line_interruption_hides_private_traceback(tmp_path):
     entry.write_bytes(
         (Path(__file__).resolve().parents[2] / "validation" / entry.name).read_bytes()
     )
+    _stand_in_pre_authorization_modules(validation)
     (validation / "v03_fit_environment.py").write_text(
         "def run_producer(*args):\n    raise KeyboardInterrupt('/private/sensitive')\n"
     )
@@ -1135,6 +1152,7 @@ def test_provision_file_bootstrap_uses_stdlib_before_checkout(tmp_path):
     entry.write_bytes(
         (Path(__file__).resolve().parents[2] / "validation/v03_fit_environment.py").read_bytes()
     )
+    _stand_in_pre_authorization_modules(validation)
     (repo / "csv.py").write_text("raise RuntimeError('shadowed standard library')\n")
     (validation / "v03_fit_environment.py").write_text(
         "import csv\nimport sys\n"
@@ -1771,11 +1789,12 @@ def test_isolated_entries_refuse_untracked_validation_module(tmp_path, stage):
     source = _entry_source(stage)
     entry = validation / source.name
     entry.write_bytes(source.read_bytes())
+    _stand_in_pre_authorization_modules(validation)
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     subprocess.run(["git", "-C", str(checkout), "add", "validation"], check=True)
     marker = output / "imported"
     (checkout / "validation.py").write_text(
-        f"import sys\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\nsys.exit(0)\n"
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
     )
     assert (
         subprocess.check_output(
@@ -1789,7 +1808,10 @@ def test_isolated_entries_refuse_untracked_validation_module(tmp_path, stage):
     )
     assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
     assert list(output.iterdir()) == []
-    assert {item.name for item in validation.iterdir()} == {entry.name}
+    assert {item.name for item in validation.iterdir()} == {
+        entry.name,
+        *(module + ".py" for module in _PRE_AUTHORIZATION),
+    }
 
 
 @pytest.mark.parametrize("stage", ("matrix", "build-receipt"))
@@ -1803,6 +1825,7 @@ def test_namespace_check_rejects_every_import_suffix_even_on_dangling_links(
     else:
         check = environment._require_validation_namespace
     (tmp_path / "validation").mkdir()
+    _stand_in_pre_authorization_modules(tmp_path / "validation")
     check(str(tmp_path))
     (tmp_path / (stem + suffix)).symlink_to(tmp_path / "missing")
     with pytest.raises(ValueError, match="namespace is shadowed"):
@@ -1816,6 +1839,7 @@ def test_isolated_entry_refuses_linked_validation_directory(tmp_path, stage):
     real = tmp_path / "backing"
     real.mkdir()
     (real / "entry.py").write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(real)
     callable_name = "run_producer" if stage == "fit" else "run_provisioning"
     (real / "v03_fit_environment.py").write_text(f"def {callable_name}(*args):\n    pass\n")
     validation = checkout / "validation"
@@ -1842,6 +1866,7 @@ def test_isolated_entries_treat_repository_system_exit_as_failure(tmp_path, stag
     validation.mkdir()
     entry = validation / "entry.py"
     entry.write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(validation)
     callable_name = "run_producer" if stage == "matrix" else "run_provisioning"
     stub = (
         f"raise {raised}\n"
@@ -1868,6 +1893,7 @@ def test_isolated_entry_suppresses_python_and_fd_writes(tmp_path, stage, fails):
     output.mkdir()
     entry = validation / "entry.py"
     entry.write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(validation)
     wheel_root = tmp_path / "wheel"
     wheel_root.mkdir()
     member = wheel_root / "synthetic_library.py"
@@ -1900,6 +1926,10 @@ def test_isolated_entry_suppresses_python_and_fd_writes(tmp_path, stage, fails):
     process = subprocess.run(
         _isolated_command(entry, stage, output), check=False, capture_output=True, text=True
     )
+    assert "synthetic stdout" not in process.stdout
+    assert "synthetic stderr" not in process.stderr
+    assert "native stdout" not in process.stdout
+    assert "native stderr" not in process.stderr
     assert (process.returncode, process.stdout, process.stderr) == (
         1 if fails else 0,
         "",
@@ -2058,6 +2088,7 @@ def test_isolated_entries_reject_inside_wheel_root_before_wheel_io(tmp_path, sta
     validation.mkdir(parents=True)
     entry = validation / _entry_source(stage).name
     entry.write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(validation)
     outside = tmp_path / "wheel-fixtures"
     output = tmp_path / "output"
     output.mkdir()
@@ -2145,3 +2176,151 @@ def test_isolated_entries_reject_inside_wheel_root_before_wheel_io(tmp_path, sta
     assert rejected.is_file()
     assert not opened.exists()
     assert list(output.iterdir()) == []
+
+
+_PRE_AUTHORIZATION_IMPORT_PROBE = """
+import runpy
+import sys
+from pathlib import Path
+
+native_marker, *command = sys.argv[1:]
+
+def audit(event, args):
+    if event == "import" and args[0] == "validation.holdout" and args[1] is not None:
+        Path(native_marker).touch()
+
+sys.addaudithook(audit)
+sys.argv = command
+runpy.run_path(command[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("kind", ("package", "bytecode", "extension", "source-link"))
+def test_isolated_entries_refuse_pre_authorization_module_shadows(tmp_path, stage, kind):
+    from importlib.machinery import EXTENSION_SUFFIXES
+    from py_compile import compile as compile_bytecode
+
+    validation = tmp_path / "checkout" / "validation"
+    validation.mkdir(parents=True)
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    output = tmp_path / "output"
+    output.mkdir()
+    shadow_marker = output / "shadow-executed"
+    fallback_marker = output / "source-imported"
+    native_marker = output / "native-load-attempted"
+    payload = f"from pathlib import Path\nPath({str(shadow_marker)!r}).touch()\n"
+    helper = validation / "holdout.py"
+    helper.write_text(f"from pathlib import Path\nPath({str(fallback_marker)!r}).touch()\n")
+    (validation / "v03_fit_environment.py").write_text("from validation import holdout\n")
+    if kind == "package":
+        package = validation / "holdout"
+        package.mkdir()
+        (package / "__init__.py").write_text(payload)
+    elif kind == "extension":
+        # This inert native candidate is observed by the audit hook before dlopen.
+        (validation / ("holdout" + EXTENSION_SUFFIXES[0])).write_text(payload)
+    else:
+        source = tmp_path / "marker_source.py"
+        source.write_text(payload)
+        if kind == "bytecode":
+            compile_bytecode(str(source), cfile=str(validation / "holdout.pyc"), doraise=True)
+        else:
+            helper.unlink()
+            helper.symlink_to(source)
+
+    command = _isolated_command(entry, stage, output)
+    process = subprocess.run(
+        [*command[:4], "-c", _PRE_AUTHORIZATION_IMPORT_PROBE, str(native_marker), *command[4:]],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert not shadow_marker.exists()
+    assert not fallback_marker.exists()
+    assert not native_marker.exists()
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+
+
+@pytest.mark.parametrize("stage", ("matrix", "build-receipt"))
+@pytest.mark.parametrize("module", _PRE_AUTHORIZATION)
+def test_each_pre_authorization_module_requires_regular_source(tmp_path, stage, module):
+    from validation import v03_fit_historical as historical
+
+    check = (
+        historical._require_validation_namespace
+        if stage == "matrix"
+        else environment._require_validation_namespace
+    )
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    check(str(tmp_path))
+    source = validation / (module + ".py")
+    source.unlink()
+    with pytest.raises(FileNotFoundError):
+        check(str(tmp_path))
+    source.mkdir()
+    with pytest.raises(ValueError, match="Expected a regular pre-authorization module"):
+        check(str(tmp_path))
+
+
+_EARLY_INTERRUPT_PROBE = """
+import os
+import runpy
+import signal
+import sys
+from pathlib import Path
+
+marker, *command = sys.argv[1:]
+assert "argparse" not in sys.modules
+
+class InterruptOnArgparse:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "argparse":
+            Path(marker).touch()
+            os.kill(os.getpid(), signal.SIGINT)
+
+sys.meta_path.insert(0, InterruptOnArgparse())
+sys.argv = command
+runpy.run_path(command[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+def test_isolated_entry_handles_sigint_before_main_silently(tmp_path, stage):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    marker = tmp_path / "interrupted"
+    command = _isolated_command(entry, stage, tmp_path)
+    process = subprocess.run(
+        [*command[:4], "-c", _EARLY_INTERRUPT_PROBE, str(marker), *command[4:]],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert marker.is_file()
+    assert (process.returncode, process.stdout, process.stderr) == (130, "", "")
+
+
+@pytest.mark.parametrize("stage", ("matrix", "observe-runtime"))
+def test_isolated_entry_restores_the_python_sigint_handler(tmp_path, stage):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    callable_name = "run_producer" if stage == "matrix" else "run_provisioning"
+    (validation / "v03_fit_environment.py").write_text(
+        "import os, signal\n"
+        "assert signal.getsignal(signal.SIGINT) is signal.default_int_handler\n"
+        f"def {callable_name}(*args):\n    os.kill(os.getpid(), signal.SIGINT)\n"
+    )
+    process = subprocess.run(
+        _isolated_command(entry, stage, tmp_path), check=False, capture_output=True, text=True
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (130, "", _entry_failure(stage))
