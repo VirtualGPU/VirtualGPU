@@ -14144,6 +14144,39 @@ def test_p2_d1_d2_n2_n5_final_review_fixes(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(entry.CheckError, match=r"r04\.attention\.historical_file_sha256: empty"):
         entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_n2_empty)
 
+    #   5) F1 (DECISIONS-41 §2): absolute path and '..' keys rejected in both parse_old_training_index
+    #      and reconstruct_reference_from_verified_inputs with exact fixed error text
+    base_gemm_idx_obj = json.loads(
+        base_loaded["contents"]["index/gemm-training-inputs.json"].decode("utf-8")  # type: ignore[index]
+    )
+    for bad_key, parse_pat, recon_pat in (
+        (
+            "/abs/path.json",
+            r"^old_index\.gemm\.historical_file_sha256: relative path must not start or end with '/'$",
+            r"^r04\.gemm\.historical_file_sha256: relative path must not start or end with '/'$",
+        ),
+        (
+            "../escape.json",
+            r"^old_index\.gemm\.historical_file_sha256: invalid path component$",
+            r"^r04\.gemm\.historical_file_sha256: invalid path component$",
+        ),
+    ):
+        bad_idx_obj = copy.deepcopy(base_gemm_idx_obj)
+        bad_idx_obj["historical_file_sha256"][bad_key] = "a" * 64
+        bad_idx_raw = (
+            json.dumps(bad_idx_obj, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        with pytest.raises(entry.CheckError, match=parse_pat):
+            entry.parse_old_training_index(bad_idx_raw, family="gemm")
+
+        cloned_f1 = {
+            **base_loaded,
+            "old_indexes": copy.deepcopy(base_loaded["old_indexes"]),
+        }
+        cloned_f1["old_indexes"]["gemm"]["historical_file_sha256"][bad_key] = "a" * 64
+        with pytest.raises(entry.CheckError, match=recon_pat):
+            entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned_f1)
+
     # N3: AD and RA workload field checked per K08
     ad_s1 = _slot("rtx4070-attention-development", "warm", 0)
     ra_s1 = _slot("rtx4070-attention-holdout", "warm", 0)
