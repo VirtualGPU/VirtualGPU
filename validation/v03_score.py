@@ -194,7 +194,7 @@ def published_tag_revision():
     return git("rev-parse", f"{tag_ref}^{{commit}}").decode().strip()
 
 
-def verified_freeze(main, release, release_sha, root):
+def _verified_freeze_with_authority(main, release, release_sha, root):
     freeze, sha = read_published(main, FREEZE, "predictions_frozen")
     opened, opening_sha = read_published(main, OPEN, "opening_approved")
     frozen_at, opened_at = introduction(main, FREEZE), introduction(main, OPEN)
@@ -250,6 +250,13 @@ def verified_freeze(main, release, release_sha, root):
         directory = held.acquire(open_directory, str(root))
         verify_scored_fit_wheel(directory, authority, freeze)
         load_authorized_fit(directory, authority, partial(read_scoring_run, directory))
+    return freeze, sha, opening_sha, authority
+
+
+def verified_freeze(main, release, release_sha, root):
+    freeze, sha, opening_sha, _authority = _verified_freeze_with_authority(
+        main, release, release_sha, root
+    )
     return freeze, sha, opening_sha
 
 
@@ -387,7 +394,19 @@ def score_collection(collection, snapshots):
 
 
 def run_scoring(
-    main, root, aot_directory, output, freeze, freeze_sha, opening_sha, release, inputs
+    main,
+    root,
+    aot_directory,
+    output,
+    freeze,
+    freeze_sha,
+    opening_sha,
+    release,
+    inputs,
+    *,
+    expected_authorization_sha256,
+    expected_deployment_sha256,
+    expected_core_wheel_sha256,
 ):
     marker = root / f".v03-score-{freeze_sha}.started.json"
     controls_output = root / f"v03-control-ldmatrix-{freeze_sha}.json"
@@ -397,7 +416,16 @@ def run_scoring(
         raise FileExistsError(output)
     if output.resolve() == controls_output.resolve() or controls_output.exists():
         raise ValueError("The official and control output paths must be separate and unused")
-    archives = verify_archives(root, freeze, inputs, release["inputs"], CONTROL_IDS)
+    archives = verify_archives(
+        root,
+        freeze,
+        inputs,
+        release["inputs"],
+        CONTROL_IDS,
+        expected_authorization_sha256=expected_authorization_sha256,
+        expected_deployment_sha256=expected_deployment_sha256,
+        expected_core_wheel_sha256=expected_core_wheel_sha256,
+    )
     verify_published_seals(main, freeze["seals"])
     collection = prepare_collection(
         freeze,
@@ -475,7 +503,9 @@ def main():
     main_revision = published_main()
     release, release_sha, inputs = load_plan(main_revision)
     root = args.directory.resolve()
-    freeze, freeze_sha, opening_sha = verified_freeze(main_revision, release, release_sha, root)
+    freeze, freeze_sha, opening_sha, authority = _verified_freeze_with_authority(
+        main_revision, release, release_sha, root
+    )
     output = args.output.absolute()
     run_scoring(
         main_revision,
@@ -487,6 +517,9 @@ def main():
         opening_sha,
         release,
         inputs,
+        expected_authorization_sha256=authority.authorization["sha256"],
+        expected_deployment_sha256=authority.record["deployments"]["forecast"],
+        expected_core_wheel_sha256=authority.identity["build"]["wheel_sha256"],
     )
 
 

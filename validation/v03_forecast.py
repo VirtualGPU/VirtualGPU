@@ -24,8 +24,7 @@ _STDLIB_TYPING_REFS = (
 if __name__ != "__main__":
     from validation.holdout import sha256
     from validation.v02_score import require_digest
-    from validation.v03_artifacts import strict_json, sync_directory
-    from validation.v03_ldmatrix import canonical_ir
+    from validation.v03_artifacts import sync_directory
 
 IR_DIRECTORY = "ir"
 _ENTRY_RELATIVE_PATH = "validation/v03_forecast.py"
@@ -142,8 +141,11 @@ def store_ir(root, bodies):
 
 def _canonical_object(raw):
     # Bytes and digest only. The frontend builds the IR and the core validates its schema.
-    record = strict_json(raw)
-    return isinstance(record, dict) and canonical_ir(record) == raw
+    from validation.v03_artifacts import strict_json as _strict_json
+    from validation.v03_ldmatrix import canonical_ir as _canonical_ir
+
+    record = _strict_json(raw)
+    return isinstance(record, dict) and _canonical_ir(record) == raw
 
 
 def _require_same_ir(directory, name, raw):
@@ -473,6 +475,14 @@ def _default_load_runtime_modules(toolchain, revision):
     from virtualgpu.frontend.compiler import find_bundled_ptxas
 
     from validation.v03_toolchain import CORE_MODULE, formal_build
+
+    declared = {name for pin in toolchain.wheels for name, _ in pin.module_files}
+    if "torch" in declared:
+        import torch  # noqa: F401
+    if "pynvml" in declared:
+        import pynvml  # noqa: F401
+    if declared & {"cuda", "cuda.bindings", "cuda.bindings.driver"}:
+        from cuda.bindings import driver as _cuda_driver  # noqa: F401
 
     core_member = dict(toolchain.core["modules"])[CORE_MODULE]
     expected_core_file = str(Path(toolchain.core["root"]) / core_member)
@@ -937,9 +947,303 @@ def reserve_forecast_marker_with_prerequisites(prepared, public_root, evidence_r
     return prereqs, marker
 
 
-def run_formal_forecast(deployment_path, *, entry_file=__file__):
-    """Formal forecast entry runner (Parts 1-2 prepare, check prerequisites, and reserve marker)."""
-    prepared = prepare_formal_forecast(deployment_path, entry_file=entry_file)
+def _verify_ir_store_fd(root_fd, official_ir):
+    """Verify ir/<sha256>.json inside an open public_output root descriptor."""
+    from validation.v03_artifacts import Releases as _Releases
+
+    indexed = {
+        binding["sha256"]
+        for cases in official_ir.values()
+        for bindings in cases.values()
+        for binding in bindings.values()
+        if binding["status"] == "ok"
+    }
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with _Releases(lambda: ValueError("IR directory could not be closed")) as held:
+        directory = held.acquire(os.open, IR_DIRECTORY, dir_flags, dir_fd=root_fd)
+        if set(os.listdir(directory)) != {f"{digest}.json" for digest in indexed}:
+            raise ValueError("Stored IR files differ from the official archive index")
+        for digest in sorted(indexed):
+            fd = os.open(f"{digest}.json", file_flags, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("Stored official IR is not a regular file")
+                raw = stream.read()
+            if hashlib.sha256(raw).hexdigest() != digest or not _canonical_object(raw):
+                raise ValueError(f"Stored official IR differs from its digest: {digest}")
+
+
+def _publish_ir_store_exclusive(root_fd, bodies, official_ir):
+    """Create a fresh ir/ directory inside root_fd, write each IR exclusively, and verify."""
+    from validation.v03_artifacts import Releases as _Releases
+
+    for digest, raw in bodies.items():
+        if type(digest) is not str or _DIGEST_RE.fullmatch(digest) is None:
+            raise ValueError("Official IR digest is invalid")
+        if hashlib.sha256(raw).hexdigest() != digest or not _canonical_object(raw):
+            raise ValueError("Official IR is not a canonical object with its archived SHA-256")
+    # Never reuse a pre-existing ir/ directory from any earlier attempt (SCHEMAS-v10 §9).
+    os.mkdir(IR_DIRECTORY, 0o700, dir_fd=root_fd)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with _Releases(lambda: ValueError("IR directory could not be closed")) as held:
+        directory = held.acquire(os.open, IR_DIRECTORY, dir_flags, dir_fd=root_fd)
+        for digest, raw in sorted(bodies.items()):
+            fd = os.open(f"{digest}.json", file_flags, 0o444, dir_fd=directory)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.fsync(directory)
+    os.fsync(root_fd)
+    _verify_ir_store_fd(root_fd, official_ir)
+
+
+def load_frontend_errors():
+    """Return the exact registered 4-tuple of per-config frozen-frontend exceptions.
+
+    Does not include OutOfResources (absent from registered sources) or OSError/FileNotFoundError
+    (toolchain failures abort the run at run level). Must only be called post-authorization.
+    """
+    import triton
+    from triton.runtime.errors import PTXASError
+
+    return (triton.CompilationError, PTXASError, ValueError, RuntimeError)
+
+
+def read_bound_aot_case(aot_root, inputs, device, family, case):
+    """Post-marker safe no-follow read of one AOT case file, then unchanged v03_plan.aot_case."""
+    from validation.v03_artifacts import Releases as _Releases
+    from validation.v03_artifacts import open_directory as _open_directory
+    from validation.v03_artifacts import read_regular as _read_regular
+    from validation.v03_artifacts import strict_json as _strict_json
+    from validation.v03_plan import aot_case as _aot_case
+
+    row = inputs["aot"]["cohorts"][f"{device}-{family}"]["cases"][case["case_id"]]
+    aot_file = row["aot_file"]
+    aot_sha = row["aot_sha256"]
+    if (
+        type(aot_file) is not str
+        or not aot_file
+        or aot_file in (".", "..")
+        or "/" in aot_file
+        or "\\" in aot_file
+        or Path(aot_file).name != aot_file
+        or type(aot_sha) is not str
+        or _DIGEST_RE.fullmatch(aot_sha) is None
+    ):
+        raise ValueError("Invalid bound AOT case filename or digest")
+    with _Releases(lambda: ValueError("AOT input directory could not be closed")) as held:
+        directory = held.acquire(_open_directory, aot_root)
+        raw, _ = _read_regular(directory, aot_file)
+    if hashlib.sha256(raw).hexdigest() != aot_sha:
+        raise ValueError("AOT case file digest differs from the bound AOT audit")
+    parsed = _strict_json(raw)
+    if type(parsed) is not dict:
+        raise ValueError("AOT case file must be a JSON object")
+    loaded = _aot_case(Path(aot_root), inputs, device, family, case)
+    return loaded["configs"]
+
+
+def load_post_marker_fits(public_root, prepared, prereqs):
+    """Post-marker single-read verification and in-memory loading of fit coefficients."""
+    from validation import v03_approvals, v03_fits, v03_predict
+
+    public_root.recheck()
+    fit_run, _bundle_doc, stage2 = v03_fits.verify_fit_prerequisites(
+        public_root.descriptor,
+        prepared.authority,
+        lambda stage, expected_sha: v03_approvals.read_run(public_root, stage, expected_sha),
+    )
+    if fit_run.index != prereqs.fit_index or stage2 != prereqs.stage2_receipt:
+        raise ValueError("Fit run or Stage 2 receipt changed after marker reservation")
+    return v03_predict.load_prediction_fits(
+        fit_run.outputs[v03_fits.FIT_BUNDLE_NAME],
+        prepared.authority.identity,
+        prepared.authority.record["fits"]["sha256"],
+    )
+
+
+def execute_and_publish_forecast(
+    prepared,
+    prereqs,
+    public_root,
+    marker,
+    *,
+    predict_case_fn=None,
+):
+    """Execute post-marker fit/AOT reads, prediction, second boundary check, validation, and publish."""
+    from validation import v03_approvals, v03_archives, v03_artifacts, v03_predict, v03_toolchain
+
+    authority = prepared.authority
+
+    def _compute():
+        fits = load_post_marker_fits(public_root, prepared, prereqs)
+        formal_three_field_build = v03_toolchain.formal_build(
+            prepared.loaded_core.build_info(), authority.revision
+        )
+        archive_identity_input = {
+            "revision": authority.revision,
+            "tag_object": authority.tag_object,
+            "build": formal_three_field_build,
+            "score_code_commit": prereqs.score_code_commit,
+            "profiles": authority.identity["profiles"],
+            "fits": authority.record["fits"],
+            "inputs": prereqs.release["inputs"],
+        }
+
+        def _read_aot(device, family, case):
+            return _step(
+                "aot_input",
+                lambda: read_bound_aot_case(prereqs.aot_root, prereqs.inputs, device, family, case),
+            )
+
+        if predict_case_fn is None:
+            frontend_errors = load_frontend_errors()
+
+            def _predict_case(device, family, case, configs, captured, base_profile, variants):
+                return v03_predict.predict_registered_case(
+                    device,
+                    family,
+                    case,
+                    configs,
+                    captured,
+                    prepared.loaded_core,
+                    formal_three_field_build,
+                    base_profile,
+                    fits[family],
+                    variants,
+                    frontend_errors,
+                )
+        else:
+            _predict_case = predict_case_fn
+
+        boundary_calls = {"count": 0}
+        expected_before = (prepared.before_stamps, prepared.core_sha256)
+
+        def _observe_after():
+            after_stamps, after_core_sha = prepared.observe_boundary()
+            if after_core_sha != prepared.core_sha256:
+                raise ValueError("Observed core wheel SHA-256 changed during forecast execution")
+            v03_toolchain.require_unchanged_toolchain(prepared.before_stamps, after_stamps)
+            return (after_stamps, after_core_sha)
+
+        def _observe_for_bundle():
+            boundary_calls["count"] += 1
+            if boundary_calls["count"] == 1:
+                return expected_before
+            return _step("toolchain_after", _observe_after)
+
+        archives, coverage, bodies = v03_predict.assemble_forecast_bundle(
+            archive_identity_input,
+            prereqs.inputs,
+            _read_aot,
+            _predict_case,
+            prereqs.profiles_raw,
+            _observe_for_bundle,
+        )
+        if boundary_calls["count"] != 2:
+            raise ForecastRuleError("toolchain_after")
+        return formal_three_field_build, archives, coverage, bodies
+
+    formal_three_field_build, archives, coverage, bodies = _step("forecast_compute", _compute)
+
+    def _validate_archives():
+        receipt_identity = {
+            "revision": authority.revision,
+            "tag_object": authority.tag_object,
+            "build": formal_three_field_build,
+        }
+        receipt = v03_toolchain.toolchain_receipt(
+            authority.expectation,
+            authority.deployment_sha256,
+            authority.authorization["sha256"],
+            receipt_identity,
+            prepared.core_sha256,
+        )
+        v03_toolchain.verify_receipt(
+            receipt,
+            authority.expectation,
+            receipt_identity,
+            expected_authorization_sha256=authority.authorization["sha256"],
+            expected_deployment_sha256=authority.deployment_sha256,
+            expected_core_wheel_sha256=prepared.core_sha256,
+        )
+        freeze_meta = {
+            "revision": authority.revision,
+            "tag_object": authority.tag_object,
+            "build": formal_three_field_build,
+            "score_code_commit": prereqs.score_code_commit,
+            "profiles": authority.identity["profiles"],
+            "fits": authority.record["fits"],
+            "forecast_coverage": coverage,
+        }
+        v03_archives.verify_archive_bundle(
+            archives,
+            freeze_meta,
+            prereqs.inputs,
+            prereqs.release["inputs"],
+            {"ldmatrix"},
+        )
+        indexed_ir = {
+            binding["sha256"]
+            for cases in archives["official"]["ir"].values()
+            for bindings in cases.values()
+            for binding in bindings.values()
+            if binding["status"] == "ok"
+        }
+        if set(bodies) != indexed_ir:
+            raise ValueError("Official IR bodies differ from the official archive index")
+        for digest, raw in bodies.items():
+            if hashlib.sha256(raw).hexdigest() != digest or not _canonical_object(raw):
+                raise ValueError("Official IR body is not canonical JSON matching its digest")
+        fixed_outputs = (
+            ("v03-predictions.json", v03_artifacts.canonical_json(archives["official"])),
+            ("v03-sensitivity.json", v03_artifacts.canonical_json(archives["sensitivity"])),
+            (
+                "v03-ldmatrix-control.json",
+                v03_artifacts.canonical_json(archives["control/ldmatrix"]),
+            ),
+            ("v03-prediction-toolchain-receipt.json", v03_artifacts.canonical_json(receipt)),
+        )
+        for _name, raw in fixed_outputs:
+            v03_artifacts.read_canonical(raw)
+        return receipt, fixed_outputs
+
+    receipt, fixed_outputs = _step("archive_validation", _validate_archives)
+
+    def _publish():
+        public_root.recheck()
+        _publish_ir_store_exclusive(public_root.descriptor, bodies, archives["official"]["ir"])
+        for name, raw in fixed_outputs:
+            public_root.recheck()
+            v03_artifacts.publish_exclusive(public_root.descriptor, name, raw)
+        index_ref = v03_approvals.publish_index(public_root, "forecast", marker)
+        return index_ref
+
+    index_ref = _step("publication", _publish)
+    return {
+        "marker": marker,
+        "index": index_ref,
+        "receipt": receipt,
+        "coverage": coverage,
+    }
+
+
+def run_formal_forecast(
+    deployment_path,
+    *,
+    entry_file=__file__,
+    load_runtime_modules=None,
+    predict_case_fn=None,
+):
+    """Formal forecast entry runner: bootstrap, auth, env_before, prereqs, marker, compute, publish."""
+    prepared = prepare_formal_forecast(
+        deployment_path,
+        entry_file=entry_file,
+        load_runtime_modules=load_runtime_modules,
+    )
     from validation import v03_approvals, v03_artifacts
 
     with v03_artifacts.Releases(lambda: ForecastRuleError("cleanup")) as held:
@@ -956,9 +1260,16 @@ def run_formal_forecast(deployment_path, *, entry_file=__file__):
         )
         held.hold("private_evidence", evidence_root.close)
 
-        reserve_forecast_marker_with_prerequisites(prepared, public_root, evidence_root)
-        # Parts 3-4 will execute post-marker fit/AOT reads, prediction, publication, and private failure output.
-        raise ForecastRuleError("forecast_compute")
+        prereqs, marker = reserve_forecast_marker_with_prerequisites(
+            prepared, public_root, evidence_root
+        )
+        return execute_and_publish_forecast(
+            prepared,
+            prereqs,
+            public_root,
+            marker,
+            predict_case_fn=predict_case_fn,
+        )
 
 
 class _SilentArgumentParser(argparse.ArgumentParser):

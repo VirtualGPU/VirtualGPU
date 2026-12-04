@@ -298,20 +298,269 @@ from pathlib import Path
 
 def build_info():
     return json.loads(Path(__file__).with_name("_core_build.json").read_text(encoding="utf-8"))
+
+
+def predict(ir_text, profile_text, *, l2_state="warm", draws=200, seed=0):
+    ir = json.loads(ir_text)
+    profile = json.loads(profile_text)
+    launch = float(profile["measured"]["overhead"]["launch_overhead_us"]["value"])
+    ops = ir["body"]["pipeline_loop"]["ops"]
+    operand_bytes = float(ops[0]["bytes_per_cta"])
+    cache_add = 0.0 if l2_state == "warm" else 5.0
+    nominal = 10.0 + launch + operand_bytes + cache_add
+    draw_map = {str(i): nominal + 0.01 * i for i in range(draws + 1)}
+    return {"status": "ok", "time_ns": nominal, "draws": draw_map, "build": build_info()}
 """
 
-_FORECAST_TEST_REPO_MODULES = (
-    "validation/holdout.py",
-    "validation/v02_score.py",
-    "validation/v03_approvals.py",
-    "validation/v03_artifacts.py",
-    "validation/v03_fits.py",
-    "validation/v03_forecast.py",
-    "validation/v03_ldmatrix.py",
-    "validation/v03_ptxas.py",
-    "validation/v03_score_code.py",
-    "validation/v03_toolchain.py",
-)
+_SYNTHETIC_NUMPY_PY = """\
+__version__ = "2.5.5"
+float64 = float
+
+
+class ndarray:
+    def __init__(self, values):
+        self._values = [float(v) for v in values]
+
+    def __sub__(self, other):
+        rhs = other._values if isinstance(other, ndarray) else [float(v) for v in other]
+        return ndarray([a - b for a, b in zip(self._values, rhs, strict=True)])
+
+    def __rsub__(self, other):
+        lhs = other._values if isinstance(other, ndarray) else [float(v) for v in other]
+        return ndarray([a - b for a, b in zip(lhs, self._values, strict=True)])
+
+    def __truediv__(self, other):
+        rhs = other._values if isinstance(other, ndarray) else [float(v) for v in other]
+        return ndarray([a / b for a, b in zip(self._values, rhs, strict=True)])
+
+    def __matmul__(self, other):
+        rhs = other._values if isinstance(other, ndarray) else [float(v) for v in other]
+        return sum(a * b for a, b in zip(self._values, rhs, strict=True))
+
+    def tolist(self):
+        return list(self._values)
+
+
+def asarray(values, dtype=float):
+    return ndarray([dtype(v) for v in values])
+
+
+def array(values, dtype=float):
+    return asarray(values, dtype=dtype)
+"""
+
+_SYNTHETIC_TRITON_GEMM_PY = """\
+import json
+from pathlib import Path
+
+
+def _synthetic_ir(target_arch, frontend, operand_kind, *, num_warps, num_stages):
+    return {
+        "metadata": {
+            "config": {"num_warps": num_warps, "num_stages": num_stages},
+            "frontend": frontend,
+            "target_vendor": "nvidia",
+            "target_arch": target_arch,
+            "toolchain": {
+                "artifact_hash_version": "2",
+                "ptx_sha256": "a" * 64,
+                "ttgir_sha256": "b" * 64,
+                "compiler": "triton",
+                "compiler_version": "3.9.0",
+                "assembler": "ptxas",
+                "assembler_version": "13.0",
+                "target_sm_compiled": target_arch,
+                "enable_fp_fusion": True,
+            },
+        },
+        "launch": {
+            "grid": [1, 1, 1],
+            "dynamic_smem_bytes": 0,
+            "num_warps": num_warps,
+            "num_stages": num_stages,
+        },
+        "resources": {"registers_per_thread": 32, "static_smem_bytes": 64},
+        "body": {
+            "prologue": {"ops": []},
+            "epilogue": {"ops": []},
+            "pipeline_loop": {
+                "ops": [
+                    {
+                        "kind": "smem_load",
+                        "op_id": operand_kind,
+                        "bytes_per_cta": 96,
+                        "ptx_ldmatrix_bytes_per_cta": 64,
+                        "ttgir_tile_bytes_per_cta": 16,
+                    },
+                    {"kind": "mma", "inst_mnk": [16, 8, 16], "count": 4},
+                ]
+            },
+        },
+    }
+
+
+_HOOK_TRIGGERED = set()
+
+
+def _maybe_trigger_hook(config):
+    hook_file = Path(__file__).parent.parent / "_synth_hook.json"
+    if not hook_file.is_file():
+        return
+    hook = json.loads(hook_file.read_text(encoding="utf-8"))
+    if hook.get("mutate_file") and "mutate_file" not in _HOOK_TRIGGERED:
+        _HOOK_TRIGGERED.add("mutate_file")
+        target = Path(hook["mutate_file"])
+        target.write_bytes(target.read_bytes() + b"\\n# mutated-mid-run\\n")
+    if hook.get("mkdir_path") and "mkdir_path" not in _HOOK_TRIGGERED:
+        _HOOK_TRIGGERED.add("mkdir_path")
+        Path(hook["mkdir_path"]).mkdir(exist_ok=True)
+    errors = hook.get("errors_by_bm", {})
+    key = str(config.get("BM"))
+    if key in errors:
+        kind, message = errors[key]
+        import triton
+        from triton.runtime.errors import OutOfResources, PTXASError
+
+        mapping = {
+            "CompilationError": triton.CompilationError,
+            "PTXASError": PTXASError,
+            "ValueError": ValueError,
+            "RuntimeError": RuntimeError,
+            "FileNotFoundError": FileNotFoundError,
+            "OSError": OSError,
+            "OutOfResources": OutOfResources,
+        }
+        raise mapping[kind](message)
+
+
+def extract_gemm_kernel_ir(
+    _kernel, *, M, N, K, config, target_arch, call_args=None, use_cache=False
+):
+    _maybe_trigger_hook(config)
+    return _synthetic_ir(
+        target_arch,
+        "triton",
+        "smem_load_AB",
+        num_warps=config["num_warps"],
+        num_stages=config["num_stages"],
+    )
+
+
+def extract_gemm_kernel_ir_batch(*args, **kwargs):
+    raise NotImplementedError
+"""
+
+_SYNTHETIC_TRITON_ATTN_PY = """\
+from virtualgpu.frontend.triton_gemm import _synthetic_ir
+
+
+def extract_attention_kernel_ir(
+    _kernel,
+    batch,
+    hq,
+    seq,
+    dim,
+    config,
+    target_arch,
+    *,
+    H_kv=None,
+    causal=False,
+    call_args=None,
+    use_cache=False,
+):
+    return _synthetic_ir(
+        target_arch,
+        "triton-aot",
+        "smem_load_QKV",
+        num_warps=config["num_warps"],
+        num_stages=config["num_stages"],
+    )
+"""
+
+
+def _synthetic_profile(name, arch):
+    return {
+        "identity": {"name": name, "arch": arch},
+        "provenance": {"profile_revision": "synthetic-rev"},
+        "specs": {
+            "sm_count": 48,
+            "warp_size": 32,
+            "max_blocks_per_sm": 16,
+            "max_threads_per_sm": 1536,
+            "max_warps_per_sm": 48,
+            "register_alloc_granularity": "warp",
+            "register_alloc_unit_regs": 256,
+            "registers_per_sm": 65536,
+            "reserved_shared_mem_per_cta_bytes": 1024,
+            "shared_mem_alloc_granularity_bytes": 128,
+            "shared_mem_per_sm_bytes": 102400,
+            "l2_size_bytes": 33554432,
+        },
+        "measured": {
+            "compute": {
+                "mma_tflops_per_sm_by_warps": {
+                    "mma.sync:f16:f16:f32:16x8x16": [{"warps": 4, "tflops_per_sm": {"value": 2.0}}]
+                }
+            },
+            "memory": {
+                "dram_bw_read_gbps": {"value": 500.0},
+                "l2_bw_read_gbps": {"value": 2000.0},
+            },
+            "overhead": {
+                "launch_overhead_us": {"value": 4.0},
+                "host_launch_overhead_us": {"value": 3.0},
+                "per_cta_launch_latency_ns": {"value": 2.0},
+            },
+        },
+    }
+
+
+def _synthetic_captured_ir(target_arch, family):
+    frontend = "triton" if family == "gemm" else "triton-aot"
+    operand_kind = "smem_load_AB" if family == "gemm" else "smem_load_QKV"
+    return {
+        "status": "fits_profile",
+        "metadata": {
+            "config": {"num_warps": 4, "num_stages": 2},
+            "frontend": frontend,
+            "target_vendor": "nvidia",
+            "target_arch": target_arch,
+            "toolchain": {
+                "artifact_hash_version": "2",
+                "ptx_sha256": "a" * 64,
+                "ttgir_sha256": "b" * 64,
+                "compiler": "triton",
+                "compiler_version": "3.9.0",
+                "assembler": "ptxas",
+                "assembler_version": "13.0",
+                "target_sm_compiled": target_arch,
+                "enable_fp_fusion": True,
+            },
+        },
+        "launch": {
+            "grid": [1, 1, 1],
+            "dynamic_smem_bytes": 0,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+        "resources": {"registers_per_thread": 32, "static_smem_bytes": 64},
+        "body": {
+            "prologue": {"ops": []},
+            "epilogue": {"ops": []},
+            "pipeline_loop": {
+                "ops": [
+                    {
+                        "kind": "smem_load",
+                        "op_id": operand_kind,
+                        "bytes_per_cta": 96,
+                        "ptx_ldmatrix_bytes_per_cta": 64,
+                        "ttgir_tile_bytes_per_cta": 16,
+                    },
+                    {"kind": "mma", "inst_mnk": [16, 8, 16], "count": 4},
+                ]
+            },
+        },
+    }
 
 
 def _git_cmd(cwd, *args):
@@ -449,15 +698,18 @@ def _build_formal_forecast_env(
     aot_audit_mutator=None,
     stage2_status="PASS",
     core_wheel_extra_py=None,
+    extra_gemm_configs=None,
+    synth_hook=None,
     numpy_root_rel="wheels/numpy-root",
     triton_root_rel="wheels/triton-root",
     core_root_rel="wheels/core-root",
 ):
     """Create a complete synthetic ordinary Git clone, approvals, wheels, and forecast deployment."""
     import base64
+    import json
     from pathlib import Path
 
-    from validation import v03_approvals, v03_plan
+    from validation import v03_approvals, v03_fits, v03_plan
     from validation.v03_artifacts import canonical_json
     from validation.v03_ldmatrix import canonical_ir
     from validation.v03_toolchain import PUBLIC_ENVIRONMENT
@@ -495,8 +747,8 @@ def _build_formal_forecast_env(
     reg_commit = _git_cmd(work, "rev-parse", "HEAD").decode().strip()
 
     # 2. Manifest release + inputs + profiles + synthetic AOT case files.
-    gb10_profile_raw = canonical_ir({"identity": {"name": "gb10-synth", "arch": "sm_121"}})
-    rtx_profile_raw = canonical_ir({"identity": {"name": "rtx4070-synth", "arch": "sm_89"}})
+    gb10_profile_raw = canonical_ir(_synthetic_profile("gb10-synth", "sm_121"))
+    rtx_profile_raw = canonical_ir(_synthetic_profile("rtx4070-synth", "sm_89"))
     gb10_profile_sha = sha256(gb10_profile_raw)
     rtx_profile_sha = sha256(rtx_profile_raw)
     history_raw = canonical_ir({"records": []})
@@ -506,12 +758,73 @@ def _build_formal_forecast_env(
     aot_cohorts = {}
     gemm_devices = {}
     attn_devices = {}
-    for device in ("gb10", "rtx4070"):
+    gemm_configs = [
+        {
+            "config_id": "cfg_ok",
+            "tile": [64, 64, 32],
+            "group_m": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+        {
+            "config_id": "cfg_compile_fail",
+            "tile": [64, 64, 32],
+            "group_m": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+        {
+            "config_id": "cfg_over_limit",
+            "tile": [64, 64, 32],
+            "group_m": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+    ]
+    if extra_gemm_configs:
+        gemm_configs.extend(extra_gemm_configs)
+    attn_configs = [
+        {
+            "config_id": "cfg_ok",
+            "block_m": 64,
+            "block_n": 64,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+        {
+            "config_id": "cfg_compile_fail",
+            "block_m": 64,
+            "block_n": 64,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+        {
+            "config_id": "cfg_over_limit",
+            "block_m": 64,
+            "block_n": 64,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+    ]
+    targets = {"gb10": "sm_121", "rtx4070": "sm_89"}
+    for device, arch in targets.items():
         for family in ("gemm", "attention"):
             cohort = f"{device}-{family}"
             case_id = f"{cohort}-case0"
             aot_name = f"{case_id}.json"
-            aot_payload = canonical_ir({"cfg0": {"status": "fits_profile"}})
+            cfgs = gemm_configs if family == "gemm" else attn_configs
+            aot_records = {
+                "cfg_ok": _synthetic_captured_ir(arch, family),
+                "cfg_compile_fail": {"status": "compile_failed", "reason": "capture-compile-err"},
+                "cfg_over_limit": {
+                    "status": "resource_exceeded",
+                    "exceeded": ["registers_per_thread"],
+                },
+            }
+            for extra_cfg in cfgs:
+                if extra_cfg["config_id"] not in aot_records:
+                    aot_records[extra_cfg["config_id"]] = _synthetic_captured_ir(arch, family)
+            aot_payload = canonical_ir(aot_records)
             aot_path = aot_dir / aot_name
             aot_path.write_bytes(aot_payload)
             aot_case_files[cohort] = aot_path
@@ -523,13 +836,33 @@ def _build_formal_forecast_env(
                     }
                 }
             }
-            case_entry = {"cases": [{"case_id": case_id, "config_ids": ["cfg0"]}]}
             if family == "gemm":
-                gemm_devices[device] = case_entry
+                gemm_devices[device] = {
+                    "cases": [
+                        {
+                            "case_id": case_id,
+                            "shape": [128, 128, 64],
+                            "config_ids": [c["config_id"] for c in cfgs],
+                        }
+                    ]
+                }
             else:
-                attn_devices[device] = case_entry
-    gemm_raw = canonical_ir({"devices": gemm_devices, "configs": [{"config_id": "cfg0"}]})
-    attn_raw = canonical_ir({"devices": attn_devices, "configs": [{"config_id": "cfg0"}]})
+                attn_devices[device] = {
+                    "cases": [
+                        {
+                            "case_id": case_id,
+                            "batch": 1,
+                            "query_heads": 2,
+                            "kv_heads": 2,
+                            "seq_len": 128,
+                            "head_dim": 64,
+                            "causal": False,
+                            "config_ids": [c["config_id"] for c in cfgs],
+                        }
+                    ]
+                }
+    gemm_raw = canonical_ir({"devices": gemm_devices, "configs": gemm_configs})
+    attn_raw = canonical_ir({"devices": attn_devices, "configs": attn_configs})
     aot_doc = {
         "history_sha256": sha256(history_raw),
         "manifests": {"gemm": sha256(gemm_raw), "attention": sha256(attn_raw)},
@@ -609,6 +942,12 @@ def _build_formal_forecast_env(
             raw = text.encode("utf-8")
         write_rel(rel, raw)
     write_rel("python/virtualgpu/_core.py", _SYNTHETIC_FORECAST_CORE_PY.encode("utf-8"))
+    write_rel(
+        "python/virtualgpu/frontend/triton_gemm.py", _SYNTHETIC_TRITON_GEMM_PY.encode("utf-8")
+    )
+    write_rel(
+        "python/virtualgpu/frontend/triton_attention.py", _SYNTHETIC_TRITON_ATTN_PY.encode("utf-8")
+    )
     _git_cmd(work, "add", ".")
     _git_cmd(work, "commit", "-m", "Freeze reviewed forecast code")
     score_code_commit = _git_cmd(work, "rev-parse", "HEAD").decode().strip()
@@ -633,8 +972,22 @@ def _build_formal_forecast_env(
     _git_cmd(work, "add", "validation/v03-score-approval.json")
     _git_cmd(work, "commit", "-m", "Add score approval")
 
-    # 5. Build synthetic third-party wheels (jsonschema + numpy + triton with interleaved ptxas).
+    # 5. Build synthetic third-party wheels (cuda-bindings, jsonschema, numpy, pynvml, torch, triton).
     wheels_dir = base / "wheels"
+    cuda_archive = wheels_dir / "cuda_bindings-12.8.0.whl"
+    cuda_root = base / "wheels/cuda-root"
+    cuda_sha = _make_wheel(
+        cuda_archive,
+        cuda_root,
+        "cuda-bindings",
+        "12.8.0",
+        {
+            "cuda/__init__.py": (b"", False),
+            "cuda/bindings/__init__.py": (b"", False),
+            "cuda/bindings/driver.py": (b"pass\n", False),
+        },
+    )
+
     js_archive = wheels_dir / "jsonschema-4.26.0.whl"
     js_root = base / "wheels/jsonschema-root"
     js_sha = _make_wheel(
@@ -652,7 +1005,27 @@ def _build_formal_forecast_env(
         numpy_root,
         "numpy",
         "2.5.5",
-        {"numpy/__init__.py": (b"__version__ = '2.5.5'\n", False)},
+        {"numpy/__init__.py": (_SYNTHETIC_NUMPY_PY.encode("utf-8"), False)},
+    )
+
+    pynvml_archive = wheels_dir / "pynvml-12.0.0.whl"
+    pynvml_root = base / "wheels/pynvml-root"
+    pynvml_sha = _make_wheel(
+        pynvml_archive,
+        pynvml_root,
+        "pynvml",
+        "12.0.0",
+        {"pynvml/__init__.py": (b"pass\n", False)},
+    )
+
+    torch_archive = wheels_dir / "torch-2.6.0.whl"
+    torch_root = base / "wheels/torch-root"
+    torch_sha = _make_wheel(
+        torch_archive,
+        torch_root,
+        "torch",
+        "2.6.0",
+        {"torch/__init__.py": (b"__version__ = '2.6.0'\n", False)},
     )
 
     ptxas_sm89_raw = b"#!/bin/sh\nprintf 'E' >&2\nprintf 'O'\nprintf 'F' >&2\n"
@@ -665,7 +1038,23 @@ def _build_formal_forecast_env(
         "triton",
         "3.9.0",
         {
-            "triton/__init__.py": (b"__version__ = '3.9.0'\n", False),
+            "triton/__init__.py": (
+                b"__version__ = '3.9.0'\n"
+                b"class CompilationError(Exception):\n    pass\n"
+                b"def jit(fn=None, **kw):\n    return fn if fn is not None else (lambda f: f)\n"
+                b"def cdiv(x, y):\n    return (x + y - 1) // y\n",
+                False,
+            ),
+            "triton/language/__init__.py": (b"constexpr = object\n", False),
+            "triton/runtime/__init__.py": (b"", False),
+            "triton/runtime/errors.py": (
+                b"class PTXASError(Exception):\n    pass\n"
+                b"class OutOfResources(Exception):\n    pass\n",
+                False,
+            ),
+            "triton/backends/__init__.py": (b"", False),
+            "triton/backends/nvidia/__init__.py": (b"", False),
+            "triton/backends/nvidia/compiler.py": (b"def get_ptxas():\n    return None\n", False),
             "triton/backends/nvidia/bin/ptxas": (ptxas_sm89_raw, True),
             "triton/backends/nvidia/bin/ptxas-blackwell": (ptxas_sm121_raw, True),
         },
@@ -681,8 +1070,11 @@ def _build_formal_forecast_env(
         "python": {"implementation": rt["implementation"], "version": rt["version"]},
         "startup_flags": {"isolated": True, "no_site": True, "dont_write_bytecode": True},
         "wheels": [
+            {"distribution": "cuda-bindings", "version": "12.8.0", "sha256": cuda_sha},
             {"distribution": "jsonschema", "version": "4.26.0", "sha256": js_sha},
             {"distribution": "numpy", "version": "2.5.5", "sha256": numpy_sha},
+            {"distribution": "pynvml", "version": "12.0.0", "sha256": pynvml_sha},
+            {"distribution": "torch", "version": "2.6.0", "sha256": torch_sha},
             {"distribution": "triton", "version": "3.9.0", "sha256": triton_sha},
         ],
         "assemblers": [
@@ -753,7 +1145,7 @@ def _build_formal_forecast_env(
     _git_cmd(work, "tag", "-a", "v0.3-final", "-m", "Synthetic v0.3-final tag")
     tag_object = _git_cmd(work, "rev-parse", "refs/tags/v0.3-final").decode().strip()
 
-    # 7. Build synthetic core wheel with real python/virtualgpu/*.py matching the tag + synthetic _core.py.
+    # 7. Build synthetic core wheel with python/virtualgpu/*.py matching the tag + synthetic _core.py.
     core_files = {}
     for rel in sorted(SCORE_CODE):
         if rel.startswith("python/virtualgpu/") and rel.endswith(".py"):
@@ -764,6 +1156,8 @@ def _build_formal_forecast_env(
         canonical_json({"commit": tag_revision, "dirty": False, "result_class": "formal"}),
         False,
     )
+    if synth_hook is not None:
+        core_files["virtualgpu/_synth_hook.json"] = (canonical_json(synth_hook), False)
     if core_wheel_extra_py is not None:
         for member, raw in core_wheel_extra_py.items():
             core_files[member] = (raw, False)
@@ -794,20 +1188,30 @@ def _build_formal_forecast_env(
                 "path": rel,
                 "sha256": sha256((work / rel).read_bytes()),
             }
-            for rel in _FORECAST_TEST_REPO_MODULES
+            for rel in SCORE_CODE
+            if rel.startswith("validation/") and rel.endswith(".py") and (work / rel).is_file()
         ),
         key=lambda r: r["module"],
     )
     import_paths = [
         *rt["default_sys_path"],
         str(core_root),
+        str(cuda_root),
         str(js_root),
         str(numpy_root),
+        str(pynvml_root),
+        str(torch_root),
         str(triton_root),
         str(checkout_dir),
     ]
     toolchain_doc = {
         "wheels": [
+            {
+                "distribution": "cuda-bindings",
+                "archive": str(cuda_archive),
+                "root": str(cuda_root),
+                "modules": [["cuda", "cuda/__init__.py"]],
+            },
             {
                 "distribution": "jsonschema",
                 "archive": str(js_archive),
@@ -819,6 +1223,18 @@ def _build_formal_forecast_env(
                 "archive": str(numpy_archive),
                 "root": str(numpy_root),
                 "modules": [["numpy", "numpy/__init__.py"]],
+            },
+            {
+                "distribution": "pynvml",
+                "archive": str(pynvml_archive),
+                "root": str(pynvml_root),
+                "modules": [["pynvml", "pynvml/__init__.py"]],
+            },
+            {
+                "distribution": "torch",
+                "archive": str(torch_archive),
+                "root": str(torch_root),
+                "modules": [["torch", "torch/__init__.py"]],
             },
             {
                 "distribution": "triton",
@@ -959,7 +1375,7 @@ def _build_formal_forecast_env(
         "sha256": sha256(fit_raw),
     }
 
-    # 10b. Populate synthetic upstream fit completion index, marker, bundle, env receipt, and Stage 2 receipt.
+    # 10b. Populate synthetic upstream fit completion index, marker, real schema-valid bundle, env receipt, Stage 2 receipt.
     fit_marker_name = v03_approvals.marker_name("fit", fit_auth_ref["sha256"])
     fit_marker_doc = {
         "status": "started",
@@ -972,15 +1388,38 @@ def _build_formal_forecast_env(
     fit_marker_raw = canonical_json(fit_marker_doc)
     (out_dir / fit_marker_name).write_bytes(fit_marker_raw)
 
-    fit_bundle_raw = canonical_json({"synthetic_fit_bundle": True})
     fit_env_receipt_raw = canonical_json({"synthetic_fit_env_receipt": True})
-    (out_dir / "v03-fit-bundle.json").write_bytes(fit_bundle_raw)
     (out_dir / "v03-fit-environment-receipt.json").write_bytes(fit_env_receipt_raw)
-
     fit_env_receipt_ref = {
         "path": "v03-fit-environment-receipt.json",
         "sha256": sha256(fit_env_receipt_raw),
     }
+    fit_bundle_doc = {
+        "identity": identity,
+        "historical_inputs_sha256": matrix_auth["historical_inputs_sha256"],
+        "fit_code_sha256": matrix_auth["fit_code_sha256"],
+        "matrix": fit_auth["matrix"],
+        "row_inventory": fit_auth["row_inventory"],
+        "environment_receipt": fit_env_receipt_ref,
+        "build_receipt": matrix_auth["build_receipt"],
+        "sources": v03_fits.FIT_BUNDLE_SOURCES,
+        "settings": v03_fits.FIT_BUNDLE_SETTINGS,
+        "fits": {
+            family: {
+                "target": [0.1] * v03_fits.STAGE2_FAMILY_ROWS[family],
+                "coefficients": {
+                    "center": [0.0] * v03_fits.STAGE2_FEATURE_WIDTH[family],
+                    "scale": [1.0] * v03_fits.STAGE2_FEATURE_WIDTH[family],
+                    "weights": [0.0] * v03_fits.STAGE2_FEATURE_WIDTH[family],
+                    "intercept": 0.1,
+                },
+            }
+            for family in ("gemm", "attention")
+        },
+    }
+    fit_bundle_raw = canonical_json(fit_bundle_doc)
+    (out_dir / "v03-fit-bundle.json").write_bytes(fit_bundle_raw)
+
     fit_bundle_ref = {"path": "v03-fit-bundle.json", "sha256": sha256(fit_bundle_raw)}
     fit_artifacts = sorted(
         [
@@ -1077,7 +1516,19 @@ def _build_formal_forecast_env(
         "deployment_path": deployment_path,
         "deployment_sha": deployment_sha,
         "pred_auth_sha": pred_auth_sha,
+        "tag_revision": tag_revision,
+        "tag_object": tag_object,
+        "score_code_commit": score_code_commit,
+        "expectation_raw": expectation_raw,
+        "release_doc": release_doc,
+        "inputs": {
+            "gemm": json.loads(gemm_raw),
+            "attention": json.loads(attn_raw),
+            "aot": aot_doc,
+            "history": json.loads(history_raw),
+        },
         "out_dir": out_dir,
+        "out_root_id": out_root_id,
         "ev_dir": ev_dir,
         "aot_dir": aot_dir,
         "aot_case_files": [str(p) for p in aot_case_files.values()],
@@ -1089,8 +1540,11 @@ def _build_formal_forecast_env(
         "triton_root": triton_root,
         "watched_wheels": [
             str(core_archive),
+            str(cuda_archive),
             str(js_archive),
             str(numpy_archive),
+            str(pynvml_archive),
+            str(torch_archive),
             str(triton_archive),
         ],
     }
@@ -1105,7 +1559,7 @@ def test_formal_forecast_part1_prepare_e2e_isolated_success():
 
     with tempfile.TemporaryDirectory(prefix="v03-fc-p1-ok-") as temp:
         fx = _build_formal_forecast_env(temp)
-        # Direct CLI invocation passes Parts 1-2 (writes exclusive marker) and stops at Part 3 boundary.
+        # Direct CLI invocation runs Parts 1-3 end-to-end and publishes the complete forecast run.
         cli_proc = subprocess.run(
             [
                 fx["interpreter"],
@@ -1120,11 +1574,11 @@ def test_formal_forecast_part1_prepare_e2e_isolated_success():
             capture_output=True,
             text=True,
         )
-        assert cli_proc.returncode == 1, cli_proc.stderr
+        assert cli_proc.returncode == 0, cli_proc.stdout + cli_proc.stderr
         assert cli_proc.stdout == ""
-        assert cli_proc.stderr == "Formal forecast failed: forecast_compute\n"
+        assert cli_proc.stderr == ""
         assert (fx["out_dir"] / f".v03-forecast-{fx['pred_auth_sha']}.started.json").is_file()
-        assert not (fx["out_dir"] / "v03-forecast-run.json").exists()
+        assert (fx["out_dir"] / "v03-forecast-run.json").is_file()
 
         # Now run prepare_formal_forecast directly under -I -S -B (with __main__ == entry) to verify
         # every Part 1 invariant end-to-end.
@@ -1440,9 +1894,11 @@ def test_formal_forecast_part1_isolated_refusals_and_zero_wheel_opens():
 
         # 6. DECISIONS-29C wheel root containment -> zero wheel opens.
         def nest_wheel_root(tc, b):
-            tc["wheels"][1]["root"] = tc["core"]["root"] + "/nested"
+            for row in tc["wheels"]:
+                if row["distribution"] == "numpy":
+                    row["root"] = tc["core"]["root"] + "/nested"
             tc["import_paths"] = [
-                tc["wheels"][1]["root"] if p.endswith("numpy-root") else p
+                tc["core"]["root"] + "/nested" if p.endswith("numpy-root") else p
                 for p in tc["import_paths"]
             ]
 
@@ -1562,10 +2018,71 @@ def test_formal_forecast_part2_pre_marker_zero_body_opens_and_marker_reservation
         base = Path(temp)
 
         # Positive: passes all pre-marker checks with ZERO opens of v03-fit-bundle.json,
-        # v03-fit-environment-receipt.json, or any AOT case file; writes exclusive marker;
-        # stops at forecast_compute (Part 3 boundary) preserving marker and no completion index.
+        # v03-fit-environment-receipt.json, or any AOT case file BEFORE marker creation;
+        # AFTER marker creation, v03-fit-bundle.json is opened EXACTLY ONCE (never reopened by path)
+        # and AOT case files are opened only post-marker; full CLI completes exit 0.
         fx_ok = _build_formal_forecast_env(base / "ok")
-        run_with_body_audit(fx_ok, "forecast_compute", expect_marker=True)
+        marker_name = f".v03-forecast-{fx_ok['pred_auth_sha']}.started.json"
+        order_driver = (
+            "import json, os, sys\n"
+            "entry, dep_path, marker_name, aot_json = sys.argv[1:5]\n"
+            "aot_names = set(json.loads(aot_json))\n"
+            "events = []\n"
+            "def hook(event, args):\n"
+            "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+            "        bn = os.path.basename(os.fsdecode(args[0]))\n"
+            "        if bn == marker_name:\n"
+            "            events.append(('marker', bn))\n"
+            "        elif bn in ('v03-fit-bundle.json', 'v03-fit-environment-receipt.json') or bn in aot_names:\n"
+            "            events.append(('body', bn))\n"
+            "sys.addaudithook(hook)\n"
+            "sys.argv = [entry, '--deployment', dep_path]\n"
+            "__file__ = entry\n"
+            "rc = None\n"
+            "try:\n"
+            "    exec(compile(open(entry, 'rb').read(), entry, 'exec'))\n"
+            "except SystemExit as exc:\n"
+            "    rc = exc.code\n"
+            "assert rc == 0, f'expected rc=0, got {rc}'\n"
+            "print(json.dumps(events))\n"
+        )
+        proc_ok = subprocess.run(
+            [
+                fx_ok["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                order_driver,
+                str(fx_ok["entry"]),
+                str(fx_ok["deployment_path"]),
+                marker_name,
+                json.dumps([os.path.basename(p) for p in fx_ok["aot_case_files"]]),
+            ],
+            env=fx_ok["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+        assert proc_ok.stderr == ""
+        events = json.loads(proc_ok.stdout)
+        marker_positions = [idx for idx, (kind, _) in enumerate(events) if kind == "marker"]
+        assert marker_positions, events
+        first_marker = marker_positions[0]
+        pre_marker_bodies = [bn for kind, bn in events[:first_marker] if kind == "body"]
+        assert not pre_marker_bodies, f"pre-marker opened body files: {pre_marker_bodies}"
+        post_marker_bodies = [bn for kind, bn in events[first_marker + 1 :] if kind == "body"]
+        # v03-fit-bundle.json MUST be opened exactly once (through fit_run.outputs, never reopened by path).
+        assert post_marker_bodies.count("v03-fit-bundle.json") == 1, post_marker_bodies
+        assert all(os.path.basename(p) in post_marker_bodies for p in fx_ok["aot_case_files"])
+        marker_path = fx_ok["out_dir"] / marker_name
+        assert marker_path.is_file()
+        marker_doc = read_canonical(marker_path.read_bytes())
+        assert marker_doc["status"] == "started"
+        assert marker_doc["stage"] == "forecast"
+        assert marker_doc["deployment_sha256"] == fx_ok["deployment_sha"]
+        assert marker_doc["authorization"]["sha256"] == fx_ok["pred_auth_sha"]
+        assert (fx_ok["out_dir"] / "v03-forecast-run.json").is_file()
 
         # Negative 1: missing v03-fit-run.json -> prerequisites, no marker, zero body opens.
         fx_no_fit_run = _build_formal_forecast_env(base / "no_fit_run")
@@ -1651,3 +2168,404 @@ def test_formal_forecast_part2_pre_marker_zero_body_opens_and_marker_reservation
         (fx_prev_out["out_dir"] / "v03-predictions.json").write_bytes(b"existing\n")
         run_with_body_audit(fx_prev_out, "marker", expect_marker=False)
         assert (fx_prev_out["out_dir"] / "v03-predictions.json").read_bytes() == b"existing\n"
+
+
+def test_formal_forecast_part3_e2e_publication_and_verification():
+    """Part 3 positive: full -I -S -B run publishes IR, 4 fixed outputs, and completion index last."""
+    import json
+    import subprocess
+    import tempfile
+
+    from validation import v03_approvals, v03_archives, v03_predict, v03_toolchain
+    from validation.v03_artifacts import read_canonical
+
+    v03_predict.verify_prediction_dependencies()
+
+    with tempfile.TemporaryDirectory(prefix="v03-fc-p3-ok-") as temp:
+        fx = _build_formal_forecast_env(temp)
+        proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx["entry"]),
+                "--deployment",
+                str(fx["deployment_path"]),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout == ""
+        assert proc.stderr == ""
+
+        out_dir = fx["out_dir"]
+        index_raw = (out_dir / "v03-forecast-run.json").read_bytes()
+        index_sha = sha256(index_raw)
+        # Validate published run through the checkout's own v03_approvals.read_run.
+        read_run_driver = (
+            "import json, sys\n"
+            "checkout, out_dir, root_id, index_sha = sys.argv[1:5]\n"
+            "sys.path.insert(0, checkout)\n"
+            "from validation import v03_approvals\n"
+            "root = v03_approvals.open_root({'path': out_dir, 'root_id_sha256': root_id}, 'public_output')\n"
+            "try:\n"
+            "    run = v03_approvals.read_run(root, 'forecast', index_sha)\n"
+            "finally:\n"
+            "    root.close()\n"
+            "print(json.dumps({'index': run.index, 'output_names': sorted(run.outputs)}))\n"
+        )
+        rr_proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                read_run_driver,
+                str(fx["checkout"]),
+                str(out_dir),
+                fx["out_root_id"],
+                index_sha,
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert rr_proc.returncode == 0, rr_proc.stdout + rr_proc.stderr
+        rr_data = json.loads(rr_proc.stdout)
+        assert rr_data["index"]["status"] == "complete"
+        assert rr_data["index"]["stage"] == "forecast"
+        assert rr_data["index"]["deployment_sha256"] == fx["deployment_sha"]
+        assert rr_data["index"]["authorization"]["sha256"] == fx["pred_auth_sha"]
+        assert set(rr_data["output_names"]) == set(v03_approvals.STAGE_OUTPUTS["forecast"])
+
+        official = read_canonical((out_dir / "v03-predictions.json").read_bytes())
+        sensitivity = read_canonical((out_dir / "v03-sensitivity.json").read_bytes())
+        control = read_canonical((out_dir / "v03-ldmatrix-control.json").read_bytes())
+        receipt = read_canonical((out_dir / "v03-prediction-toolchain-receipt.json").read_bytes())
+
+        # Verify IR store matches official archive index byte-for-byte with canonical_ir (no trailing LF).
+        verify_ir_store(out_dir, official["ir"])
+        ir_files = list((out_dir / "ir").iterdir())
+        assert ir_files and all(not p.read_bytes().endswith(b"\n") for p in ir_files)
+
+        # Verify toolchain receipt against all three authoritative expected SHAs.
+        receipt_identity = {
+            "revision": fx["tag_revision"],
+            "tag_object": fx["tag_object"],
+            "build": {"commit": fx["tag_revision"], "dirty": False, "result_class": "formal"},
+        }
+        v03_toolchain.verify_receipt(
+            receipt,
+            fx["expectation_raw"],
+            receipt_identity,
+            expected_authorization_sha256=fx["pred_auth_sha"],
+            expected_deployment_sha256=fx["deployment_sha"],
+            expected_core_wheel_sha256=fx["core_wheel_sha"],
+        )
+
+        # Verify produced archive bundle passes shared archive content invariants.
+        from validation.v03_coverage import freeze_coverage
+
+        archives = {"official": official, "sensitivity": sensitivity, "control/ldmatrix": control}
+        freeze_meta = {
+            "revision": fx["tag_revision"],
+            "tag_object": fx["tag_object"],
+            "build": receipt_identity["build"],
+            "score_code_commit": fx["score_code_commit"],
+            "profiles": official["profiles"],
+            "fits": official["fits"],
+            "forecast_coverage": freeze_coverage(archives),
+        }
+        v03_archives.verify_archive_bundle(
+            archives,
+            freeze_meta,
+            fx["inputs"],
+            fx["release_doc"]["inputs"],
+            {"ldmatrix"},
+        )
+
+        # Verify #86 dispositions across official forecasts.
+        gb10_gemm = official["forecasts"]["gb10-gemm"]["gb10-gemm-case0"]["warm"]
+        assert gb10_gemm["core"]["cfg_ok"]["status"] == "ok"
+        assert gb10_gemm["roofline_wave"]["cfg_ok"]["status"] == "ok"
+        assert gb10_gemm["neusight_style"]["cfg_ok"]["status"] == "ok"
+        assert gb10_gemm["core"]["cfg_compile_fail"]["status"] == "failed"
+        assert gb10_gemm["core"]["cfg_compile_fail"]["stage"] == "capture_aot"
+        assert gb10_gemm["core"]["cfg_over_limit"]["status"] == "unsupported"
+
+        # Re-entry on an already-published root is blocked at marker without altering any output.
+        re_proc = subprocess.run(
+            [
+                fx["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx["entry"]),
+                "--deployment",
+                str(fx["deployment_path"]),
+            ],
+            env=fx["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert re_proc.returncode == 1
+        assert re_proc.stdout == ""
+        assert re_proc.stderr == "Formal forecast failed: marker\n"
+        assert (out_dir / "v03-forecast-run.json").read_bytes() == index_raw
+
+
+def test_formal_forecast_part3_frontend_errors_exact_4_tuple_and_verbatim_reason():
+    """Exact 4-tuple FRONTEND_ERRORS become per-config frozen_frontend (verbatim #86); OSError/FileNotFoundError/OutOfResources abort run."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from validation.v03_artifacts import read_canonical
+
+    raw_reason = "/private/secret/path/kernel.py: synthetic frontend failure"
+    with tempfile.TemporaryDirectory(prefix="v03-fc-p3-fe-") as temp:
+        base = Path(temp)
+
+        # Positive: all 4 registered FRONTEND_ERRORS become per-config frozen_frontend with verbatim #86 reason.
+        extra_cfgs = [
+            {
+                "config_id": f"cfg_{name.lower()}",
+                "tile": [bm, 64, 32],
+                "group_m": 1,
+                "num_warps": 4,
+                "num_stages": 2,
+            }
+            for bm, name in (
+                (101, "CompilationError"),
+                (102, "PTXASError"),
+                (103, "ValueError"),
+                (104, "RuntimeError"),
+            )
+        ]
+        hook = {
+            "errors_by_bm": {
+                "101": ["CompilationError", raw_reason],
+                "102": ["PTXASError", raw_reason],
+                "103": ["ValueError", raw_reason],
+                "104": ["RuntimeError", raw_reason],
+            }
+        }
+        fx_ok = _build_formal_forecast_env(
+            base / "four_tuple", extra_gemm_configs=extra_cfgs, synth_hook=hook
+        )
+        proc = subprocess.run(
+            [
+                fx_ok["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_ok["entry"]),
+                "--deployment",
+                str(fx_ok["deployment_path"]),
+            ],
+            env=fx_ok["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout == ""
+        assert proc.stderr == ""
+        official = read_canonical((fx_ok["out_dir"] / "v03-predictions.json").read_bytes())
+        for name in ("compilationerror", "ptxaserror", "valueerror", "runtimeerror"):
+            cfg_id = f"cfg_{name}"
+            row = official["forecasts"]["gb10-gemm"]["gb10-gemm-case0"]["warm"]["core"][cfg_id]
+            assert row["status"] == "failed"
+            assert row["stage"] == "frozen_frontend"
+            # #86 verbatim reason preserved (not rewritten by public_reason).
+            assert row["reason"] == raw_reason
+
+        # Negative: FileNotFoundError, OSError, and OutOfResources are NOT in FRONTEND_ERRORS -> run-level abort.
+        for exc_name in ("FileNotFoundError", "OSError", "OutOfResources"):
+            fx_abort = _build_formal_forecast_env(
+                base / f"abort_{exc_name}",
+                extra_gemm_configs=[
+                    {
+                        "config_id": "cfg_abort",
+                        "tile": [201, 64, 32],
+                        "group_m": 1,
+                        "num_warps": 4,
+                        "num_stages": 2,
+                    }
+                ],
+                synth_hook={"errors_by_bm": {"201": [exc_name, f"run-level {exc_name}"]}},
+            )
+            p_abort = subprocess.run(
+                [
+                    fx_abort["interpreter"],
+                    "-I",
+                    "-S",
+                    "-B",
+                    str(fx_abort["entry"]),
+                    "--deployment",
+                    str(fx_abort["deployment_path"]),
+                ],
+                env=fx_abort["env"],
+                capture_output=True,
+                text=True,
+            )
+            assert p_abort.returncode == 1, (exc_name, p_abort.stdout, p_abort.stderr)
+            assert p_abort.stdout == ""
+            assert p_abort.stderr == "Formal forecast failed: forecast_compute\n"
+            assert (
+                fx_abort["out_dir"] / f".v03-forecast-{fx_abort['pred_auth_sha']}.started.json"
+            ).is_file()
+            assert not (fx_abort["out_dir"] / "v03-predictions.json").exists()
+            assert not (fx_abort["out_dir"] / "v03-forecast-run.json").exists()
+
+
+def test_formal_forecast_part3_post_marker_failures():
+    """Post-marker failures map to fixed rules, retain marker, and publish no completion index."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory(prefix="v03-fc-p3-neg-") as temp:
+        base = Path(temp)
+
+        # 1. Tampered AOT case file bytes -> aot_input, marker retained, zero fixed outputs, no index.
+        fx_aot_sha = _build_formal_forecast_env(base / "aot_sha")
+        aot_target = Path(fx_aot_sha["aot_case_files"][0])
+        aot_target.write_bytes(aot_target.read_bytes() + b" ")
+        p1 = subprocess.run(
+            [
+                fx_aot_sha["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_aot_sha["entry"]),
+                "--deployment",
+                str(fx_aot_sha["deployment_path"]),
+            ],
+            env=fx_aot_sha["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p1.returncode == 1
+        assert p1.stdout == ""
+        assert p1.stderr == "Formal forecast failed: aot_input\n"
+        assert (
+            fx_aot_sha["out_dir"] / f".v03-forecast-{fx_aot_sha['pred_auth_sha']}.started.json"
+        ).is_file()
+        assert not (fx_aot_sha["out_dir"] / "v03-predictions.json").exists()
+        assert not (fx_aot_sha["out_dir"] / "v03-forecast-run.json").exists()
+
+        # 2. Symlink AOT case file pointing to identical bytes -> refused by no-follow read_bound_aot_case (aot_input).
+        fx_aot_sym = _build_formal_forecast_env(base / "aot_sym")
+        sym_target = Path(fx_aot_sym["aot_case_files"][0])
+        real_copy = base / "aot_sym" / "real_aot_copy.json"
+        real_copy.write_bytes(sym_target.read_bytes())
+        sym_target.unlink()
+        sym_target.symlink_to(real_copy)
+        p2 = subprocess.run(
+            [
+                fx_aot_sym["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_aot_sym["entry"]),
+                "--deployment",
+                str(fx_aot_sym["deployment_path"]),
+            ],
+            env=fx_aot_sym["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p2.returncode == 1
+        assert p2.stdout == ""
+        assert p2.stderr == "Formal forecast failed: aot_input\n"
+        assert (
+            fx_aot_sym["out_dir"] / f".v03-forecast-{fx_aot_sym['pred_auth_sha']}.started.json"
+        ).is_file()
+        assert not (fx_aot_sym["out_dir"] / "v03-forecast-run.json").exists()
+
+        # 3. Mid-run wheel mutation before second boundary check -> toolchain_after, zero outputs, no index.
+        mut_dir = base / "mid_mut"
+        fx_mut = _build_formal_forecast_env(
+            mut_dir,
+            synth_hook={"mutate_file": str(mut_dir / "wheels/numpy-root/numpy/__init__.py")},
+        )
+        p3 = subprocess.run(
+            [
+                fx_mut["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_mut["entry"]),
+                "--deployment",
+                str(fx_mut["deployment_path"]),
+            ],
+            env=fx_mut["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p3.returncode == 1
+        assert p3.stdout == ""
+        assert p3.stderr == "Formal forecast failed: toolchain_after\n"
+        assert (
+            fx_mut["out_dir"] / f".v03-forecast-{fx_mut['pred_auth_sha']}.started.json"
+        ).is_file()
+        assert not (fx_mut["out_dir"] / "ir").exists()
+        assert not (fx_mut["out_dir"] / "v03-predictions.json").exists()
+        assert not (fx_mut["out_dir"] / "v03-forecast-run.json").exists()
+
+        # 4. Pre-existing ir/ injected post-marker before publication -> publication refusal (never reuses ir/).
+        ir_dir = base / "ir_race"
+        fx_ir = _build_formal_forecast_env(
+            ir_dir,
+            synth_hook={"mkdir_path": str(ir_dir / "public_out/ir")},
+        )
+        p4 = subprocess.run(
+            [
+                fx_ir["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_ir["entry"]),
+                "--deployment",
+                str(fx_ir["deployment_path"]),
+            ],
+            env=fx_ir["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p4.returncode == 1
+        assert p4.stdout == ""
+        assert p4.stderr == "Formal forecast failed: publication\n"
+        assert (fx_ir["out_dir"] / f".v03-forecast-{fx_ir['pred_auth_sha']}.started.json").is_file()
+        assert not (fx_ir["out_dir"] / "v03-predictions.json").exists()
+        assert not (fx_ir["out_dir"] / "v03-forecast-run.json").exists()
+
+        # 5. Tampered fit bundle after pre-marker check -> forecast_compute (caught by load_post_marker_fits), no index.
+        fx_fit_bad = _build_formal_forecast_env(base / "fit_bad")
+        (fx_fit_bad["out_dir"] / "v03-fit-bundle.json").write_bytes(b"{}\n")
+        p5 = subprocess.run(
+            [
+                fx_fit_bad["interpreter"],
+                "-I",
+                "-S",
+                "-B",
+                str(fx_fit_bad["entry"]),
+                "--deployment",
+                str(fx_fit_bad["deployment_path"]),
+            ],
+            env=fx_fit_bad["env"],
+            capture_output=True,
+            text=True,
+        )
+        assert p5.returncode == 1
+        assert p5.stdout == ""
+        assert p5.stderr == "Formal forecast failed: forecast_compute\n"
+        assert (
+            fx_fit_bad["out_dir"] / f".v03-forecast-{fx_fit_bad['pred_auth_sha']}.started.json"
+        ).is_file()
+        assert not (fx_fit_bad["out_dir"] / "v03-predictions.json").exists()
+        assert not (fx_fit_bad["out_dir"] / "v03-forecast-run.json").exists()

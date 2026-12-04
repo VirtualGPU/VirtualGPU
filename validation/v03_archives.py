@@ -103,26 +103,8 @@ def check_archive_identity(role, archive, freeze, manifest_inputs):
     require_formal_build(archive.get("build"), freeze["revision"], f"{role} archive")
 
 
-def verify_archives(root, freeze, inputs, manifest_inputs, control_ids):
-    if set(freeze["controls"]) != control_ids:
-        raise ValueError("The freeze must provide exactly the approved control archives")
-    controls = {f"control/{name}": freeze["controls"][name] for name in sorted(control_ids)}
-    if "toolchain" not in freeze:
-        raise ValueError("The freeze has no prediction toolchain receipt")
-    archives = load_archives(
-        root,
-        {
-            "official": freeze["predictions"],
-            "sensitivity": freeze["sensitivity"],
-            **controls,
-            "toolchain": freeze["toolchain"],
-        },
-    )
-    try:
-        expectation = git("show", f"{freeze['revision']}:{EXPECTATION}")
-    except CalledProcessError as error:
-        raise ValueError("The tag has no prediction toolchain expectation") from error
-    verify_receipt(archives.pop("toolchain"), expectation, freeze)
+def verify_archive_bundle(archives, freeze, inputs, manifest_inputs, control_ids):
+    """Verify archive identities, coverage, IR bindings, shared failures, and controls."""
     for role, archive in archives.items():
         check_archive_identity(role, archive, freeze, manifest_inputs)
 
@@ -175,6 +157,54 @@ def verify_archives(root, freeze, inputs, manifest_inputs, control_ids):
                     raise ValueError("The corrected control must use the official core forecasts")
     if freeze.get("forecast_coverage") != freeze_coverage(archives):
         raise ValueError("Forecast coverage receipt differs from the frozen archives")
+
+
+def verify_archives(
+    root,
+    freeze,
+    inputs,
+    manifest_inputs,
+    control_ids,
+    *,
+    expected_authorization_sha256,
+    expected_deployment_sha256,
+    expected_core_wheel_sha256,
+):
+    if set(freeze["controls"]) != control_ids:
+        raise ValueError("The freeze must provide exactly the approved control archives")
+    controls = {f"control/{name}": freeze["controls"][name] for name in sorted(control_ids)}
+    if "toolchain" not in freeze:
+        raise ValueError("The freeze has no prediction toolchain receipt")
+    for label, digest in (
+        ("Toolchain receipt authorization", expected_authorization_sha256),
+        ("Toolchain receipt deployment", expected_deployment_sha256),
+        ("Toolchain receipt core wheel", expected_core_wheel_sha256),
+    ):
+        require_digest(digest, label)
+    archives = load_archives(
+        root,
+        {
+            "official": freeze["predictions"],
+            "sensitivity": freeze["sensitivity"],
+            **controls,
+            "toolchain": freeze["toolchain"],
+        },
+    )
+    try:
+        expectation = git("show", f"{freeze['revision']}:{EXPECTATION}")
+    except CalledProcessError as error:
+        raise ValueError("The tag has no prediction toolchain expectation") from error
+    verify_receipt(
+        archives.pop("toolchain"),
+        expectation,
+        freeze,
+        expected_authorization_sha256=expected_authorization_sha256,
+        expected_deployment_sha256=expected_deployment_sha256,
+        expected_core_wheel_sha256=expected_core_wheel_sha256,
+    )
+    verify_archive_bundle(archives, freeze, inputs, manifest_inputs, control_ids)
+    official = archives["official"]
+    revision = freeze["revision"]
     if "near_l2" not in freeze:
         raise ValueError("The freeze has no independent near-L2 artifact")
     sources = diagnostic_source_digests(
