@@ -1,14 +1,106 @@
 """Formal v0.3 forecast entry: verified inputs in, write-once outputs out."""
 
+import argparse
+import hashlib
+import importlib.machinery
 import os
+import platform
+import re
 import stat
+import sys
+import sysconfig
+import typing as _STDLIB_TYPING
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
-from validation.holdout import sha256
-from validation.v02_score import require_digest
-from validation.v03_artifacts import strict_json, sync_directory
-from validation.v03_ldmatrix import canonical_ir
+_STDLIB_TYPING_REFS = (
+    _STDLIB_TYPING,
+    getattr(_STDLIB_TYPING, "io", None),
+    getattr(_STDLIB_TYPING, "re", None),
+)
+
+if __name__ != "__main__":
+    from validation.holdout import sha256
+    from validation.v02_score import require_digest
+    from validation.v03_artifacts import strict_json, sync_directory
+    from validation.v03_ldmatrix import canonical_ir
 
 IR_DIRECTORY = "ir"
+_ENTRY_RELATIVE_PATH = "validation/v03_forecast.py"
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_NAME_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._+-]*")
+_FORBIDDEN_PRE_AUTH_MODULES = frozenset({"numpy", "torch", "triton", "virtualgpu"})
+_PRE_AUTH_ALLOWED_REPO_MODULES = frozenset(
+    {
+        "validation",
+        "validation.holdout",
+        "validation.v03_approvals",
+        "validation.v03_artifacts",
+        "validation.v03_score_code",
+    }
+)
+_FIT_ENVIRONMENT_KEYS = frozenset(
+    {
+        "python",
+        "git",
+        "numpy",
+        "libraries",
+        "openblas_version",
+        "threads",
+        "dependency_wheels",
+    }
+)
+_FORECAST_PROFILES = {
+    "gb10": "profiles/gb10-0.23.0.json",
+    "rtx4070": "validation/v03-prediction-profiles/rtx4070-carry-over.json",
+}
+
+FORECAST_POST_MARKER_RULES = frozenset(
+    {
+        "aot_input",
+        "forecast_compute",
+        "toolchain_after",
+        "archive_validation",
+        "publication",
+        "unexpected",
+    }
+)
+FORECAST_FAILURE_RULES = FORECAST_POST_MARKER_RULES | frozenset(
+    {
+        "usage",
+        "bootstrap",
+        "authority",
+        "deployment",
+        "environment_before",
+        "prerequisites",
+        "marker",
+        "cleanup",
+        "interrupted",
+    }
+)
+
+
+class ForecastRuleError(ValueError):
+    """Fixed public failure rule for the formal forecast entry; never quotes paths or input."""
+
+    def __init__(self, rule):
+        if rule not in FORECAST_FAILURE_RULES:
+            rule = "unexpected"
+        super().__init__(f"Formal forecast failed: {rule}")
+        self.rule = rule
+
+
+def _step(rule, fn):
+    """Map ordinary errors and SystemExit to fixed ForecastRuleError; propagate KeyboardInterrupt."""
+    try:
+        return fn()
+    except ForecastRuleError:
+        raise
+    except (Exception, SystemExit):
+        raise ForecastRuleError(rule) from None
 
 
 def store_ir(root, bodies):
@@ -82,3 +174,568 @@ def verify_ir_store(root, official_ir):
                 raise ValueError(f"Stored official IR differs from its digest: {digest}")
     finally:
         os.close(directory)
+
+
+# --- Bootstrap, DECISIONS-33 shadowing refusal, and pre-authorization isolation ---
+
+
+def _actual_standard_library():
+    stdlib = sysconfig.get_path("stdlib")
+    platstdlib = sysconfig.get_path("platstdlib")
+    if not isinstance(stdlib, str) or not isinstance(platstdlib, str):
+        raise ValueError("Interpreter did not report standard library paths")
+    derived = []
+    for item in (stdlib, platstdlib, f"{platstdlib}/lib-dynload"):
+        if item not in derived:
+            derived.append(item)
+    return derived
+
+
+def _derive_checkout(entry_file):
+    if not isinstance(entry_file, str) or not os.path.isabs(entry_file):
+        raise ValueError("Forecast entry must be launched by an absolute file path")
+    path = Path(entry_file)
+    if path.name != "v03_forecast.py" or path.parent.name != "validation":
+        raise ValueError("Forecast entry must run from validation/v03_forecast.py")
+    return str(path.parent.parent)
+
+
+def reject_validation_shadowing(checkout):
+    """DECISIONS-33: refuse validation package shadowing via lstat before sys.path append."""
+    checkout_stat = os.lstat(checkout)
+    if not stat.S_ISDIR(checkout_stat.st_mode):
+        raise ValueError("Checkout root must be a real directory")
+    validation_dir = os.path.join(checkout, "validation")
+    validation_stat = os.lstat(validation_dir)
+    if not stat.S_ISDIR(validation_stat.st_mode):
+        raise ValueError("Checkout validation directory must be a real directory")
+    for suffix in importlib.machinery.all_suffixes():
+        for candidate in (
+            os.path.join(checkout, f"validation{suffix}"),
+            os.path.join(validation_dir, f"__init__{suffix}"),
+        ):
+            try:
+                os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            raise ValueError("Checkout contains a validation package shadowing entry")
+
+
+def _verify_real_directory(path):
+    from validation.v03_artifacts import Releases as _Releases
+    from validation.v03_artifacts import open_directory as _open_directory
+    from validation.v03_artifacts import private_path as _private_path
+
+    if not _private_path(path):
+        raise ValueError("Directory path is not written canonically")
+    with _Releases(lambda: ValueError("Directory descriptor could not be closed")) as held:
+        held.acquire(_open_directory, path)
+
+
+def _require_pre_auth_isolation(checkout, modules):
+    """Ensure no third-party or unapproved repository modules loaded before authorization."""
+    for name, module in list(modules.items()):
+        top = name.partition(".")[0]
+        if top in _FORBIDDEN_PRE_AUTH_MODULES:
+            raise ValueError(f"Forbidden module loaded before authorization: {name}")
+        origin = getattr(module, "__file__", None)
+        if not isinstance(origin, str):
+            continue
+        if origin == checkout or origin.startswith(checkout + "/"):
+            if name == "__main__":
+                if origin != f"{checkout}/{_ENTRY_RELATIVE_PATH}":
+                    raise ValueError("Entry __main__ file differs from the forecast script")
+                continue
+            if name not in _PRE_AUTH_ALLOWED_REPO_MODULES:
+                raise ValueError(
+                    f"Unexpected repository module loaded before authorization: {name}"
+                )
+
+
+def _repo_relative_path(value):
+    if type(value) is not str or not value or value.startswith("/"):
+        return False
+    parts = value.split("/")
+    return all(_NAME_RE.fullmatch(part) is not None and part not in (".", "..") for part in parts)
+
+
+def _enumerate_checkout_python_paths(checkout):
+    candidates = set()
+    root = Path(checkout)
+    for base in (root / "validation", root / "python" / "virtualgpu"):
+        if not base.is_dir():
+            continue
+        for item in base.rglob("*.py"):
+            if item.is_symlink() or not item.is_file():
+                continue
+            rel = item.relative_to(root).as_posix()
+            if _repo_relative_path(rel):
+                candidates.add(rel)
+    return sorted(candidates)
+
+
+def _require_legacy_utc_timestamp(value, label):
+    if not isinstance(value, str):
+        raise ValueError(f"{label}: expected a UTC timestamp")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{label}: expected a UTC timestamp") from None
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(f"{label}: expected a UTC timestamp")
+
+
+def _verify_reviewed_score_code(history, revision, release_raw, score_approval_raw):
+    """Verify registered score-approval history chain and unchanged SCORE_CODE via strict Git."""
+    from validation.v03_artifacts import strict_json as _strict_json
+    from validation.v03_score_code import SCORE_CODE as _SCORE_CODE
+
+    release = _strict_json(release_raw)
+    if type(release) is not dict or release.get("status") != "released":
+        raise ValueError("Manifest release status mismatch")
+    _require_legacy_utc_timestamp(release.get("timestamp_utc"), "Manifest release")
+    release_code_commit = release.get("code_commit")
+    if type(release_code_commit) is not str or _COMMIT_RE.fullmatch(release_code_commit) is None:
+        raise ValueError("Manifest release lacks a valid code_commit")
+
+    score_approval = _strict_json(score_approval_raw)
+    if type(score_approval) is not dict or score_approval.get("status") != "score_approved":
+        raise ValueError("Score approval status mismatch")
+    _require_legacy_utc_timestamp(score_approval.get("timestamp_utc"), "Score approval")
+    if "fits" in score_approval:
+        raise ValueError("Score approval precedes the fit output and cannot bind it")
+    if score_approval.get("release_sha256") != hashlib.sha256(release_raw).hexdigest():
+        raise ValueError("Score approval release_sha256 differs from manifest release")
+    if score_approval.get("control_ids") != ["ldmatrix"]:
+        raise ValueError("Score approval must identify exactly the registered controls")
+
+    score_commit = score_approval.get("score_code_commit")
+    if type(score_commit) is not str or _COMMIT_RE.fullmatch(score_commit) is None:
+        raise ValueError("Score approval lacks a valid score_code_commit")
+
+    plan_commit = history.introduction("validation/v03-manifest-release.json")
+    approved_at = history.introduction("validation/v03-score-approval.json")
+    if not history.reaches(plan_commit, release_code_commit):
+        raise ValueError("Manifest release code_commit is not an ancestor of the plan commit")
+    history.require_before(plan_commit, approved_at, "Score approval")
+    if not history.reaches(score_commit, release_code_commit):
+        raise ValueError("score_code_commit must descend from release code_commit")
+    history.require_before(score_commit, approved_at, "Score approval")
+    if not history.reaches(revision, approved_at):
+        raise ValueError("Score approval commit is not an ancestor of the tagged revision")
+    if not history.reaches(revision, score_commit):
+        raise ValueError("score_code_commit is not an ancestor of the tagged revision")
+
+    for path in _SCORE_CODE:
+        if history.entry(score_commit, path) != history.entry(revision, path):
+            raise ValueError(f"Reviewed code differs between score_code_commit and tag: {path}")
+    return score_commit
+
+
+def _collect_forecast_tag_inputs(history, tag_object, revision, checkout):
+    """Read required tagged blobs and verify score-code review chain through strict Git."""
+    from validation.v03_score_code import SCORE_CODE as _SCORE_CODE
+
+    release_raw = history.blob(history.pin, "validation/v03-manifest-release.json")
+    score_approval_raw = history.blob(revision, "validation/v03-score-approval.json")
+    verified_score_commit = _verify_reviewed_score_code(
+        history, revision, release_raw, score_approval_raw
+    )
+    fit_environment_raw = history.blob(revision, "validation/v03-fit-environment.json")
+    input_blobs = {
+        "gemm": history.blob(revision, "validation/v03-gemm-holdout.json"),
+        "attention": history.blob(revision, "validation/v03-attention-holdout.json"),
+        "aot": history.blob(revision, "validation/v03-holdout-aot-audit.json"),
+        "history": history.blob(revision, "validation/v03-holdout-history.json"),
+    }
+    profile_blobs = {
+        device: history.blob(revision, rel_path) for device, rel_path in _FORECAST_PROFILES.items()
+    }
+    tag_blobs = {}
+    for rel in sorted(set(_SCORE_CODE) | set(_enumerate_checkout_python_paths(checkout))):
+        if history.entry(revision, rel) is not None:
+            tag_blobs[rel] = history.blob(revision, rel)
+    return {
+        "release_raw": release_raw,
+        "score_approval_raw": score_approval_raw,
+        "verified_score_commit": verified_score_commit,
+        "fit_environment_raw": fit_environment_raw,
+        "input_blobs": input_blobs,
+        "profile_blobs": profile_blobs,
+        "tag_blobs": tag_blobs,
+    }
+
+
+# --- Cross-expectation bindings (SCHEMAS-v10 §9 lines 1541-1544 & §10 lines 2200-2201) ---
+
+
+def verify_forecast_fit_cross_bindings(
+    prediction_expectation, fit_expectation_raw, expected_fit_expectation_sha256
+):
+    """Verify the three SCHEMAS-v10 cross-bindings between prediction and fitting expectations.
+
+    1. §9 (1541-1544): interpreter native role SHA == fit_environment.python.executable_sha256.
+    2. §9 (1541-1544): NumPy wheel archive SHA == fit_environment.numpy.wheel_sha256.
+    3. §10 (2200-2201): prediction_expectation.git == fit_environment.git (/usr/bin/git + SHA).
+    """
+    from validation.v03_artifacts import read_canonical as _read_canonical
+
+    if (
+        type(expected_fit_expectation_sha256) is not str
+        or _DIGEST_RE.fullmatch(expected_fit_expectation_sha256) is None
+    ):
+        raise ValueError("Fit environment expectation digest is invalid")
+    if (
+        not isinstance(fit_expectation_raw, (bytes, bytearray))
+        or hashlib.sha256(fit_expectation_raw).hexdigest() != expected_fit_expectation_sha256
+    ):
+        raise ValueError("Tagged fit environment expectation digest differs from matrix authority")
+    fit_record = _read_canonical(fit_expectation_raw)
+    if type(fit_record) is not dict or set(fit_record) != _FIT_ENVIRONMENT_KEYS:
+        raise ValueError("Tagged fit environment expectation has unexpected keys")
+
+    fit_python = fit_record["python"]
+    fit_git = fit_record["git"]
+    fit_numpy = fit_record["numpy"]
+    if (
+        type(fit_python) is not dict
+        or set(fit_python) != {"implementation", "version", "executable_sha256"}
+        or type(fit_python["executable_sha256"]) is not str
+        or _DIGEST_RE.fullmatch(fit_python["executable_sha256"]) is None
+    ):
+        raise ValueError("Tagged fit environment python pin is invalid")
+    if (
+        type(fit_git) is not dict
+        or set(fit_git) != {"executable", "sha256"}
+        or fit_git["executable"] != "/usr/bin/git"
+        or type(fit_git["sha256"]) is not str
+        or _DIGEST_RE.fullmatch(fit_git["sha256"]) is None
+    ):
+        raise ValueError("Tagged fit environment git pin is invalid")
+    if (
+        type(fit_numpy) is not dict
+        or set(fit_numpy) != {"version", "wheel_sha256"}
+        or type(fit_numpy["wheel_sha256"]) is not str
+        or _DIGEST_RE.fullmatch(fit_numpy["wheel_sha256"]) is None
+    ):
+        raise ValueError("Tagged fit environment numpy pin is invalid")
+
+    pred_interp_sha = next(
+        (
+            row["sha256"]
+            for row in prediction_expectation["native_files"]
+            if row["role"] == "interpreter"
+        ),
+        None,
+    )
+    if pred_interp_sha != fit_python["executable_sha256"]:
+        raise ValueError("Prediction toolchain interpreter SHA differs from fitting expectation")
+
+    numpy_rows = [row for row in prediction_expectation["wheels"] if row["distribution"] == "numpy"]
+    if len(numpy_rows) != 1 or numpy_rows[0]["sha256"] != fit_numpy["wheel_sha256"]:
+        raise ValueError("Prediction toolchain NumPy archive SHA differs from fitting expectation")
+
+    if prediction_expectation["git"] != fit_git:
+        raise ValueError("Prediction toolchain Git pin differs from fitting expectation")
+
+    return fit_record
+
+
+def _resolve_runtime_assemblers(triton_mod, find_bundled_ptxas_fn):
+    """Resolve both Triton-selected and compiler-bundled ptxas paths for sm_89 and sm_121."""
+    from validation.v03_ptxas import TARGETS as _PTXAS_TARGETS
+
+    triton_file = getattr(triton_mod, "__file__", None)
+    if type(triton_file) is not str:
+        raise ValueError("Loaded triton module lacks a file path")
+    bin_dir = Path(triton_file).parent / "backends" / "nvidia" / "bin"
+    nvidia_knobs = getattr(getattr(triton_mod, "knobs", None), "nvidia", None)
+
+    resolved = {}
+    for target, (basename, _) in _PTXAS_TARGETS.items():
+        arch_num = int(target.removeprefix("sm_"))
+        knob_attr = "ptxas_blackwell" if arch_num >= 100 else "ptxas"
+        knob_override = getattr(nvidia_knobs, knob_attr, None) if nvidia_knobs is not None else None
+        triton_path = Path(knob_override) if knob_override else (bin_dir / basename)
+        _, bundled_path = find_bundled_ptxas_fn(arch_num)
+        resolved[target] = (triton_path, Path(bundled_path))
+    return resolved
+
+
+def _default_load_runtime_modules(toolchain, revision):
+    """Import approved wheel modules after sys.path is configured and verify _core build identity."""
+    import numpy  # noqa: F401
+    import triton
+    from virtualgpu import _core as loaded_core
+    from virtualgpu.frontend.compiler import find_bundled_ptxas
+
+    from validation.v03_toolchain import CORE_MODULE, formal_build
+
+    core_member = dict(toolchain.core["modules"])[CORE_MODULE]
+    expected_core_file = str(Path(toolchain.core["root"]) / core_member)
+    if getattr(loaded_core, "__file__", None) != expected_core_file:
+        raise ValueError("Loaded virtualgpu._core file differs from verified core wheel")
+    build_info = getattr(loaded_core, "build_info", None)
+    if not callable(build_info):
+        raise ValueError("Loaded virtualgpu._core lacks callable build_info()")
+    formal_build(build_info(), revision)
+    assemblers = _resolve_runtime_assemblers(triton, find_bundled_ptxas)
+    return loaded_core, assemblers
+
+
+@dataclass(frozen=True)
+class PreparedForecast:
+    """Verified pre-marker state produced by Part 1 (bootstrap -> auth -> deployment -> env_before)."""
+
+    checkout: str
+    default_sys_path: tuple
+    actual_stdlib: tuple
+    authority: object
+    deployment: dict
+    expectation: dict
+    fit_expectation: dict
+    toolchain: object
+    loaded_core: object
+    core_sha256: str
+    before_stamps: tuple
+    observe_boundary: object
+    tool_outputs: list
+
+
+def prepare_formal_forecast(deployment_path, *, entry_file=__file__, load_runtime_modules=None):
+    """Execute forecast entry Part 1: bootstrap, strict Git authority, deployment, and env_before."""
+
+    # 1. Bootstrap under -I -S -B: derive checkout, enforce DECISIONS-33 before sys.path append.
+    def _bootstrap():
+        if not (
+            sys.flags.isolated == 1
+            and sys.flags.no_site == 1
+            and sys.flags.dont_write_bytecode == 1
+        ):
+            raise ValueError("Formal forecast requires python -I -S -B")
+        checkout = _derive_checkout(entry_file)
+        default_sys_path = list(sys.path)
+        if checkout in default_sys_path:
+            raise ValueError("Checkout root must not appear in default sys.path before bootstrap")
+        reject_validation_shadowing(checkout)
+        sys.path.append(checkout)
+        from validation import v03_approvals, v03_artifacts
+
+        if not v03_artifacts.private_path(checkout):
+            raise ValueError("Checkout path is not written canonically")
+        _verify_real_directory(checkout)
+        v03_approvals.read_checkout_file(checkout, _ENTRY_RELATIVE_PATH)
+        actual_stdlib = _actual_standard_library()
+        v03_approvals.require_standard_zip(default_sys_path, actual_stdlib[0])
+        _require_pre_auth_isolation(checkout, sys.modules)
+        return checkout, default_sys_path, actual_stdlib, v03_approvals
+
+    checkout, default_sys_path, actual_stdlib, v03_approvals = _step("bootstrap", _bootstrap)
+
+    # 2. Strict Git authority verification (before touching deployment or any third-party module).
+    def _read_auth():
+        _require_pre_auth_isolation(checkout, sys.modules)
+        authority = v03_approvals.read_authority(
+            checkout,
+            "forecast",
+            reader=lambda history, tag_object, revision: _collect_forecast_tag_inputs(
+                history, tag_object, revision, checkout
+            ),
+        )
+        if type(authority) is not v03_approvals.Authority:
+            raise ValueError("Formal forecast requires a stage authority")
+        if authority.head != authority.revision or authority.status != b"":
+            raise ValueError("Formal forecast requires a clean checkout at the tagged revision")
+        _require_pre_auth_isolation(checkout, sys.modules)
+        return authority
+
+    authority = _step("authority", _read_auth)
+
+    # 3. Private forecast deployment verification (fixed filename, SHA match before using paths).
+    deployment = _step(
+        "deployment",
+        lambda: v03_approvals.load_deployment(
+            deployment_path, "forecast", authority.deployment_sha256, checkout
+        ),
+    )
+
+    # 4. Pre-marker toolchain, cross-bindings, full import_paths, wheel verification, and 1st observation.
+    def _verify_env_before():
+        from validation import v03_score_code, v03_toolchain
+
+        expectation = v03_toolchain.load_expectation(authority.expectation)
+        matrix_record, _ = authority.authorizations["matrix"]
+        fit_expectation = verify_forecast_fit_cross_bindings(
+            expectation,
+            authority.extra["fit_environment_raw"],
+            matrix_record["environment_expectation"]["sha256"],
+        )
+        toolchain = v03_toolchain.load_private_binding(
+            deployment["toolchain"],
+            expectation,
+            expected_checkout=checkout,
+            expected_revision=authority.revision,
+        )
+        # Complete all zero-I/O interpreter, startup, stdlib, and full import_paths checks
+        # BEFORE opening any wheel or mutating sys.path.
+        v03_toolchain.require_approved_x86_64_interpreter()
+        v03_toolchain.verify_startup(
+            sys.flags,
+            os.environ,
+            toolchain.environment,
+            list(toolchain.import_paths),
+            list(toolchain.import_paths),
+        )
+        v03_toolchain.verify_standard_library_roots(
+            {"roots": list(toolchain.standard_library)}, actual_stdlib
+        )
+        wheel_roots = [toolchain.core["root"], *(str(pin.root) for pin in toolchain.wheels)]
+        v03_toolchain.verify_import_paths(
+            list(toolchain.import_paths),
+            default_sys_path,
+            wheel_roots,
+            checkout,
+            actual_stdlib,
+            label="Forecast",
+        )
+        tag_blobs = authority.extra["tag_blobs"]
+        allowed_source_paths = set(v03_score_code.SCORE_CODE)
+        reviewed_rows = [
+            {"module": mod, "path": rel, "sha256": digest}
+            for mod, rel, digest in toolchain.reviewed_sources
+        ]
+        v03_toolchain.verify_reviewed_sources(
+            reviewed_rows, checkout, tag_blobs, allowed_source_paths
+        )
+
+        wheel_sha = authority.identity["build"]["wheel_sha256"]
+        # Verify all wheels (archives, tags, unpacked trees, forbidden packages, core tag blobs)
+        # BEFORE modifying sys.path or importing any wheel module.
+        v03_toolchain.verify_toolchain_wheels(
+            toolchain, expected_core_wheel_sha256=wheel_sha, tag_blobs=tag_blobs
+        )
+        v03_toolchain.verify_bootstrap_typing_refs(_STDLIB_TYPING_REFS)
+
+        # Configure exact approved sys.path and load approved wheel modules.
+        sys.path[:] = list(toolchain.import_paths)
+        loader = (
+            _default_load_runtime_modules if load_runtime_modules is None else load_runtime_modules
+        )
+        loaded_core, runtime_assemblers = loader(toolchain, authority.revision)
+
+        tool_outputs = []
+
+        def observe_boundary():
+            if list(sys.path) != list(toolchain.import_paths):
+                raise ValueError("Runtime sys.path differs from approved forecast import_paths")
+            v03_approvals.require_standard_zip(sys.path, actual_stdlib[0])
+            runtime = SimpleNamespace(
+                flags=sys.flags,
+                environment=dict(os.environ),
+                import_paths=list(sys.path),
+                modules=sys.modules,
+                implementation=platform.python_implementation().lower(),
+                version=platform.python_version(),
+                executable=sys.executable,
+                standard_library=list(_actual_standard_library()),
+                assemblers=runtime_assemblers,
+            )
+            return v03_toolchain.observe_boundary(
+                expectation,
+                toolchain,
+                runtime,
+                expected_core_wheel_sha256=wheel_sha,
+                tag_blobs=tag_blobs,
+                allowed_source_paths=allowed_source_paths,
+                entry_relative_path=_ENTRY_RELATIVE_PATH,
+                expected_typing_refs=_STDLIB_TYPING_REFS,
+                tool_outputs=tool_outputs,
+            )
+
+        before_stamps, core_sha256 = observe_boundary()
+        if core_sha256 != wheel_sha:
+            raise ValueError("Observed core wheel SHA-256 differs from approved build identity")
+        return PreparedForecast(
+            checkout=checkout,
+            default_sys_path=tuple(default_sys_path),
+            actual_stdlib=tuple(actual_stdlib),
+            authority=authority,
+            deployment=deployment,
+            expectation=expectation,
+            fit_expectation=fit_expectation,
+            toolchain=toolchain,
+            loaded_core=loaded_core,
+            core_sha256=core_sha256,
+            before_stamps=before_stamps,
+            observe_boundary=observe_boundary,
+            tool_outputs=tool_outputs,
+        )
+
+    return _step("environment_before", _verify_env_before)
+
+
+def run_formal_forecast(deployment_path, *, entry_file=__file__):
+    """Formal forecast entry runner (Part 1 prepares verified state; Parts 2-4 wire execution)."""
+    prepare_formal_forecast(deployment_path, entry_file=entry_file)
+    raise ForecastRuleError("prerequisites")
+
+
+class _SilentArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that never writes usage, program name, or details to stdout/stderr."""
+
+    def error(self, message):
+        raise ForecastRuleError("usage")
+
+    def exit(self, status=0, message=None):
+        raise ForecastRuleError("usage")
+
+    def print_usage(self, file=None):
+        pass
+
+    def print_help(self, file=None):
+        pass
+
+
+def main(argv=None):
+    """CLI entry point: emits only fixed public failure text to stderr, never tracebacks or payloads."""
+    parser = _SilentArgumentParser(add_help=False)
+    parser.add_argument("--deployment", required=True)
+    try:
+        args = parser.parse_args(argv)
+    except ForecastRuleError as error:
+        sys.stderr.write(f"{error}\n")
+        return 2
+    except (Exception, SystemExit):
+        sys.stderr.write("Formal forecast failed: usage\n")
+        return 2
+
+    try:
+        run_formal_forecast(args.deployment, entry_file=__file__)
+    except ForecastRuleError as error:
+        sys.stderr.write(f"{error}\n")
+        return 1
+    except (Exception, SystemExit):
+        sys.stderr.write("Formal forecast failed: unexpected\n")
+        return 1
+    except KeyboardInterrupt:
+        sys.stderr.write("Formal forecast failed: interrupted\n")
+        return 130
+    except BaseException:
+        sys.stderr.write("Formal forecast failed: interrupted\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        _exit_code = main()
+    except KeyboardInterrupt:
+        sys.stderr.write("Formal forecast failed: interrupted\n")
+        _exit_code = 130
+    except SystemExit:
+        sys.stderr.write("Formal forecast failed: unexpected\n")
+        _exit_code = 1
+    except BaseException:
+        sys.stderr.write("Formal forecast failed: interrupted\n")
+        _exit_code = 1
+    raise SystemExit(_exit_code)

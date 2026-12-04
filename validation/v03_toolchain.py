@@ -1321,6 +1321,68 @@ def _tree_stamps(pin):
     return tuple(sorted((str(path), _file_stamp(path.lstat())) for path in files))
 
 
+def verify_toolchain_wheels(toolchain, *, expected_core_wheel_sha256=None, tag_blobs=None):
+    """Verify all approved wheel archives, tags, unpacked trees, forbidden packages, and core tag blobs.
+
+    Runs 64-bit x86_64 interpreter gate and DECISIONS-29C path/root disjointness BEFORE opening any wheel.
+    Safe to call prior to mutating sys.path or importing any wheel module.
+    """
+    require_approved_x86_64_interpreter()
+    core = toolchain.core
+    wheel_archives = [core["archive"], *(str(pin.archive) for pin in toolchain.wheels)]
+    wheel_roots = [core["root"], *(str(pin.root) for pin in toolchain.wheels)]
+    check_wheel_path_and_root_disjointness(wheel_archives, wheel_roots)
+
+    core_raw = read_private_file(core["archive"])
+    digest = hashlib.sha256(core_raw).hexdigest()
+    if expected_core_wheel_sha256 is not None and digest != expected_core_wheel_sha256:
+        raise ValueError("Core wheel archive SHA-256 differs from approved identity")
+    core_pin = WheelPin(
+        Path(core["archive"]),
+        digest,
+        Path(core["root"]),
+        core["distribution"],
+        core["version"],
+        core["modules"],
+    )
+    pins = (*toolchain.wheels, core_pin)
+    roots = {}
+    for pin in pins:
+        raw = core_raw if pin is core_pin else read_private_file(str(pin.archive))
+        verify_wheel_interpreter_tag(raw)
+        members = pin.verify()
+        require_no_validation_package_members(
+            members, label="Approved core wheel" if pin is core_pin else "Approved wheel"
+        )
+        if pin is not core_pin:
+            for member in members:
+                top = PurePosixPath(member).parts[0]
+                if top == "virtualgpu" or top.startswith("virtualgpu."):
+                    raise ValueError(
+                        "Approved third-party wheel must not contain virtualgpu package"
+                    )
+                if top in ("sitecustomize", "usercustomize") or top.startswith(
+                    ("sitecustomize.", "usercustomize.")
+                ):
+                    raise ValueError(
+                        "Approved third-party wheel must not contain sitecustomize/usercustomize"
+                    )
+        elif tag_blobs is not None:
+            if "virtualgpu/__init__.py" not in members:
+                raise ValueError("Approved core wheel must include virtualgpu/__init__.py")
+            for member in sorted(members):
+                if PurePosixPath(member).parts[0] == "virtualgpu" and member.endswith(".py"):
+                    tag_key = f"python/{member}"
+                    if tag_key not in tag_blobs:
+                        raise ValueError(f"Missing tagged blob: {tag_key}")
+                    if members[member][0] != _encoded(hashlib.sha256(tag_blobs[tag_key]).digest()):
+                        raise ValueError(f"Wheel Python source differs from tagged {tag_key}")
+        roots[pin.root] = members
+    if len(roots) != len(pins):
+        raise ValueError("Wheel roots overlap")
+    return pins, roots, digest
+
+
 def observe_boundary(
     expectation,
     toolchain,
@@ -1357,62 +1419,11 @@ def observe_boundary(
             _real_directory(directory)
 
     def wheels():
-        require_approved_x86_64_interpreter()
-        core = toolchain.core
-        wheel_archives = [core["archive"], *(str(pin.archive) for pin in toolchain.wheels)]
-        wheel_roots = [core["root"], *(str(pin.root) for pin in toolchain.wheels)]
-        check_wheel_path_and_root_disjointness(wheel_archives, wheel_roots)
-
-        core_raw = read_private_file(core["archive"])
-        digest = hashlib.sha256(core_raw).hexdigest()
-        if expected_core_wheel_sha256 is not None and digest != expected_core_wheel_sha256:
-            raise ValueError("Core wheel archive SHA-256 differs from approved identity")
-        core_pin = WheelPin(
-            Path(core["archive"]),
-            digest,
-            Path(core["root"]),
-            core["distribution"],
-            core["version"],
-            core["modules"],
+        return verify_toolchain_wheels(
+            toolchain,
+            expected_core_wheel_sha256=expected_core_wheel_sha256,
+            tag_blobs=tag_blobs,
         )
-        pins = (*toolchain.wheels, core_pin)
-        roots = {}
-        for pin in pins:
-            raw = core_raw if pin is core_pin else read_private_file(str(pin.archive))
-            verify_wheel_interpreter_tag(raw)
-            members = pin.verify()
-            require_no_validation_package_members(
-                members, label="Approved core wheel" if pin is core_pin else "Approved wheel"
-            )
-            if pin is not core_pin:
-                for member in members:
-                    top = PurePosixPath(member).parts[0]
-                    if top == "virtualgpu" or top.startswith("virtualgpu."):
-                        raise ValueError(
-                            "Approved third-party wheel must not contain virtualgpu package"
-                        )
-                    if top in ("sitecustomize", "usercustomize") or top.startswith(
-                        ("sitecustomize.", "usercustomize.")
-                    ):
-                        raise ValueError(
-                            "Approved third-party wheel must not contain sitecustomize/usercustomize"
-                        )
-            elif tag_blobs is not None:
-                if "virtualgpu/__init__.py" not in members:
-                    raise ValueError("Approved core wheel must include virtualgpu/__init__.py")
-                for member in sorted(members):
-                    if PurePosixPath(member).parts[0] == "virtualgpu" and member.endswith(".py"):
-                        tag_key = f"python/{member}"
-                        if tag_key not in tag_blobs:
-                            raise ValueError(f"Missing tagged blob: {tag_key}")
-                        if members[member][0] != _encoded(
-                            hashlib.sha256(tag_blobs[tag_key]).digest()
-                        ):
-                            raise ValueError(f"Wheel Python source differs from tagged {tag_key}")
-            roots[pin.root] = members
-        if len(roots) != len(pins):
-            raise ValueError("Wheel roots overlap")
-        return pins, roots, digest
 
     def loaded_modules():
         repo_root = toolchain.repository[0]
