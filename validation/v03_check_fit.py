@@ -42,33 +42,39 @@ Formal Stage 1/2 comparison entry points follow SCHEMAS-v10, DECISIONS-17A/19B/2
 
 from __future__ import annotations
 
-try:
-    import _imp
-    import ast
-    from collections import deque
-    import copy
-    from datetime import datetime, timezone
-    from decimal import Decimal, InvalidOperation, Overflow as DecOverflow, ROUND_HALF_EVEN, localcontext
-    import hashlib
-    import importlib.machinery
-    import json
-    import math
-    import os
-    import platform
-    import re
-    import secrets
-    import selectors
-    import signal
-    import stat
-    import statistics
-    import struct
-    import subprocess
-    import sys
-    import sysconfig
-    import traceback
-    from typing import Any, Callable
-except KeyboardInterrupt:
-    raise SystemExit(130) from None
+import os
+import signal
+
+
+def _early_sigint_handler(_signum: int, _frame: object) -> None:
+    os._exit(130)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, _early_sigint_handler)
+
+import _imp
+import ast
+from collections import deque
+import copy
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, Overflow as DecOverflow, ROUND_HALF_EVEN, localcontext
+import hashlib
+import importlib.machinery
+import json
+import math
+import platform
+import re
+import secrets
+import selectors
+import stat
+import statistics
+import struct
+import subprocess
+import sys
+import sysconfig
+import traceback
+from typing import Any, Callable
 
 
 def _get_fit_checker() -> Any:
@@ -4368,8 +4374,11 @@ def _resolve_running_checkout() -> str:
     return module_file[:-len(suffix)]
 
 
+PREAUTH_VALIDATION_MODULES: tuple[str, ...] = ("v03_fit_checker",)
+
+
 def _verify_no_validation_shadowing(checkout: str) -> None:
-    """Refuse validation.* / validation/__init__.* shadowing or non-directory validation/ (DECISIONS-33)."""
+    """Refuse validation.* / validation/__init__.* and pre-auth module shadowing (DECISIONS-33 & 33A)."""
     co_parts = validate_private_abs_path(checkout, label="bootstrap.checkout")
     suffixes = importlib.machinery.all_suffixes()
     co_fd, _ = _open_dir_nofollow_parts(co_parts)
@@ -4409,6 +4418,43 @@ def _verify_no_validation_shadowing(checkout: str) -> None:
                 raise CheckError(
                     f"bootstrap.validation: shadowing validation/__init__ rejected: {cand_init}"
                 )
+
+        # DECISIONS-33A §1: each pre-authorization repo module must be a single regular <name>.py
+        # with no same-name directory/entry or other import suffix (<name>.pyc, <name>.so, ...).
+        for mod_stem in PREAUTH_VALIDATION_MODULES:
+            py_name = f"{mod_stem}.py"
+            try:
+                py_st = os.lstat(py_name, dir_fd=val_fd)
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: missing pre-auth module validation/{py_name}") from exc
+            if not stat.S_ISREG(py_st.st_mode):
+                raise CheckError(
+                    f"bootstrap.validation: pre-auth module validation/{py_name} must be a regular file"
+                )
+            try:
+                os.lstat(mod_stem, dir_fd=val_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CheckError(f"bootstrap.validation: lstat failed for validation/{mod_stem}") from exc
+            else:
+                raise CheckError(
+                    f"bootstrap.validation: shadowing directory/entry validation/{mod_stem} rejected"
+                )
+            for suf in suffixes:
+                if suf == ".py":
+                    continue
+                alt = f"{mod_stem}{suf}"
+                try:
+                    os.lstat(alt, dir_fd=val_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise CheckError(f"bootstrap.validation: lstat failed for validation/{alt}") from exc
+                else:
+                    raise CheckError(
+                        f"bootstrap.validation: shadowing pre-auth module file validation/{alt} rejected"
+                    )
     finally:
         if val_fd is not None:
             try:
@@ -7256,7 +7302,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_run_capped_git",),
-        "lineno": 2062,
+        "lineno": 2068,
         "col_offset": 15,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7268,7 +7314,7 @@ APPROVED_CHECKER_LAUNCH_SITES: tuple[dict[str, Any], ...] = (
     {
         "path": "validation/v03_check_fit.py",
         "scope": ("_CatFileBatch", "__init__"),
-        "lineno": 2191,
+        "lineno": 2197,
         "col_offset": 25,
         "call": (
             "subprocess.Popen([FORMAL_GIT_EXECUTABLE, '--no-pager', '-C', checkout, "
@@ -7565,6 +7611,8 @@ def _write_public_error(
 
 def main(argv: list[str] | None = None, *, redirect_stdio: bool | None = None) -> int:
     """Formal CLI entry point for ``python -I -S -B <checkout>/validation/v03_check_fit.py``."""
+    if signal.getsignal(signal.SIGINT) is _early_sigint_handler:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     do_redirect = (argv is None) if redirect_stdio is None else bool(redirect_stdio)
     saved_stderr_fd: int | None = None
     use_saved_fd = False

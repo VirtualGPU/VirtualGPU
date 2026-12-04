@@ -4839,6 +4839,7 @@ def test_ex_remaining_nonredundant_guards(tmp_path: Path, monkeypatch: pytest.Mo
     # R381: bootstrap_checker_context rejects env file missing 'git'
     env_co = tmp_path / "env_no_git"
     (env_co / "validation").mkdir(parents=True)
+    (env_co / "validation" / "v03_fit_checker.py").write_text("# ok\n", encoding="utf-8")
     _write_canonical(env_co / "validation" / "v03-fit-environment.json", {"no_git": 1})
     with monkeypatch.context() as mp:
         mp.setattr(entry, "verify_isolated_startup_flags", lambda: None)
@@ -9002,7 +9003,7 @@ def test_p2_b1_b2_b3_b4_review_fixes(tmp_path: Path):
     (b2_co / "validation").mkdir(parents=True)
     b2_entry = b2_co / "validation" / "v03_check_fit.py"
     b2_entry.write_text(
-        src_text.replace("    import traceback\n", "    raise KeyboardInterrupt()\n", 1),
+        src_text.replace("import traceback\n", "os.kill(os.getpid(), signal.SIGINT)\n", 1),
         encoding="utf-8",
     )
     proc_b2 = subprocess.run(
@@ -10539,3 +10540,478 @@ def test_p2_b3_historical_ir_r05_old_index_and_closure_guards(tmp_path: Path):
     (syn_dir / "validation" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
     with pytest.raises(entry.CheckError, match="failed to parse"):
         entry.scan_checker_closure(str(syn_dir), roots=["validation/broken.py"], approved_sites=[])
+
+
+def test_p2_b6_b7_decisions33a_marker_shadowing_stdio_and_early_sigint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    entry_file = Path(entry.__file__).resolve()
+    checker_file = entry_file.parent / "v03_fit_checker.py"
+    ext_suffix = entry.importlib.machinery.EXTENSION_SUFFIXES[0]
+
+    # 1. B6 & DECISIONS-33A §1/§3: planted files write a marker if executed; assert marker absent
+    shadow_cases = (
+        (
+            "root_py",
+            lambda co, mk: (co / "validation.py").write_text(
+                f"from pathlib import Path\nPath({str(mk)!r}).write_text('RAN')\n",
+                encoding="utf-8",
+            ),
+            "shadowing entry at checkout root rejected",
+        ),
+        (
+            "root_pyc",
+            lambda co, _mk: (co / "validation.pyc").write_bytes(b"badpyc"),
+            "shadowing entry at checkout root rejected",
+        ),
+        (
+            "root_ext",
+            lambda co, _mk: (co / f"validation{ext_suffix}").write_bytes(b"badso"),
+            "shadowing entry at checkout root rejected",
+        ),
+        (
+            "init_py",
+            lambda co, mk: (co / "validation" / "__init__.py").write_text(
+                f"from pathlib import Path\nPath({str(mk)!r}).write_text('RAN')\n",
+                encoding="utf-8",
+            ),
+            "shadowing validation/__init__ rejected",
+        ),
+        (
+            "preauth_pkg_dir",
+            lambda co, mk: (
+                (co / "validation" / "v03_fit_checker").mkdir(),
+                (co / "validation" / "v03_fit_checker" / "__init__.py").write_text(
+                    f"from pathlib import Path\nPath({str(mk)!r}).write_text('RAN')\n",
+                    encoding="utf-8",
+                ),
+            ),
+            "shadowing directory/entry validation/v03_fit_checker rejected",
+        ),
+        (
+            "preauth_pyc",
+            lambda co, _mk: (co / "validation" / "v03_fit_checker.pyc").write_bytes(b"badpyc"),
+            "shadowing pre-auth module file validation/v03_fit_checker.pyc rejected",
+        ),
+        (
+            "preauth_ext",
+            lambda co, _mk: (co / "validation" / f"v03_fit_checker{ext_suffix}").write_bytes(
+                b"badso"
+            ),
+            "shadowing pre-auth module file",
+        ),
+    )
+    for cname, plant_fn, exp_pat in shadow_cases:
+        co = tmp_path / f"sh_{cname}"
+        (co / "validation").mkdir(parents=True)
+        shutil.copy2(entry_file, co / "validation" / "v03_check_fit.py")
+        shutil.copy2(checker_file, co / "validation" / "v03_fit_checker.py")
+        marker = tmp_path / f"marker_{cname}.txt"
+        plant_fn(co, marker)
+
+        # Direct unit assertion on _verify_no_validation_shadowing
+        with pytest.raises(entry.CheckError, match=exp_pat):
+            entry._verify_no_validation_shadowing(str(co))
+
+        # Real -I -S -B file entry: refused, exit 2, marker NOT created (never imported)
+        proc = subprocess.run(
+            [
+                os.path.realpath("/usr/bin/python3"),
+                "-I",
+                "-S",
+                "-B",
+                str(co / "validation" / "v03_check_fit.py"),
+                "stage1",
+                "--deployment",
+                str(tmp_path / "v03-matrix-deployment.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (cname, proc.returncode, proc.stderr)
+        assert proc.stdout == ""
+        assert proc.stderr == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+        assert not marker.exists(), f"Planted file was executed for {cname}"
+
+    # T02: bootstrap_checker_context itself calls _verify_no_validation_shadowing
+    t02_co = tmp_path / "t02_co"
+    (t02_co / "validation").mkdir(parents=True)
+    (t02_co / "validation" / "v03_fit_checker.py").write_text("# ok\n", encoding="utf-8")
+    (t02_co / "validation.py").write_text("# shadow\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(entry, "verify_isolated_startup_flags", lambda: None)
+        mp.setattr(entry, "verify_no_forbidden_preauth_modules", lambda: None)
+        mp.setattr(entry, "__file__", str(t02_co / "validation" / "v03_check_fit.py"))
+        mp.setattr(entry, "verify_default_sys_path", lambda p, **_kw: list(p))
+        with pytest.raises(entry.CheckError, match="shadowing entry at checkout root rejected"):
+            entry.bootstrap_checker_context(
+                stage="matrix",
+                deployment_path="/opt/v03/v03-matrix-deployment.json",
+                default_sys_path=["/usr/lib/python3.12"],
+            )
+
+    # T08: lstat OSError (non-FileNotFoundError) at checkout root fails closed
+    t08_co = tmp_path / "t08_co"
+    (t08_co / "validation").mkdir(parents=True)
+    orig_lstat = os.lstat
+
+    def _perm_lstat(path, *args, **kwargs):
+        if str(path).startswith("validation."):
+            raise PermissionError("denied")
+        return orig_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _perm_lstat)
+        with pytest.raises(entry.CheckError, match="lstat failed"):
+            entry._verify_no_validation_shadowing(str(t08_co))
+
+    # 2. T14-T16 & DECISIONS-33A §3: real -I -S -B chatter module MUST actually import (marker exists!)
+    # and all 4 outputs (print stdout, print stderr, os.write fd 1, os.write fd 2) must leave zero trace
+    chat_co = tmp_path / "chat_verified"
+    (chat_co / "validation").mkdir(parents=True)
+    shutil.copy2(entry_file, chat_co / "validation" / "v03_check_fit.py")
+    imported_marker = tmp_path / "chat_imported.marker"
+    chat_code = (
+        "import os as _os, sys as _sys\n"
+        f"open({str(imported_marker)!r}, 'w').write('IMPORTED')\n"
+        "print('NOISE_PRINT_STDOUT', flush=True)\n"
+        "print('NOISE_PRINT_STDERR', file=_sys.stderr, flush=True)\n"
+        "_os.write(1, b'NOISE_RAW_FD1\\n')\n"
+        "_os.write(2, b'NOISE_RAW_FD2\\n')\n"
+    )
+    orig_checker_src = checker_file.read_text(encoding="utf-8")
+    future_hdr = "from __future__ import annotations\n"
+    assert future_hdr in orig_checker_src
+    (chat_co / "validation" / "v03_fit_checker.py").write_text(
+        orig_checker_src.replace(future_hdr, future_hdr + chat_code, 1),
+        encoding="utf-8",
+    )
+    real_sys_py = os.path.realpath("/usr/bin/python3")
+    proc_chat = subprocess.run(
+        [
+            real_sys_py,
+            "-I",
+            "-S",
+            "-B",
+            str(chat_co / "validation" / "v03_check_fit.py"),
+            "stage1",
+            "--deployment",
+            str(tmp_path / "v03-matrix-deployment.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_chat.returncode == 2
+    assert imported_marker.exists(), "v03_fit_checker must actually have been imported"
+    assert "NOISE_PRINT_STDOUT" not in proc_chat.stdout
+    assert "NOISE_RAW_FD1" not in proc_chat.stdout
+    assert "NOISE_PRINT_STDERR" not in proc_chat.stderr
+    assert "NOISE_RAW_FD2" not in proc_chat.stderr
+    assert proc_chat.stdout == ""
+    assert proc_chat.stderr == f"{entry.PUBLIC_ERR_CHECK_FAILED}\n"
+
+    # 3. T18 & T19: sys.stderr is None and broken saved_stderr_fd both ignored safely
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "stderr", None)
+        entry._write_public_error("ignored")
+        assert entry.main(["stage1"]) == 2
+    entry._write_public_error("ignored", stderr_fd=999999, use_saved_fd=True)
+
+    # 4. B7 & DECISIONS-33A §2: SIGINT during late module-level body exits 130 with empty stderr
+    src_text = entry_file.read_text(encoding="utf-8")
+    b7_co = tmp_path / "b7_late_sigint"
+    (b7_co / "validation").mkdir(parents=True)
+    b7_entry = b7_co / "validation" / "v03_check_fit.py"
+    needle = 'FORMAL_GIT_EXECUTABLE = "/usr/bin/git"\n'
+    assert needle in src_text
+    b7_entry.write_text(
+        src_text.replace(needle, needle + "os.kill(os.getpid(), signal.SIGINT)\n", 1),
+        encoding="utf-8",
+    )
+    proc_b7 = subprocess.run(
+        [
+            NO_SYMLINK_PYTHON,
+            "-I",
+            "-S",
+            "-B",
+            str(b7_entry),
+            "stage1",
+            "--deployment",
+            str(tmp_path / "v03-matrix-deployment.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_b7.returncode == 130
+    assert proc_b7.stdout == ""
+    assert proc_b7.stderr == ""
+
+
+def test_p2_b5_decision_logic_23_mutations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 1. Class A isolated per-field mutations (A05, A06, A07, A08, A09, A13, A14, A18)
+    base_row = {
+        "source": "gb10-v02-gemm",
+        "device": "gb10",
+        "original_split": "holdout",
+        "case_id": "c0",
+        "config_id": "k0",
+        "cache": "warm",
+        "sample_count": 30,
+        "measured_ns": 10.0,
+        "tile": {
+            "values": [float(i) for i in range(13)],
+            "wave_floor_ns": 5.0,
+            "waves": 2,
+            "launch_ns": 1.0,
+        },
+    }
+    a_single_cases = (
+        ("A05", lambda r: r.__setitem__("sample_count", 30.0), "sample_count"),
+        ("A06", lambda r: r.__setitem__("measured_ns", 10.5), "measured_ns"),
+        ("A07", lambda r: r.__setitem__("measured_ns", -0.0), "measured_ns"),
+        ("A08", lambda r: r["tile"].__setitem__("waves", 3), "tile.waves"),
+        ("A09", lambda r: r["tile"].__setitem__("wave_floor_ns", 5.5), "tile.wave_floor_ns"),
+        ("A13", lambda r: r["tile"]["values"].__setitem__(5, 99.0), "tile.values[5]"),
+        ("A14", lambda r: r["tile"]["values"].__setitem__(12, 99.0), "tile.values[12]"),
+    )
+    for tag, mut, exp_field in a_single_cases:
+        o = copy.deepcopy(base_row)
+        r = copy.deepcopy(base_row)
+        if tag == "A07":
+            o["measured_ns"] = 0.0
+        mut(r)
+        diffs = entry._compare_class_a_pair(o, r, row_index=3, width=13, compare_target=False)
+        assert diffs == [{"rule": "value", "row_index": 3, "field": exp_field}], (tag, diffs)
+
+    # 2. S09 (Stage 1 only attention fails) & S11 (Stage 1 calls _recheck_checker_runtime_after)
+    env_s1 = _build_stage1_synthetic_env(tmp_path / "b5_s1_attn_only")
+    ctx_s1 = env_s1["ctx"]  # type: ignore[assignment]
+    ref_s1 = copy.deepcopy(env_s1["reference_data"])
+    ref_s1["families"]["attention"][0]["measured_ns"] = 777.0
+    monkeypatch.setattr(entry, "build_independent_historical_reference", lambda _c: ref_s1)
+    try:
+        # S11: real _recheck_checker_runtime_after failure prevents publication
+        with monkeypatch.context() as mp:
+            bad_env = copy.deepcopy(ctx_s1["checker_environment"])
+            bad_env["architecture"] = "wrong"
+            mp.setattr(entry, "observe_and_verify_checker_environment", lambda _e, _d: bad_env)
+            with pytest.raises(entry.CheckError, match="after observation disagrees"):
+                entry.evaluate_and_publish_stage1(ctx_s1)
+            assert not (env_s1["pub_root"] / entry.STAGE1_RECEIPT_FILENAME).exists()  # type: ignore[operator]
+
+        # S09: gemm PASS, attention FAIL -> receipt FAIL, exit 1
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                entry,
+                "observe_and_verify_checker_environment",
+                lambda _e, _d: ctx_s1["checker_environment"],
+            )
+            mp.setattr(entry, "verify_standard_library", lambda _s: ctx_s1["stdlib_roots"])
+            mp.setattr(entry, "verify_checker_import_paths", lambda *_a, **_kw: [])
+            mp.setattr(entry, "verify_loaded_checker_modules", lambda **_kw: {})
+            rc_s1 = entry.evaluate_and_publish_stage1(ctx_s1)
+        assert rc_s1 == entry.EXIT_FAIL
+        s1_pub = json.loads(
+            (env_s1["pub_root"] / entry.STAGE1_RECEIPT_FILENAME).read_text(encoding="utf-8")
+        )  # type: ignore[operator]
+        assert s1_pub["status"] == "FAIL"
+        assert s1_pub["families"]["gemm"]["pass"] is True
+        assert s1_pub["families"]["attention"]["pass"] is False
+    finally:
+        ctx_s1["private_dir"].close()
+        ctx_s1["public_dir"].close()
+
+    # 3. Class B mutations: B01, B09, B10, B13 (b/c/d), B15, B19, B20, B22, B24, B26
+    dec = entry.Decimal
+    # B24: _make_difference sets relative=None when reference == 0
+    diff_zero, _ = entry._make_difference(
+        dec("0.5"), dec("0"), norm_denom=None, dec_str_fn=checker._dec_str
+    )
+    assert diff_zero["relative"] is None
+
+    env_s2 = _make_stage2_synthetic_env(tmp_path / "b5_s2", monkeypatch)
+    ctx_s2 = env_s2["ctx"]  # type: ignore[assignment]
+    ref_rows = env_s2["reference_data"]["families"]["attention"]
+    ref_inv_map = env_s2["reference_data"]["inventory_sha256"]["attention"]
+    off_inv = [
+        {
+            "source": r["source"],
+            "case_id": r["case_id"],
+            "config_id": r["config_id"],
+            "cache": r["cache"],
+            "report_sha256": ref_inv_map[(r["source"], r["case_id"], r["config_id"], r["cache"])],
+        }
+        for r in ref_rows
+    ]
+    cand_attn = env_s2["bundle_obj"]["fits"]["attention"]
+    try:
+        # B01 & B09: exact epsilon (1e-6) must PASS (not >=); B10: tied maxima picks earliest row
+        ref_t = copy.deepcopy(ref_rows)
+        for r in ref_t:
+            r["target"] = checker.compute_target(r["measured_ns"], r["tile"])
+        rf = checker.solve_reference_decimal(ref_t)
+        dref = rf["_dec"]
+        # Force exact equality |c_off[0] - c_ref[0]| / s_ref[0] == Decimal('0.000001') using mocked ref_fit
+        with monkeypatch.context() as mp:
+            rf_exact = copy.deepcopy(rf)
+            rf_exact["_dec"]["scale"][0] = dec("1")
+            rf_exact["_dec"]["center"][0] = dec.from_float(
+                cand_attn["coefficients"]["center"][0]
+            ) - dec("0.000001")
+            mp.setattr(checker, "solve_reference_decimal", lambda _rows: rf_exact)
+            res_eps = entry.compare_stage2_family(
+                ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+            )
+            assert not any(f["rule"] == "B_a" for f in res_eps["class_b"]["failures"])
+
+        # B09 & B10: exact epsilon on B_e passes, and tied positive maxima selects row 0 (earliest)
+        with monkeypatch.context() as mp:
+            orig_pred_dec = checker.predict_ns_dec
+
+            def _tie_pred_dec(tile, c, s, i, w):
+                # Reference side uses dref["intercept"]; official side uses Decimal.from_float(...)
+                if i == dref["intercept"]:
+                    return dec("1000000")
+                return dec("1000001")  # rel_diff == 1 / 1000000 == exact 0.000001 on every row!
+
+            mp.setattr(checker, "predict_ns_dec", _tie_pred_dec)
+            res_tie = entry.compare_stage2_family(
+                ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+            )
+            assert res_tie["class_b"]["pass"] is True
+            assert res_tie["class_b"]["maxima"]["e"] == "0.000001"
+            assert res_tie["class_b"]["e_worst_row"] == {
+                "source": ref_rows[0]["source"],
+                "case_id": ref_rows[0]["case_id"],
+                "config_id": ref_rows[0]["config_id"],
+                "cache": ref_rows[0]["cache"],
+            }
+            mp.setattr(checker, "predict_ns_dec", orig_pred_dec)
+
+        # B13: v9 b/c/d maxima cross-check conflicts
+        orig_eval = checker.evaluate_candidate_fit
+        for metric_k in ("b_scale_max_rel", "c_intercept_abs", "d_weights_max_abs"):
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    checker,
+                    "evaluate_candidate_fit",
+                    lambda c, r, _k=metric_k: {
+                        **orig_eval(c, r),
+                        "metrics_a_to_e": {**orig_eval(c, r)["metrics_a_to_e"], _k: "999"},
+                    },
+                )
+                with pytest.raises(entry.CheckError, match="a..d maxima cross-check conflict"):
+                    entry.compare_stage2_family(
+                        ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+                    )
+
+        # B15: Decimal prediction non-positive triggers arithmetic failure with maxima.e = None
+        with monkeypatch.context() as mp:
+            mp.setattr(checker, "predict_ns_dec", lambda *_a: dec("0"))
+            res_nonpos = entry.compare_stage2_family(
+                ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+            )
+            assert res_nonpos["class_b"]["pass"] is False
+            assert res_nonpos["class_b"]["maxima"]["e"] is None
+            assert res_nonpos["class_b"]["e_worst_row"] is None
+            assert any(f["rule"] == "arithmetic" for f in res_nonpos["class_b"]["failures"])
+
+        # B26: invalid residual_l2_approx coerced to None
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                checker,
+                "evaluate_candidate_fit",
+                lambda c, r: {
+                    **orig_eval(c, r),
+                    "exact_official_equation_residual": {"l2_residual_80digit_approx": "not-a-dec"},
+                },
+            )
+            res_bad_resid = entry.compare_stage2_family(
+                ref_rows, off_inv, ref_rows, ref_inv_map, cand_attn, family="attention"
+            )
+            assert res_bad_resid["class_b"]["diagnostics"]["residual_l2_approx"] is None
+    finally:
+        ctx_s2["private_dir"].close()
+        ctx_s2["public_dir"].close()
+
+    # B19 (Stage 2 class_a PASS, class_b FAIL -> FAIL) & B20 (class_a FAIL, class_b PASS -> FAIL)
+    env_b19 = _make_stage2_synthetic_env(
+        tmp_path / "b5_b19",
+        monkeypatch,
+        mutate_bundle=lambda b: b["fits"]["gemm"]["coefficients"].__setitem__("intercept", 5.0),
+    )
+    ctx_b19 = env_b19["ctx"]  # type: ignore[assignment]
+    monkeypatch.setattr(
+        entry, "build_independent_historical_reference", lambda _c: env_b19["reference_data"]
+    )
+    try:
+        assert entry.evaluate_and_publish_stage2(ctx_b19) == entry.EXIT_FAIL
+        p19 = json.loads(
+            (env_b19["pub_root"] / entry.STAGE2_RECEIPT_FILENAME).read_text(encoding="utf-8")
+        )  # type: ignore[operator]
+        assert p19["status"] == "FAIL"
+        assert p19["families"]["gemm"]["class_a"]["pass"] is True
+        assert p19["families"]["gemm"]["class_b"]["pass"] is False
+    finally:
+        ctx_b19["private_dir"].close()
+        ctx_b19["public_dir"].close()
+
+    env_b20 = _make_stage2_synthetic_env(
+        tmp_path / "b5_b20",
+        monkeypatch,
+        mutate_bundle=lambda b: b["fits"]["gemm"]["target"].__setitem__(
+            0, b["fits"]["gemm"]["target"][0] + 0.25
+        ),
+    )
+    ctx_b20 = env_b20["ctx"]  # type: ignore[assignment]
+    monkeypatch.setattr(
+        entry, "build_independent_historical_reference", lambda _c: env_b20["reference_data"]
+    )
+    try:
+        assert entry.evaluate_and_publish_stage2(ctx_b20) == entry.EXIT_FAIL
+        p20 = json.loads(
+            (env_b20["pub_root"] / entry.STAGE2_RECEIPT_FILENAME).read_text(encoding="utf-8")
+        )  # type: ignore[operator]
+        assert p20["status"] == "FAIL"
+        assert p20["families"]["gemm"]["class_a"]["pass"] is False
+        assert p20["families"]["gemm"]["class_b"]["pass"] is True
+    finally:
+        ctx_b20["private_dir"].close()
+        ctx_b20["public_dir"].close()
+
+    # B22: evaluate_and_publish_stage2 refuses non-PASS Stage 1 receipt
+    env_b22 = _make_stage2_synthetic_env(tmp_path / "b5_b22", monkeypatch)
+    ctx_b22 = env_b22["ctx"]  # type: ignore[assignment]
+    try:
+        s1_path = env_b22["pub_root"] / entry.STAGE1_RECEIPT_FILENAME  # type: ignore[operator]
+        os.chmod(s1_path, 0o644)
+        s1_fail = json.loads(s1_path.read_text(encoding="utf-8"))
+        s1_fail["status"] = "FAIL"
+        s1_fail["families"]["gemm"]["pass"] = False
+        s1_fail["families"]["gemm"]["failures"] = [
+            {"rule": "coverage", "row_index": None, "field": None}
+        ]
+        s1_fail_sha = _write_canonical(s1_path, s1_fail)
+        ctx_b22["authorizations"]["fit"][0]["stage1_receipt"]["sha256"] = s1_fail_sha
+        with pytest.raises(entry.CheckError, match="requires Stage 1 status == 'PASS'"):
+            entry.evaluate_and_publish_stage2(ctx_b22)
+    finally:
+        ctx_b22["private_dir"].close()
+        ctx_b22["public_dir"].close()
+
+    # 4. C03, C11, C12: scanner controlled targets os.execv, os.spawnv, os.posix_spawn
+    for idx, code in enumerate(
+        (
+            "import os\nos.execv('/bin/true', ['true'])\n",
+            "import os\nos.spawnv(os.P_WAIT, '/bin/true', ['true'])\n",
+            "import os\nos.posix_spawn('/bin/true', ['true'], {})\n",
+        )
+    ):
+        d = tmp_path / f"b5_scan_{idx}"
+        (d / "validation").mkdir(parents=True)
+        (d / "validation" / "m.py").write_text(code, encoding="utf-8")
+        with pytest.raises(entry.CheckError, match="unapproved launch or dynamic import"):
+            entry.scan_checker_closure(str(d), roots=["validation/m.py"], approved_sites=[])
