@@ -597,6 +597,7 @@ _GEOMETRY_REVIEWED_CLOSURE = frozenset(
         "validation/v03_approvals.py",
         "validation/v03_artifacts.py",
         "validation/v03_geometry.py",
+        "validation/v03_fits.py",
         "validation/v03_ldmatrix.py",
         "validation/v03_near_l2_diagnostic.py",
         "validation/v03_ptxas.py",
@@ -1790,6 +1791,8 @@ def run_formal_geometry(deployment_path, *, entry_file=__file__):
                 history, tag_object, revision, checkout
             ),
         )
+        if type(authority) is not v03_approvals.Authority:
+            raise ValueError("Formal geometry requires a stage authority")
         if authority.head != authority.revision or authority.status != b"":
             raise ValueError("Formal geometry requires a clean checkout at the tagged revision")
         _require_pre_auth_isolation(checkout, sys.modules)

@@ -698,6 +698,32 @@ def test_main_is_pinned_once_and_the_remote_must_exist(cloned):
         strict(cloned).pin_published_main()
 
 
+def test_adopted_main_pin_cannot_be_pinned_again(cloned, monkeypatch):
+    git = strict(cloned)
+    pin = cloned.git("rev-parse", "HEAD").strip()
+    run = git._run
+
+    def local_only(*arguments):
+        assert arguments[0] != "ls-remote"
+        return run(*arguments)
+
+    monkeypatch.setattr(git, "_run", local_only)
+    assert git.adopt_main_pin(pin) == git.history().pin == pin
+    with pytest.raises(approvals.AuthorityError, match="pinned once"):
+        git.pin_published_main()
+    with pytest.raises(approvals.AuthorityError, match="failed and cannot be used again"):
+        git.history()
+
+
+@pytest.mark.parametrize("expected", ("0" * 40, "bad pin"))
+def test_adopt_main_pin_refusal_invalidates_the_reader(cloned, expected):
+    git = strict(cloned)
+    with pytest.raises(approvals.AuthorityError, match="verified scoring main pin changed"):
+        git.adopt_main_pin(expected)
+    with pytest.raises(approvals.AuthorityError, match="failed and cannot be used again"):
+        git.head()
+
+
 def replace_checkout(repository):
     """Put a copy with new directories at the admitted checkout path."""
     moved = repository.clone.parent / "moved-checkout"
@@ -2790,7 +2816,7 @@ def test_freeze_has_no_marker_index_evidence_or_deployment(deployed, public_root
         lambda: approvals.load_deployment(path, "freeze", sha, checkout),
         lambda: approvals.stage_deployment_sha256("freeze", {"deployments": {"freeze": SHA}}),
         lambda: approvals.reserve_marker(root, "freeze", IDENTITY, SHA, prediction),
-        lambda: approvals.publish_index(root, "freeze", reference),
+        lambda: approvals.publish_index(root, "freeze", reference, sums(root, "freeze")),
         lambda: approvals.read_run(root, "freeze"),
         lambda: approvals.write_private_evidence(private, "freeze", "v03-freeze.json", b"{}\n"),
         lambda: approvals.write_private_evidence(private, None, "v03-freeze.json", b"{}\n"),
@@ -5392,9 +5418,22 @@ def public_root(deployed):
     root.close()
 
 
+def sums(root, stage):
+    """The digest of every fixed output as it is in the root now. A missing one has a fixed digest."""
+    directory = Path(root._identity["path"])
+    return {
+        name: digest((directory / name).read_bytes()) if (directory / name).is_file() else SHA
+        for name in approvals.STAGE_OUTPUTS.get(stage, ())
+    }
+
+
 def write_outputs(directory, stage):
+    expected = {}
     for name in approvals.STAGE_OUTPUTS[stage]:
-        (directory / name).write_bytes(canonical_json({"fixture": name}))
+        raw = canonical_json({"fixture": name})
+        (directory / name).write_bytes(raw)
+        expected[name] = digest(raw)
+    return expected
 
 
 def test_complete_stage_has_a_marker_outputs_and_a_final_index(public_root):
@@ -5408,9 +5447,9 @@ def test_complete_stage_has_a_marker_outputs_and_a_final_index(public_root):
     with pytest.raises(approvals.AuthorityError, match="missing"):
         approvals.read_run(root, "forecast")
     with pytest.raises(approvals.AuthorityError, match="stage output is missing"):
-        approvals.publish_index(root, "forecast", marker)
+        approvals.publish_index(root, "forecast", marker, sums(root, "forecast"))
     write_outputs(directory, "forecast")
-    reference = approvals.publish_index(root, "forecast", marker)
+    reference = approvals.publish_index(root, "forecast", marker, sums(root, "forecast"))
     run = approvals.read_run(root, "forecast", reference["sha256"])
     index = run.index
     assert run.reference == reference and run.marker == json.loads(raw)
@@ -5444,7 +5483,7 @@ def test_complete_stage_has_a_marker_outputs_and_a_final_index(public_root):
         with pytest.raises(approvals.AuthorityError, match="bound to another"):
             approvals.require_bound_run(run, *other)
     with pytest.raises(FileExistsError):
-        approvals.publish_index(root, "forecast", marker)
+        approvals.publish_index(root, "forecast", marker, sums(root, "forecast"))
     with pytest.raises(approvals.AuthorityError, match="bound digest"):
         approvals.read_run(root, "forecast", SHA)
 
@@ -5490,7 +5529,7 @@ def test_another_stage_does_not_block_and_geometry_binds_the_forecast_index(publ
         root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
     )
     write_outputs(directory, "forecast")
-    reference = approvals.publish_index(root, "forecast", forecast)
+    reference = approvals.publish_index(root, "forecast", forecast, sums(root, "forecast"))
     run = approvals.read_run(root, "forecast")
     with pytest.raises(approvals.AuthorityError, match="only geometry"):
         approvals.reserve_marker(root, "geometry", IDENTITY, "5" * 64, authorization("geometry"))
@@ -5502,12 +5541,137 @@ def test_another_stage_does_not_block_and_geometry_binds_the_forecast_index(publ
         root, "geometry", IDENTITY, "5" * 64, authorization("geometry"), forecast=run
     )
     write_outputs(directory, "geometry")
-    approvals.publish_index(root, "geometry", geometry)
+    approvals.publish_index(root, "geometry", geometry, sums(root, "geometry"))
     read = approvals.read_run(root, "geometry")
     assert read.marker["forecast_run"] == reference and "forecast_run" not in read.index
     assert approvals.read_run(root, "forecast", reference["sha256"]).reference == reference
     matrix = approvals.reserve_marker(root, "matrix", IDENTITY, "5" * 64, authorization("matrix"))
     assert matrix["path"].startswith(".v03-matrix-")
+
+
+# The index lists only the bytes that the entry checked and published.
+
+NOT_EVERY_OUTPUT = "^Index: expected the SHA-256 of every fixed output of the stage$"
+NOT_PUBLISHED = "^Index: a stage output differs from the bytes its entry published$"
+
+
+def started_stage(root, directory, stage):
+    """Reserve the marker of a stage and write its outputs. Geometry gets its forecast first."""
+    forecast = None
+    if stage == "geometry":
+        marker = approvals.reserve_marker(
+            root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
+        )
+        write_outputs(directory, "forecast")
+        approvals.publish_index(root, "forecast", marker, sums(root, "forecast"))
+        forecast = approvals.read_run(root, "forecast")
+    marker = approvals.reserve_marker(
+        root, stage, IDENTITY, "4" * 64, authorization(stage), forecast=forecast
+    )
+    write_outputs(directory, stage)
+    return marker
+
+
+@pytest.mark.parametrize("stage", approvals.STAGES)
+@pytest.mark.parametrize("which", ("first", "last"))
+@pytest.mark.parametrize("change", ("replaced", "removed", "other-digest"))
+def test_output_replaced_after_its_entry_checked_it_is_not_indexed(
+    public_root, monkeypatch, stage, which, change
+):
+    root, directory = public_root
+    marker = started_stage(root, directory, stage)
+    names = sorted(approvals.STAGE_OUTPUTS[stage])
+    name = names[0 if which == "first" else -1]
+    expected, before = sums(root, stage), sorted(os.listdir(directory))
+    if change == "replaced":
+        (directory / name).write_bytes(b"replaced after the entry checked it\n")
+    if change == "removed":
+        (directory / name).unlink()
+    if change == "other-digest":
+        expected[name] = SHA
+    message = "stage output is missing" if change == "removed" else NOT_PUBLISHED
+    with pytest.raises(approvals.AuthorityError, match=message):
+        approvals.publish_index(root, stage, marker, expected)
+    index = directory / approvals.index_name(stage)
+    assert not index.exists()
+    gone = {name} if change == "removed" else set()
+    assert sorted(os.listdir(directory)) == sorted(set(before) - gone)
+    with pytest.raises(approvals.AuthorityError, match="Index: missing"):
+        approvals.read_run(root, stage)
+    # With the bytes that were checked in place again, each file is read once and listed.
+    write_outputs(directory, stage)
+    expected, reads, real = sums(root, stage), [], approvals.read_regular
+    monkeypatch.setattr(
+        approvals, "read_regular", lambda fd, path: (reads.append(path), real(fd, path))[1]
+    )
+    reference = approvals.publish_index(root, stage, marker, expected)
+    forecast = ["v03-forecast-run.json", *approvals.STAGE_OUTPUTS["forecast"]]
+    forecast.append(approvals.marker_name("forecast", SHA))
+    # Besides the identity of the root, which is checked again around the publication.
+    assert sorted(path for path in reads if path != approvals.ROOT_ID) == sorted(
+        [marker["path"], *names, *(forecast if stage == "geometry" else ())]
+    )
+    listed = json.loads(index.read_bytes())["artifacts"]
+    assert {row["path"]: row["sha256"] for row in listed} == {
+        **expected,
+        marker["path"]: marker["sha256"],
+    }
+    assert approvals.read_run(root, stage, reference["sha256"]).reference == reference
+
+
+@pytest.mark.parametrize("stage", approvals.STAGES)
+@pytest.mark.parametrize(
+    "change",
+    (
+        "none",
+        "pairs",
+        "one-missing",
+        "one-more",
+        "marker-listed",
+        "upper-case",
+        "short",
+        "bytes",
+        "not-text",
+        "mapping-of-another-type",
+    ),
+)
+def test_index_needs_the_digest_of_every_fixed_output_and_nothing_else(
+    public_root, monkeypatch, stage, change
+):
+    root, directory = public_root
+    marker = started_stage(root, directory, stage)
+    expected = sums(root, stage)
+    name = sorted(expected)[0]
+    if change == "none":
+        expected = None
+    if change == "pairs":
+        expected = sorted(expected.items())
+    if change == "one-missing":
+        del expected[name]
+    if change == "one-more":
+        expected["v03-other.json"] = SHA
+    if change == "marker-listed":
+        expected[marker["path"]] = marker["sha256"]
+    if change == "upper-case":
+        expected[name] = expected[name].upper()
+    if change == "short":
+        expected[name] = expected[name][:63]
+    if change == "bytes":
+        expected[name] = expected[name].encode()
+    if change == "not-text":
+        expected[name] = None
+    if change == "mapping-of-another-type":
+        expected = type("Mapping", (dict,), {})(expected)
+    before = sorted(os.listdir(directory))
+    with monkeypatch.context() as patch:
+        # Refused before anything in the root is read.
+        patch.setattr(approvals, "read_regular", lambda *a: pytest.fail("a file is read"))
+        with pytest.raises(approvals.AuthorityError, match=NOT_EVERY_OUTPUT):
+            approvals.publish_index(root, stage, marker, expected)
+    assert sorted(os.listdir(directory)) == before
+    with pytest.raises(TypeError):
+        approvals.publish_index(root, stage, marker)
+    approvals.publish_index(root, stage, marker, sums(root, stage))
 
 
 @pytest.mark.parametrize(
@@ -5529,7 +5693,7 @@ def test_index_that_no_longer_matches_the_root_is_refused(public_root, change):
     root, directory = public_root
     marker = approvals.reserve_marker(root, "fit", IDENTITY, "4" * 64, authorization("fit"))
     write_outputs(directory, "fit")
-    approvals.publish_index(root, "fit", marker)
+    approvals.publish_index(root, "fit", marker, sums(root, "fit"))
     index_path = directory / "v03-fit-run.json"
     index = json.loads(index_path.read_bytes())
     output = directory / "v03-fit-bundle.json"
@@ -5577,7 +5741,7 @@ def test_markers_and_indexes_exist_only_in_a_public_root_and_evidence_only_in_a_
     assert (root.purpose, private.purpose) == ("public_output", "private_evidence")
     marker = approvals.reserve_marker(root, "fit", IDENTITY, "4" * 64, authorization("fit"))
     write_outputs(directory, "fit")
-    approvals.publish_index(root, "fit", marker)
+    approvals.publish_index(root, "fit", marker, sums(root, "fit"))
     for name in os.listdir(directory):
         if name != approvals.ROOT_ID:
             shutil.copy(directory / name, evidence / name)
@@ -5588,7 +5752,7 @@ def test_markers_and_indexes_exist_only_in_a_public_root_and_evidence_only_in_a_
         with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
             approvals.reserve_marker(other, "matrix", IDENTITY, SHA, authorization("matrix"))
         with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
-            approvals.publish_index(other, "fit", marker)
+            approvals.publish_index(other, "fit", marker, sums(root, "fit"))
         with pytest.raises(approvals.AuthorityError, match="root of another purpose"):
             approvals.read_run(other, "fit")
     assert sorted(os.listdir(evidence)) == before
@@ -5623,7 +5787,7 @@ def test_every_file_of_a_run_is_read_once_and_the_same_bytes_are_checked_and_ret
 
     monkeypatch.setattr(approvals, "read_regular", changing)
     names = sorted((marker["path"], *approvals.STAGE_OUTPUTS["fit"]))
-    reference = approvals.publish_index(root, "fit", marker)
+    reference = approvals.publish_index(root, "fit", marker, sums(root, "fit"))
     assert sorted(name for name in reads if name != approvals.ROOT_ID) == names
     reads.clear()
     run = approvals.read_run(root, "fit", reference["sha256"])
@@ -5692,12 +5856,14 @@ def test_an_invalid_marker_is_never_indexed_or_accepted(public_root, change):
     write_outputs(directory, "fit")
     (directory / name).write_bytes(raw)
     with pytest.raises(approvals.AuthorityError, match="Marker|Identity"):
-        approvals.publish_index(root, "fit", {"path": name, "sha256": digest(raw)})
+        approvals.publish_index(
+            root, "fit", {"path": name, "sha256": digest(raw)}, sums(root, "fit")
+        )
     assert not (directory / "v03-fit-run.json").exists()
 
     # An index that an earlier program wrote for such a marker is refused as well.
     (directory / name).write_bytes(valid)
-    approvals.publish_index(root, "fit", {"path": name, "sha256": digest(valid)})
+    approvals.publish_index(root, "fit", {"path": name, "sha256": digest(valid)}, sums(root, "fit"))
     index_path = directory / "v03-fit-run.json"
     index = json.loads(index_path.read_bytes())
     next(row for row in index["artifacts"] if row["path"] == name)["sha256"] = digest(raw)
@@ -5724,10 +5890,10 @@ def test_index_marker_reference_must_name_this_attempt(public_root):
         marker["path"],
     ):
         with pytest.raises(approvals.AuthorityError, match="Index"):
-            approvals.publish_index(root, "fit", reference)
+            approvals.publish_index(root, "fit", reference, sums(root, "fit"))
     assert not (directory / "v03-fit-run.json").exists()
     with pytest.raises(approvals.AuthorityError, match="unknown stage"):
-        approvals.publish_index(root, "freeze", marker)
+        approvals.publish_index(root, "freeze", marker, sums(root, "freeze"))
     with pytest.raises(approvals.AuthorityError, match="unknown stage"):
         approvals.read_run(root, "freeze")
 
@@ -5739,7 +5905,7 @@ def test_geometry_is_bound_to_the_verified_forecast_run_of_its_root(deployed, pu
         root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
     )
     write_outputs(directory, "forecast")
-    reference = approvals.publish_index(root, "forecast", forecast)
+    reference = approvals.publish_index(root, "forecast", forecast, sums(root, "forecast"))
     run = approvals.read_run(root, "forecast")
 
     elsewhere = base / "elsewhere"
@@ -5781,10 +5947,10 @@ def test_geometry_is_bound_to_the_verified_forecast_run_of_its_root(deployed, pu
     index_path.write_bytes(replaced)
     assert approvals.read_run(root, "forecast").reference["sha256"] == digest(replaced)
     with pytest.raises(approvals.AuthorityError, match="bound digest"):
-        approvals.publish_index(root, "geometry", geometry)
+        approvals.publish_index(root, "geometry", geometry, sums(root, "geometry"))
     assert not (directory / "v03-geometry-run.json").exists()
     index_path.write_bytes(original)
-    approvals.publish_index(root, "geometry", geometry)
+    approvals.publish_index(root, "geometry", geometry, sums(root, "geometry"))
     assert approvals.read_run(root, "geometry").marker["forecast_run"] == reference
     index_path.write_bytes(replaced)
     with pytest.raises(approvals.AuthorityError, match="bound digest"):
@@ -5808,7 +5974,7 @@ def test_geometry_and_forecast_share_one_authorization_and_identity(public_root,
         root, "forecast", IDENTITY, "4" * 64, authorization("forecast")
     )
     write_outputs(directory, "forecast")
-    approvals.publish_index(root, "forecast", forecast)
+    approvals.publish_index(root, "forecast", forecast, sums(root, "forecast"))
     run = approvals.read_run(root, "forecast")
     identity, reference = IDENTITY, authorization("geometry")
     assert reference == authorization("forecast")
@@ -5846,7 +6012,7 @@ def test_geometry_and_forecast_share_one_authorization_and_identity(public_root,
     marker = {"path": name, "sha256": digest(raw)}
     if step == "publish":
         with pytest.raises(approvals.AuthorityError, match=message):
-            approvals.publish_index(root, "geometry", marker)
+            approvals.publish_index(root, "geometry", marker, sums(root, "geometry"))
         assert not (directory / "v03-geometry-run.json").exists()
         return
     listed = sorted((name, *approvals.STAGE_OUTPUTS["geometry"]))
@@ -6076,3 +6242,150 @@ def test_authority_module_source_imports_no_plan_or_third_party_module():
         "datetime",
         "validation.v03_artifacts",
     }
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "ok",
+        "wrong-pin",
+        "same-commit",
+        "earlier-freeze",
+        "absent-freeze",
+        "malformed-pin",
+        "malformed-freeze",
+    ),
+)
+def test_scoring_authority_reuses_the_verified_main_and_requires_pre_freeze_approval(
+    chain, monkeypatch, change
+):
+    for name in ("matrix", "fit", "prediction"):
+        chain.publish(name)
+    pin = chain.repo.commit("Freeze", {"freeze.json": b"fixture\n"})
+    checkout = chain.at_tag()
+    monkeypatch.setattr(
+        approvals._StrictGit,
+        "pin_published_main",
+        lambda *_: pytest.fail("scoring re-queried published main"),
+    )
+    frozen_at = pin
+    if change == "same-commit":
+        frozen_at = chain.commits["prediction"]
+    elif change == "earlier-freeze":
+        frozen_at = chain.commits["fit"]
+    elif change == "wrong-pin":
+        pin = chain.commits["prediction"]
+    elif change == "absent-freeze":
+        frozen_at = "0" * 40
+    elif change == "malformed-pin":
+        pin = "main"
+    elif change == "malformed-freeze":
+        frozen_at = ""
+    elif change != "ok":
+        pytest.fail(f"Unknown case: {change}")
+
+    def read():
+        return approvals.read_scoring_authority(
+            checkout, pin, frozen_at, lambda history, *_: history.blob(pin, "freeze.json")
+        )
+
+    if change == "ok":
+        result = read()
+        assert result.pin == pin and result.extra == b"fixture\n"
+        assert result.authorization["commit"] == chain.commits["prediction"]
+        assert type(result) is approvals.ScoringAuthority
+        assert not isinstance(result, approvals.Authority | approvals.TagAuthority)
+        assert result.deployment_sha256 is None
+        assert unchangeable(result, read(), approvals.Authority) > 0
+        assert result.extra is not None
+
+        from validation import v03_fit_environment as producer
+
+        monkeypatch.setattr(producer, "_check_bootstrap", lambda *_: None)
+        monkeypatch.setattr(producer, "read_authority", lambda *args, **kw: result)
+        monkeypatch.setattr(
+            producer,
+            "load_deployment",
+            lambda *_: pytest.fail("Scoring authority read a deployment"),
+        )
+        with pytest.raises(ValueError, match="requires a stage authority"):
+            producer.run_producer(checkout, "fit", "unused", [])
+    else:
+        message = {
+            "wrong-pin": "verified scoring main pin changed",
+            "same-commit": r"validation/v03-approvals/prediction\.json: required Git order",
+            "earlier-freeze": r"validation/v03-approvals/prediction\.json: required Git order",
+            "absent-freeze": "absent from pinned main history",
+            "malformed-pin": "requires its verified main pin and freeze commit",
+            "malformed-freeze": "requires its verified main pin and freeze commit",
+        }[change]
+        with pytest.raises(approvals.AuthorityError, match=message):
+            read()
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit"))
+def test_scoring_run_is_digest_bound_without_root_identity(public_root, tmp_path, stage):
+    root, directory = public_root
+    marker = approvals.reserve_marker(root, stage, IDENTITY, SHA, authorization(stage))
+    expected = write_outputs(directory, stage)
+    reference = approvals.publish_index(root, stage, marker, expected)
+    scoring = tmp_path / "scoring"
+    shutil.copytree(directory, scoring, ignore=shutil.ignore_patterns(approvals.ROOT_ID))
+    descriptor = approvals.open_directory(str(scoring))
+    try:
+        run = approvals.read_scoring_run(descriptor, stage, reference["sha256"])
+        assert run.root is None and run.reference == reference
+        assert run.outputs == {
+            name: canonical_json({"fixture": name}) for name in approvals.STAGE_OUTPUTS[stage]
+        }
+        with pytest.raises(approvals.AuthorityError, match="bytes differ from the bound digest"):
+            approvals.read_scoring_run(descriptor, stage, "0" * 64)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("directory", [None, "3", b"3", False, 3.0])
+def test_scoring_run_rejects_noninteger_descriptors(directory):
+    with pytest.raises(approvals.AuthorityError, match="expected an open directory descriptor"):
+        approvals.read_scoring_run(directory, "fit", SHA)
+
+
+def test_scoring_run_rejects_other_stages_and_missing_sha(public_root):
+    root, _ = public_root
+    with pytest.raises(approvals.AuthorityError, match="expected a bound matrix or fit run"):
+        approvals.read_scoring_run(root.descriptor, "geometry", SHA)
+    with pytest.raises(approvals.AuthorityError, match="expected a bound matrix or fit run"):
+        approvals.read_scoring_run(root.descriptor, "fit")
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit"))
+def test_scoring_run_rejects_at_fdcwd_even_with_valid_cwd_evidence(public_root, monkeypatch, stage):
+    root, directory = public_root
+    marker = approvals.reserve_marker(root, stage, IDENTITY, SHA, authorization(stage))
+    expected = write_outputs(directory, stage)
+    reference = approvals.publish_index(root, stage, marker, expected)
+    monkeypatch.chdir(directory)
+    with pytest.raises(approvals.AuthorityError, match="expected an open directory descriptor"):
+        approvals.read_scoring_run(-100, stage, reference["sha256"])
+    assert (
+        approvals.read_scoring_run(root.descriptor, stage, reference["sha256"]).reference
+        == reference
+    )
+
+
+@pytest.mark.parametrize("kind", ("closed", "regular-file", "out-of-range"))
+def test_scoring_run_rejects_invalid_descriptors_before_reading(tmp_path, monkeypatch, kind):
+    def refuse_read(*_args):
+        pytest.fail("an invalid descriptor reached the evidence reader")
+
+    monkeypatch.setattr(approvals, "read_regular", refuse_read)
+    with pytest.raises(approvals.AuthorityError, match="expected an open directory descriptor"):
+        if kind == "out-of-range":
+            approvals.read_scoring_run(1 << 200, "fit", SHA)
+        elif kind == "closed":
+            fd = approvals.open_directory(str(tmp_path))
+            os.close(fd)
+            approvals.read_scoring_run(fd, "fit", SHA)
+        else:
+            with (tmp_path / "file").open("wb") as stream:
+                approvals.read_scoring_run(stream.fileno(), "fit", SHA)

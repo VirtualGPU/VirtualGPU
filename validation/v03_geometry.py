@@ -1,10 +1,8 @@
 """Validate the independent pre-opening GB10 geometry artifact."""
 
 import json
-import math
 import os
 import re
-from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
 
 from validation.holdout import sha256
@@ -36,6 +34,21 @@ from validation.v03_artifacts import (
     read_regular,
     strict_json,
 )
+from validation.v03_fits import (
+    FIT_BUNDLE_SETTINGS as FIT_BUNDLE_SETTINGS,
+)
+from validation.v03_fits import (
+    FIT_BUNDLE_SOURCES as FIT_BUNDLE_SOURCES,
+)
+from validation.v03_fits import (
+    STAGE2_FAMILY_ROWS as STAGE2_FAMILY_ROWS,
+)
+from validation.v03_fits import (
+    STAGE2_FEATURE_WIDTH as STAGE2_FEATURE_WIDTH,
+)
+from validation.v03_fits import (
+    verify_fit_prerequisites as _verify_fit_prerequisites,
+)
 from validation.v03_ldmatrix import canonical_ir
 
 CACHES = ("warm", "cold")
@@ -43,83 +56,6 @@ FAMILIES = ("gemm", "attention")
 SHARED_FAILURE_STAGES = frozenset({"capture_aot", "frozen_frontend", "artifact_match"})
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-_DECIMAL_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:E[+-][0-9]+)?")
-STAGE2_FAMILY_ROWS = {"gemm": 3612, "attention": 1128}
-STAGE2_FEATURE_WIDTH = {"gemm": 13, "attention": 14}
-_CLASS_A_KEYS = frozenset({"pass", "checked_rows", "failures"})
-_CLASS_B_KEYS = frozenset(
-    {"pass", "checked_rows", "failures", "maxima", "e_worst_row", "diagnostics"}
-)
-_MAXIMA_KEYS = frozenset({"a", "b", "c", "d", "e"})
-_ROW_KEY_FIELDS = frozenset({"source", "case_id", "config_id", "cache"})
-_DIAGNOSTICS_KEYS = frozenset(
-    {"center", "scale", "intercept", "weights", "kappa_inf", "residual_l2_approx"}
-)
-_DIFFERENCE_KEYS = frozenset({"official", "reference", "absolute", "relative", "normalized"})
-_FIT_ENTRY_KEYS = frozenset({"target", "coefficients"})
-_FIT_COEFF_KEYS = frozenset({"center", "scale", "weights", "intercept"})
-_FIT_SOURCE_ENTRY_KEYS = frozenset({"family", "device", "original_split", "rows"})
-FIT_BUNDLE_SOURCES = {
-    "gb10-phase2-primary": {
-        "family": "gemm",
-        "device": "gb10",
-        "original_split": "development",
-        "rows": 510,
-    },
-    "gb10-phase2-secondary": {
-        "family": "gemm",
-        "device": "gb10",
-        "original_split": "holdout",
-        "rows": 648,
-    },
-    "gb10-v02-gemm": {
-        "family": "gemm",
-        "device": "gb10",
-        "original_split": "holdout",
-        "rows": 648,
-    },
-    "rtx4070-m2-development": {
-        "family": "gemm",
-        "device": "rtx4070",
-        "original_split": "development",
-        "rows": 510,
-    },
-    "rtx4070-phase1-workload": {
-        "family": "gemm",
-        "device": "rtx4070",
-        "original_split": "holdout",
-        "rows": 648,
-    },
-    "rtx4070-v02-gemm": {
-        "family": "gemm",
-        "device": "rtx4070",
-        "original_split": "holdout",
-        "rows": 648,
-    },
-    "gb10-v02-attention": {
-        "family": "attention",
-        "device": "gb10",
-        "original_split": "holdout",
-        "rows": 376,
-    },
-    "rtx4070-attention-development": {
-        "family": "attention",
-        "device": "rtx4070",
-        "original_split": "development",
-        "rows": 376,
-    },
-    "rtx4070-attention-holdout": {
-        "family": "attention",
-        "device": "rtx4070",
-        "original_split": "holdout",
-        "rows": 376,
-    },
-}
-FIT_BUNDLE_SETTINGS = {
-    "target": "log(max(((measured_ns - launch_ns) / waves) / wave_floor_ns, 1.0))",
-    "normalization": "feature_mean_population_std",
-    "ridge_penalty": 1.0,
-}
 _FORECAST_MARKER_KEYS = frozenset(
     {"status", "stage", "timestamp_utc", "identity", "deployment_sha256", "authorization"}
 )
@@ -135,45 +71,6 @@ def require_digest(value, label):
 
 GEOMETRY_ARTIFACT_NAME = "v03-near-l2-geometry.json"
 OFFICIAL_PREDICTIONS_NAME = "v03-predictions.json"
-FIT_BUNDLE_NAME = "v03-fit-bundle.json"
-FIT_ENVIRONMENT_RECEIPT_NAME = "v03-fit-environment-receipt.json"
-STAGE2_RECEIPT_NAME = "v03-fit-stage2-receipt.json"
-FIT_BUNDLE_KEYS = frozenset(
-    {
-        "identity",
-        "historical_inputs_sha256",
-        "fit_code_sha256",
-        "matrix",
-        "row_inventory",
-        "environment_receipt",
-        "build_receipt",
-        "sources",
-        "settings",
-        "fits",
-    }
-)
-STAGE2_RECEIPT_KEYS = frozenset(
-    {
-        "identity",
-        "timestamp_utc",
-        "status",
-        "authorization",
-        "deployment_sha256",
-        "comparison_code_sha256",
-        "private_environment_sha256",
-        "stage",
-        "matrix_run",
-        "fit_run",
-        "matrix",
-        "row_inventory",
-        "fits",
-        "stage1_receipt",
-        "environment_receipt",
-        "epsilon",
-        "penalty",
-        "families",
-    }
-)
 GEOMETRY_TOP_LEVEL_KEYS = frozenset(
     {
         "inputs",
@@ -849,251 +746,8 @@ def read_geometry_run(
     return geometry_run, forecast_run, artifact
 
 
-def _require_decimal(value, label):
-    if type(value) is not str or _DECIMAL_RE.fullmatch(value) is None:
-        raise AuthorityError(f"{label}: expected a canonical Decimal string")
-    try:
-        parsed = Decimal(value)
-    except InvalidOperation:
-        raise AuthorityError(f"{label}: invalid Decimal string") from None
-    if not parsed.is_finite():
-        raise AuthorityError(f"{label}: non-finite Decimal string")
-    return parsed
-
-
-def _verify_difference(value, label):
-    if type(value) is not dict or set(value) != _DIFFERENCE_KEYS:
-        raise AuthorityError(f"{label}: Difference must have exact five registered fields")
-    for field in ("official", "reference", "absolute", "normalized"):
-        _require_decimal(value[field], f"{label}.{field}")
-    if value["relative"] is not None:
-        _require_decimal(value["relative"], f"{label}.relative")
-
-
-def _verify_row_key(value, label):
-    if type(value) is not dict or set(value) != _ROW_KEY_FIELDS:
-        raise AuthorityError(f"{label}: RowKey must have exact four registered fields")
-    for field in ("source", "case_id", "config_id", "cache"):
-        if type(value[field]) is not str or not value[field]:
-            raise AuthorityError(f"{label}.{field}: expected a non-empty string")
-    if value["cache"] not in CACHES:
-        raise AuthorityError(f"{label}.cache: unexpected cache regime")
-
-
-def _verify_fit_bundle_sources(sources):
-    if type(sources) is not dict or set(sources) != set(FIT_BUNDLE_SOURCES):
-        raise AuthorityError("Fit bundle sources must match the nine registered historical sources")
-    for source_id, expected in FIT_BUNDLE_SOURCES.items():
-        row = sources[source_id]
-        if (
-            type(row) is not dict
-            or set(row) != _FIT_SOURCE_ENTRY_KEYS
-            or type(row["rows"]) is not int
-            or row != expected
-        ):
-            raise AuthorityError(f"Fit bundle source {source_id} differs from the registered table")
-
-
-def _verify_fit_bundle_settings(settings):
-    if (
-        type(settings) is not dict
-        or set(settings) != set(FIT_BUNDLE_SETTINGS)
-        or settings["target"] != FIT_BUNDLE_SETTINGS["target"]
-        or settings["normalization"] != FIT_BUNDLE_SETTINGS["normalization"]
-        or type(settings["ridge_penalty"]) is not float
-        or settings["ridge_penalty"] != FIT_BUNDLE_SETTINGS["ridge_penalty"]
-    ):
-        raise AuthorityError("Fit bundle settings differ from the registered values")
-
-
-def _verify_fit_entry(entry, family):
-    expected_rows = STAGE2_FAMILY_ROWS[family]
-    expected_width = STAGE2_FEATURE_WIDTH[family]
-    if type(entry) is not dict or set(entry) != _FIT_ENTRY_KEYS:
-        raise AuthorityError(f"Fit bundle {family} entry has unexpected fields")
-    targets = entry["target"]
-    if (
-        type(targets) is not list
-        or len(targets) != expected_rows
-        or any(type(val) is not float or not math.isfinite(val) or val < 0.0 for val in targets)
-    ):
-        raise AuthorityError(f"Fit bundle {family} target array is invalid")
-    coeffs = entry["coefficients"]
-    if type(coeffs) is not dict or set(coeffs) != _FIT_COEFF_KEYS:
-        raise AuthorityError(f"Fit bundle {family} coefficients have unexpected fields")
-    if type(coeffs["intercept"]) is not float or not math.isfinite(coeffs["intercept"]):
-        raise AuthorityError(f"Fit bundle {family} intercept must be a finite float")
-    for name in ("center", "scale", "weights"):
-        vec = coeffs[name]
-        if (
-            type(vec) is not list
-            or len(vec) != expected_width
-            or any(type(val) is not float or not math.isfinite(val) for val in vec)
-        ):
-            raise AuthorityError(f"Fit bundle {family} {name} vector is invalid")
-    if any(val <= 0.0 for val in coeffs["scale"]):
-        raise AuthorityError(f"Fit bundle {family} scale values must be positive")
-
-
-def _verify_stage2_family_pass(family, entry, epsilon_dec):
-    expected_rows = STAGE2_FAMILY_ROWS[family]
-    expected_width = STAGE2_FEATURE_WIDTH[family]
-    if type(entry) is not dict or set(entry) != {"class_a", "class_b"}:
-        raise AuthorityError("Stage 2 receipt family result has unexpected fields")
-
-    class_a = entry["class_a"]
-    if (
-        type(class_a) is not dict
-        or set(class_a) != _CLASS_A_KEYS
-        or class_a["pass"] is not True
-        or type(class_a["checked_rows"]) is not int
-        or class_a["checked_rows"] != expected_rows
-        or class_a["failures"] != []
-    ):
-        raise AuthorityError("Stage 2 receipt class_a did not PASS with expected schema")
-
-    class_b = entry["class_b"]
-    if (
-        type(class_b) is not dict
-        or set(class_b) != _CLASS_B_KEYS
-        or class_b["pass"] is not True
-        or type(class_b["checked_rows"]) is not int
-        or class_b["checked_rows"] != expected_rows
-        or class_b["failures"] != []
-    ):
-        raise AuthorityError("Stage 2 receipt class_b did not PASS with expected schema")
-
-    maxima = class_b["maxima"]
-    if type(maxima) is not dict or set(maxima) != _MAXIMA_KEYS:
-        raise AuthorityError("Stage 2 receipt class_b maxima has unexpected fields")
-    e_val = None
-    for key in ("a", "b", "c", "d", "e"):
-        val = _require_decimal(maxima[key], f"Stage 2 {family}.class_b.maxima.{key}")
-        if val < 0 or val > epsilon_dec:
-            raise AuthorityError(f"Stage 2 {family}.class_b.maxima.{key} out of PASS bounds")
-        if key == "e":
-            e_val = val
-    worst = class_b["e_worst_row"]
-    if e_val == 0:
-        if worst is not None:
-            raise AuthorityError("Stage 2 class_b e_worst_row must be null when maxima.e is zero")
-    else:
-        _verify_row_key(worst, f"Stage 2 {family}.class_b.e_worst_row")
-
-    diagnostics = class_b["diagnostics"]
-    if type(diagnostics) is not dict or set(diagnostics) != _DIAGNOSTICS_KEYS:
-        raise AuthorityError("Stage 2 receipt class_b diagnostics has unexpected fields")
-    for vec_name in ("center", "scale", "weights"):
-        vec = diagnostics[vec_name]
-        if type(vec) is not list or len(vec) != expected_width:
-            raise AuthorityError(
-                f"Stage 2 {family}.class_b.diagnostics.{vec_name} has unexpected length"
-            )
-        for idx, diff in enumerate(vec):
-            _verify_difference(diff, f"Stage 2 {family}.class_b.diagnostics.{vec_name}[{idx}]")
-    _verify_difference(diagnostics["intercept"], f"Stage 2 {family}.class_b.diagnostics.intercept")
-    _require_decimal(diagnostics["kappa_inf"], f"Stage 2 {family}.class_b.diagnostics.kappa_inf")
-    if diagnostics["residual_l2_approx"] is not None:
-        _require_decimal(
-            diagnostics["residual_l2_approx"],
-            f"Stage 2 {family}.class_b.diagnostics.residual_l2_approx",
-        )
-
-
 def verify_fit_prerequisites(root, authority):
-    """Verify fit_run, fits bundle, and stage 2 PASS receipt metadata before geometry marking.
-
-    Checks canonical bytes, exact SHAs, identical Identity, PASS status, complete Class A/B
-    schema, and the full binding graph between matrix, fit, and prediction authorizations
-    without recalculating coefficients.
-    """
-    pred_record = authority.record
-    matrix_record, _ = authority.authorizations["matrix"]
-    fit_record, fit_auth_ref = authority.authorizations["fit"]
-    identity = authority.identity
-
-    fit_run = read_run(root, "fit", pred_record["fit_run"]["sha256"])
-    require_bound_run(fit_run, fit_auth_ref, fit_record["deployment_sha256"], identity)
-    if fit_run.reference != pred_record["fit_run"]:
-        raise AuthorityError("Fit run reference differs from the prediction authorization")
-
-    if FIT_BUNDLE_NAME not in fit_run.outputs:
-        raise AuthorityError("Fit run is missing the fit bundle")
-    bundle_raw = fit_run.outputs[FIT_BUNDLE_NAME]
-    if sha256(bundle_raw) != pred_record["fits"]["sha256"]:
-        raise AuthorityError("Fit bundle digest differs from the prediction authorization")
-    try:
-        bundle = read_canonical(bundle_raw)
-    except ValueError:
-        raise AuthorityError("Fit bundle is not canonical JSON") from None
-    if type(bundle) is not dict or set(bundle) != FIT_BUNDLE_KEYS:
-        raise AuthorityError("Fit bundle has unexpected fields")
-
-    fit_env_refs = [
-        entry
-        for entry in fit_run.index["artifacts"]
-        if entry["path"] == FIT_ENVIRONMENT_RECEIPT_NAME
-    ]
-    if len(fit_env_refs) != 1:
-        raise AuthorityError("Fit run is missing the fit environment receipt reference")
-    fit_env_ref = fit_env_refs[0]
-
-    if (
-        bundle["identity"] != identity
-        or bundle["historical_inputs_sha256"] != matrix_record["historical_inputs_sha256"]
-        or bundle["fit_code_sha256"] != matrix_record["fit_code_sha256"]
-        or bundle["matrix"] != fit_record["matrix"]
-        or bundle["row_inventory"] != fit_record["row_inventory"]
-        or bundle["environment_receipt"] != fit_env_ref
-        or bundle["build_receipt"] != matrix_record["build_receipt"]
-        or type(bundle["fits"]) is not dict
-        or set(bundle["fits"]) != set(FAMILIES)
-    ):
-        raise AuthorityError("Fit bundle metadata differs from the bound authorizations")
-    _verify_fit_bundle_sources(bundle["sources"])
-    _verify_fit_bundle_settings(bundle["settings"])
-    for family in FAMILIES:
-        _verify_fit_entry(bundle["fits"][family], family)
-
-    stage2_ref = pred_record["stage2_receipt"]
-    if stage2_ref["path"] != STAGE2_RECEIPT_NAME:
-        raise AuthorityError("Stage 2 receipt path differs from the registered name")
-    try:
-        stage2_raw, _ = read_regular(root.descriptor, STAGE2_RECEIPT_NAME)
-        receipt = read_canonical(stage2_raw)
-    except ValueError:
-        raise AuthorityError("Stage 2 receipt is missing or not canonical JSON") from None
-    if sha256(stage2_raw) != stage2_ref["sha256"]:
-        raise AuthorityError("Stage 2 receipt digest differs from the prediction authorization")
-    if type(receipt) is not dict or set(receipt) != STAGE2_RECEIPT_KEYS:
-        raise AuthorityError("Stage 2 receipt has unexpected fields")
-
-    require_stage_timestamp(receipt["timestamp_utc"], "Stage 2 receipt")
-    require_digest(receipt["private_environment_sha256"], "Stage 2 private environment")
-    if (
-        type(receipt["stage"]) is not int
-        or receipt["stage"] != 2
-        or receipt["status"] != "PASS"
-        or receipt["identity"] != identity
-        or receipt["authorization"] != fit_auth_ref
-        or receipt["deployment_sha256"] != fit_record["deployment_sha256"]
-        or receipt["comparison_code_sha256"] != matrix_record["comparison_code_sha256"]
-        or receipt["matrix_run"] != fit_record["matrix_run"]
-        or receipt["fit_run"] != pred_record["fit_run"]
-        or receipt["matrix"] != fit_record["matrix"]
-        or receipt["row_inventory"] != fit_record["row_inventory"]
-        or receipt["fits"] != pred_record["fits"]
-        or receipt["stage1_receipt"] != fit_record["stage1_receipt"]
-        or receipt["environment_receipt"] != fit_env_ref
-        or receipt["epsilon"] != "0.000001"
-        or receipt["penalty"] != "1.0"
-    ):
-        raise AuthorityError("Stage 2 receipt is not PASS or differs from the binding graph")
-
-    epsilon_dec = Decimal(receipt["epsilon"])
-    families = receipt["families"]
-    if type(families) is not dict or set(families) != set(FAMILIES):
-        raise AuthorityError("Stage 2 receipt families differ from the registered set")
-    for family in FAMILIES:
-        _verify_stage2_family_pass(family, families[family], epsilon_dec)
-    return fit_run, bundle, receipt
+    """Verify the authorized fit and Stage 2 receipt in the geometry output root."""
+    return _verify_fit_prerequisites(
+        root.descriptor, authority, lambda stage, digest: read_run(root, stage, digest)
+    )

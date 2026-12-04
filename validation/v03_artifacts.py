@@ -166,6 +166,15 @@ PRIVATE_PATH = re.compile(r"(?:/[A-Za-z0-9._][A-Za-z0-9._+-]*)+")
 NAME = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._+-]*")
 
 
+def file_name(value):
+    """Whether a value is a file name as the readers of this module accept one.
+
+    Text of ASCII letters, digits, dot, underscore, plus and hyphen that starts with
+    none of plus and hyphen and is not a dot component. Nothing is looked up.
+    """
+    return type(value) is str and NAME.fullmatch(value) is not None and value not in (".", "..")
+
+
 class PublicationInterrupted(RuntimeError):
     """A write did not finish. The target, a temporary file or neither may exist."""
 
@@ -413,7 +422,7 @@ def open_directory(path):
 
 def open_child(directory, name):
     """Open one subdirectory of an open directory without following a link."""
-    if type(name) is not str or not NAME.fullmatch(name) or name in (".", ".."):
+    if not file_name(name):
         raise ValueError("A directory name is not written canonically")
     try:
         return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
@@ -423,7 +432,7 @@ def open_child(directory, name):
 
 def read_regular(directory, name):
     """Read a regular file by name inside an open directory. Return bytes and file identity."""
-    if type(name) is not str or not NAME.fullmatch(name) or name in (".", ".."):
+    if not file_name(name):
         raise ValueError("A file name is not written canonically")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with _closing("A required file could not be closed") as held:
@@ -466,7 +475,7 @@ def _write_new(directory, name, raw):
 
 
 def _require_absent(directory, name):
-    if type(name) is not str or not NAME.fullmatch(name):
+    if not file_name(name):
         raise ValueError("A file name is not written canonically")
     try:
         os.stat(name, dir_fd=directory, follow_symlinks=False)

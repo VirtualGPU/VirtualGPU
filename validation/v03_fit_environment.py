@@ -1,32 +1,40 @@
 """Verify the approved numerical runtime at the historical producer boundaries."""
 
+# ruff: noqa: E402
+import _signal
+from posix import _exit
+
+# Both os and signal can still be unloaded at isolated startup.
+if __name__ == "__main__":
+    _signal.signal(_signal.SIGINT, lambda *_: _exit(130))
+
 import argparse
 import base64
 import csv
 import ctypes
+import fcntl
 import io
 import os
 import platform
 import re
+import signal
 import stat
 import sys
 import sysconfig
 import traceback
 from email.parser import BytesHeaderParser
 from hashlib import file_digest, sha256
-from importlib.machinery import EXTENSION_SUFFIXES
+from importlib.machinery import EXTENSION_SUFFIXES, all_suffixes
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
 if __name__ != "__main__":
     from validation.v03_approvals import (
-        CODE_ROOTS,
         Authority,
         TagAuthority,
         load_deployment,
         open_root,
         read_authority,
-        read_checkout_file,
         read_tag,
         require_standard_zip,
         write_private_evidence,
@@ -42,6 +50,7 @@ if __name__ != "__main__":
         read_private_file,
         read_regular,
     )
+    from validation.v03_fit_closure import tagged_fit_sources
 
 EXPECTATION_PATH = "validation/v03-fit-environment.json"
 PUBLIC_FAILURE = "Historical producer stopped; preserve any existing attempt evidence"
@@ -218,6 +227,7 @@ def _expectation(raw):
     if (
         type(libraries) is not dict
         or not {"libm", "numpy_core", "numpy_linalg", "openblas"} <= libraries.keys()
+        or any(re.fullmatch(r"[a-z][a-z0-9_]*", role) is None for role in libraries)
         or not _digest(libraries["libm"])
     ):
         raise ValueError("The tagged numerical library roles differ")
@@ -227,7 +237,10 @@ def _expectation(raw):
         _shape(pin, ("distribution", "member", "sha256"), "wheel library role")
         if pin["distribution"] != "numpy" or not _digest(pin["sha256"]):
             raise ValueError("The tagged numerical wheel role differs")
-        _wheel_member(pin["member"])
+        member = _wheel_member(pin["member"])
+        top = member.partition("/")[0].partition(".")[0]
+        if top in ("sitecustomize", "usercustomize"):
+            raise ValueError("The tagged numerical wheel role names a startup module")
     _dependency_pins(expected["dependency_wheels"])
     return expected
 
@@ -510,7 +523,7 @@ def _require_disjoint_wheel_roots(roots):
         raise ValueError("Invalid or aliased wheel extraction roots")
 
 
-def _require_wheel_locations(runtime):
+def _require_wheel_locations(runtime, checkout):
     """Check relationships between canonical wheel paths without resolving them."""
     core = runtime["formal_wheel"]
     dependencies = runtime["dependency_wheels"]
@@ -521,6 +534,8 @@ def _require_wheel_locations(runtime):
         set(archives)
     ):
         raise ValueError("Invalid or duplicate wheel archive paths")
+    if any(_inside(path, checkout) for path in (*roots, *archives)):
+        raise ValueError("The numerical wheels must be outside the checkout")
     if any(_inside(archive, root) for archive in archives for root in roots):
         raise ValueError("A wheel archive path lies within a wheel extraction root")
 
@@ -606,7 +621,7 @@ class _RuntimeChecks:
         self.dependencies = _dependency_paths(
             runtime["dependency_wheels"], _dependency_pins(self.expected["dependency_wheels"])
         )
-        _require_wheel_locations(runtime)
+        _require_wheel_locations(runtime, checkout)
         self.paths = tuple(
             _import_paths(
                 runtime["import_paths"],
@@ -631,17 +646,7 @@ class _RuntimeChecks:
             )
         ):
             raise ValueError("Noncanonical numerical runtime path")
-        if any(
-            _inside(path, self.checkout)
-            for path in (
-                runtime["interpreter"],
-                runtime["numpy_wheel"],
-                runtime["numpy_root"],
-                self.core["archive"],
-                self.core["root"],
-                *(row[key] for row, _ in self.dependencies for key in ("wheel", "root")),
-            )
-        ):
+        if _inside(runtime["interpreter"], self.checkout):
             raise ValueError("The numerical runtime must be outside the checkout")
         self.numpy_args = (
             runtime["numpy_wheel"],
@@ -1101,37 +1106,9 @@ class _HistoricalGitEvidence:
         return self.ancestry[descendant, ancestor]
 
 
-def _tagged_fit_sources(checkout, history, revision):
-    """Derive the producer closure without reading any stage authorization."""
-    from validation.v03_dependencies import APPROVED_SITES, import_closure
-
-    root = Path(checkout)
-    candidates = set()
-    for path in ("validation", "python/virtualgpu", "microbench"):
-        for member in (root / path).rglob("*.py"):
-            relative = member.relative_to(root).as_posix()
-            entry = history.entry(revision, relative)
-            if entry is not None:
-                candidates.add(relative)
-    roots = [path.removesuffix(".py").replace("/", ".") for path in CODE_ROOTS["fit_code_sha256"]]
-    closure = import_closure(root, roots, candidates, APPROVED_SITES)
-    fit = {path: sha256(history.blob(revision, path)).hexdigest() for path in sorted(closure)}
-    if any(
-        sha256(read_checkout_file(checkout, path)).hexdigest() != digest
-        for path, digest in fit.items()
-    ):
-        raise ValueError("A producer source in the running checkout differs from the tag")
-    wheel_sources = {
-        path: sha256(history.blob(revision, path)).hexdigest()
-        for path in candidates
-        if path.startswith("python/virtualgpu/")
-    }
-    return {"fit": fit, "tagged_sources": fit | wheel_sources}
-
-
 def _tagged_source_bindings(checkout, history, revision):
     """Compare both authorized maps with the tag and the producer closure."""
-    bindings = _tagged_fit_sources(checkout, history, revision)
+    bindings = tagged_fit_sources(checkout, history, revision)
     record = read_canonical(history.blob(history.pin, _MATRIX_AUTHORIZATION))
     fit = record["fit_code_sha256"]
     comparison = record["comparison_code_sha256"]
@@ -1179,11 +1156,7 @@ def run_producer(checkout, stage, deployment_path, default_paths):
     with Releases(lambda: ReleaseFailed("Producer evidence directory could not be closed")) as held:
         evidence = open_root(deployment["private_evidence_root"], "private_evidence")
         held.hold("private evidence", evidence.close)
-        try:
-            return _run_deployment(stage, authority, deployment, evidence, default_paths)
-        except BaseException as error:
-            _save_failure(evidence, stage, error)
-            raise
+        return _run_deployment(stage, authority, deployment, evidence, default_paths)
 
 
 def _run_deployment(stage, authority, deployment, evidence, default_paths):
@@ -1191,10 +1164,25 @@ def _run_deployment(stage, authority, deployment, evidence, default_paths):
     sys.path[:] = environment.paths
     from validation.v03_fit_historical import produce_stage
 
-    with Releases(lambda: ReleaseFailed("Producer output directory could not be closed")) as held:
-        output = open_root(deployment["output_root"], "public_output")
-        held.hold("public output", output.close)
-        return produce_stage(stage, authority, deployment, output, evidence, environment)
+    started = False
+
+    def note_start():
+        nonlocal started
+        started = True
+
+    try:
+        with Releases(
+            lambda: ReleaseFailed("Producer output directory could not be closed")
+        ) as held:
+            output = open_root(deployment["output_root"], "public_output")
+            held.hold("public output", output.close)
+            return produce_stage(
+                stage, authority, deployment, output, evidence, environment, on_started=note_start
+            )
+    except BaseException as error:
+        if started:
+            _save_failure(evidence, stage, error)
+        raise
 
 
 def _save_failure(evidence, stage, error):
@@ -1208,9 +1196,12 @@ def _save_failure(evidence, stage, error):
             }
         )
         write_private_evidence(evidence, stage, f"v03-{stage}-failure.json", raw)
+    except KeyboardInterrupt as interrupt:
+        if interrupt is error:
+            raise
+        raise interrupt from error
     except BaseException:
-        # This operation is already failing. Losing diagnostic evidence cannot
-        # replace the first error, even if private publication is interrupted.
+        # An error during publication cannot replace the stage failure.
         pass
 
 
@@ -1224,7 +1215,7 @@ def _tagged_provision_context(checkout, default_paths):
     _check_bootstrap(checkout, default_paths)
 
     def reader(history, tag_object, revision):
-        return _tagged_fit_sources(checkout, history, revision)["tagged_sources"]
+        return tagged_fit_sources(checkout, history, revision)["tagged_sources"]
 
     tag = read_tag(checkout, reader=reader)
     if type(tag) is not TagAuthority:
@@ -1332,7 +1323,7 @@ def _observe_provisioning(tag, checkout, default_paths, args):
     }
     dependencies = [
         {"distribution": name, "wheel": wheel, "root": root}
-        for name, wheel, root in args.dependency_wheel
+        for name, wheel, root in getattr(args, "dependency_wheel", ())
     ]
     runtime = {
         "interpreter": args.interpreter,
@@ -1350,7 +1341,7 @@ def _observe_provisioning(tag, checkout, default_paths, args):
             checkout,
         ],
     }
-    _require_wheel_locations(runtime)
+    _require_wheel_locations(runtime, checkout)
     wheel_raw = read_private_file(args.formal_wheel)
     wheel_sha = sha256(wheel_raw).hexdigest()
     formal["version"] = _archive_version(wheel_raw, "virtualgpu")
@@ -1405,8 +1396,30 @@ def run_provisioning(checkout, default_paths, args):
 
 
 class _ProvisionArguments(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
     def error(self, message):
         self.exit(2, "Use the fixed fitting environment command and its required operands\n")
+
+
+class _StoreOnce(argparse.Action):
+    def __init__(self, option_strings, dest, *, group_width=0, **kwargs):
+        kwargs["default"] = argparse.SUPPRESS
+        super().__init__(option_strings, dest, **kwargs)
+        self.group_width = group_width
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if hasattr(namespace, self.dest):
+            parser.error("Duplicate option")
+        if self.group_width:
+            if len(values) % self.group_width:
+                parser.error("Incomplete option group")
+            values = [
+                values[start : start + self.group_width]
+                for start in range(0, len(values), self.group_width)
+            ]
+        setattr(namespace, self.dest, values)
 
 
 def _provisioning_arguments():
@@ -1421,7 +1434,7 @@ def _provisioning_arguments():
         ),
     )
     for option in ("public-output", "formal-wheel", "private-build"):
-        build.add_argument("--" + option, required=True)
+        build.add_argument("--" + option, required=True, action=_StoreOnce)
     observe = commands.add_parser("observe-runtime")
     for option in (
         "interpreter",
@@ -1431,14 +1444,58 @@ def _provisioning_arguments():
         "formal-root",
         "private-output",
     ):
-        observe.add_argument("--" + option, required=True)
-    observe.add_argument("--module", nargs=2, action="append", required=True)
-    observe.add_argument("--library", nargs=2, action="append", required=True)
-    observe.add_argument("--dependency-wheel", nargs=3, action="append", default=[])
+        observe.add_argument("--" + option, required=True, action=_StoreOnce)
+    observe.add_argument("--module", nargs="+", action=_StoreOnce, group_width=2, required=True)
+    observe.add_argument("--library", nargs="+", action=_StoreOnce, group_width=2, required=True)
+    observe.add_argument("--dependency-wheel", nargs="+", action=_StoreOnce, group_width=3)
     return parser
 
 
+def _require_validation_namespace(checkout):
+    # This check runs before importing anything from the checkout.
+    validation = Path(checkout) / "validation"
+    if not stat.S_ISDIR(validation.lstat().st_mode):
+        raise ValueError("Expected a real validation directory")
+    # Fixed transitive imports used by the two fitting authorization paths.
+    modules = (
+        "v03_fit_environment",
+        "v03_approvals",
+        "v03_artifacts",
+        "v03_fit_closure",
+        "v03_dependencies",
+        "holdout",
+    )
+    suffixes = all_suffixes()
+    alternatives = [
+        stem.with_name(stem.name + suffix)
+        for stem in (validation, validation / "__init__")
+        for suffix in suffixes
+    ]
+    for name in modules:
+        if not stat.S_ISREG((validation / (name + ".py")).lstat().st_mode):
+            raise ValueError("Expected a regular pre-authorization module")
+        alternatives.append(validation / name)
+        alternatives.extend(validation / (name + suffix) for suffix in suffixes if suffix != ".py")
+    for alternative in alternatives:
+        try:
+            alternative.lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("The validation namespace is shadowed")
+
+
+def _silence_output():
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+    finally:
+        if null > 2:
+            os.close(null)
+
+
 def _main():
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     parser = _provisioning_arguments()
     args = parser.parse_args()
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
@@ -1447,21 +1504,20 @@ def _main():
     default_paths = list(sys.path)
     if checkout in default_paths:
         parser.exit(1, "Unexpected fitting environment import paths\n")
-    sys.path.append(checkout)
     failure = "Fitting environment provisioning stopped"
+    stderr = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
+        _require_validation_namespace(checkout)
+        _silence_output()
+        sys.path.append(checkout)
         from validation.v03_fit_environment import run_provisioning
 
         run_provisioning(checkout, default_paths, args)
-    except KeyboardInterrupt:
-        sys.excepthook = lambda *_: print(failure, file=sys.stderr)
-        raise
-    except SystemExit as error:
-        parser.exit(
-            error.code if type(error.code) is int and error.code != 0 else 1, failure + "\n"
-        )
-    except Exception:
-        parser.exit(1, failure + "\n")
+    except (Exception, SystemExit, KeyboardInterrupt) as error:
+        os.write(stderr, (failure + "\n").encode("utf-8"))
+        raise SystemExit(130 if isinstance(error, KeyboardInterrupt) else 1) from None
+    finally:
+        os.close(stderr)
 
 
 if __name__ == "__main__":

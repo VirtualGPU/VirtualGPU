@@ -1824,6 +1824,7 @@ def _seed_forecast_run(
         root, "forecast", identity, forecast_deployment_sha, auth_ref
     )
     official_raw = canonical_json(official_payload)
+    expected = {}
     for name, raw in (
         (OFFICIAL_PREDICTIONS_NAME, official_raw),
         ("v03-sensitivity.json", canonical_json({"role": "sensitivity"})),
@@ -1831,7 +1832,8 @@ def _seed_forecast_run(
         ("v03-prediction-toolchain-receipt.json", canonical_json({"status": "observed"})),
     ):
         (out_dir / name).write_bytes(raw)
-    v03_approvals.publish_index(root, "forecast", forecast_marker)
+        expected[name] = sha256(raw)
+    v03_approvals.publish_index(root, "forecast", forecast_marker, expected)
     return v03_approvals.read_run(root, "forecast"), sha256(official_raw)
 
 
@@ -2128,6 +2130,7 @@ _FORMAL_REPO_MODULES = (
     "validation/v03_approvals.py",
     "validation/v03_artifacts.py",
     "validation/v03_geometry.py",
+    "validation/v03_fits.py",
     "validation/v03_ldmatrix.py",
     "validation/v03_near_l2_diagnostic.py",
     "validation/v03_ptxas.py",

@@ -1,12 +1,30 @@
 """Test the runtime observer without an approved environment or real training input."""
 
 import os
+import subprocess
+import sys
 from hashlib import sha256
+from importlib.machinery import all_suffixes
 from pathlib import Path
 
 import pytest
 
 from validation import v03_fit_environment as environment
+
+_PRE_AUTHORIZATION = (
+    "v03_fit_environment",
+    "v03_approvals",
+    "v03_artifacts",
+    "v03_fit_closure",
+    "v03_dependencies",
+    "holdout",
+)
+
+
+def _stand_in_pre_authorization_modules(directory):
+    """Supply regular placeholder sources for entry tests with a stub authority."""
+    for module in _PRE_AUTHORIZATION:
+        (directory / (module + ".py")).touch()
 
 
 def dispatch_table():
@@ -243,6 +261,7 @@ def test_isolated_file_entry_loads_no_numerical_modules_before_authority(tmp_pat
     entry = validation / "v03_fit_historical.py"
     real = Path(__file__).resolve().parents[2] / "validation" / entry.name
     entry.write_bytes(real.read_bytes())
+    _stand_in_pre_authorization_modules(validation)
     (repo / "json.py").write_text("raise RuntimeError('checkout shadow was imported')\n")
     (validation / "v03_fit_environment.py").write_text(
         "import json\n"
@@ -263,7 +282,7 @@ def test_isolated_file_entry_loads_no_numerical_modules_before_authority(tmp_pat
     )
     assert (process.returncode, process.stdout, process.stderr) == (
         0,
-        "synthetic authority boundary reached\n",
+        "",
         "",
     )
     invalid = subprocess.run(
@@ -329,11 +348,8 @@ def test_tagged_source_binding_detects_missing_import_or_changed_checkout(tmp_pa
         environment._tagged_source_bindings(checkout, history, "tag")
 
 
-@pytest.mark.parametrize(
-    "where", ["authorization", "deployment", "runtime", "interruption", "existing", "write_fails"]
-)
-def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeypatch, where):
-    import json
+@pytest.mark.parametrize("where", ("authorization", "deployment", "runtime"))
+def test_producer_never_writes_private_failure_before_marker(tmp_path, monkeypatch, where):
     from types import SimpleNamespace
 
     from validation.v03_approvals import provision_root
@@ -344,12 +360,7 @@ def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeyp
         "path": str(private),
         "root_id_sha256": provision_root(str(private), "private_evidence"),
     }
-    marker = private / "v03-matrix-failure.json"
-    original = (
-        KeyboardInterrupt("/private/interrupt")
-        if where == "interruption"
-        else ValueError("/private/first failure")
-    )
+    original = ValueError("/private/first failure")
     authority = SimpleNamespace(
         authorizations={"matrix": ({"fit_code_sha256": {}, "comparison_code_sha256": {}}, {})},
         deployment_sha256="a" * 64,
@@ -367,43 +378,25 @@ def test_producer_writes_private_failure_only_after_deployment(tmp_path, monkeyp
         return {"private_evidence_root": identity}
 
     def fail_runtime(*_):
-        try:
-            raise OSError("synthetic original cause")
-        except OSError as cause:
-            raise original from cause
+        raise original
+
+    writes = []
+
+    def refuse_write(*args):
+        writes.append(args)
+        pytest.fail("The unmarked stage tried to write private failure evidence")
 
     monkeypatch.setattr(environment, "Authority", SimpleNamespace)
     monkeypatch.setattr(environment, "read_authority", verify_authority)
     monkeypatch.setattr(environment, "load_deployment", verify_deployment)
     monkeypatch.setattr(environment, "_run_deployment", fail_runtime)
-    monkeypatch.setattr(environment, "_stdlib_roots", lambda: ["/std"])
-    monkeypatch.setattr(environment, "_stdlib_module", lambda *_: None)
-    monkeypatch.setattr(environment, "require_standard_zip", lambda *_: None)
-    monkeypatch.setattr(environment.sys, "path", ["/std", "/checkout"])
-    if where == "existing":
-        marker.write_bytes(b"earlier failure")
-    if where == "write_fails":
-
-        def cannot_write(*_):
-            raise OSError("private publication failed")
-
-        monkeypatch.setattr(environment, "write_private_evidence", cannot_write)
-    with pytest.raises(type(original)) as caught:
+    monkeypatch.setattr(environment, "_check_bootstrap", lambda *_: None)
+    monkeypatch.setattr(environment, "write_private_evidence", refuse_write)
+    with pytest.raises(ValueError) as caught:
         environment.run_producer("/checkout", "matrix", "/private/deployment", ["/std"])
     assert caught.value is original
-    if where in ("authorization", "deployment", "write_fails"):
-        assert not marker.exists()
-    elif where == "existing":
-        assert marker.read_bytes() == b"earlier failure"
-    else:
-        raw = marker.read_bytes()
-        record = json.loads(raw)
-        assert raw == environment.canonical_json(record)
-        assert record.keys() == {"stage", "public_reason", "exception"}
-        assert record["stage"] == "matrix"
-        assert "/private/" not in record["public_reason"]
-        assert str(original) in "".join(record["exception"])
-        assert "synthetic original cause" in "".join(record["exception"])
+    assert writes == []
+    assert not (private / "v03-matrix-failure.json").exists()
 
 
 def test_command_line_interruption_hides_private_traceback(tmp_path):
@@ -416,6 +409,7 @@ def test_command_line_interruption_hides_private_traceback(tmp_path):
     entry.write_bytes(
         (Path(__file__).resolve().parents[2] / "validation" / entry.name).read_bytes()
     )
+    _stand_in_pre_authorization_modules(validation)
     (validation / "v03_fit_environment.py").write_text(
         "def run_producer(*args):\n    raise KeyboardInterrupt('/private/sensitive')\n"
     )
@@ -425,9 +419,9 @@ def test_command_line_interruption_hides_private_traceback(tmp_path):
         capture_output=True,
         text=True,
     )
-    assert process.returncode in (130, -2)
+    assert process.returncode == 130
     assert process.stdout == ""
-    assert process.stderr == environment.PUBLIC_FAILURE + "\n"
+    assert process.stderr == "Historical producer stopped; preserve any existing attempt evidence\n"
 
 
 def _test_wheel(parent, directory, distribution, version, content):
@@ -873,6 +867,47 @@ def _provisioning_expectation():
     }
 
 
+@pytest.mark.parametrize("role", ("x", "extra_1", "extra_", "a0"))
+def test_tagged_numerical_libraries_accept_literal_extra_role_names(role):
+    expected = _provisioning_expectation()
+    expected["libraries"][role] = {
+        "distribution": "numpy",
+        "member": "numpy.libs/extra.so",
+        "sha256": "5" * 64,
+    }
+    assert environment._expectation(environment.canonical_json(expected)) == expected
+
+
+@pytest.mark.parametrize(
+    "role", ("", "Upper", "1abc", "_abc", "a-b", "a b", "a.b", "a\n", "\u00e9")
+)
+def test_tagged_numerical_libraries_reject_invalid_extra_role_names(role):
+    expected = _provisioning_expectation()
+    expected["libraries"][role] = {
+        "distribution": "numpy",
+        "member": "numpy.libs/extra.so",
+        "sha256": "5" * 64,
+    }
+    with pytest.raises(ValueError, match="tagged numerical library roles differ"):
+        environment._expectation(environment.canonical_json(expected))
+
+
+@pytest.mark.parametrize(
+    "member",
+    (
+        "sitecustomize.py",
+        "usercustomize.py",
+        "sitecustomize/__init__.py",
+        "usercustomize.cpython-312-x86_64-linux-gnu.so",
+    ),
+)
+def test_tagged_numerical_libraries_reject_startup_modules(member):
+    expected = _provisioning_expectation()
+    expected["libraries"]["openblas"]["member"] = member
+    with pytest.raises(ValueError, match="tagged numerical wheel role names a startup module"):
+        environment._expectation(environment.canonical_json(expected))
+
+
 def _provisioning_tag(extra):
     from types import SimpleNamespace
 
@@ -1091,6 +1126,7 @@ def test_provision_file_bootstrap_uses_stdlib_before_checkout(tmp_path):
     entry.write_bytes(
         (Path(__file__).resolve().parents[2] / "validation/v03_fit_environment.py").read_bytes()
     )
+    _stand_in_pre_authorization_modules(validation)
     (repo / "csv.py").write_text("raise RuntimeError('shadowed standard library')\n")
     (validation / "v03_fit_environment.py").write_text(
         "import csv\nimport sys\n"
@@ -1122,7 +1158,7 @@ def test_provision_file_bootstrap_uses_stdlib_before_checkout(tmp_path):
     )
     assert (process.returncode, process.stdout, process.stderr) == (
         0,
-        "synthetic tag callback boundary\n",
+        "",
         "",
     )
 
@@ -1260,7 +1296,7 @@ print('static build receipt; no wheel imports')
     )
     assert (process.returncode, process.stdout, process.stderr) == (
         0,
-        "static build receipt; no wheel imports\n",
+        "",
         "",
     )
 
@@ -1533,7 +1569,7 @@ def separate_wheel_locations():
 
 
 def test_wheel_locations_allow_separate_paths_with_a_shared_string_prefix(separate_wheel_locations):
-    environment._require_wheel_locations(separate_wheel_locations)
+    environment._require_wheel_locations(separate_wheel_locations, "/checkout")
 
 
 @pytest.mark.parametrize(
@@ -1581,7 +1617,7 @@ def test_wheel_locations_reject_aliases_and_containment(
         owner = owner[field]
     owner[path_fields[-1]] = path
     with pytest.raises(ValueError, match=reason):
-        environment._require_wheel_locations(separate_wheel_locations)
+        environment._require_wheel_locations(separate_wheel_locations, "/checkout")
 
 
 def test_bound_runtime_refuses_archive_under_a_dependency_root(
@@ -1628,3 +1664,1003 @@ def test_runtime_provisioning_checks_locations_before_opening_formal_wheel(monke
     )
     with pytest.raises(ValueError, match="duplicate wheel archive|aliased wheel extraction roots"):
         environment._observe_provisioning(None, "/checkout", ["/stdlib"], args)
+
+
+def test_extracted_fit_closure_matches_previous_source_bytes_and_is_bound():
+    from validation.v03_approvals import CODE_ROOTS
+    from validation.v03_artifacts import canonical_json
+    from validation.v03_dependencies import APPROVED_SITES, import_closure
+    from validation.v03_fit_closure import tagged_fit_sources
+    from validation.v03_score_code import SCORE_CODE
+
+    checkout = Path(environment.__file__).resolve().parents[1]
+    candidates = {
+        path.relative_to(checkout).as_posix()
+        for root in ("validation", "python/virtualgpu", "microbench")
+        for path in (checkout / root).rglob("*.py")
+    }
+
+    class History:
+        def entry(self, revision, path):
+            assert revision == "synthetic"
+            return (b"100644", "synthetic") if path in candidates else None
+
+        def blob(self, revision, path):
+            assert revision == "synthetic"
+            return (checkout / path).read_bytes()
+
+    roots = [path.removesuffix(".py").replace("/", ".") for path in CODE_ROOTS["fit_code_sha256"]]
+    old_closure = import_closure(checkout, roots, candidates, APPROVED_SITES)
+    expected_fit = {
+        path: sha256((checkout / path).read_bytes()).hexdigest() for path in old_closure
+    }
+    expected_wheel = {
+        path: sha256((checkout / path).read_bytes()).hexdigest()
+        for path in candidates
+        if path.startswith("python/virtualgpu/")
+    }
+    extracted = tagged_fit_sources(str(checkout), History(), "synthetic")
+    assert canonical_json(extracted) == canonical_json(
+        {"fit": expected_fit, "tagged_sources": expected_fit | expected_wheel}
+    )
+    new_module = "validation/v03_fit_closure.py"
+    scoring = import_closure(checkout, ("validation.v03_score",), candidates, APPROVED_SITES)
+    assert new_module in extracted["fit"] and new_module in scoring and scoring <= set(SCORE_CODE)
+
+
+def _isolated_command(entry, stage, output):
+    command = [sys.executable, "-I", "-S", "-B", str(entry), stage]
+    if stage == "build-receipt":
+        command.extend(
+            (
+                "--public-output",
+                str(output),
+                "--formal-wheel",
+                "/unused/wheel",
+                "--private-build",
+                "/unused/build",
+            )
+        )
+    elif stage == "observe-runtime":
+        for name in ("interpreter", "numpy-wheel", "numpy-root", "formal-wheel", "formal-root"):
+            command.extend(("--" + name, "/unused/" + name))
+        command.extend(
+            (
+                "--private-output",
+                str(output),
+                "--module",
+                "virtualgpu._core",
+                "core.so",
+                "--library",
+                "libm",
+                "/unused/libm",
+            )
+        )
+    else:
+        command.append("/unused/deployment")
+    return command
+
+
+def _entry_source(stage):
+    if stage in ("matrix", "fit"):
+        return Path(__file__).resolve().parents[2] / "validation" / "v03_fit_historical.py"
+    return Path(environment.__file__)
+
+
+def _entry_failure(stage):
+    if stage in ("matrix", "fit"):
+        return "Historical producer stopped; preserve any existing attempt evidence\n"
+    return "Fitting environment provisioning stopped\n"
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+def test_isolated_entries_refuse_untracked_validation_module(tmp_path, stage):
+    checkout = tmp_path / "checkout"
+    validation = checkout / "validation"
+    validation.mkdir(parents=True)
+    output = tmp_path / "output"
+    output.mkdir()
+    source = _entry_source(stage)
+    entry = validation / source.name
+    entry.write_bytes(source.read_bytes())
+    _stand_in_pre_authorization_modules(validation)
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "add", "validation"], check=True)
+    marker = output / "imported"
+    (checkout / "validation.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+    )
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(checkout), "ls-files", "--others", "--exclude-standard"]
+        )
+        == b"validation.py\n"
+    )
+
+    process = subprocess.run(
+        _isolated_command(entry, stage, output), check=False, capture_output=True, text=True
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+    assert list(output.iterdir()) == []
+    assert {item.name for item in validation.iterdir()} == {
+        entry.name,
+        *(module + ".py" for module in _PRE_AUTHORIZATION),
+    }
+
+
+@pytest.mark.parametrize("stage", ("matrix", "build-receipt"))
+@pytest.mark.parametrize("stem", ("validation", "validation/__init__"))
+@pytest.mark.parametrize("suffix", all_suffixes())
+def test_namespace_check_rejects_every_import_suffix_even_on_dangling_links(
+    tmp_path, stage, stem, suffix
+):
+    if stage == "matrix":
+        from validation.v03_fit_historical import _require_validation_namespace as check
+    else:
+        check = environment._require_validation_namespace
+    (tmp_path / "validation").mkdir()
+    _stand_in_pre_authorization_modules(tmp_path / "validation")
+    check(str(tmp_path))
+    (tmp_path / (stem + suffix)).symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="namespace is shadowed"):
+        check(str(tmp_path))
+
+
+@pytest.mark.parametrize("stage", ("fit", "observe-runtime"))
+def test_isolated_entry_refuses_linked_validation_directory(tmp_path, stage):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    real = tmp_path / "backing"
+    real.mkdir()
+    (real / "entry.py").write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(real)
+    callable_name = "run_producer" if stage == "fit" else "run_provisioning"
+    (real / "v03_fit_environment.py").write_text(f"def {callable_name}(*args):\n    pass\n")
+    validation = checkout / "validation"
+    validation.symlink_to(real, target_is_directory=True)
+    output = tmp_path / "output"
+    output.mkdir()
+    process = subprocess.run(
+        _isolated_command(validation / "entry.py", stage, output),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+    assert list(output.iterdir()) == []
+
+
+@pytest.mark.parametrize("stage", ("matrix", "observe-runtime"))
+@pytest.mark.parametrize(
+    "raised", ("SystemExit(0)", "SystemExit(23)", "SystemExit(130)", "KeyboardInterrupt()")
+)
+@pytest.mark.parametrize("when", ("import", "run"))
+def test_isolated_entries_treat_repository_system_exit_as_failure(tmp_path, stage, raised, when):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(validation)
+    callable_name = "run_producer" if stage == "matrix" else "run_provisioning"
+    stub = (
+        f"raise {raised}\n"
+        if when == "import"
+        else f"def {callable_name}(*args):\n    raise {raised}\n"
+    )
+    (validation / "v03_fit_environment.py").write_text(stub)
+    process = subprocess.run(
+        _isolated_command(entry, stage, tmp_path), check=False, capture_output=True, text=True
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        130 if raised == "KeyboardInterrupt()" else 1,
+        "",
+        _entry_failure(stage),
+    )
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("fails", (False, True))
+def test_isolated_entry_suppresses_python_and_fd_writes(tmp_path, stage, fails):
+    validation = tmp_path / "checkout" / "validation"
+    validation.mkdir(parents=True)
+    output = tmp_path / "public"
+    output.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(validation)
+    wheel_root = tmp_path / "wheel"
+    wheel_root.mkdir()
+    member = wheel_root / "synthetic_library.py"
+    raw = (
+        b"import os, sys\n"
+        b"print('synthetic stdout', flush=True)\n"
+        b"print('synthetic stderr', file=sys.stderr, flush=True)\n"
+        b"os.write(1, b'native stdout\\n')\n"
+        b"os.write(2, b'native stderr\\n')\n"
+    )
+    member.write_bytes(raw)
+    callable_name = (
+        "run_provisioning" if stage in ("build-receipt", "observe-runtime") else "run_producer"
+    )
+    stub = (
+        "from hashlib import sha256\nfrom pathlib import Path\nimport sys\n"
+        f"def {callable_name}(*args):\n"
+        f"    assert sha256(Path({str(member)!r}).read_bytes()).hexdigest() == {sha256(raw).hexdigest()!r}\n"
+    )
+    if stage == "build-receipt":
+        # This static command has no wheel import. Exercise repository chatter instead.
+        stub = raw.decode() + stub
+    else:
+        stub += f"    sys.path.append({str(wheel_root)!r})\n    import synthetic_library\n"
+    stub += f"    Path({str(output / 'reached')!r}).touch()\n"
+    if fails:
+        stub += "    raise ValueError('private synthetic detail')\n"
+    (validation / "v03_fit_environment.py").write_text(stub)
+
+    process = subprocess.run(
+        _isolated_command(entry, stage, output), check=False, capture_output=True, text=True
+    )
+    assert "synthetic stdout" not in process.stdout
+    assert "synthetic stderr" not in process.stderr
+    assert "native stdout" not in process.stdout
+    assert "native stderr" not in process.stderr
+    assert (process.returncode, process.stdout, process.stderr) == (
+        1 if fails else 0,
+        "",
+        _entry_failure(stage) if fails else "",
+    )
+    assert (output / "reached").is_file()
+
+
+@pytest.mark.parametrize(
+    ("stage", "option", "extra"),
+    (
+        ("matrix", "", ("--dep", "other")),
+        ("fit", "", ("--deployment", "first", "--deployment", "second")),
+        ("build-receipt", "--public-output", ("--public-out",)),
+        ("build-receipt", "", ("--formal-wheel=/unused/second",)),
+        ("observe-runtime", "", ("--module", "another.module", "another.py")),
+        ("observe-runtime", "--dependency-wheel", ("--dep",)),
+        ("observe-runtime", "", ("--library", "openblas", "/unused/openblas")),
+        (
+            "observe-runtime",
+            "",
+            (
+                "--dependency-wheel",
+                "one",
+                "/one.whl",
+                "/one",
+                "--dependency-wheel",
+                "two",
+                "/two.whl",
+                "/two",
+            ),
+        ),
+        ("observe-runtime", "", ("--dependency-wheel", "bad", "/incomplete.whl")),
+    ),
+)
+def test_isolated_entries_reject_abbreviated_and_repeated_options(tmp_path, stage, option, extra):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    command = _isolated_command(entry, stage, tmp_path)
+    if option == "--dependency-wheel":
+        command.extend((extra[0], "one", "/one.whl", "/one"))
+    elif option:
+        command[command.index(option)] = extra[0]
+    else:
+        command.extend(extra)
+    (validation / "v03_fit_environment.py").write_text(
+        "raise RuntimeError('usage error reached repository import')\n"
+    )
+    process = subprocess.run(command, check=False, capture_output=True, text=True)
+    message = (
+        "Use the fixed historical producer stage and its deployment path\n"
+        if stage in ("matrix", "fit")
+        else "Use the fixed fitting environment command and its required operands\n"
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (2, "", message)
+
+
+def test_observe_cli_declares_multiple_records_with_each_option_once(tmp_path):
+    command = _isolated_command(tmp_path / "entry.py", "observe-runtime", tmp_path)
+    library = command.index("--library")
+    command[library:library] = ["virtualgpu.other", "other.py"]
+    command.extend(
+        (
+            "openblas",
+            "/shared/lib",
+            "--dependency-wheel",
+            "one",
+            "/one.whl",
+            "/one",
+            "two",
+            "/two.whl",
+            "/two",
+        )
+    )
+    result = environment._provisioning_arguments().parse_args(command[5:])
+    assert result.module == [["virtualgpu._core", "core.so"], ["virtualgpu.other", "other.py"]]
+    assert result.library == [["libm", "/unused/libm"], ["openblas", "/shared/lib"]]
+    assert result.dependency_wheel == [["one", "/one.whl", "/one"], ["two", "/two.whl", "/two"]]
+
+
+@pytest.mark.parametrize("role", ("numpy", "formal", "dependency"))
+@pytest.mark.parametrize("kind", ("archive", "root"))
+def test_wheel_location_checks_every_role_outside_checkout(separate_wheel_locations, role, kind):
+    runtime = separate_wheel_locations
+    if role == "numpy":
+        runtime["numpy_wheel" if kind == "archive" else "numpy_root"] = "/checkout/inside"
+    elif role == "formal":
+        runtime["formal_wheel"][kind] = "/checkout/inside"
+    else:
+        runtime["dependency_wheels"][0]["wheel" if kind == "archive" else "root"] = (
+            "/checkout/inside"
+        )
+    with pytest.raises(ValueError, match="wheels must be outside the checkout"):
+        environment._require_wheel_locations(runtime, "/checkout")
+    environment._require_wheel_locations(runtime, "/checkout-sibling")
+
+
+_WHEEL_BOUNDARY_PROBE = """
+import json
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+source, fixture_name, *command = sys.argv[1:]
+fixture = json.loads(Path(fixture_name).read_bytes())
+sys.path.append(source)
+from validation import v03_fit_environment as env
+sys.path.pop()
+env._check_bootstrap = lambda *_: None
+env.Authority = SimpleNamespace
+env.read_authority = lambda *a, **kw: SimpleNamespace(
+    authorizations={"matrix": ({"environment_expectation": {}, "fit_code_sha256": {}, "comparison_code_sha256": {}}, {})},
+    extra={"fit": {}, "comparison": {}, "tagged_sources": {}},
+    deployment_sha256="0" * 64, identity={}, expectation=env.canonical_json(fixture["expectation"]),
+)
+env.load_deployment = lambda *_: fixture["deployment"]
+env.open_root = lambda *_: SimpleNamespace(close=lambda: None)
+env._require_interpreter = lambda *_: None
+env._tagged_provision_context = lambda *_: SimpleNamespace(
+    tag_identity={}, expectation=env.canonical_json(fixture["expectation"]), extra={}
+)
+
+def audit(event, args):
+    if event == "open" and isinstance(args[0], str):
+        if {"wheel-fixtures", "inside-wheel-root"} & set(args[0].split("/")):
+            Path(fixture["opened"]).touch()
+            raise AssertionError("wheel I/O happened before reader refused the path")
+
+sys.addaudithook(audit)
+
+def require_path_rejection(call):
+    def invoke(*args):
+        try:
+            call(*args)
+        except ValueError as error:
+            if str(error) == fixture["reason"]:
+                Path(fixture["rejected"]).touch()
+            raise
+    return invoke
+
+env.run_producer = require_path_rejection(env.run_producer)
+env.run_provisioning = require_path_rejection(env.run_provisioning)
+sys.argv = command
+runpy.run_path(command[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+def test_isolated_entries_reject_inside_wheel_root_before_wheel_io(tmp_path, stage):
+    checkout = tmp_path / "checkout"
+    validation = checkout / "validation"
+    validation.mkdir(parents=True)
+    entry = validation / _entry_source(stage).name
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    _stand_in_pre_authorization_modules(validation)
+    outside = tmp_path / "wheel-fixtures"
+    output = tmp_path / "output"
+    output.mkdir()
+    inside = str(checkout / "inside-wheel-root")
+    expectation = _provisioning_expectation()
+    wheel = {
+        "archive": str(outside / "formal.whl"),
+        "root": str(outside / "formal"),
+        "distribution": "virtualgpu",
+        "version": "fixture",
+        "modules": [],
+    }
+    runtime = {
+        "interpreter": sys.executable,
+        "numpy_wheel": str(outside / "numpy.whl"),
+        "numpy_root": inside,
+        "formal_wheel": wheel,
+        "dependency_wheels": [],
+        "libraries": {},
+        "standard_library": {},
+        "import_paths": [],
+        "expectation": str(tmp_path / "runtime.json"),
+        "runtime_expectation_sha256": "4" * 64,
+    }
+    deployment = {
+        "checkout": str(checkout),
+        "output_root": {"path": str(output)},
+        "private_evidence_root": {"path": str(tmp_path / "evidence")},
+        "input_roots": {"build": {"path": str(outside)}},
+        "runtime": runtime,
+    }
+    command = _isolated_command(entry, stage, output)
+    reason = "The numerical wheels must be outside the checkout"
+    if stage == "build-receipt":
+        private = tmp_path / "v03-fit-build-private.json"
+        private.write_bytes(
+            environment.canonical_json(
+                {
+                    "nonce": "4" * 32,
+                    "output_root": {"path": str(output), "root_id_sha256": "4" * 64},
+                    "wheel": {**wheel, "root": inside},
+                    "interpreter": sys.executable,
+                    "expectation_sha256": sha256(
+                        environment.canonical_json(expectation)
+                    ).hexdigest(),
+                }
+            )
+        )
+        command[command.index("--private-build") + 1] = str(private)
+        command[command.index("--formal-wheel") + 1] = wheel["archive"]
+        reason = "The private build record differs from the provisioning inputs"
+    elif stage == "observe-runtime":
+        command[command.index("--numpy-root") + 1] = inside
+        command[command.index("--numpy-wheel") + 1] = runtime["numpy_wheel"]
+        command[command.index("--formal-root") + 1] = wheel["root"]
+        command[command.index("--formal-wheel") + 1] = wheel["archive"]
+    opened = tmp_path / "opened"
+    rejected = tmp_path / "rejected"
+    fixture = tmp_path / "fixture.json"
+    fixture.write_bytes(
+        environment.canonical_json(
+            {
+                "deployment": deployment,
+                "expectation": expectation,
+                "reason": reason,
+                "opened": str(opened),
+                "rejected": str(rejected),
+            }
+        )
+    )
+    process = subprocess.run(
+        [
+            *command[:4],
+            "-c",
+            _WHEEL_BOUNDARY_PROBE,
+            str(Path(environment.__file__).resolve().parents[1]),
+            str(fixture),
+            *command[4:],
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+    assert rejected.is_file()
+    assert not opened.exists()
+    assert list(output.iterdir()) == []
+
+
+_PRE_AUTHORIZATION_IMPORT_PROBE = """
+import runpy
+import sys
+from pathlib import Path
+
+native_marker, *command = sys.argv[1:]
+
+def audit(event, args):
+    if event == "import" and args[0] == "validation.holdout" and args[1] is not None:
+        Path(native_marker).touch()
+
+sys.addaudithook(audit)
+sys.argv = command
+runpy.run_path(command[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("kind", ("package", "bytecode", "extension", "source-link"))
+def test_isolated_entries_refuse_pre_authorization_module_shadows(tmp_path, stage, kind):
+    from importlib.machinery import EXTENSION_SUFFIXES
+    from py_compile import compile as compile_bytecode
+
+    validation = tmp_path / "checkout" / "validation"
+    validation.mkdir(parents=True)
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    output = tmp_path / "output"
+    output.mkdir()
+    shadow_marker = output / "shadow-executed"
+    fallback_marker = output / "source-imported"
+    native_marker = output / "native-load-attempted"
+    payload = f"from pathlib import Path\nPath({str(shadow_marker)!r}).touch()\n"
+    helper = validation / "holdout.py"
+    helper.write_text(f"from pathlib import Path\nPath({str(fallback_marker)!r}).touch()\n")
+    (validation / "v03_fit_environment.py").write_text("from validation import holdout\n")
+    if kind == "package":
+        package = validation / "holdout"
+        package.mkdir()
+        (package / "__init__.py").write_text(payload)
+    elif kind == "extension":
+        # This inert native candidate is observed by the audit hook before dlopen.
+        (validation / ("holdout" + EXTENSION_SUFFIXES[0])).write_text(payload)
+    else:
+        source = tmp_path / "marker_source.py"
+        source.write_text(payload)
+        if kind == "bytecode":
+            compile_bytecode(str(source), cfile=str(validation / "holdout.pyc"), doraise=True)
+        else:
+            helper.unlink()
+            helper.symlink_to(source)
+
+    command = _isolated_command(entry, stage, output)
+    process = subprocess.run(
+        [*command[:4], "-c", _PRE_AUTHORIZATION_IMPORT_PROBE, str(native_marker), *command[4:]],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert not shadow_marker.exists()
+    assert not fallback_marker.exists()
+    assert not native_marker.exists()
+    assert (process.returncode, process.stdout, process.stderr) == (1, "", _entry_failure(stage))
+
+
+@pytest.mark.parametrize("stage", ("matrix", "build-receipt"))
+@pytest.mark.parametrize("module", _PRE_AUTHORIZATION)
+def test_each_pre_authorization_module_requires_regular_source(tmp_path, stage, module):
+    from validation import v03_fit_historical as historical
+
+    check = (
+        historical._require_validation_namespace
+        if stage == "matrix"
+        else environment._require_validation_namespace
+    )
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    check(str(tmp_path))
+    source = validation / (module + ".py")
+    source.unlink()
+    with pytest.raises(FileNotFoundError):
+        check(str(tmp_path))
+    source.mkdir()
+    with pytest.raises(ValueError, match="Expected a regular pre-authorization module"):
+        check(str(tmp_path))
+
+
+_EARLY_INTERRUPT_PROBE = """
+import os
+import runpy
+import signal
+import sys
+from pathlib import Path
+
+marker, *command = sys.argv[1:]
+assert "argparse" not in sys.modules
+
+class InterruptOnArgparse:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "argparse":
+            Path(marker).touch()
+            os.kill(os.getpid(), signal.SIGINT)
+
+sys.meta_path.insert(0, InterruptOnArgparse())
+sys.argv = command
+runpy.run_path(command[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+def test_isolated_entry_handles_sigint_before_main_silently(tmp_path, stage):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    marker = tmp_path / "interrupted"
+    command = _isolated_command(entry, stage, tmp_path)
+    process = subprocess.run(
+        [*command[:4], "-c", _EARLY_INTERRUPT_PROBE, str(marker), *command[4:]],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert marker.is_file()
+    assert (process.returncode, process.stdout, process.stderr) == (130, "", "")
+
+
+@pytest.mark.parametrize("stage", ("matrix", "observe-runtime"))
+def test_isolated_entry_restores_the_python_sigint_handler(tmp_path, stage):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    callable_name = "run_producer" if stage == "matrix" else "run_provisioning"
+    (validation / "v03_fit_environment.py").write_text(
+        "import os, signal\n"
+        "assert signal.getsignal(signal.SIGINT) is signal.default_int_handler\n"
+        f"def {callable_name}(*args):\n    os.kill(os.getpid(), signal.SIGINT)\n"
+    )
+    process = subprocess.run(
+        _isolated_command(entry, stage, tmp_path), check=False, capture_output=True, text=True
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (130, "", _entry_failure(stage))
+
+
+_MARKED_FAILURE_PROBE = """
+import json
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+checkout, workspace, stage, phase, first_kind, write_kind, *imports = sys.argv[1:]
+sys.path.extend([*imports, checkout + "/python", checkout])
+from validation import v03_approvals as approvals, v03_fit_environment as env, v03_fit_historical as fit
+sys.path.pop()
+workspace = Path(workspace)
+output = workspace / "output"
+private = workspace / "evidence"
+output.mkdir()
+private.mkdir()
+
+def root(path, purpose):
+    return {"path": str(path), "root_id_sha256": approvals.provision_root(str(path), purpose)}
+
+identity = {
+    "revision": "1" * 40, "tag_object": "2" * 40, "profiles": approvals.PROFILES,
+    "build": {"commit": "1" * 40, "dirty": False, "result_class": "formal", "wheel_sha256": "3" * 64},
+    "registrations": {
+        name: {"commit": "4" * 40, "path": path, "sha256": "5" * 64}
+        for name, path in approvals.REGISTRATION_PATHS.items()
+    },
+}
+authorization = {"path": approvals.APPROVALS[stage][0], "commit": "6" * 40, "sha256": "7" * 64}
+authority = SimpleNamespace(
+    identity=identity, authorization=authorization, revision=identity["revision"],
+    deployment_sha256="8" * 64,
+    authorizations={"matrix": ({
+        "historical_inputs_sha256": fit.MANIFEST_SHA256,
+        "build_receipt": {},
+        "fit_code_sha256": {},
+        "comparison_code_sha256": {},
+    }, {})},
+    extra={"fit": {}, "comparison": {}, "historical_history": SimpleNamespace(history_sha256="9" * 64)},
+)
+deployment = {
+    "output_root": root(output, "public_output"),
+    "private_evidence_root": root(private, "private_evidence"), "input_roots": {},
+}
+marker = output / approvals.marker_name(stage, authorization["sha256"])
+first = {
+    "ordinary": ValueError("/private/first stage error"),
+    "system-exit": SystemExit("/private/first stage exit"),
+    "interrupt": KeyboardInterrupt("/private/first stage interrupt"),
+}[first_kind]
+cause = OSError("/private/source cause")
+writer = env.write_private_evidence
+if write_kind == "existing":
+    (private / f"v03-{stage}-failure.json").write_bytes(b"previous evidence")
+
+def fail(*args):
+    assert marker.exists() is (phase == "after")
+    raise first from cause
+
+def write(evidence, stage, name, raw):
+    with (workspace / "attempts.jsonl").open("ab") as stream:
+        stream.write(raw)
+    assert marker.is_file()
+    if write_kind == "system-exit":
+        raise SystemExit("/private/secondary exit")
+    if write_kind == "interrupt":
+        raise KeyboardInterrupt("/private/secondary interrupt")
+    if write_kind == "io-error":
+        raise OSError("/private/secondary I/O failure")
+    return writer(evidence, stage, name, raw)
+
+env._check_bootstrap = lambda *_: None
+env.Authority = SimpleNamespace
+env.read_authority = lambda *args, **kwargs: authority
+env.load_deployment = lambda *_: deployment
+env.ProducerRuntime = lambda *_: SimpleNamespace(
+    paths=sys.path[:], require_build=lambda _: None,
+    observe=fail if phase == "before" else lambda: {},
+)
+fit._read_bound_artifact = lambda *_: {}
+fit._fit_prerequisites = lambda *_: None
+fit._planned_sources = fail
+fit.solve_families = fail
+env.write_private_evidence = write
+if phase == "cleanup":
+    open_root = env.open_root
+
+    def open_with_failing_close(ref, purpose):
+        opened = open_root(ref, purpose)
+        if purpose == "public_output":
+            close = opened.close
+
+            def close_and_fail():
+                close()
+                raise first
+
+            opened.close = close_and_fail
+        return opened
+
+    def mark_only(stage, auth, deployment, root, evidence, runtime, *, on_started):
+        approvals.reserve_marker(root, stage, auth.identity, auth.deployment_sha256, auth.authorization)
+        on_started()
+
+    env.open_root = open_with_failing_close
+    fit.produce_stage = mark_only
+
+run = env.run_producer
+
+def verify_escape(*args):
+    try:
+        run(*args)
+    except BaseException as error:
+        diagnostic = {
+            "escaped_type": type(error).__name__, "is_first": error is first,
+            "cause_is_first": error.__cause__ is first, "first_cause_preserved": first.__cause__ is cause,
+        }
+        (workspace / "escaped.json").write_bytes(env.canonical_json(diagnostic))
+        raise
+
+env.run_producer = verify_escape
+entry = checkout + "/validation/v03_fit_historical.py"
+sys.argv = [entry, stage, "/fixture/deployment"]
+runpy.run_path(entry, run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit"))
+@pytest.mark.parametrize(
+    ("phase", "first_kind", "write_kind", "status"),
+    (
+        ("before", "system-exit", "none", 1),
+        ("before", "interrupt", "none", 130),
+        ("after", "system-exit", "none", 1),
+        ("after", "interrupt", "none", 130),
+        ("after", "ordinary", "system-exit", 1),
+        ("after", "interrupt", "system-exit", 130),
+        ("after", "ordinary", "interrupt", 130),
+        ("after", "system-exit", "interrupt", 130),
+        ("after", "ordinary", "io-error", 1),
+        ("after", "ordinary", "existing", 1),
+        ("cleanup", "system-exit", "none", 1),
+        ("cleanup", "interrupt", "none", 130),
+    ),
+)
+def test_isolated_producer_keeps_first_failure_and_records_once(
+    tmp_path, stage, phase, first_kind, write_kind, status
+):
+    import json
+
+    checkout = Path(environment.__file__).resolve().parents[1]
+    module_roots = [
+        path
+        for path in sys.path
+        if Path(path).is_absolute()
+        and ("site-packages" in Path(path).parts or "dist-packages" in Path(path).parts)
+    ]
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            _MARKED_FAILURE_PROBE,
+            str(checkout),
+            str(tmp_path),
+            stage,
+            phase,
+            first_kind,
+            write_kind,
+            *module_roots,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert (process.returncode, process.stdout, process.stderr) == (
+        status,
+        "",
+        _entry_failure(stage),
+    )
+    attempt = tmp_path / "attempts.jsonl"
+    marked = phase != "before"
+    assert attempt.exists() is marked
+    assert len(list((tmp_path / "output").glob("*.started.json"))) == marked
+    assert not (tmp_path / "output" / f"v03-{stage}-run.json").exists()
+    published = tmp_path / "evidence" / f"v03-{stage}-failure.json"
+    assert published.exists() is (marked and write_kind in ("none", "existing"))
+    original_type = {
+        "ordinary": "ValueError",
+        "system-exit": "SystemExit",
+        "interrupt": "KeyboardInterrupt",
+    }[first_kind]
+    if attempt.exists():
+        (line,) = attempt.read_bytes().splitlines(keepends=True)
+        record = json.loads(line)
+        assert line == environment.canonical_json(record)
+        assert record.keys() == {"stage", "public_reason", "exception"}
+        assert record["stage"] == stage
+        assert record["public_reason"] + "\n" == _entry_failure(stage)
+        assert ("/private/source cause" in "".join(record["exception"])) == (phase != "cleanup")
+        assert record["exception"][-1].startswith(original_type + ": /private/first stage")
+        assert "secondary" not in "".join(record["exception"])
+        if published.exists():
+            assert published.read_bytes() == (
+                b"previous evidence" if write_kind == "existing" else line
+            )
+    assert json.loads((tmp_path / "escaped.json").read_bytes()) == {
+        "escaped_type": "KeyboardInterrupt" if write_kind == "interrupt" else original_type,
+        "is_first": write_kind != "interrupt",
+        "cause_is_first": write_kind == "interrupt",
+        "first_cause_preserved": phase != "cleanup",
+    }
+
+
+_COLD_IMPORT_PROBE = """
+import sys
+from posix import read, write
+
+module, ready, release, *command = sys.argv[1:]
+assert module not in sys.modules
+
+class HoldImport:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == module:
+            write(int(ready), b"1")
+            read(int(release), 1)
+
+with open(command[0], "rb") as source:
+    entry = compile(source.read(), command[0], "exec")
+sys.meta_path.insert(0, HoldImport())
+sys.argv = command
+exec(entry, {"__name__": "__main__", "__file__": command[0]})
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("module", ("os", "signal"))
+def test_isolated_entry_interrupts_during_cold_import(tmp_path, stage, module):
+    import random
+    import select
+    import signal
+    import time
+
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    (validation / "v03_fit_environment.py").write_text(
+        "def run_producer(*args): pass\ndef run_provisioning(*args): pass\n"
+    )
+    command = _isolated_command(entry, stage, tmp_path)
+    delays = random.Random(33)
+
+    for attempt in range(16):
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        try:
+            with subprocess.Popen(
+                [
+                    *command[:4],
+                    "-c",
+                    _COLD_IMPORT_PROBE,
+                    module,
+                    str(ready_write),
+                    str(release_read),
+                    *command[4:],
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=(ready_write, release_read),
+            ) as process:
+                try:
+                    assert select.select([ready_read], [], [], 5)[0]
+                    assert os.read(ready_read, 1) == b"1"
+                    if attempt == 0:
+                        os.write(release_write, b"1")
+                    else:
+                        time.sleep(delays.uniform(0.0, 0.03))
+                        process.send_signal(signal.SIGINT)
+                    stdout, stderr = process.communicate(timeout=5)
+                    assert (process.returncode, stdout, stderr) == (
+                        0 if attempt == 0 else 130,
+                        b"",
+                        b"",
+                    )
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        finally:
+            for descriptor in (ready_read, ready_write, release_read, release_write):
+                os.close(descriptor)
+
+
+_CLOSE_STANDARD_DESCRIPTOR = """
+import os
+import sys
+
+os.close(int(sys.argv[1]))
+os.execv(sys.executable, [sys.executable, *sys.argv[2:]])
+"""
+
+
+_RUN_WITH_CLOSED_DESCRIPTOR = """
+import os
+import runpy
+import sys
+
+descriptor = int(sys.argv[1])
+sys.argv = sys.argv[2:]
+
+def close_before_main(frame, event, arg):
+    if event == "call" and frame.f_code.co_name == "_main" and frame.f_globals.get("__name__") == "__main__":
+        sys.setprofile(None)
+        os.close(descriptor)
+
+sys.setprofile(close_before_main)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("stage", ("matrix", "fit", "build-receipt", "observe-runtime"))
+@pytest.mark.parametrize("closed_fd", (0, 1), ids=("closed-stdin", "closed-stdout"))
+@pytest.mark.parametrize("invalid_option", (True, False), ids=("usage", "runtime"))
+def test_isolated_entry_keeps_fixed_stderr_with_a_closed_standard_descriptor(
+    tmp_path, stage, closed_fd, invalid_option
+):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _stand_in_pre_authorization_modules(validation)
+    entry = validation / "entry.py"
+    entry.write_bytes(_entry_source(stage).read_bytes())
+    (validation / "v03_fit_environment.py").write_text(
+        "def fail(*args):\n"
+        "    raise ValueError('/private/runtime error')\n"
+        "run_producer = run_provisioning = fail\n"
+    )
+    command = _isolated_command(entry, stage, tmp_path)
+    if invalid_option:
+        launcher = _CLOSE_STANDARD_DESCRIPTOR
+        arguments = [*command[1:], "--invalid-option"]
+    else:
+        launcher = _RUN_WITH_CLOSED_DESCRIPTOR
+        arguments = command[4:]
+    process = subprocess.run(
+        [*command[:4], "-c", launcher, str(closed_fd), *arguments],
+        stdin=subprocess.DEVNULL,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if invalid_option:
+        message = (
+            "Use the fixed historical producer stage and its deployment path\n"
+            if stage in ("matrix", "fit")
+            else "Use the fixed fitting environment command and its required operands\n"
+        )
+        assert (process.returncode, process.stdout, process.stderr) == (2, "", message)
+    else:
+        assert (process.returncode, process.stdout, process.stderr) == (
+            1,
+            "",
+            _entry_failure(stage),
+        )

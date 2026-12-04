@@ -1536,11 +1536,31 @@ def test_frozen_builders_recompute_both_families_with_new_profile(family, monkey
     assert result.wave_floor_ns < old["wave_floor_ns"]
 
 
-@pytest.mark.parametrize("failure", [None, "comparison_fail", "after_changes", "fit_failure"])
+@pytest.mark.parametrize(
+    "failure",
+    (
+        None,
+        "comparison_fail",
+        "after_changes",
+        "fit_failure",
+        "replace_matrix",
+        "replace_inventory",
+        "replace_matrix_environment",
+        "replace_fit_bundle",
+        "replace_fit_environment",
+    ),
+)
 def test_producer_one_attempt_uses_completed_matrix_and_index(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
-    from validation.v03_approvals import REGISTRATION_PATHS, open_root, provision_root, read_run
+    from validation.v03_approvals import (
+        REGISTRATION_PATHS,
+        STAGE_OUTPUTS,
+        AuthorityError,
+        open_root,
+        provision_root,
+        read_run,
+    )
 
     def make_root(name, purpose):
         path = tmp_path / name
@@ -1553,6 +1573,43 @@ def test_producer_one_attempt_uses_completed_matrix_and_index(tmp_path, monkeypa
     matrix_evidence = make_root("matrix-evidence", "private_evidence")
     fit_evidence = make_root("fit-evidence", "private_evidence")
     pub = tmp_path / "public"
+    replaced = {
+        "replace_matrix": "v03-fit-matrix.json",
+        "replace_inventory": "v03-fit-row-inventory.json",
+        "replace_matrix_environment": "v03-matrix-environment-receipt.json",
+        "replace_fit_bundle": "v03-fit-bundle.json",
+        "replace_fit_environment": "v03-fit-environment-receipt.json",
+    }.get(failure)
+    replacement = b'{"replacement":true}\n'
+    written = {}
+    publish_output, publish_index = workflow.publish_exclusive, workflow.publish_index
+
+    def write_output(directory, name, raw):
+        publish_output(directory, name, raw)
+        written[name] = sha256(raw).hexdigest()
+        if name == replaced:
+            swap = pub / ".fixture-replacement"
+            swap.write_bytes(replacement)
+            swap.replace(pub / name)
+
+    def check_index(root, stage, marker, expected):
+        assert expected == {name: written[name] for name in STAGE_OUTPUTS[stage]}
+        return publish_index(root, stage, marker, expected)
+
+    monkeypatch.setattr(workflow, "publish_exclusive", write_output)
+    monkeypatch.setattr(workflow, "publish_index", check_index)
+
+    def expect_replaced_output(stage, auth, inputs, evidence, environment):
+        with pytest.raises(
+            AuthorityError, match="a stage output differs from the bytes its entry published"
+        ):
+            workflow.produce_stage(stage, auth, inputs, output, evidence, environment)
+        assert (pub / replaced).read_bytes() == replacement
+        assert (
+            pub / (".v03-" + stage + "-" + auth.authorization["sha256"] + ".started.json")
+        ).is_file()
+        assert not (pub / f"v03-{stage}-run.json").exists()
+
     identity = {
         "revision": "a" * 40,
         "tag_object": "b" * 40,
@@ -1656,6 +1713,9 @@ def test_producer_one_attempt_uses_completed_matrix_and_index(tmp_path, monkeypa
             with pytest.raises(FileExistsError):
                 workflow.produce_stage("matrix", auth, inputs, output, matrix_evidence, environment)
             return
+        if replaced in STAGE_OUTPUTS["matrix"]:
+            expect_replaced_output("matrix", auth, inputs, matrix_evidence, environment)
+            return
         matrix_run = workflow.produce_stage(
             "matrix", auth, inputs, output, matrix_evidence, environment
         )
@@ -1702,6 +1762,9 @@ def test_producer_one_attempt_uses_completed_matrix_and_index(tmp_path, monkeypa
         }
         auth.deployment_sha256 = "8" * 64
         fit_marker = pub / (".v03-fit-" + "7" * 64 + ".started.json")
+        if replaced in STAGE_OUTPUTS["fit"]:
+            expect_replaced_output("fit", auth, inputs, fit_evidence, environment)
+            return
         if failure:
             expected = (
                 "complete PASS" if failure == "comparison_fail" else "Exact constant feature column"

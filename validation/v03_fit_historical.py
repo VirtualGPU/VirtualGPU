@@ -4,16 +4,28 @@ The isolated file entry provides the matrix and fit commands. Shared
 authority and environment checks run before the commands use their inputs.
 """
 
+# ruff: noqa: E402
+import _signal
+from posix import _exit
+
+# Both os and signal can still be unloaded at isolated startup.
+if __name__ == "__main__":
+    _signal.signal(_signal.SIGINT, lambda *_: _exit(130))
+
 import argparse
+import fcntl
 import json
 import math
 import os
 import re
+import signal
+import stat
 import sys
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from hashlib import sha256
+from importlib.machinery import all_suffixes
 from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -78,6 +90,8 @@ if __name__ != "__main__":
 
     _INVENTORY_FIELDS = {*ROW_KEY, "report_sha256"}
 
+
+PUBLIC_FAILURE = "Historical producer stopped; preserve any existing attempt evidence"
 
 _FAMILIES = ("gemm", "attention")
 _AUXILIARY = {
@@ -775,11 +789,13 @@ def matrix_artifact_bytes(matrix, inventory, *, identity, fit_code_sha256, envir
 def publish_matrix_artifacts(directory, artifacts):
     """Publish under the fixed names, propagating collisions and interruptions.
 
-    If the second write fails, preserve the first artifact as evidence.
+    Return hashes of the published bytes. Preserve the first artifact if the
+    second write fails.
     """
     matrix_raw, inventory_raw = artifacts
-    publish_exclusive(directory, "v03-fit-matrix.json", matrix_raw)
-    publish_exclusive(directory, "v03-fit-row-inventory.json", inventory_raw)
+    publish_exclusive(directory, _MATRIX, matrix_raw)
+    publish_exclusive(directory, _INVENTORY, inventory_raw)
+    return {_MATRIX: sha256(matrix_raw).hexdigest(), _INVENTORY: sha256(inventory_raw).hexdigest()}
 
 
 _V02_TAG = "ea2ced7e13023f528b859e7ad8860f9373d773e8"
@@ -1578,7 +1594,7 @@ def _fit_bundle(authority, environment_ref, solved):
     }
 
 
-def produce_stage(stage, authority, deployment, root, evidence, environment):
+def produce_stage(stage, authority, deployment, root, evidence, environment, *, on_started=None):
     """Run one matrix or fit attempt with verified stage authority and runtime."""
     if stage not in ("matrix", "fit"):
         raise ValueError("Unknown historical producer stage")
@@ -1591,6 +1607,8 @@ def produce_stage(stage, authority, deployment, root, evidence, environment):
     marker = reserve_marker(
         root, stage, authority.identity, authority.deployment_sha256, authority.authorization
     )
+    if on_started is not None:
+        on_started()
     if stage == "matrix":
         inputs = deployment["input_roots"]
         public = authority.extra["historical_history"]
@@ -1615,12 +1633,15 @@ def produce_stage(stage, authority, deployment, root, evidence, environment):
     write_private_evidence(evidence, stage, f"v03-{stage}-private-environment.json", private_raw)
     root.recheck()
     if stage == "matrix":
-        publish_matrix_artifacts(root.descriptor, artifacts)
+        expected = publish_matrix_artifacts(root.descriptor, artifacts)
     else:
-        publish_exclusive(root.descriptor, "v03-fit-bundle.json", bundle)
+        bundle_name = "v03-fit-bundle.json"
+        publish_exclusive(root.descriptor, bundle_name, bundle)
+        expected = {bundle_name: sha256(bundle).hexdigest()}
     root.recheck()
     publish_exclusive(root.descriptor, env_name, public_raw)
-    return publish_index(root, stage, marker)
+    expected[env_name] = env_reference["sha256"]
+    return publish_index(root, stage, marker, expected)
 
 
 class _ProducerArguments(argparse.ArgumentParser):
@@ -1628,9 +1649,53 @@ class _ProducerArguments(argparse.ArgumentParser):
         self.exit(2, "Use the fixed historical producer stage and its deployment path\n")
 
 
+def _require_validation_namespace(checkout):
+    # This check runs before importing anything from the checkout.
+    validation = Path(checkout) / "validation"
+    if not stat.S_ISDIR(validation.lstat().st_mode):
+        raise ValueError("Expected a real validation directory")
+    # Fixed transitive imports used by the two fitting authorization paths.
+    modules = (
+        "v03_fit_environment",
+        "v03_approvals",
+        "v03_artifacts",
+        "v03_fit_closure",
+        "v03_dependencies",
+        "holdout",
+    )
+    suffixes = all_suffixes()
+    alternatives = [
+        stem.with_name(stem.name + suffix)
+        for stem in (validation, validation / "__init__")
+        for suffix in suffixes
+    ]
+    for name in modules:
+        if not stat.S_ISREG((validation / (name + ".py")).lstat().st_mode):
+            raise ValueError("Expected a regular pre-authorization module")
+        alternatives.append(validation / name)
+        alternatives.extend(validation / (name + suffix) for suffix in suffixes if suffix != ".py")
+    for alternative in alternatives:
+        try:
+            alternative.lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("The validation namespace is shadowed")
+
+
+def _silence_output():
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+    finally:
+        if null > 2:
+            os.close(null)
+
+
 def _main():
     """File entry under the approved isolated interpreter startup."""
-    parser = _ProducerArguments(description=__doc__)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    parser = _ProducerArguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("stage", choices=("matrix", "fit"))
     parser.add_argument("deployment")
     args = parser.parse_args()
@@ -1640,23 +1705,19 @@ def _main():
     default_paths = list(sys.path)
     if checkout in default_paths:
         parser.exit(1, "Unexpected historical producer import paths\n")
-    sys.path.append(checkout)
-    failure = "Historical producer stopped; preserve any existing attempt evidence"
+    stderr = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)
     try:
+        _require_validation_namespace(checkout)
+        _silence_output()
+        sys.path.append(checkout)
         from validation.v03_fit_environment import run_producer
 
         run_producer(checkout, args.stage, args.deployment, default_paths)
-    except KeyboardInterrupt:
-        # Preserve the interruption and its process status without exposing
-        # its traceback on the terminal.
-        sys.excepthook = lambda *_: print(failure, file=sys.stderr)
-        raise
-    except SystemExit as error:
-        parser.exit(
-            error.code if type(error.code) is int and error.code != 0 else 1, failure + "\n"
-        )
-    except Exception:
-        parser.exit(1, failure + "\n")
+    except (Exception, SystemExit, KeyboardInterrupt) as error:
+        os.write(stderr, (PUBLIC_FAILURE + "\n").encode("utf-8"))
+        raise SystemExit(130 if isinstance(error, KeyboardInterrupt) else 1) from None
+    finally:
+        os.close(stderr)
 
 
 if __name__ == "__main__":
