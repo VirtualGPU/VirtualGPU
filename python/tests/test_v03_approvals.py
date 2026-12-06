@@ -1589,9 +1589,21 @@ def test_both_registrations_pass_the_identity_check_on_the_real_history(tmp_path
     """The pins as they are in the module, against the commits that are really on main."""
     git, record = real_history(tmp_path, monkeypatch)
     pins = approvals.REGISTRATIONS
-    if any(pin["commit"] not in record._commits for pin in pins.values()):
-        git.abandon()
-        pytest.skip("The surrounding history does not hold both registrations")
+    # Written out here: a complete history of this repository holds both additions.
+    added = {
+        "validation/v03-training-profile-amendment.md": (
+            "df3bb765aa50a23d767a5d4ea985d182c584ddd7",
+            "c28b92dafabcf34da8fd551a2f33c0ca7ca21c06752ac6c5a2ea689f9a29b9e3",
+        ),
+        "validation/v03-training-execution-amendment.md": (
+            "111a0fec8a5b0bc2185ff8cb4e3851ac57720b7e",
+            "a5ddec0c5c37c0a98e7f26c376b776310265755005bd9410021bd07aec0b65ce",
+        ),
+    }
+    for path, (commit, sha) in added.items():
+        assert commit in record._commits and record.introduction(path) == commit
+        assert digest(record.blob(commit, path)) == sha
+    assert {pin["path"]: (pin["commit"], pin["sha256"]) for pin in pins.values()} == added
     for pin in pins.values():
         # Added once on first-parent main, at the pinned commit, with the pinned bytes.
         assert record.introduction(pin["path"]) == pin["commit"]
