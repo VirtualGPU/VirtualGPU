@@ -1954,6 +1954,10 @@ def test_decisions_44_runtime_created_modules_and_unloaded_wheel_rejection(
     pkg_init.write_text("# pkg\n", encoding="utf-8")
     ext_so = ext_dir / "libext.so"
     ext_so.write_bytes(_make_minimal_elf64_dso(b"PyInit_libext").ljust(4096, b"\x00"))
+    no_pyinit_so = ext_dir / "no_pyinit.so"
+    no_pyinit_so.write_bytes(_make_minimal_elf64_dso(b"cos").ljust(4096, b"\x00"))
+    wrong_pyinit_so = ext_dir / "wrong_pyinit.so"
+    wrong_pyinit_so.write_bytes(_make_minimal_elf64_dso(b"PyInit_other").ljust(4096, b"\x00"))
     unmapped_elf_so = ext_dir / "unmapped.so"
     unmapped_elf_so.write_bytes(_make_minimal_elf64_dso(b"PyInit_unmapped").ljust(4096, b"\x00"))
     non_elf_so = ext_dir / "non_elf.so"
@@ -2042,6 +2046,8 @@ def test_decisions_44_runtime_created_modules_and_unloaded_wheel_rejection(
         [
             "pkg/__init__.py",
             "pkg/_ext/libext.so",
+            "pkg/_ext/no_pyinit.so",
+            "pkg/_ext/wrong_pyinit.so",
             "pkg/_ext/unmapped.so",
             "pkg/_ext/non_elf.so",
             "pkg/_ext/fake_ext.py",
@@ -2144,6 +2150,7 @@ def test_decisions_44_runtime_created_modules_and_unloaded_wheel_rejection(
     sub_direct = make_c_sub("pkg._ext.libext.ir")
     sub_nested = make_c_sub("pkg._ext.libext.passes")
     sub_deep = make_c_sub("pkg._ext.libext.passes.opt")
+    sub_depth3 = make_c_sub("pkg._ext.libext.passes.opt.leaf")
     cy_rt = make_c_sub("cython_runtime")
     cy_ver = make_c_sub("_cython_3_2_9")
     proxy_inst = proxy_ns["VerifiedProxy"]("pkg._proxy")
@@ -2157,6 +2164,7 @@ def test_decisions_44_runtime_created_modules_and_unloaded_wheel_rejection(
         "pkg._ext.libext.ir": sub_direct,
         "pkg._ext.libext.passes": sub_nested,
         "pkg._ext.libext.passes.opt": sub_deep,
+        "pkg._ext.libext.passes.opt.leaf": sub_depth3,
         "cython_runtime": cy_rt,
         "_cython_3_2_9": cy_ver,
         "pkg._proxy": proxy_inst,
@@ -2293,6 +2301,118 @@ def test_decisions_44_runtime_created_modules_and_unloaded_wheel_rejection(
         with pytest.raises(ValueError, match="no reviewed origin"):
             verify_process_loaded_modules(
                 dict(good_mods, **{"pkg.spoofed_cm": spoofed_cm_cls("pkg.spoofed_cm")}),
+                None,
+                None,
+                str(checkout),
+                {},
+                {},
+                stdlib_roots,
+                extra_wheel_roots=extra_roots,
+            )
+
+        # 44b3: real lru_cache(outside_fn) with spoofed __wrapped__ = valid_inner -> REJECTED via gc.get_referents!
+        spoofed_lru = functools.lru_cache(maxsize=2)(outside_inner_ns["out_fn"])
+        spoofed_lru.__wrapped__ = valid_inner
+        spoofed_lru_cls = type(
+            "SpoofedLru",
+            (proxy_ns["BaseProxy"],),
+            {"__module__": "pkg._proxy", "bad": spoofed_lru},
+        )
+        with pytest.raises(ValueError, match="pkg\\.spoofed_lru"):
+            verify_process_loaded_modules(
+                dict(good_mods, **{"pkg.spoofed_lru": spoofed_lru_cls("pkg.spoofed_lru")}),
+                None,
+                None,
+                str(checkout),
+                {},
+                {},
+                stdlib_roots,
+                extra_wheel_roots=extra_roots,
+            )
+
+        # 44b5: multi-level extension submodule negative cases (depth > 3, Python func in child/ancestor, missing ancestor)
+        bad_depth4 = dict(
+            good_mods,
+            **{
+                "pkg._ext.libext.passes.opt.leaf.too_deep": make_c_sub(
+                    "pkg._ext.libext.passes.opt.leaf.too_deep"
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="too_deep"):
+            verify_imports(
+                (pkg_pin,),
+                bad_depth4,
+                paths,
+                paths,
+                wheel_roots=wheel_roots_map,
+                standard_library=stdlib_roots,
+            )
+        with pytest.raises(ValueError, match="too_deep"):
+            verify_process_loaded_modules(
+                bad_depth4,
+                None,
+                None,
+                str(checkout),
+                {},
+                {},
+                stdlib_roots,
+                extra_wheel_roots=extra_roots,
+            )
+
+        bad_child_fn_mod = make_c_sub("pkg._ext.libext.fn_child")
+        bad_child_fn_mod.evil = lambda: 1
+        with pytest.raises(ValueError, match="fn_child"):
+            verify_process_loaded_modules(
+                dict(good_mods, **{"pkg._ext.libext.fn_child": bad_child_fn_mod}),
+                None,
+                None,
+                str(checkout),
+                {},
+                {},
+                stdlib_roots,
+                extra_wheel_roots=extra_roots,
+            )
+
+        bad_anc_fn_mod = make_c_sub("pkg._ext.libext.fn_anc")
+        bad_anc_fn_mod.evil = lambda: 2
+        bad_anc_leaf = make_c_sub("pkg._ext.libext.fn_anc.leaf")
+        bad_anc_mods = dict(
+            good_mods,
+            **{
+                "pkg._ext.libext.fn_anc": bad_anc_fn_mod,
+                "pkg._ext.libext.fn_anc.leaf": bad_anc_leaf,
+            },
+        )
+        assert not tc_mod._is_approved_extension_submodule(
+            "pkg._ext.libext.fn_anc.leaf",
+            bad_anc_leaf,
+            bad_anc_mods,
+            tuple(wheel_roots_map.items()),
+            tc_mod._mapped_non_deleted_paths(),
+        )
+        with pytest.raises(ValueError, match="fn_anc"):
+            verify_process_loaded_modules(
+                bad_anc_mods,
+                None,
+                None,
+                str(checkout),
+                {},
+                {},
+                stdlib_roots,
+                extra_wheel_roots=extra_roots,
+            )
+
+        with pytest.raises(ValueError, match="missing_mid\\.leaf"):
+            verify_process_loaded_modules(
+                dict(
+                    good_mods,
+                    **{
+                        "pkg._ext.libext.missing_mid.leaf": make_c_sub(
+                            "pkg._ext.libext.missing_mid.leaf"
+                        )
+                    },
+                ),
                 None,
                 None,
                 str(checkout),
@@ -2644,6 +2764,51 @@ def test_decisions_44_runtime_created_modules_and_unloaded_wheel_rejection(
                     stdlib_roots,
                     extra_wheel_roots=extra_roots,
                 )
+
+    # D44B #1: mapped ELF64 DSO with NO PyInit_* or WRONG PyInit_<name> -> REJECTED for both child & cython_runtime!
+    for so_file, mod_name in (
+        (no_pyinit_so, "pkg._ext.no_pyinit"),
+        (wrong_pyinit_so, "pkg._ext.wrong_pyinit"),
+    ):
+        dso_mod = types.ModuleType(mod_name)
+        dso_mod.__file__ = str(so_file)
+        dso_mod.__spec__ = importlib.machinery.ModuleSpec(
+            mod_name,
+            importlib.machinery.ExtensionFileLoader(mod_name, str(so_file)),
+            origin=str(so_file),
+        )
+        with so_file.open("rb") as df, mmap.mmap(df.fileno(), 0, access=mmap.ACCESS_READ):
+            for bad_dso_mods, target_pat in (
+                (
+                    {
+                        "pkg": pkg_mod,
+                        "pkg._ext": ns_single,
+                        mod_name: dso_mod,
+                        f"{mod_name}.child": make_c_sub(f"{mod_name}.child"),
+                    },
+                    f"{mod_name.replace('.', chr(92) + '.')}\\.child",
+                ),
+                (
+                    {
+                        "pkg": pkg_mod,
+                        "pkg._ext": ns_single,
+                        mod_name: dso_mod,
+                        "cython_runtime": make_c_sub("cython_runtime"),
+                    },
+                    "cython_runtime",
+                ),
+            ):
+                with pytest.raises(ValueError, match=target_pat):
+                    verify_process_loaded_modules(
+                        bad_dso_mods,
+                        None,
+                        None,
+                        str(checkout),
+                        {},
+                        {},
+                        stdlib_roots,
+                        extra_wheel_roots=extra_roots,
+                    )
 
     # D44(b)/(c) anti-spoofing: even ELF bytes with non-extension .py suffix mapped in /proc/self/maps -> REJECTED!
     elf_py_mod = types.ModuleType("pkg._ext.elf_as_py")

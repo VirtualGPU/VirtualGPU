@@ -4,6 +4,7 @@ import base64
 import contextlib as _STDLIB_CONTEXTLIB
 import csv
 import functools as _STDLIB_FUNCTOOLS
+import gc
 import hashlib
 import importlib.machinery
 import io
@@ -578,7 +579,11 @@ def _is_verified_extension_module(
         return False
     if _verified_wheel_root_for_file(origin, approved_roots, expected_root=expected_root) is None:
         return False
-    return _is_elf64_x86_64_dso(Path(origin), allow_pyinit=True)
+    last = name.rsplit(".", 1)[-1]
+    if not last.isascii() or not last.isidentifier():
+        return False
+    expected_init = f"PyInit_{last}".encode("ascii")
+    return _is_elf64_x86_64_dso(Path(origin), allow_pyinit=True, required_dynsym=expected_init)
 
 
 def _is_approved_namespace_package(name, module, approved_roots, *, expected_root=None):
@@ -632,18 +637,40 @@ def _is_approved_namespace_package(name, module, approved_roots, *, expected_roo
     return True
 
 
+_MAX_EXTENSION_SUBMODULE_DEPTH = 3
+
+
+def _module_dict_has_python_code(module):
+    """Return True iff module's __dict__ contains FunctionType, MethodType, or CodeType."""
+    try:
+        inst_dict = object.__getattribute__(module, "__dict__")
+    except AttributeError:
+        return True
+    if type(inst_dict) is not dict:
+        return True
+    return any(
+        isinstance(value, (types.FunctionType, types.MethodType, types.CodeType))
+        for value in inst_dict.values()
+    )
+
+
 def _is_approved_extension_submodule(
     name, module, modules, approved_roots, mapped_paths, *, expected_root=None
 ):
-    """DECISIONS-44 (b): C-extension submodule under a verified ExtensionFileLoader ancestor."""
+    """DECISIONS-44 (b) / 44B #5: fileless C-extension submodule up to depth 3 above verified extension."""
     if "." not in name or type(module) is not types.ModuleType:
         return False
     raw_file = _static_module_attr(module, "__file__", _MISSING)
     raw_spec = _static_module_attr(module, "__spec__", None)
-    if (raw_file is not _MISSING and raw_file is not None) or raw_spec is not None:
+    if (
+        (raw_file is not _MISSING and raw_file is not None)
+        or raw_spec is not None
+        or _module_dict_has_python_code(module)
+    ):
         return False
     ancestor = name.rsplit(".", 1)[0]
-    while True:
+    depth = 1
+    while depth <= _MAX_EXTENSION_SUBMODULE_DEPTH:
         parent = modules.get(ancestor)
         if parent is None:
             return False
@@ -655,9 +682,15 @@ def _is_approved_extension_submodule(
             return False
         parent_file = _static_module_attr(parent, "__file__", _MISSING)
         parent_spec = _static_module_attr(parent, "__spec__", None)
-        if (parent_file is not _MISSING and parent_file is not None) or parent_spec is not None:
+        if (
+            (parent_file is not _MISSING and parent_file is not None)
+            or parent_spec is not None
+            or _module_dict_has_python_code(parent)
+        ):
             return False
         ancestor = ancestor.rsplit(".", 1)[0]
+        depth += 1
+    return False
 
 
 def _is_approved_cython_runtime_module(name, module, modules, approved_roots, mapped_paths):
@@ -740,9 +773,12 @@ def _plain_function_root_and_file(obj, approved_roots, *, expected_root=None):
 
 def _code_root_and_file(obj, approved_roots, stdlib_paths, *, expected_root=None):
     """DECISIONS-44A: check actual co_filename; admit only two exact stdlib wrapper forms."""
-    # Exception 2: exact functools._lru_cache_wrapper around one plain wheel function.
+    # Exception 2: exact functools._lru_cache_wrapper around one plain wheel function (DECISIONS-44B #3).
     if _STDLIB_LRU_CACHE_WRAPPER_TYPE is not None and type(obj) is _STDLIB_LRU_CACHE_WRAPPER_TYPE:
         wrapped = getattr(obj, "__wrapped__", None)
+        fn_referents = [ref for ref in gc.get_referents(obj) if type(ref) is types.FunctionType]
+        if len(fn_referents) != 1 or fn_referents[0] is not wrapped:
+            return None, None
         return _plain_function_root_and_file(wrapped, approved_roots, expected_root=expected_root)
 
     code = getattr(obj, "__code__", None)
@@ -1829,8 +1865,12 @@ def _pread_exact(fd, size, offset):
     return bytes(buf)
 
 
-def _is_elf64_x86_64_dso_fd(fd, *, allow_pyinit=False):
-    """Return True iff fd is a regular little-endian ELF64 x86_64 DSO (with optional PyInit_* ban)."""
+def _is_elf64_x86_64_dso_fd(fd, *, allow_pyinit=False, required_dynsym=None):
+    """Return True iff fd is a regular little-endian ELF64 x86_64 DSO.
+
+    When allow_pyinit is False, rejects any defined PyInit_* symbol in .dynsym or .symtab.
+    When required_dynsym is set (bytes), requires a defined global/weak export in .dynsym.
+    """
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_size < 64:
         return False
@@ -1861,6 +1901,7 @@ def _is_elf64_x86_64_dso_fd(fd, *, allow_pyinit=False):
         sh_entsize = struct.unpack_from("<Q", sh_table, offset + 56)[0]
         sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
     saw_dynsym = False
+    found_required_dynsym = False
     for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
         if sh_type not in (11, 2):  # SHT_DYNSYM, SHT_SYMTAB
             continue
@@ -1871,29 +1912,39 @@ def _is_elf64_x86_64_dso_fd(fd, *, allow_pyinit=False):
         _, str_off, str_size, _, _ = sections[sh_link]
         if sh_offset + sh_size > file_size or str_off + str_size > file_size:
             return False
-        if allow_pyinit:
+        need_scan = (not allow_pyinit) or (sh_type == 11 and required_dynsym is not None)
+        if not need_scan:
             continue
         symtab = _pread_exact(fd, sh_size, sh_offset)
         strtab = _pread_exact(fd, str_size, str_off)
         if symtab is None or strtab is None:
             return False
         for pos in range(0, sh_size, sh_entsize):
-            st_name, _st_info, _st_other, st_shndx = struct.unpack_from("<IBBH", symtab, pos)
+            st_name, st_info, _st_other, st_shndx = struct.unpack_from("<IBBH", symtab, pos)
             if st_shndx == 0:  # SHN_UNDEF
                 continue
             if st_name < len(strtab):
                 end = strtab.find(b"\x00", st_name)
                 sym_name = strtab[st_name : end if end != -1 else len(strtab)]
-                if sym_name.startswith(b"PyInit_"):
+                if not allow_pyinit and sym_name.startswith(b"PyInit_"):
                     return False
-    return saw_dynsym
+                if (
+                    sh_type == 11
+                    and required_dynsym is not None
+                    and sym_name == required_dynsym
+                    and (st_info >> 4) in (1, 2)  # STB_GLOBAL or STB_WEAK
+                ):
+                    found_required_dynsym = True
+    return saw_dynsym and (required_dynsym is None or found_required_dynsym)
 
 
-def _is_elf64_x86_64_dso(path, *, allow_pyinit=False):
+def _is_elf64_x86_64_dso(path, *, allow_pyinit=False, required_dynsym=None):
     """Verify an ELF64 x86_64 DSO via a Releases-owned descriptor (no os.fdopen gap)."""
     with Releases(lambda: ValueError("ELF descriptor could not be closed")) as held:
         fd = held.acquire(os.open, path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        return _is_elf64_x86_64_dso_fd(fd, allow_pyinit=allow_pyinit)
+        return _is_elf64_x86_64_dso_fd(
+            fd, allow_pyinit=allow_pyinit, required_dynsym=required_dynsym
+        )
 
 
 def _is_non_python_elf64_shared_lib(path):
