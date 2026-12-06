@@ -14424,6 +14424,11 @@ def test_pinned_historical_git_and_profile_constants_match_registered_literals()
         entry.HISTORICAL_OLD_PROFILE_SHAS["profiles/gb10.json"]
         == SPEC_HISTORICAL_OLD_GB10_PROFILE_SHA256
     )
+    # U1: validate_identity rejects mismatched execution registration SHA-256 even with valid commit & 64-hex digest
+    bad_exec_sha_ident = _sample_identity()
+    bad_exec_sha_ident["registrations"]["execution"]["sha256"] = "0" * 64
+    with pytest.raises(entry.CheckError, match=r"does not match approved execution registration"):
+        entry.validate_identity(bad_exec_sha_ident)
 
 
 def test_pinned_historical_constants_match_full_repo_history():
