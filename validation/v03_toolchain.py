@@ -13,6 +13,7 @@ import stat
 import struct
 import sys
 import sysconfig
+import types
 import typing as _STDLIB_TYPING
 from dataclasses import dataclass
 from email.parser import BytesHeaderParser
@@ -473,6 +474,329 @@ def verify_stdlib_typing_file(typing_module, stdlib_paths):
     )
 
 
+_MISSING = object()
+_CYTHON_RUNTIME_NAME = re.compile(r"^(?:cython_runtime|_cython_\d+_\d+_\d+)$")
+
+
+def _static_module_attr(module, attr, default=_MISSING):
+    """Read an attribute via __dict__ / MRO without invoking custom __getattr__ or descriptors."""
+    try:
+        inst_dict = object.__getattribute__(module, "__dict__")
+    except AttributeError:
+        inst_dict = None
+    if type(inst_dict) is dict and attr in inst_dict:
+        return inst_dict[attr]
+    for base in type(module).__mro__:
+        base_dict = getattr(base, "__dict__", None)
+        if base_dict is not None and attr in base_dict:
+            return base_dict[attr]
+    return default
+
+
+def _verified_wheel_root_for_file(file_path, approved_roots, *, expected_root=None):
+    """Return the approved wheel root Path iff file_path is a RECORD-verified ordinary file in it."""
+    if type(file_path) is not str or not file_path:
+        return None
+    path = Path(file_path)
+    if not path.is_absolute() or path.resolve() != path or not path.is_file():
+        return None
+    for root, members in approved_roots:
+        if expected_root is not None and root != expected_root:
+            continue
+        if path.is_relative_to(root):
+            if path.relative_to(root).as_posix() in members:
+                return root
+    return None
+
+
+def _is_verified_stdlib_py(file_path, stdlib_paths):
+    if type(file_path) is not str or not file_path.endswith(".py"):
+        return False
+    path = Path(file_path)
+    return (
+        path.is_absolute()
+        and path.resolve() == path
+        and path.is_file()
+        and not (PACKAGE_DIRECTORIES & set(path.parts))
+        and any(path.is_relative_to(root) for root in stdlib_paths)
+    )
+
+
+def _is_verified_extension_module(name, module, approved_roots, *, expected_root=None):
+    if type(module) is not types.ModuleType:
+        return False
+    spec = _static_module_attr(module, "__spec__", None)
+    if spec is None or not isinstance(
+        getattr(spec, "loader", None), importlib.machinery.ExtensionFileLoader
+    ):
+        return False
+    origin = _static_module_attr(module, "__file__", None)
+    if (
+        type(origin) is not str
+        or getattr(spec, "name", None) != name
+        or getattr(spec, "origin", None) != origin
+    ):
+        return False
+    return (
+        _verified_wheel_root_for_file(origin, approved_roots, expected_root=expected_root)
+        is not None
+    )
+
+
+def _is_approved_namespace_package(name, module, approved_roots, *, expected_root=None):
+    """DECISIONS-44 (a): PEP 420 namespace package whose every search path is a RECORD prefix."""
+    if type(module) is not types.ModuleType:
+        return False
+    raw_file = _static_module_attr(module, "__file__", _MISSING)
+    if raw_file is not _MISSING and raw_file is not None:
+        return False
+    spec = _static_module_attr(module, "__spec__", None)
+    if (
+        spec is None
+        or getattr(spec, "name", None) != name
+        or getattr(spec, "origin", None) is not None
+        or not isinstance(getattr(spec, "loader", None), importlib.machinery.NamespaceLoader)
+    ):
+        return False
+    locations = getattr(spec, "submodule_search_locations", None)
+    if locations is None:
+        return False
+    entries = list(locations)
+    if not entries:
+        return False
+    raw_path = _static_module_attr(module, "__path__", _MISSING)
+    if raw_path is not _MISSING and list(raw_path) != entries:
+        return False
+    expected_rel_dir = name.replace(".", "/")
+    for entry in entries:
+        if type(entry) is not str:
+            return False
+        entry_path = Path(entry)
+        if (
+            not entry_path.is_absolute()
+            or entry_path.resolve() != entry_path
+            or not entry_path.is_dir()
+        ):
+            return False
+        matched = False
+        for root, members in approved_roots:
+            if expected_root is not None and root != expected_root:
+                continue
+            if not entry_path.is_relative_to(root):
+                continue
+            rel_dir = entry_path.relative_to(root).as_posix()
+            prefix = rel_dir + "/"
+            if rel_dir == expected_rel_dir and any(member.startswith(prefix) for member in members):
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
+def _is_approved_extension_submodule(name, module, modules, approved_roots, *, expected_root=None):
+    """DECISIONS-44 (b): C-extension submodule under a verified ExtensionFileLoader ancestor."""
+    if "." not in name or type(module) is not types.ModuleType:
+        return False
+    raw_file = _static_module_attr(module, "__file__", _MISSING)
+    raw_spec = _static_module_attr(module, "__spec__", None)
+    if (raw_file is not _MISSING and raw_file is not None) or raw_spec is not None:
+        return False
+    ancestor = name.rsplit(".", 1)[0]
+    while True:
+        parent = modules.get(ancestor)
+        if parent is None:
+            return False
+        if _is_verified_extension_module(
+            ancestor, parent, approved_roots, expected_root=expected_root
+        ):
+            return True
+        if "." not in ancestor or type(parent) is not types.ModuleType:
+            return False
+        parent_file = _static_module_attr(parent, "__file__", _MISSING)
+        parent_spec = _static_module_attr(parent, "__spec__", None)
+        if (parent_file is not _MISSING and parent_file is not None) or parent_spec is not None:
+            return False
+        ancestor = ancestor.rsplit(".", 1)[0]
+
+
+def _is_approved_cython_runtime_module(name, module, modules, approved_roots):
+    """DECISIONS-44 (c): Cython runtime synthetic module when an approved extension is loaded."""
+    if _CYTHON_RUNTIME_NAME.fullmatch(name) is None or type(module) is not types.ModuleType:
+        return False
+    raw_file = _static_module_attr(module, "__file__", _MISSING)
+    raw_spec = _static_module_attr(module, "__spec__", None)
+    if (raw_file is not _MISSING and raw_file is not None) or raw_spec is not None:
+        return False
+    try:
+        inst_dict = object.__getattribute__(module, "__dict__")
+    except AttributeError:
+        return False
+    if type(inst_dict) is not dict:
+        return False
+    for value in inst_dict.values():
+        if isinstance(value, (types.FunctionType, types.MethodType, types.CodeType)):
+            return False
+        if isinstance(value, type) and any(
+            isinstance(attr, (types.FunctionType, types.MethodType, types.CodeType))
+            for attr in value.__dict__.values()
+        ):
+            return False
+    return any(
+        _is_verified_extension_module(mod_name, mod, approved_roots)
+        for mod_name, mod in modules.items()
+    )
+
+
+def _iter_callable_members(mapping):
+    for value in mapping.values():
+        if isinstance(value, (staticmethod, classmethod)):
+            yield value.__func__
+        elif isinstance(value, property):
+            for accessor in (value.fget, value.fset, value.fdel):
+                if accessor is not None:
+                    yield accessor
+        elif isinstance(value, (types.FunctionType, types.MethodType)) or isinstance(
+            getattr(value, "__code__", None), types.CodeType
+        ):
+            yield value
+        elif hasattr(value, "__wrapped__"):
+            yield value.__wrapped__
+        elif not isinstance(value, type) and (
+            hasattr(type(value), "__get__") or hasattr(type(value), "__set__")
+        ):
+            try:
+                desc_dict = object.__getattribute__(value, "__dict__")
+            except AttributeError:
+                desc_dict = None
+            if type(desc_dict) is dict:
+                for sub in desc_dict.values():
+                    if isinstance(sub, (types.FunctionType, types.MethodType)) or isinstance(
+                        getattr(sub, "__code__", None), types.CodeType
+                    ):
+                        yield sub
+
+
+def _code_root_and_file(obj, approved_roots, stdlib_paths, *, expected_root=None):
+    seen = set()
+    cur = obj
+    while True:
+        if id(cur) in seen or len(seen) > 8:
+            return None, None
+        seen.add(id(cur))
+        code = getattr(cur, "__code__", None)
+        if not isinstance(code, types.CodeType):
+            return None, None
+        co_file = code.co_filename
+        if type(co_file) is str and co_file.endswith(".py"):
+            matched = _verified_wheel_root_for_file(
+                co_file, approved_roots, expected_root=expected_root
+            )
+            if matched is not None:
+                return matched, co_file
+            wrapped = getattr(cur, "__wrapped__", None)
+            if wrapped is not None and _is_verified_stdlib_py(co_file, stdlib_paths):
+                cur = wrapped
+                continue
+        return None, None
+
+
+def _is_approved_module_subclass(
+    name, module, modules, approved_roots, stdlib_paths, *, expected_root=None
+):
+    """DECISIONS-44 (d): strict ModuleType subclass under an approved wheel package."""
+    cls = type(module)
+    if "." not in name or cls is types.ModuleType or not isinstance(module, types.ModuleType):
+        return False
+    if _static_module_attr(module, "__spec__", None) is not None:
+        return False
+    raw_file = _static_module_attr(module, "__file__", _MISSING)
+    if raw_file is not _MISSING and raw_file is not None and type(raw_file) is not str:
+        return False
+    top_name = name.partition(".")[0]
+    matched_root = expected_root
+    mro_files = set()
+    cls_files = set()
+    for base in cls.__mro__:
+        if base in (types.ModuleType, object):
+            continue
+        base_mod = getattr(base, "__module__", None)
+        if type(base_mod) is not str or not (
+            base_mod == top_name or base_mod.startswith(top_name + ".")
+        ):
+            return False
+        for member in _iter_callable_members(base.__dict__):
+            root, co_file = _code_root_and_file(
+                member, approved_roots, stdlib_paths, expected_root=matched_root
+            )
+            if root is None:
+                return False
+            matched_root = root
+            mro_files.add(co_file)
+            if base is cls:
+                cls_files.add(co_file)
+    if matched_root is None or not mro_files:
+        return False
+    try:
+        inst_dict = object.__getattribute__(module, "__dict__")
+    except AttributeError:
+        return False
+    if type(inst_dict) is not dict:
+        return False
+    for member in _iter_callable_members(inst_dict):
+        root, _ = _code_root_and_file(
+            member, approved_roots, stdlib_paths, expected_root=matched_root
+        )
+        if root != matched_root:
+            return False
+    top_mod = modules.get(name.partition(".")[0])
+    if top_mod is None:
+        return False
+    top_origin = _static_module_attr(top_mod, "__file__", None)
+    if (
+        _verified_wheel_root_for_file(top_origin, approved_roots, expected_root=matched_root)
+        is None
+    ):
+        return False
+    if raw_file is not _MISSING and raw_file is not None:
+        if len(cls_files) != 1 or raw_file != Path(next(iter(cls_files))).name:
+            return False
+    return True
+
+
+def _is_approved_runtime_module(
+    name,
+    module,
+    modules,
+    approved_roots,
+    stdlib_paths,
+    *,
+    expected_root=None,
+    allow_cython=True,
+):
+    if not approved_roots:
+        return False
+    return (
+        _is_approved_namespace_package(name, module, approved_roots, expected_root=expected_root)
+        or _is_approved_extension_submodule(
+            name, module, modules, approved_roots, expected_root=expected_root
+        )
+        or (
+            allow_cython
+            and expected_root is None
+            and _is_approved_cython_runtime_module(name, module, modules, approved_roots)
+        )
+        or _is_approved_module_subclass(
+            name,
+            module,
+            modules,
+            approved_roots,
+            stdlib_paths,
+            expected_root=expected_root,
+        )
+    )
+
+
 def verify_process_loaded_modules(
     modules,
     core_root,
@@ -499,6 +823,11 @@ def verify_process_loaded_modules(
     )
     checkout_path = Path(checkout)
     stdlib_paths = tuple(Path(item) for item in actual_stdlib)
+    approved_roots = (
+        ((core_root_path, core_members), *extra_root_pairs)
+        if core_root_path is not None and core_members is not None
+        else extra_root_pairs
+    )
     for name, module in list(modules.items()):
         top = name.partition(".")[0]
         if top in forbidden_top_modules:
@@ -556,20 +885,44 @@ def verify_process_loaded_modules(
             ):
                 raise ValueError(f"Loaded {name} differs from bootstrap stdlib typing alias")
             continue
-        origin = getattr(module, "__file__", None)
+        origin = _static_module_attr(module, "__file__", None)
+        expected_runtime_root = (
+            core_root_path if (core_root_path is not None and top == "virtualgpu") else None
+        )
         if origin is None:
-            spec_origin = getattr(getattr(module, "__spec__", None), "origin", None)
+            spec = _static_module_attr(module, "__spec__", None)
+            spec_origin = getattr(spec, "origin", None)
             if name == "validation" and spec_origin is None:
                 if list(getattr(module, "__path__", ())) != [f"{checkout}/validation"]:
                     raise ValueError("Namespace package validation path differs from checkout")
                 continue
-            if spec_origin not in BUILTIN_ORIGINS:
-                raise ValueError(f"Loaded module has no reviewed origin: {name}")
-            continue
+            if spec_origin in BUILTIN_ORIGINS:
+                continue
+            if _is_approved_runtime_module(
+                name,
+                module,
+                modules,
+                approved_roots,
+                stdlib_paths,
+                expected_root=expected_runtime_root,
+            ):
+                continue
+            raise ValueError(f"Loaded module has no reviewed origin: {name}")
         if type(origin) is not str:
             raise ValueError(f"Loaded module has non-string __file__: {name}")
         path = Path(origin)
-        if not path.is_absolute() or path.resolve() != path or not path.is_file():
+        if not path.is_absolute():
+            if _is_approved_module_subclass(
+                name,
+                module,
+                modules,
+                approved_roots,
+                stdlib_paths,
+                expected_root=expected_runtime_root,
+            ):
+                continue
+            raise ValueError(f"Loaded module is not an ordinary absolute file: {name}")
+        if path.resolve() != path or not path.is_file():
             raise ValueError(f"Loaded module is not an ordinary absolute file: {name}")
         if core_root_path is not None and top == "virtualgpu":
             if not path.is_relative_to(core_root_path):
@@ -735,15 +1088,22 @@ def _directory_files(root):
     return files
 
 
-def verify_imports(wheels, modules, import_paths, expected_paths):
+def verify_imports(
+    wheels, modules, import_paths, expected_paths, *, wheel_roots=None, standard_library=()
+):
     if tuple(import_paths) != tuple(expected_paths):
         raise ValueError("Unreviewed Python import path")
     bindings = {name: wheel.root / path for wheel in wheels for name, path in wheel.module_files}
+    binding_roots = {name: wheel.root for wheel in wheels for name, _ in wheel.module_files}
     if len(bindings) != sum(len(wheel.module_files) for wheel in wheels):
         raise ValueError("Overlapping wheel module bindings")
+    approved_roots = (
+        tuple((Path(root), members) for root, members in wheel_roots.items()) if wheel_roots else ()
+    )
+    stdlib_paths = tuple(Path(item) for item in standard_library)
     for name, path in bindings.items():
         module = modules.get(name)
-        if module is None or getattr(module, "__file__", None) != str(path):
+        if module is None or _static_module_attr(module, "__file__", None) != str(path):
             raise ValueError(f"Package import origin differs from the reviewed wheel: {name}")
         if path.name == "__init__.py" and list(getattr(module, "__path__", ())) != [
             str(path.parent)
@@ -752,15 +1112,27 @@ def verify_imports(wheels, modules, import_paths, expected_paths):
     for name, module in modules.items():
         parents = [package for package in bindings if name.startswith(package + ".")]
         if parents and name not in bindings:
-            parent = bindings[max(parents, key=len)].parent
-            origin = getattr(module, "__file__", None)
+            parent_pkg = max(parents, key=len)
+            parent = bindings[parent_pkg].parent
+            origin = _static_module_attr(module, "__file__", None)
             if (
-                not origin
-                or not Path(origin).is_relative_to(parent)
-                or Path(origin).resolve() != Path(origin)
-                or not Path(origin).is_file()
+                type(origin) is str
+                and Path(origin).is_relative_to(parent)
+                and Path(origin).resolve() == Path(origin)
+                and Path(origin).is_file()
             ):
-                raise ValueError(f"Nested module origin differs from the reviewed wheel: {name}")
+                continue
+            if approved_roots and _is_approved_runtime_module(
+                name,
+                module,
+                modules,
+                approved_roots,
+                stdlib_paths,
+                expected_root=binding_roots[parent_pkg],
+                allow_cython=False,
+            ):
+                continue
+            raise ValueError(f"Nested module origin differs from the reviewed wheel: {name}")
 
 
 def verify_environment(environment, frozen_environment):
@@ -1633,7 +2005,14 @@ def observe_boundary(
     pins, roots, core_sha256 = _checked("wheels", wheels)
     _checked(
         "wheel-modules",
-        lambda: verify_imports(pins, runtime.modules, runtime.import_paths, toolchain.import_paths),
+        lambda: verify_imports(
+            pins,
+            runtime.modules,
+            runtime.import_paths,
+            toolchain.import_paths,
+            wheel_roots=roots,
+            standard_library=toolchain.standard_library,
+        ),
     )
     _checked("loaded-modules", loaded_modules)
     native_only_roots = frozenset(pin.root for pin in pins if not pin.module_files)

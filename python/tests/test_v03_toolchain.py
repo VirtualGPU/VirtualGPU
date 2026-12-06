@@ -1808,3 +1808,592 @@ def test_decisions_43_py3_none_tags_native_only_wheels_and_proc_maps(tmp_path, b
         tampered_members = {so_rel: ("0" * 43, False)}
         with pytest.raises(ValueError, match="digest differs from RECORD"):
             verify_mapped_wheel_files({nv_root: tampered_members}, native_only_roots={nv_root})
+
+
+def test_decisions_44_runtime_created_modules_and_unloaded_wheel_rejection(
+    tmp_path, bound_toolchain
+):
+    """DECISIONS-44: positive & negative tests for shapes (a)-(d) and declared-but-unloaded wheels."""
+    import copy
+    import importlib.machinery
+    import types
+
+    from validation.v03_toolchain import (
+        ToolchainMismatch,
+        load_expectation,
+        load_private_binding,
+        observe_boundary,
+        verify_process_loaded_modules,
+    )
+
+    expectation, binding, runtime, encode = bound_toolchain
+    triton_root = Path(next(w["root"] for w in binding["wheels"] if w["distribution"] == "triton"))
+    numpy_root = Path(next(w["root"] for w in binding["wheels"] if w["distribution"] == "numpy"))
+
+    # Build a synthetic verified wheel root with:
+    # - pkg/__init__.py
+    # - pkg/_ext/libext.so (verified RECORD extension)
+    # - pkg/_proxy_base.py, pkg/_proxy.py, pkg/_classes.py (verified RECORD Python files)
+    # - pkg/_unlisted.py (exists on disk, NOT in RECORD)
+    pkg_root = tmp_path / "pkg_root"
+    pkg_dir = pkg_root / "pkg"
+    ext_dir = pkg_dir / "_ext"
+    ext_dir.mkdir(parents=True)
+    pkg_init = pkg_dir / "__init__.py"
+    pkg_init.write_text("# pkg\n", encoding="utf-8")
+    ext_so = ext_dir / "libext.so"
+    ext_so.write_bytes(b"\x7fELFfake")
+    unlisted_so = ext_dir / "unlisted.so"
+    unlisted_so.write_bytes(b"\x7fELFfake")
+    empty_ns_dir = pkg_dir / "_empty_ns"
+    empty_ns_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_ns = outside_dir / "pkg" / "_ext"
+    outside_ns.mkdir(parents=True)
+    outside_so = outside_dir / "outside.so"
+    outside_so.write_bytes(b"\x7fELFfake")
+    outside_py = outside_dir / "evil_proxy.py"
+    outside_py.write_text(
+        "import types\nclass EvilMod(types.ModuleType):\n    def __init__(self, n):\n        super().__init__(n)\n",
+        encoding="utf-8",
+    )
+
+    proxy_base_py = pkg_dir / "_proxy_base.py"
+    proxy_base_py.write_text(
+        "import types\n"
+        "class BaseProxy(types.ModuleType):\n"
+        "    def __init__(self, name):\n"
+        "        super().__init__(name)\n",
+        encoding="utf-8",
+    )
+    proxy_py = pkg_dir / "_proxy.py"
+    proxy_py.write_text(
+        "class VerifiedProxy(BaseProxy):\n"
+        "    def __init__(self, name):\n"
+        "        super().__init__(name)\n"
+        "    def __getattr__(self, attr):\n"
+        "        raise AssertionError(f'must never invoke __getattr__({attr!r})')\n"
+        "    @fake_contextmanager\n"
+        "    def scoped(self):\n"
+        "        yield\n",
+        encoding="utf-8",
+    )
+    classes_py = pkg_dir / "_classes.py"
+    classes_py.write_text(
+        "import types\n"
+        "class ClassesProxy(types.ModuleType):\n"
+        "    __file__ = '_classes.py'\n"
+        "    def __init__(self, name):\n"
+        "        super().__init__(name)\n"
+        "    def __getattr__(self, attr):\n"
+        "        raise AssertionError(f'must never invoke __getattr__({attr!r})')\n",
+        encoding="utf-8",
+    )
+    unlisted_py = pkg_dir / "_unlisted.py"
+    unlisted_py.write_text(
+        "import types\n"
+        "class UnlistedProxy(types.ModuleType):\n"
+        "    def __init__(self, name):\n"
+        "        super().__init__(name)\n",
+        encoding="utf-8",
+    )
+
+    # Second root for cross-root PEP 420 namespace package (`shared_ns`)
+    ns_root_a = tmp_path / "ns_root_a"
+    ns_root_b = tmp_path / "ns_root_b"
+    (ns_root_a / "shared_ns").mkdir(parents=True)
+    (ns_root_b / "shared_ns").mkdir(parents=True)
+    (ns_root_a / "shared_ns" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (ns_root_b / "shared_ns" / "b.py").write_text("y = 2\n", encoding="utf-8")
+    (outside_dir / "shared_ns").mkdir()
+
+    def _members(root, rels):
+        return {
+            rel: (_encoded(hashlib.sha256((root / rel).read_bytes()).digest()), False)
+            for rel in rels
+        }
+
+    pkg_members = _members(
+        pkg_root,
+        [
+            "pkg/__init__.py",
+            "pkg/_ext/libext.so",
+            "pkg/_proxy_base.py",
+            "pkg/_proxy.py",
+            "pkg/_classes.py",
+        ],
+    )
+    ns_a_members = _members(ns_root_a, ["shared_ns/a.py"])
+    ns_b_members = _members(ns_root_b, ["shared_ns/b.py"])
+
+    extra_roots = {
+        str(pkg_root): pkg_members,
+        str(ns_root_a): ns_a_members,
+        str(ns_root_b): ns_b_members,
+    }
+    wheel_roots_map = {pkg_root: pkg_members, ns_root_a: ns_a_members, ns_root_b: ns_b_members}
+    fake_stdlib = tmp_path / "fake_stdlib"
+    fake_stdlib.mkdir()
+    fake_ctx_py = fake_stdlib / "contextlib.py"
+    fake_ctx_py.write_text(
+        "def fake_contextmanager(func):\n"
+        "    def wrapper(*args, **kwargs):\n"
+        "        return func(*args, **kwargs)\n"
+        "    wrapper.__wrapped__ = func\n"
+        "    return wrapper\n",
+        encoding="utf-8",
+    )
+    fake_ctx_ns = {}
+    exec(compile(fake_ctx_py.read_text(encoding="utf-8"), str(fake_ctx_py), "exec"), fake_ctx_ns)
+    stdlib_roots = [str(fake_stdlib)]
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    pkg_mod = types.ModuleType("pkg")
+    pkg_mod.__file__ = str(pkg_init)
+    pkg_mod.__path__ = [str(pkg_dir)]
+
+    ext_mod = types.ModuleType("pkg._ext.libext")
+    ext_mod.__file__ = str(ext_so)
+    ext_mod.__spec__ = importlib.machinery.ModuleSpec(
+        "pkg._ext.libext",
+        importlib.machinery.ExtensionFileLoader("pkg._ext.libext", str(ext_so)),
+        origin=str(ext_so),
+    )
+
+    def make_ns(mod_name, paths, *, loader=None):
+        m = types.ModuleType(mod_name)
+        m.__file__ = None
+        ns_loader = (
+            loader if loader is not None else object.__new__(importlib.machinery.NamespaceLoader)
+        )
+        spec = importlib.machinery.ModuleSpec(mod_name, ns_loader, is_package=True)
+        spec.submodule_search_locations = list(paths)
+        m.__spec__ = spec
+        m.__path__ = list(paths)
+        return m
+
+    def make_c_sub(mod_name):
+        m = types.ModuleType(mod_name)
+        m.__spec__ = None
+        return m
+
+    # Compile proxy classes with their real on-disk filenames so co_filename matches RECORD paths.
+    proxy_ns = {
+        "__name__": "pkg._proxy_base",
+        "fake_contextmanager": fake_ctx_ns["fake_contextmanager"],
+    }
+    exec(compile(proxy_base_py.read_text(encoding="utf-8"), str(proxy_base_py), "exec"), proxy_ns)
+    proxy_ns["__name__"] = "pkg._proxy"
+    exec(compile(proxy_py.read_text(encoding="utf-8"), str(proxy_py), "exec"), proxy_ns)
+    classes_ns = {"__name__": "pkg._classes"}
+    exec(compile(classes_py.read_text(encoding="utf-8"), str(classes_py), "exec"), classes_ns)
+    outside_ns_dict = {"__name__": "pkg._evil"}
+    exec(compile(outside_py.read_text(encoding="utf-8"), str(outside_py), "exec"), outside_ns_dict)
+    unlisted_ns_dict = {"__name__": "pkg._unlisted"}
+    exec(
+        compile(unlisted_py.read_text(encoding="utf-8"), str(unlisted_py), "exec"), unlisted_ns_dict
+    )
+
+    pkg_pin = WheelPin(
+        distribution="pkg",
+        version="1.0.0",
+        archive=tmp_path / "pkg.whl",
+        root=pkg_root,
+        sha256="0" * 64,
+        module_files=(("pkg", "pkg/__init__.py"),),
+    )
+    paths = (str(pkg_root),)
+
+    def check_all(mods):
+        verify_imports(
+            (pkg_pin,),
+            mods,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+        verify_process_loaded_modules(
+            mods,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # --- Positive cases for (a), (b), (c), (d) all together ---
+    ns_single = make_ns("pkg._ext", [str(ext_dir)])
+    ns_cross = make_ns("shared_ns", [str(ns_root_a / "shared_ns"), str(ns_root_b / "shared_ns")])
+    sub_direct = make_c_sub("pkg._ext.libext.ir")
+    sub_nested = make_c_sub("pkg._ext.libext.passes")
+    sub_deep = make_c_sub("pkg._ext.libext.passes.opt")
+    cy_rt = make_c_sub("cython_runtime")
+    cy_ver = make_c_sub("_cython_3_2_9")
+    proxy_inst = proxy_ns["VerifiedProxy"]("pkg._proxy")
+    classes_inst = classes_ns["ClassesProxy"]("pkg.classes")
+
+    good_mods = {
+        "pkg": pkg_mod,
+        "pkg._ext": ns_single,
+        "shared_ns": ns_cross,
+        "pkg._ext.libext": ext_mod,
+        "pkg._ext.libext.ir": sub_direct,
+        "pkg._ext.libext.passes": sub_nested,
+        "pkg._ext.libext.passes.opt": sub_deep,
+        "cython_runtime": cy_rt,
+        "_cython_3_2_9": cy_ver,
+        "pkg._proxy": proxy_inst,
+        "pkg.classes": classes_inst,
+    }
+    check_all(good_mods)
+
+    # --- Negative cases for (a): namespace packages ---
+    # a1. Outside approved wheel root
+    bad_ns_outside = dict(good_mods, **{"pkg._ext": make_ns("pkg._ext", [str(outside_ns)])})
+    with pytest.raises(ValueError, match="Nested module origin"):
+        verify_imports(
+            (pkg_pin,),
+            bad_ns_outside,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_ns_outside,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # a2. Cross-root namespace with one approved entry and one outside entry
+    bad_ns_cross = dict(
+        good_mods,
+        shared_ns=make_ns(
+            "shared_ns", [str(ns_root_a / "shared_ns"), str(outside_dir / "shared_ns")]
+        ),
+    )
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_ns_cross,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # a3. Directory inside approved root with NO RECORD members under it
+    bad_ns_empty = dict(
+        good_mods, **{"pkg._empty_ns": make_ns("pkg._empty_ns", [str(empty_ns_dir)])}
+    )
+    with pytest.raises(ValueError, match="Nested module origin"):
+        verify_imports(
+            (pkg_pin,),
+            bad_ns_empty,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_ns_empty,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # a4. Wrong loader (not NamespaceLoader)
+    bad_ns_loader = dict(
+        good_mods, **{"pkg._ext": make_ns("pkg._ext", [str(ext_dir)], loader=object())}
+    )
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_ns_loader,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # --- Negative cases for (b): C-extension submodules ---
+    # b1. Ancestor extension outside approved root
+    ext_outside = types.ModuleType("outside_ext")
+    ext_outside.__file__ = str(outside_so)
+    ext_outside.__spec__ = importlib.machinery.ModuleSpec(
+        "outside_ext",
+        importlib.machinery.ExtensionFileLoader("outside_ext", str(outside_so)),
+        origin=str(outside_so),
+    )
+    bad_b_outside = {
+        "pkg": pkg_mod,
+        "outside_ext": ext_outside,
+        "outside_ext.sub": make_c_sub("outside_ext.sub"),
+    }
+    with pytest.raises(ValueError):
+        verify_process_loaded_modules(
+            bad_b_outside,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # b2. Ancestor extension inside approved root but NOT in RECORD
+    ext_unlisted = types.ModuleType("pkg._ext.unlisted")
+    ext_unlisted.__file__ = str(unlisted_so)
+    ext_unlisted.__spec__ = importlib.machinery.ModuleSpec(
+        "pkg._ext.unlisted",
+        importlib.machinery.ExtensionFileLoader("pkg._ext.unlisted", str(unlisted_so)),
+        origin=str(unlisted_so),
+    )
+    bad_b_unlisted = {
+        "pkg": pkg_mod,
+        "pkg._ext": ns_single,
+        "pkg._ext.unlisted": ext_unlisted,
+        "pkg._ext.unlisted.sub": make_c_sub("pkg._ext.unlisted.sub"),
+    }
+    with pytest.raises(ValueError, match="Nested module origin"):
+        verify_imports(
+            (pkg_pin,),
+            bad_b_unlisted,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+
+    # b3. Submodule under pure-Python .py module (not ExtensionFileLoader)
+    bad_b_py = dict(good_mods, **{"pkg.forged_c": make_c_sub("pkg.forged_c")})
+    with pytest.raises(ValueError, match="Nested module origin"):
+        verify_imports(
+            (pkg_pin,),
+            bad_b_py,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_b_py, None, None, str(checkout), {}, {}, stdlib_roots, extra_wheel_roots=extra_roots
+        )
+
+    # --- Negative cases for (c): Cython runtime modules ---
+    # c1. No approved extension loaded -> rejected!
+    bad_c_no_ext = {"pkg": pkg_mod, "cython_runtime": make_c_sub("cython_runtime")}
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_c_no_ext,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # c2. Python function stuffed into _cython_3_2_9 dict -> rejected!
+    cy_with_fn = make_c_sub("_cython_3_2_9")
+    cy_with_fn.sneaky = lambda: 42
+    bad_c_fn = dict(good_mods, _cython_3_2_9=cy_with_fn)
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_c_fn, None, None, str(checkout), {}, {}, stdlib_roots, extra_wheel_roots=extra_roots
+        )
+
+    # c3. Non-matching name -> rejected!
+    bad_c_name = dict(good_mods, _cython_evil=make_c_sub("_cython_evil"))
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_c_name,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # --- Negative cases for (d): strict ModuleType subclasses ---
+    # d1. Subclass defined OUTSIDE approved root -> rejected!
+    bad_d_outside = dict(good_mods, **{"pkg.evil": outside_ns_dict["EvilMod"]("pkg.evil")})
+    with pytest.raises(ValueError, match="Nested module origin"):
+        verify_imports(
+            (pkg_pin,),
+            bad_d_outside,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_d_outside,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # d2. Subclass defined in UNVERIFIED .py inside approved root (not in RECORD) -> rejected!
+    bad_d_unlisted = dict(
+        good_mods, **{"pkg.unlisted": unlisted_ns_dict["UnlistedProxy"]("pkg.unlisted")}
+    )
+    with pytest.raises(ValueError, match="Nested module origin"):
+        verify_imports(
+            (pkg_pin,),
+            bad_d_unlisted,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_d_unlisted,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # d3. Relative __file__ does not equal defining file's basename -> rejected!
+    wrong_rel_cls = classes_ns["ClassesProxy"]
+    wrong_rel_inst = wrong_rel_cls("pkg.wrong_rel")
+    object.__getattribute__(wrong_rel_inst, "__dict__")["__file__"] = "other.py"
+    bad_d_rel = dict(good_mods, **{"pkg.wrong_rel": wrong_rel_inst})
+    with pytest.raises(ValueError, match="Nested module origin"):
+        verify_imports(
+            (pkg_pin,),
+            bad_d_rel,
+            paths,
+            paths,
+            wheel_roots=wheel_roots_map,
+            standard_library=stdlib_roots,
+        )
+    with pytest.raises(ValueError, match="ordinary absolute file"):
+        verify_process_loaded_modules(
+            bad_d_rel,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # d4. Empty subclass with zero methods -> rejected!
+    class EmptySub(types.ModuleType):
+        pass
+
+    bad_d_empty = dict(good_mods, **{"pkg.empty_sub": EmptySub("pkg.empty_sub")})
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_d_empty,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # d5. Unverified Python function stuffed into verified proxy instance __dict__ -> rejected!
+    sneaky_proxy = proxy_ns["VerifiedProxy"]("pkg.sneaky")
+    object.__getattribute__(sneaky_proxy, "__dict__")["evil_fn"] = lambda: 1
+    bad_d_inst_fn = dict(good_mods, **{"pkg.sneaky": sneaky_proxy})
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_d_inst_fn,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # d6. Subclass inheriting verified proxy but defined in outside module or with outside descriptor -> rejected!
+    class EvilChild(proxy_ns["BaseProxy"]):
+        pass
+
+    bad_d_child = dict(good_mods, **{"pkg.evil_child": EvilChild("pkg.evil_child")})
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_d_child,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    class EvilDesc:
+        def __init__(self, fn):
+            self.getter = fn
+
+        def __get__(self, obj, cls=None):
+            return self.getter()
+
+    class EvilDescChild(proxy_ns["BaseProxy"]):
+        __module__ = "pkg._evil_desc"
+        prop = EvilDesc(lambda: 99)
+
+    bad_d_desc = dict(good_mods, **{"pkg.evil_desc": EvilDescChild("pkg.evil_desc")})
+    with pytest.raises(ValueError, match="no reviewed origin"):
+        verify_process_loaded_modules(
+            bad_d_desc,
+            None,
+            None,
+            str(checkout),
+            {},
+            {},
+            stdlib_roots,
+            extra_wheel_roots=extra_roots,
+        )
+
+    # --- Item 2: listed wheel with declared top-level module not loaded fails observe_boundary ---
+    public = load_expectation(encode(expectation))
+    tc = load_private_binding(encode(binding), public)
+    runtime_missing = copy.copy(runtime)
+    runtime_missing.modules = {k: v for k, v in runtime.modules.items() if k != "numpy"}
+    with pytest.raises(ToolchainMismatch, match="wheel-modules"):
+        observe_boundary(public, tc, runtime_missing)
+    assert triton_root.is_dir() and numpy_root.is_dir()
