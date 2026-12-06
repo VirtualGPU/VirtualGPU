@@ -1,7 +1,9 @@
 """Verify the private, directly unpacked prediction toolchain before and after use."""
 
 import base64
+import contextlib as _STDLIB_CONTEXTLIB
 import csv
+import functools as _STDLIB_FUNCTOOLS
 import hashlib
 import importlib.machinery
 import io
@@ -133,6 +135,7 @@ def wheel_tag_compatible(
     machine=None,
     maxsize=None,
     glibc_version=_UNSET,
+    allow_native_only_py3_none=False,
 ):
     """Check one wheel Tag against the closed approved allowlist for 64-bit x86_64 Linux CPython."""
     if py_major is None:
@@ -164,8 +167,8 @@ def wheel_tag_compatible(
     if abi_tag == "none":
         if plat_tag == "any":
             return py_tag in (f"py{py_major}", f"py{py_major}{py_minor}")
-        # DECISIONS-43 item 1: admit py3-none native-only Linux x86_64 wheels under the closed list.
-        if py_major == 3 and py_tag == "py3":
+        # DECISIONS-43 item 1: py3-none Linux x86_64 tags are admitted ONLY for verified native-only wheels.
+        if allow_native_only_py3_none and py_major == 3 and py_tag == "py3":
             return linux_x86_64_platform_tag_compatible(plat_tag, glibc_version)
         return False
     if plat_tag == "any":
@@ -192,6 +195,7 @@ def verify_wheel_interpreter_tag(
     machine=None,
     maxsize=None,
     glibc_version=_UNSET,
+    allow_native_only_py3_none=False,
 ):
     """Require 64-bit x86_64 Linux interpreter and at least one compatible Tag in .dist-info/WHEEL."""
     require_approved_x86_64_interpreter(plat_system=plat_system, machine=machine, maxsize=maxsize)
@@ -217,6 +221,7 @@ def verify_wheel_interpreter_tag(
             machine=machine,
             maxsize=maxsize,
             glibc_version=glibc_version,
+            allow_native_only_py3_none=allow_native_only_py3_none,
         )
         for tag in tags
     ):
@@ -522,25 +527,58 @@ def _is_verified_stdlib_py(file_path, stdlib_paths):
     )
 
 
-def _is_verified_extension_module(name, module, approved_roots, *, expected_root=None):
+def _read_proc_maps_paths(maps_path="/proc/self/maps"):
+    """Read /proc/self/maps via a Releases-owned descriptor; return raw mapped absolute paths."""
+    chunks = []
+    with Releases(lambda: ValueError("Process maps descriptor could not be closed")) as held:
+        fd = held.acquire(os.open, maps_path, os.O_RDONLY | os.O_NOFOLLOW)
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    text = b"".join(chunks).decode("utf-8")
+    entries = []
+    for line in text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        raw_path = parts[5]
+        if raw_path.startswith("/"):
+            entries.append(raw_path)
+    return entries
+
+
+def _mapped_non_deleted_paths(maps_path="/proc/self/maps"):
+    return frozenset(
+        raw_path
+        for raw_path in _read_proc_maps_paths(maps_path)
+        if not raw_path.endswith(" (deleted)")
+    )
+
+
+def _is_verified_extension_module(
+    name, module, approved_roots, mapped_paths, *, expected_root=None
+):
     if type(module) is not types.ModuleType:
         return False
     spec = _static_module_attr(module, "__spec__", None)
-    if spec is None or not isinstance(
-        getattr(spec, "loader", None), importlib.machinery.ExtensionFileLoader
-    ):
+    loader = getattr(spec, "loader", None)
+    if spec is None or not isinstance(loader, importlib.machinery.ExtensionFileLoader):
         return False
     origin = _static_module_attr(module, "__file__", None)
     if (
         type(origin) is not str
         or getattr(spec, "name", None) != name
         or getattr(spec, "origin", None) != origin
+        or getattr(loader, "path", None) != origin
+        or not origin.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES))
+        or origin not in mapped_paths
     ):
         return False
-    return (
-        _verified_wheel_root_for_file(origin, approved_roots, expected_root=expected_root)
-        is not None
-    )
+    if _verified_wheel_root_for_file(origin, approved_roots, expected_root=expected_root) is None:
+        return False
+    return _is_elf64_x86_64_dso(Path(origin), allow_pyinit=True)
 
 
 def _is_approved_namespace_package(name, module, approved_roots, *, expected_root=None):
@@ -594,7 +632,9 @@ def _is_approved_namespace_package(name, module, approved_roots, *, expected_roo
     return True
 
 
-def _is_approved_extension_submodule(name, module, modules, approved_roots, *, expected_root=None):
+def _is_approved_extension_submodule(
+    name, module, modules, approved_roots, mapped_paths, *, expected_root=None
+):
     """DECISIONS-44 (b): C-extension submodule under a verified ExtensionFileLoader ancestor."""
     if "." not in name or type(module) is not types.ModuleType:
         return False
@@ -608,7 +648,7 @@ def _is_approved_extension_submodule(name, module, modules, approved_roots, *, e
         if parent is None:
             return False
         if _is_verified_extension_module(
-            ancestor, parent, approved_roots, expected_root=expected_root
+            ancestor, parent, approved_roots, mapped_paths, expected_root=expected_root
         ):
             return True
         if "." not in ancestor or type(parent) is not types.ModuleType:
@@ -620,7 +660,7 @@ def _is_approved_extension_submodule(name, module, modules, approved_roots, *, e
         ancestor = ancestor.rsplit(".", 1)[0]
 
 
-def _is_approved_cython_runtime_module(name, module, modules, approved_roots):
+def _is_approved_cython_runtime_module(name, module, modules, approved_roots, mapped_paths):
     """DECISIONS-44 (c): Cython runtime synthetic module when an approved extension is loaded."""
     if _CYTHON_RUNTIME_NAME.fullmatch(name) is None or type(module) is not types.ModuleType:
         return False
@@ -643,9 +683,13 @@ def _is_approved_cython_runtime_module(name, module, modules, approved_roots):
         ):
             return False
     return any(
-        _is_verified_extension_module(mod_name, mod, approved_roots)
+        _is_verified_extension_module(mod_name, mod, approved_roots, mapped_paths)
         for mod_name, mod in modules.items()
     )
+
+
+_STDLIB_CONTEXTMANAGER_HELPER_CODE = _STDLIB_CONTEXTLIB.contextmanager(lambda: (yield)).__code__
+_STDLIB_LRU_CACHE_WRAPPER_TYPE = getattr(_STDLIB_FUNCTOOLS, "_lru_cache_wrapper", None)
 
 
 def _iter_callable_members(mapping):
@@ -656,12 +700,15 @@ def _iter_callable_members(mapping):
             for accessor in (value.fget, value.fset, value.fdel):
                 if accessor is not None:
                     yield accessor
-        elif isinstance(value, (types.FunctionType, types.MethodType)) or isinstance(
-            getattr(value, "__code__", None), types.CodeType
+        elif (
+            isinstance(value, (types.FunctionType, types.MethodType))
+            or (
+                _STDLIB_LRU_CACHE_WRAPPER_TYPE is not None
+                and type(value) is _STDLIB_LRU_CACHE_WRAPPER_TYPE
+            )
+            or isinstance(getattr(value, "__code__", None), types.CodeType)
         ):
             yield value
-        elif hasattr(value, "__wrapped__"):
-            yield value.__wrapped__
         elif not isinstance(value, type) and (
             hasattr(type(value), "__get__") or hasattr(type(value), "__set__")
         ):
@@ -677,28 +724,50 @@ def _iter_callable_members(mapping):
                         yield sub
 
 
-def _code_root_and_file(obj, approved_roots, stdlib_paths, *, expected_root=None):
-    seen = set()
-    cur = obj
-    while True:
-        if id(cur) in seen or len(seen) > 8:
-            return None, None
-        seen.add(id(cur))
-        code = getattr(cur, "__code__", None)
-        if not isinstance(code, types.CodeType):
-            return None, None
-        co_file = code.co_filename
-        if type(co_file) is str and co_file.endswith(".py"):
-            matched = _verified_wheel_root_for_file(
-                co_file, approved_roots, expected_root=expected_root
-            )
-            if matched is not None:
-                return matched, co_file
-            wrapped = getattr(cur, "__wrapped__", None)
-            if wrapped is not None and _is_verified_stdlib_py(co_file, stdlib_paths):
-                cur = wrapped
-                continue
+def _plain_function_root_and_file(obj, approved_roots, *, expected_root=None):
+    """Verify a plain function's own co_filename is a RECORD-verified .py file in approved_roots."""
+    if type(obj) is not types.FunctionType:
         return None, None
+    code = getattr(obj, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return None, None
+    co_file = code.co_filename
+    if type(co_file) is not str or not co_file.endswith(".py"):
+        return None, None
+    matched = _verified_wheel_root_for_file(co_file, approved_roots, expected_root=expected_root)
+    return (matched, co_file) if matched is not None else (None, None)
+
+
+def _code_root_and_file(obj, approved_roots, stdlib_paths, *, expected_root=None):
+    """DECISIONS-44A: check actual co_filename; admit only two exact stdlib wrapper forms."""
+    # Exception 2: exact functools._lru_cache_wrapper around one plain wheel function.
+    if _STDLIB_LRU_CACHE_WRAPPER_TYPE is not None and type(obj) is _STDLIB_LRU_CACHE_WRAPPER_TYPE:
+        wrapped = getattr(obj, "__wrapped__", None)
+        return _plain_function_root_and_file(wrapped, approved_roots, expected_root=expected_root)
+
+    code = getattr(obj, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return None, None
+
+    # Exception 1: exact bootstrap contextlib.contextmanager helper function (single level, no recursion).
+    if (
+        type(obj) is types.FunctionType
+        and code is _STDLIB_CONTEXTMANAGER_HELPER_CODE
+        and getattr(obj, "__globals__", None) is _STDLIB_CONTEXTLIB.__dict__
+        and _is_verified_stdlib_py(getattr(_STDLIB_CONTEXTLIB, "__file__", None), stdlib_paths)
+    ):
+        wrapped = getattr(obj, "__wrapped__", None)
+        closure = getattr(obj, "__closure__", None)
+        if not closure or len(closure) != 1 or closure[0].cell_contents is not wrapped:
+            return None, None
+        return _plain_function_root_and_file(wrapped, approved_roots, expected_root=expected_root)
+
+    # Default: check actual method object's own co_filename directly; never unwrap __wrapped__.
+    co_file = code.co_filename
+    if type(co_file) is not str or not co_file.endswith(".py"):
+        return None, None
+    matched = _verified_wheel_root_for_file(co_file, approved_roots, expected_root=expected_root)
+    return (matched, co_file) if matched is not None else (None, None)
 
 
 def _is_approved_module_subclass(
@@ -771,29 +840,32 @@ def _is_approved_runtime_module(
     approved_roots,
     stdlib_paths,
     *,
+    mapped_paths_loader=None,
     expected_root=None,
     allow_cython=True,
 ):
     if not approved_roots:
         return False
+    if _is_approved_namespace_package(name, module, approved_roots, expected_root=expected_root):
+        return True
+    if _is_approved_module_subclass(
+        name,
+        module,
+        modules,
+        approved_roots,
+        stdlib_paths,
+        expected_root=expected_root,
+    ):
+        return True
+    mapped_paths = mapped_paths_loader() if mapped_paths_loader is not None else frozenset()
+    if _is_approved_extension_submodule(
+        name, module, modules, approved_roots, mapped_paths, expected_root=expected_root
+    ):
+        return True
     return (
-        _is_approved_namespace_package(name, module, approved_roots, expected_root=expected_root)
-        or _is_approved_extension_submodule(
-            name, module, modules, approved_roots, expected_root=expected_root
-        )
-        or (
-            allow_cython
-            and expected_root is None
-            and _is_approved_cython_runtime_module(name, module, modules, approved_roots)
-        )
-        or _is_approved_module_subclass(
-            name,
-            module,
-            modules,
-            approved_roots,
-            stdlib_paths,
-            expected_root=expected_root,
-        )
+        allow_cython
+        and expected_root is None
+        and _is_approved_cython_runtime_module(name, module, modules, approved_roots, mapped_paths)
     )
 
 
@@ -810,6 +882,7 @@ def verify_process_loaded_modules(
     extra_wheel_roots=None,
     forbidden_top_modules=frozenset(),
     expected_typing_refs=STDLIB_TYPING_REFS,
+    maps_path="/proc/self/maps",
 ):
     """Verify every loaded module against core wheel, extra wheels, reviewed sources, and stdlib."""
     from validation.v03_approvals import read_checkout_file
@@ -828,6 +901,14 @@ def verify_process_loaded_modules(
         if core_root_path is not None and core_members is not None
         else extra_root_pairs
     )
+    mapped_paths_cache = None
+
+    def get_mapped_paths():
+        nonlocal mapped_paths_cache
+        if mapped_paths_cache is None:
+            mapped_paths_cache = _mapped_non_deleted_paths(maps_path)
+        return mapped_paths_cache
+
     for name, module in list(modules.items()):
         top = name.partition(".")[0]
         if top in forbidden_top_modules:
@@ -904,6 +985,7 @@ def verify_process_loaded_modules(
                 modules,
                 approved_roots,
                 stdlib_paths,
+                mapped_paths_loader=get_mapped_paths,
                 expected_root=expected_runtime_root,
             ):
                 continue
@@ -1089,7 +1171,14 @@ def _directory_files(root):
 
 
 def verify_imports(
-    wheels, modules, import_paths, expected_paths, *, wheel_roots=None, standard_library=()
+    wheels,
+    modules,
+    import_paths,
+    expected_paths,
+    *,
+    wheel_roots=None,
+    standard_library=(),
+    maps_path="/proc/self/maps",
 ):
     if tuple(import_paths) != tuple(expected_paths):
         raise ValueError("Unreviewed Python import path")
@@ -1101,6 +1190,14 @@ def verify_imports(
         tuple((Path(root), members) for root, members in wheel_roots.items()) if wheel_roots else ()
     )
     stdlib_paths = tuple(Path(item) for item in standard_library)
+    mapped_paths_cache = None
+
+    def get_mapped_paths():
+        nonlocal mapped_paths_cache
+        if mapped_paths_cache is None:
+            mapped_paths_cache = _mapped_non_deleted_paths(maps_path)
+        return mapped_paths_cache
+
     for name, path in bindings.items():
         module = modules.get(name)
         if module is None or _static_module_attr(module, "__file__", None) != str(path):
@@ -1128,6 +1225,7 @@ def verify_imports(
                 modules,
                 approved_roots,
                 stdlib_paths,
+                mapped_paths_loader=get_mapped_paths,
                 expected_root=binding_roots[parent_pkg],
                 allow_cython=False,
             ):
@@ -1686,6 +1784,7 @@ def verify_loaded_modules(
     reviewed_by_module=None,
     entry_relative_path="validation/v03_forecast.py",
     expected_typing_refs=STDLIB_TYPING_REFS,
+    maps_path="/proc/self/maps",
 ):
     """Attribute every loaded module to a verified wheel, reviewed source or the standard library."""
     core_root_path = Path(core_root) if core_root is not None else None
@@ -1711,6 +1810,7 @@ def verify_loaded_modules(
         entry_relative_path=entry_relative_path,
         extra_wheel_roots=extra_roots,
         expected_typing_refs=expected_typing_refs,
+        maps_path=maps_path,
     )
 
 
@@ -1719,32 +1819,46 @@ def _tree_stamps(pin):
     return tuple(sorted((str(path), _file_stamp(path.lstat())) for path in files))
 
 
-def _is_non_python_elf64_shared_lib(path):
-    """Return True iff path is a regular little-endian ELF64 x86_64 DSO with no PyInit_* exports."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            return False
-        data = stream.read()
-    if len(data) < 64 or data[:4] != b"\x7fELF":
+def _pread_exact(fd, size, offset):
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = os.pread(fd, size - len(buf), offset + len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _is_elf64_x86_64_dso_fd(fd, *, allow_pyinit=False):
+    """Return True iff fd is a regular little-endian ELF64 x86_64 DSO (with optional PyInit_* ban)."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size < 64:
         return False
-    if data[4] != 2 or data[5] != 1:  # ELFCLASS64, ELFDATA2LSB
+    file_size = st.st_size
+    ehdr = _pread_exact(fd, 64, 0)
+    if ehdr is None or ehdr[:4] != b"\x7fELF":
         return False
-    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if ehdr[4] != 2 or ehdr[5] != 1:  # ELFCLASS64, ELFDATA2LSB
+        return False
+    e_type, e_machine = struct.unpack_from("<HH", ehdr, 16)
     if e_type != 3 or e_machine != 62:  # ET_DYN, EM_X86_64
         return False
-    e_shoff = struct.unpack_from("<Q", data, 40)[0]
-    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    e_shoff = struct.unpack_from("<Q", ehdr, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", ehdr, 58)
     if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0:
         return False
-    if e_shoff + e_shentsize * e_shnum > len(data):
+    sh_bytes_len = e_shentsize * e_shnum
+    if e_shoff + sh_bytes_len > file_size:
+        return False
+    sh_table = _pread_exact(fd, sh_bytes_len, e_shoff)
+    if sh_table is None:
         return False
     sections = []
     for index in range(e_shnum):
-        offset = e_shoff + index * e_shentsize
-        sh_type = struct.unpack_from("<I", data, offset + 4)[0]
-        sh_offset, sh_size, sh_link = struct.unpack_from("<QQI", data, offset + 24)
-        sh_entsize = struct.unpack_from("<Q", data, offset + 56)[0]
+        offset = index * e_shentsize
+        sh_type = struct.unpack_from("<I", sh_table, offset + 4)[0]
+        sh_offset, sh_size, sh_link = struct.unpack_from("<QQI", sh_table, offset + 24)
+        sh_entsize = struct.unpack_from("<Q", sh_table, offset + 56)[0]
         sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
     saw_dynsym = False
     for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
@@ -1755,11 +1869,16 @@ def _is_non_python_elf64_shared_lib(path):
         if sh_entsize < 24 or sh_link >= len(sections):
             return False
         _, str_off, str_size, _, _ = sections[sh_link]
-        if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
+        if sh_offset + sh_size > file_size or str_off + str_size > file_size:
             return False
-        strtab = data[str_off : str_off + str_size]
-        for pos in range(sh_offset, sh_offset + sh_size, sh_entsize):
-            st_name, _st_info, _st_other, st_shndx = struct.unpack_from("<IBBH", data, pos)
+        if allow_pyinit:
+            continue
+        symtab = _pread_exact(fd, sh_size, sh_offset)
+        strtab = _pread_exact(fd, str_size, str_off)
+        if symtab is None or strtab is None:
+            return False
+        for pos in range(0, sh_size, sh_entsize):
+            st_name, _st_info, _st_other, st_shndx = struct.unpack_from("<IBBH", symtab, pos)
             if st_shndx == 0:  # SHN_UNDEF
                 continue
             if st_name < len(strtab):
@@ -1770,12 +1889,27 @@ def _is_non_python_elf64_shared_lib(path):
     return saw_dynsym
 
 
+def _is_elf64_x86_64_dso(path, *, allow_pyinit=False):
+    """Verify an ELF64 x86_64 DSO via a Releases-owned descriptor (no os.fdopen gap)."""
+    with Releases(lambda: ValueError("ELF descriptor could not be closed")) as held:
+        fd = held.acquire(os.open, path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        return _is_elf64_x86_64_dso_fd(fd, allow_pyinit=allow_pyinit)
+
+
+def _is_non_python_elf64_shared_lib(path):
+    """Return True iff path is a regular little-endian ELF64 x86_64 DSO with no PyInit_* exports."""
+    return _is_elf64_x86_64_dso(path, allow_pyinit=False)
+
+
 def require_native_only_wheel(root, members):
-    """DECISIONS-43 item 1: allow modules=[] only for wheels with zero importable Python modules."""
+    """DECISIONS-43 item 1: allow modules=[] only for wheels with zero importable Python modules.
+
+    Returns the non-empty frozenset of RECORD-relative verified ELF64 x86_64 DSO members.
+    """
     tagged_ext_suffixes = tuple(
         suffix for suffix in importlib.machinery.EXTENSION_SUFFIXES if suffix != ".so"
     )
-    has_native_lib = False
+    verified_native = set()
     for member in sorted(members):
         rel_path = PurePosixPath(member)
         if rel_path.parts[0].endswith(".dist-info"):
@@ -1793,11 +1927,16 @@ def require_native_only_wheel(root, members):
                 raise ValueError(
                     f"Wheel declares modules=[] but contains a potential Python extension: {member}"
                 )
-            has_native_lib = True
+            verified_native.add(member)
         elif ".so." in rel_path.name:
-            has_native_lib = True
-    if not has_native_lib:
+            if not _is_non_python_elf64_shared_lib(Path(root) / member):
+                raise ValueError(
+                    f"Wheel declares modules=[] but contains an invalid native shared library: {member}"
+                )
+            verified_native.add(member)
+    if not verified_native:
         raise ValueError("Wheel declares modules=[] but contains no native shared library")
+    return frozenset(verified_native)
 
 
 def verify_mapped_wheel_files(roots, *, native_only_roots=frozenset(), maps_path="/proc/self/maps"):
@@ -1805,50 +1944,66 @@ def verify_mapped_wheel_files(roots, *, native_only_roots=frozenset(), maps_path
 
     Every file mapped in ``maps_path`` whose path falls inside any approved wheel root must be
     a RECORD member of that root with matching SHA-256 (deleted or unlisted mappings fail).
-    Every root in ``native_only_roots`` must have at least one verified mapped file.
+    Every root in ``native_only_roots`` must have at least one verified ELF64 x86_64 DSO mapped.
     """
     normalized_roots = {Path(root): members for root, members in roots.items()}
     root_items = [(root, str(root), members) for root, members in normalized_roots.items()]
-    required_native = {Path(root) for root in native_only_roots}
+    if isinstance(native_only_roots, dict):
+        required_native = {Path(root): frozenset(libs) for root, libs in native_only_roots.items()}
+    else:
+        required_native = {Path(root): None for root in native_only_roots}
     mapped_by_root = {root: set() for root in normalized_roots}
 
-    with open(maps_path, encoding="utf-8") as stream:
-        for line in stream:
-            parts = line.split(None, 5)
-            if len(parts) < 6:
-                continue
-            raw_path = parts[5].rstrip("\n")
-            if not raw_path.startswith("/"):
-                continue
-            is_deleted = raw_path.endswith(" (deleted)")
-            candidate = raw_path[: -len(" (deleted)")] if is_deleted else raw_path
-            for root, root_str, _members in root_items:
-                if path_is_equal_or_inside(candidate, root_str):
-                    if is_deleted:
-                        raise ValueError(
-                            f"Process mapped a deleted file under an approved wheel root: {raw_path}"
-                        )
-                    mapped_by_root[root].add(candidate)
-                    break
+    for raw_path in _read_proc_maps_paths(maps_path):
+        is_deleted = raw_path.endswith(" (deleted)")
+        candidate = raw_path[: -len(" (deleted)")] if is_deleted else raw_path
+        for root, root_str, _members in root_items:
+            if path_is_equal_or_inside(candidate, root_str):
+                if is_deleted:
+                    raise ValueError(
+                        f"Process mapped a deleted file under an approved wheel root: {raw_path}"
+                    )
+                mapped_by_root[root].add(candidate)
+                break
 
     verified = []
     for root, _root_str, members in root_items:
+        has_verified_native = False
+        allowed_native = required_native.get(root)
         for mapped in sorted(mapped_by_root[root]):
             rel = Path(mapped).relative_to(root).as_posix()
             if rel not in members:
                 raise ValueError(
                     f"Process mapped an unlisted file under an approved wheel root: {rel}"
                 )
-            fd = os.open(mapped, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            with Releases(
+                lambda: ValueError("Mapped wheel file descriptor could not be closed")
+            ) as held:
+                fd = held.acquire(os.open, mapped, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise ValueError(f"Mapped wheel file is not a regular file: {rel}")
-                actual_digest = _encoded(hashlib.file_digest(stream, "sha256").digest())
-            if actual_digest != members[rel][0]:
-                raise ValueError(f"Mapped wheel file digest differs from RECORD: {rel}")
+                hasher = hashlib.sha256()
+                while True:
+                    chunk = os.read(fd, 262144)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                actual_digest = _encoded(hasher.digest())
+                if actual_digest != members[rel][0]:
+                    raise ValueError(f"Mapped wheel file digest differs from RECORD: {rel}")
+                if (
+                    root in required_native
+                    and not has_verified_native
+                    and (rel.endswith(".so") or ".so." in PurePosixPath(rel).name)
+                    and (allowed_native is None or rel in allowed_native)
+                    and _is_elf64_x86_64_dso_fd(fd, allow_pyinit=False)
+                ):
+                    has_verified_native = True
             verified.append(mapped)
-        if root in required_native and not mapped_by_root[root]:
-            raise ValueError(f"Native-only wheel has no file mapped by the process: {root.name}")
+        if root in required_native and not has_verified_native:
+            raise ValueError(
+                f"Native-only wheel has no verified native library mapped by the process: {root.name}"
+            )
     return tuple(sorted(verified))
 
 
@@ -1880,7 +2035,9 @@ def verify_toolchain_wheels(toolchain, *, expected_core_wheel_sha256=None, tag_b
     roots = {}
     for pin in pins:
         raw = core_raw if pin is core_pin else read_private_file(str(pin.archive))
-        verify_wheel_interpreter_tag(raw)
+        is_native_only_candidate = pin is not core_pin and not pin.module_files
+        if not is_native_only_candidate:
+            verify_wheel_interpreter_tag(raw, allow_native_only_py3_none=False)
         members = pin.verify()
         require_no_validation_package_members(
             members, label="Approved core wheel" if pin is core_pin else "Approved wheel"
@@ -1898,8 +2055,10 @@ def verify_toolchain_wheels(toolchain, *, expected_core_wheel_sha256=None, tag_b
                     raise ValueError(
                         "Approved third-party wheel must not contain sitecustomize/usercustomize"
                     )
-            if not pin.module_files:
+            if is_native_only_candidate:
+                # Bind py3-none Linux tag widening strictly to wheels proven native-only by content.
                 require_native_only_wheel(pin.root, members)
+                verify_wheel_interpreter_tag(raw, allow_native_only_py3_none=True)
         elif tag_blobs is not None:
             if "virtualgpu/__init__.py" not in members:
                 raise ValueError("Approved core wheel must include virtualgpu/__init__.py")
@@ -1984,6 +2143,7 @@ def observe_boundary(
                 entry_relative_path=entry_relative_path,
                 extra_wheel_roots=extra_roots,
                 expected_typing_refs=expected_typing_refs,
+                maps_path=maps_path,
             )
             return
         reviewed_by_module = {mod: (rel, sha) for mod, rel, sha in toolchain.reviewed_sources}
@@ -1998,6 +2158,7 @@ def observe_boundary(
             reviewed_by_module=reviewed_by_module,
             entry_relative_path=entry_relative_path,
             expected_typing_refs=expected_typing_refs,
+            maps_path=maps_path,
         )
 
     _checked("interpreter", interpreter)
@@ -2012,6 +2173,7 @@ def observe_boundary(
             toolchain.import_paths,
             wheel_roots=roots,
             standard_library=toolchain.standard_library,
+            maps_path=maps_path,
         ),
     )
     _checked("loaded-modules", loaded_modules)
