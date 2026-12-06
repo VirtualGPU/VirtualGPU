@@ -3,12 +3,14 @@
 import base64
 import csv
 import hashlib
+import importlib.machinery
 import io
 import json
 import os
 import platform
 import re
 import stat
+import struct
 import sys
 import sysconfig
 import typing as _STDLIB_TYPING
@@ -159,7 +161,12 @@ def wheel_tag_compatible(
     cp_exact = f"cp{py_major}{py_minor}"
 
     if abi_tag == "none":
-        return plat_tag == "any" and py_tag in (f"py{py_major}", f"py{py_major}{py_minor}")
+        if plat_tag == "any":
+            return py_tag in (f"py{py_major}", f"py{py_major}{py_minor}")
+        # DECISIONS-43 item 1: admit py3-none native-only Linux x86_64 wheels under the closed list.
+        if py_major == 3 and py_tag == "py3":
+            return linux_x86_64_platform_tag_compatible(plat_tag, glibc_version)
+        return False
     if plat_tag == "any":
         return False
     if abi_tag == cp_exact:
@@ -1071,11 +1078,15 @@ class PrivateToolchain:
     reviewed_sources: tuple
 
 
-def _modules(rows):
-    """A wheel must name the sorted unique modules that the forecast loads from it."""
+def _modules(rows, *, allow_empty=False):
+    """A wheel must name the sorted unique modules that the forecast loads from it.
+
+    DECISIONS-43 item 1: third-party native-only wheels may declare ``modules=[]``
+    (verified later against RECORD to contain no importable Python module and via /proc/self/maps).
+    """
     if (
         type(rows) is not list
-        or not rows
+        or (not rows and not allow_empty)
         or any(
             type(row) is not list
             or len(row) != 2
@@ -1212,7 +1223,7 @@ def load_private_binding(source, expectation, *, expected_checkout=None, expecte
             _path(row["root"]),
             public["distribution"],
             public["version"],
-            _modules(row["modules"]),
+            _modules(row["modules"], allow_empty=True),
         )
         for public, row in local(
             "wheels", ("distribution", "archive", "root", "modules"), "distribution"
@@ -1336,6 +1347,139 @@ def _tree_stamps(pin):
     return tuple(sorted((str(path), _file_stamp(path.lstat())) for path in files))
 
 
+def _is_non_python_elf64_shared_lib(path):
+    """Return True iff path is a regular little-endian ELF64 x86_64 DSO with no PyInit_* exports."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return False
+        data = stream.read()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return False
+    if data[4] != 2 or data[5] != 1:  # ELFCLASS64, ELFDATA2LSB
+        return False
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type != 3 or e_machine != 62:  # ET_DYN, EM_X86_64
+        return False
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0:
+        return False
+    if e_shoff + e_shentsize * e_shnum > len(data):
+        return False
+    sections = []
+    for index in range(e_shnum):
+        offset = e_shoff + index * e_shentsize
+        sh_type = struct.unpack_from("<I", data, offset + 4)[0]
+        sh_offset, sh_size, sh_link = struct.unpack_from("<QQI", data, offset + 24)
+        sh_entsize = struct.unpack_from("<Q", data, offset + 56)[0]
+        sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+    saw_dynsym = False
+    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type not in (11, 2):  # SHT_DYNSYM, SHT_SYMTAB
+            continue
+        if sh_type == 11:
+            saw_dynsym = True
+        if sh_entsize < 24 or sh_link >= len(sections):
+            return False
+        _, str_off, str_size, _, _ = sections[sh_link]
+        if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
+            return False
+        strtab = data[str_off : str_off + str_size]
+        for pos in range(sh_offset, sh_offset + sh_size, sh_entsize):
+            st_name, _st_info, _st_other, st_shndx = struct.unpack_from("<IBBH", data, pos)
+            if st_shndx == 0:  # SHN_UNDEF
+                continue
+            if st_name < len(strtab):
+                end = strtab.find(b"\x00", st_name)
+                sym_name = strtab[st_name : end if end != -1 else len(strtab)]
+                if sym_name.startswith(b"PyInit_"):
+                    return False
+    return saw_dynsym
+
+
+def require_native_only_wheel(root, members):
+    """DECISIONS-43 item 1: allow modules=[] only for wheels with zero importable Python modules."""
+    tagged_ext_suffixes = tuple(
+        suffix for suffix in importlib.machinery.EXTENSION_SUFFIXES if suffix != ".so"
+    )
+    has_native_lib = False
+    for member in sorted(members):
+        rel_path = PurePosixPath(member)
+        if rel_path.parts[0].endswith(".dist-info"):
+            continue
+        if member.endswith((".py", ".pyc")) or member.endswith(tagged_ext_suffixes):
+            raise ValueError(
+                f"Wheel declares modules=[] but contains an importable Python module: {member}"
+            )
+        if member.endswith(".so"):
+            if (
+                not rel_path.name.startswith("lib")
+                or "lib" not in rel_path.parts[:-1]
+                or not _is_non_python_elf64_shared_lib(Path(root) / member)
+            ):
+                raise ValueError(
+                    f"Wheel declares modules=[] but contains a potential Python extension: {member}"
+                )
+            has_native_lib = True
+        elif ".so." in rel_path.name:
+            has_native_lib = True
+    if not has_native_lib:
+        raise ValueError("Wheel declares modules=[] but contains no native shared library")
+
+
+def verify_mapped_wheel_files(roots, *, native_only_roots=frozenset(), maps_path="/proc/self/maps"):
+    """DECISIONS-43 item 1: verify every process-mapped file under any approved wheel root.
+
+    Every file mapped in ``maps_path`` whose path falls inside any approved wheel root must be
+    a RECORD member of that root with matching SHA-256 (deleted or unlisted mappings fail).
+    Every root in ``native_only_roots`` must have at least one verified mapped file.
+    """
+    normalized_roots = {Path(root): members for root, members in roots.items()}
+    root_items = [(root, str(root), members) for root, members in normalized_roots.items()]
+    required_native = {Path(root) for root in native_only_roots}
+    mapped_by_root = {root: set() for root in normalized_roots}
+
+    with open(maps_path, encoding="utf-8") as stream:
+        for line in stream:
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            raw_path = parts[5].rstrip("\n")
+            if not raw_path.startswith("/"):
+                continue
+            is_deleted = raw_path.endswith(" (deleted)")
+            candidate = raw_path[: -len(" (deleted)")] if is_deleted else raw_path
+            for root, root_str, _members in root_items:
+                if path_is_equal_or_inside(candidate, root_str):
+                    if is_deleted:
+                        raise ValueError(
+                            f"Process mapped a deleted file under an approved wheel root: {raw_path}"
+                        )
+                    mapped_by_root[root].add(candidate)
+                    break
+
+    verified = []
+    for root, _root_str, members in root_items:
+        for mapped in sorted(mapped_by_root[root]):
+            rel = Path(mapped).relative_to(root).as_posix()
+            if rel not in members:
+                raise ValueError(
+                    f"Process mapped an unlisted file under an approved wheel root: {rel}"
+                )
+            fd = os.open(mapped, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError(f"Mapped wheel file is not a regular file: {rel}")
+                actual_digest = _encoded(hashlib.file_digest(stream, "sha256").digest())
+            if actual_digest != members[rel][0]:
+                raise ValueError(f"Mapped wheel file digest differs from RECORD: {rel}")
+            verified.append(mapped)
+        if root in required_native and not mapped_by_root[root]:
+            raise ValueError(f"Native-only wheel has no file mapped by the process: {root.name}")
+    return tuple(sorted(verified))
+
+
 def verify_toolchain_wheels(toolchain, *, expected_core_wheel_sha256=None, tag_blobs=None):
     """Verify all approved wheel archives, tags, unpacked trees, forbidden packages, and core tag blobs.
 
@@ -1382,6 +1526,8 @@ def verify_toolchain_wheels(toolchain, *, expected_core_wheel_sha256=None, tag_b
                     raise ValueError(
                         "Approved third-party wheel must not contain sitecustomize/usercustomize"
                     )
+            if not pin.module_files:
+                require_native_only_wheel(pin.root, members)
         elif tag_blobs is not None:
             if "virtualgpu/__init__.py" not in members:
                 raise ValueError("Approved core wheel must include virtualgpu/__init__.py")
@@ -1409,6 +1555,7 @@ def observe_boundary(
     entry_relative_path="validation/v03_forecast.py",
     expected_typing_refs=STDLIB_TYPING_REFS,
     tool_outputs=None,
+    maps_path="/proc/self/maps",
 ):
     """Verify the running process against both records at one boundary of the forecast.
 
@@ -1489,6 +1636,13 @@ def observe_boundary(
         lambda: verify_imports(pins, runtime.modules, runtime.import_paths, toolchain.import_paths),
     )
     _checked("loaded-modules", loaded_modules)
+    native_only_roots = frozenset(pin.root for pin in pins if not pin.module_files)
+    _checked(
+        "mapped-files",
+        lambda: verify_mapped_wheel_files(
+            roots, native_only_roots=native_only_roots, maps_path=maps_path
+        ),
+    )
     stamps = (
         _checked("wheel-files", lambda: tuple(map(_tree_stamps, pins))),
         _checked(

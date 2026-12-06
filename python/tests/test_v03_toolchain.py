@@ -563,7 +563,6 @@ def test_expectation_requires_strict_json(raw):
         "role",
         "version-output",
         "environment",
-        "modules-empty",
         "modules-short",
         "modules-duplicate",
         "modules-unsorted",
@@ -608,8 +607,6 @@ def test_private_binding_must_cover_exactly_the_expectation(bound_toolchain, cha
         binding["assemblers"][0]["version_output"] = "b3RoZXI="
     if change == "environment":
         binding["environment"]["LD_PRELOAD"] = "/private/library.so"
-    if change == "modules-empty":
-        wheel["modules"] = []
     if change == "modules-short":
         wheel["modules"] = [["numpy"]]
     if change == "modules-duplicate":
@@ -796,9 +793,17 @@ def test_empty_module_binding_cannot_hide_a_package_loaded_elsewhere(bound_toolc
 
     expectation, binding, runtime, encode = bound_toolchain
     public = load_expectation(encode(expectation))
-    unbound = {**binding, "wheels": [{**wheel, "modules": []} for wheel in binding["wheels"]]}
+    # Core wheel MUST still declare registered modules; third-party wheel with importable Python
+    # modules declaring modules=[] is accepted syntactically by load_private_binding (DECISIONS-43)
+    # and rejected at wheel verification before any import.
+    unbound_core = {**binding, "core": {**binding["core"], "modules": []}}
     with pytest.raises(ValueError, match="registered module files"):
-        load_private_binding(encode(unbound), public)
+        load_private_binding(encode(unbound_core), public)
+    unbound = {**binding, "wheels": [{**wheel, "modules": []} for wheel in binding["wheels"]]}
+    unbound_tc = load_private_binding(encode(unbound), public)
+    with pytest.raises(ToolchainMismatch, match="wheels") as exc_info:
+        observe_boundary(public, unbound_tc, runtime)
+    assert "importable Python module" in str(exc_info.value.detail)
     _, toolchain, _ = _loaded(bound_toolchain)
     outside = CHECKOUT(binding).parent / "outside/triton/__init__.py"
     outside.parent.mkdir(parents=True)
@@ -1595,3 +1600,211 @@ def test_decisions_36_wheel_paths_outside_checkout(bound_toolchain):
         mutate(bad)
         with pytest.raises(ValueError, match="outside the checkout"):
             load_private_binding(bad, public_a)
+
+
+def test_decisions_43_py3_none_tags_native_only_wheels_and_proc_maps(tmp_path, bound_toolchain):
+    """DECISIONS-43: py3-none native Linux x86_64 wheel tags, modules=[] only for non-importable
+    native-only wheels, and /proc/self/maps verification at both observation boundaries."""
+    import copy
+    import hashlib
+    import mmap
+    import struct
+
+    from validation.v03_toolchain import (
+        ToolchainMismatch,
+        _encoded,
+        load_expectation,
+        load_private_binding,
+        observe_boundary,
+        require_native_only_wheel,
+        verify_mapped_wheel_files,
+        verify_wheel_interpreter_tag,
+        wheel_tag_compatible,
+    )
+
+    # 1. Tag widening: ONLY py3-none-{linux_x86_64, manylinux*_x86_64} under closed glibc rules.
+    kw = {
+        "py_major": 3,
+        "py_minor": 12,
+        "is_cpython": True,
+        "plat_system": "linux",
+        "machine": "x86_64",
+        "maxsize": 2**63 - 1,
+        "glibc_version": (2, 39),
+    }
+    for ok_tag in (
+        "py3-none-linux_x86_64",
+        "py3-none-manylinux1_x86_64",
+        "py3-none-manylinux2010_x86_64",
+        "py3-none-manylinux2014_x86_64",
+        "py3-none-manylinux_2_5_x86_64",
+        "py3-none-manylinux_2_27_x86_64",
+        "py3-none-manylinux_2_39_x86_64",
+    ):
+        assert wheel_tag_compatible(ok_tag, **kw), ok_tag
+    for bad_tag in (
+        "py312-none-linux_x86_64",
+        "py312-none-manylinux_2_17_x86_64",
+        "py2-none-linux_x86_64",
+        "py2-none-manylinux_2_17_x86_64",
+        "cp312-none-linux_x86_64",
+        "cp312-none-manylinux_2_17_x86_64",
+        "py3-none-manylinux_2_40_x86_64",
+        "py3-none-manylinux_2_017_x86_64",
+        "py3-none-manylinux_2_4_x86_64",
+        "py3-none-musllinux_1_1_x86_64",
+        "py3-none-manylinux_2_27_aarch64",
+        "py3-none-win_amd64",
+    ):
+        assert not wheel_tag_compatible(bad_tag, **kw), bad_tag
+    assert wheel_tag_compatible("py3-none-linux_x86_64", **{**kw, "glibc_version": None})
+    assert not wheel_tag_compatible(
+        "py3-none-manylinux_2_17_x86_64", **{**kw, "glibc_version": None}
+    )
+
+    def make_minimal_elf64_dso(sym_name: bytes) -> bytes:
+        """Build a tiny valid ELF64 x86_64 ET_DYN binary with one defined symbol in .dynsym."""
+        strtab = b"\x00" + sym_name + b"\x00"
+        # Two Elf64_Sym entries (24 bytes each): STN_UNDEF + our defined symbol in section 1
+        sym_undef = b"\x00" * 24
+        sym_def = struct.pack("<IBBHQQ", 1, 0x12, 0, 1, 0, 0)
+        dynsym = sym_undef + sym_def
+        ehdr_size = 64
+        strtab_off = ehdr_size
+        dynsym_off = strtab_off + len(strtab)
+        shoff = dynsym_off + len(dynsym)
+        ehdr = bytearray(ehdr_size)
+        ehdr[0:4] = b"\x7fELF"
+        ehdr[4] = 2  # ELFCLASS64
+        ehdr[5] = 1  # ELFDATA2LSB
+        ehdr[6] = 1  # EV_CURRENT
+        struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 3, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 3, 0)
+        # 3 section headers: SHT_NULL, SHT_STRTAB (idx 1), SHT_DYNSYM (idx 2, sh_link=1)
+        sh_null = b"\x00" * 64
+        sh_str = struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+        sh_dyn = struct.pack("<IIQQQQIIQQ", 0, 11, 0, 0, dynsym_off, len(dynsym), 1, 1, 8, 24)
+        return bytes(ehdr) + strtab + dynsym + sh_null + sh_str + sh_dyn
+
+    # 2. require_native_only_wheel: rejects importable .py / .cpython*.so / .abi3.so / PyInit .so / non-lib .so / no-native
+    dso_clean = make_minimal_elf64_dso(b"cudaGetErrorString")
+    dso_pyinit = make_minimal_elf64_dso(b"PyInit_evil")
+
+    def build_tree(name, files_map):
+        r = tmp_path / name
+        r.mkdir(parents=True)
+        members = {}
+        for rel, raw in files_map.items():
+            p = r / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(raw)
+            members[rel] = (_encoded(hashlib.sha256(raw).digest()), False)
+        return r, members
+
+    ok_root, ok_members = build_tree(
+        "native_ok",
+        {
+            "nvidia/cu13/lib/libdemo.so.13": dso_clean,
+            "nvidia/cu13/lib/libhelper.so": dso_clean,
+            "nvidia_demo-1.0.dist-info/METADATA": b"Name: nvidia-demo\nVersion: 1.0\n",
+        },
+    )
+    require_native_only_wheel(ok_root, ok_members)
+
+    for label, bad_files in (
+        ("has_py", {"nvidia/cu13/lib/libdemo.so.13": dso_clean, "nvidia/mod.py": b"x = 1\n"}),
+        ("has_cpython_so", {"nvidia/mod.cpython-312-x86_64-linux-gnu.so": dso_clean}),
+        ("has_abi3_so", {"nvidia/mod.abi3.so": dso_clean}),
+        ("has_top_so", {"mod.so": dso_clean}),
+        ("has_pyinit_lib_so", {"nvidia/cu13/lib/libevil.so": dso_pyinit}),
+        ("has_non_elf_lib_so", {"nvidia/cu13/lib/libgarbage.so": b"not an elf"}),
+        ("has_no_native", {"nvidia/cu13/include/foo.h": b"// header\n"}),
+    ):
+        r, m = build_tree(f"bad_{label}", bad_files)
+        with pytest.raises(ValueError, match="modules=\\[\\]"):
+            require_native_only_wheel(r, m)
+
+    # 3. Full observe_boundary with a py3-none-manylinux_2_27_x86_64 native-only wheel + REAL mmap -> /proc/self/maps!
+    expectation, binding, runtime, encode = bound_toolchain
+    nv_dir = tmp_path / "nv_demo"
+    nv_dir.mkdir()
+    so_rel = "nvidia/cu13/lib/libdemo.so.13"
+    so_bytes = dso_clean.ljust(4096, b"\x00")
+    nv_whl, nv_root = _wheel(
+        nv_dir,
+        "nvidia-demo",
+        "1.0.0",
+        {so_rel: so_bytes},
+        wheel_tag="py3-none-manylinux_2_27_x86_64",
+    )
+    nv_sha = hashlib.sha256(nv_whl.read_bytes()).hexdigest()
+    verify_wheel_interpreter_tag(nv_whl.read_bytes())
+
+    exp2 = copy.deepcopy(expectation)
+    exp2["wheels"] = sorted(
+        [
+            *exp2["wheels"],
+            {"distribution": "nvidia-demo", "version": "1.0.0", "sha256": nv_sha},
+        ],
+        key=lambda r: r["distribution"],
+    )
+    bind2 = copy.deepcopy(binding)
+    bind2["wheels"] = sorted(
+        [
+            *bind2["wheels"],
+            {
+                "distribution": "nvidia-demo",
+                "archive": str(nv_whl),
+                "root": str(nv_root),
+                "modules": [],
+            },
+        ],
+        key=lambda r: r["distribution"],
+    )
+    bind2["import_paths"] = [*bind2["import_paths"], str(nv_root)]
+    runtime2 = copy.copy(runtime)
+    runtime2.import_paths = list(bind2["import_paths"])
+
+    public2 = load_expectation(encode(exp2))
+    tc2 = load_private_binding(encode(bind2), public2)
+
+    # 3a. Before mapping the native-only wheel's .so -> observe_boundary refuses (mapped-files).
+    with pytest.raises(ToolchainMismatch, match="mapped-files") as exc_unmapped:
+        observe_boundary(public2, tc2, runtime2)
+    assert "no file mapped" in str(exc_unmapped.value.detail)
+
+    # 3b. Map the RECORD member via real mmap.mmap so /proc/self/maps lists it -> BOTH boundaries pass!
+    so_path = nv_root / so_rel
+    with so_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert mm[:4] == b"\x7fELF"
+        before_stamps, core_sha_before = observe_boundary(public2, tc2, runtime2)
+        after_stamps, core_sha_after = observe_boundary(public2, tc2, runtime2)
+        assert before_stamps == after_stamps
+        assert core_sha_before == core_sha_after
+
+        # 3c. Synthetic maps_path with an unlisted file mapped under ANY approved root (both native-only
+        #     and normal Python wheel root) -> refused at observation boundary!
+        real_maps = Path("/proc/self/maps").read_text(encoding="utf-8")
+        triton_root = next(w["root"] for w in binding["wheels"] if w["distribution"] == "triton")
+        for label, bad_line in (
+            (
+                "unlisted_in_native_root",
+                f"7f0000000000-7f0000001000 r--p 00000000 00:00 1 {nv_root}/nvidia/cu13/lib/unlisted.so\n",
+            ),
+            (
+                "unlisted_in_python_root",
+                f"7f0000000000-7f0000001000 r--p 00000000 00:00 1 {triton_root}/triton/unlisted.so\n",
+            ),
+            (
+                "deleted_in_native_root",
+                f"7f0000000000-7f0000001000 r--p 00000000 00:00 1 {so_path} (deleted)\n",
+            ),
+        ):
+            fake_maps = tmp_path / f"maps_{label}"
+            fake_maps.write_text(real_maps + bad_line, encoding="utf-8")
+            with pytest.raises(ToolchainMismatch, match="mapped-files"):
+                observe_boundary(public2, tc2, runtime2, maps_path=str(fake_maps))
+
+        # 3d. Direct verify_mapped_wheel_files rejects SHA mismatch even when filename is in RECORD.
+        tampered_members = {so_rel: ("0" * 43, False)}
+        with pytest.raises(ValueError, match="digest differs from RECORD"):
+            verify_mapped_wheel_files({nv_root: tampered_members}, native_only_roots={nv_root})

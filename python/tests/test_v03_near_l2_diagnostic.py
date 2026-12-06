@@ -3684,6 +3684,12 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
         "cp32-abi3-manylinux_2_17_x86_64",
         "cp38-abi3-manylinux_2_17_x86_64",
         "cp312-abi3-linux_x86_64",
+        "py3-none-linux_x86_64",
+        "py3-none-manylinux1_x86_64",
+        "py3-none-manylinux2010_x86_64",
+        "py3-none-manylinux2014_x86_64",
+        "py3-none-manylinux_2_17_x86_64",
+        "py3-none-manylinux_2_39_x86_64",
     ):
         assert diag._wheel_tag_compatible(ok_tag, **kwargs), ok_tag
 
@@ -3698,7 +3704,15 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
         "cp31-abi3-linux_x86_64",
         "cp30-abi3-linux_x86_64",
         "cp308-abi3-linux_x86_64",
-        "py3-none-linux_x86_64",
+        "py312-none-linux_x86_64",
+        "py312-none-manylinux_2_17_x86_64",
+        "py2-none-linux_x86_64",
+        "cp312-none-linux_x86_64",
+        "py3-none-manylinux_2_40_x86_64",
+        "py3-none-manylinux_2_017_x86_64",
+        "py3-none-musllinux_1_1_x86_64",
+        "py3-none-manylinux_2_27_aarch64",
+        "py3-none-win_amd64",
         "cp311-cp311-linux_x86_64",
         "cp313-cp313-linux_x86_64",
         "cp312-cp312t-linux_x86_64",
@@ -3727,6 +3741,7 @@ def test_wheel_tag_compatibility_and_post_load_forbidden_packages():
         "cp312-cp312-manylinux2010_x86_64",
         "cp312-cp312-manylinux2014_x86_64",
         "cp312-cp312-manylinux_2_17_x86_64",
+        "py3-none-manylinux_2_17_x86_64",
     ):
         assert not diag._wheel_tag_compatible(ml_tag, **no_glibc_kwargs), ml_tag
 
