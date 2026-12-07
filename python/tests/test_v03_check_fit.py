@@ -15129,7 +15129,7 @@ def test_checker_schema_plan_b_parity_and_real_public_ir(
             ),
         )
 
-    # B1 & U4: Attention IR metadata.config workload — all 6 fields individually (value & exact type)
+    # B1 & U4: Attention IR metadata.config workload: all 6 fields individually (value & exact type)
     for ir_wl_field in ("Z", "H", "H_kv", "N_CTX", "HEAD_DIM"):
         with pytest.raises(
             entry.CheckError,
