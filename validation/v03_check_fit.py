@@ -6424,9 +6424,7 @@ def reconstruct_reference_from_verified_inputs(
                         ad_case_obj = suite_cases_by_id[cid]
                         exp_ad_shape = [ad_case_obj[k] for k in ATTENTION_SHAPE_FIELDS]
                         exp_ad_workload = {k: ad_case_obj[k] for k in ATTENTION_SHAPE_FIELDS}
-                        if ad_case_obj.get("seq_len") != cases_dict[cid] or not _is_typed_workload_shape(
-                            rep.get("shape"), exp_ad_shape
-                        ):
+                        if ad_case_obj.get("seq_len") != cases_dict[cid] or rep.get("shape") != exp_ad_shape:
                             raise CheckError(f"k08.ad.{cid}: shape mismatch")
                         if not _is_typed_workload_dict(rep.get("workload"), exp_ad_workload):
                             raise CheckError(f"k08.ad.{cid}: workload mismatch")

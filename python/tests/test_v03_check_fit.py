@@ -14993,6 +14993,10 @@ def test_checker_schema_plan_b_parity_and_real_public_ir(
     assert entry.check_r05_artifact_match(float_regs_jit, real_gemm_ir) == (["16x8x16"], 80, 16384)
     with pytest.raises(entry.CheckError, match="mismatch for registers_per_thread"):
         entry.check_r05_artifact_match(dict(real_gemm_jit, registers_per_thread=81), real_gemm_ir)
+    # U1 (r7 line 222 exact expected-key presence): missing expected key rejected
+    missing_key_jit = {k: v for k, v in real_gemm_jit.items() if k != "disable_ptxas_opt"}
+    with pytest.raises(entry.CheckError, match="mismatch for disable_ptxas_opt"):
+        entry.check_r05_artifact_match(missing_key_jit, real_gemm_ir)
 
     # Real public Attention IR + B1/B2/B3 direct check
     real_attn_jit = _jit_for_real_ir(real_attn_ir)
@@ -15057,9 +15061,12 @@ def test_checker_schema_plan_b_parity_and_real_public_ir(
         entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned)
 
     ad_s1 = _slot("rtx4070-attention-development", "warm", 0)
+    ad_s2 = _slot("rtx4070-attention-development", "warm", 1)
+    ad_s3 = _slot("rtx4070-attention-development", "warm", 2)
     ra_s1 = _slot("rtx4070-attention-holdout", "warm", 0)
     ga_s1 = _slot("gb10-v02-attention", "warm", 0)
     m2_s2 = _slot("rtx4070-m2-development", "warm", 1)
+    m2_s3 = _slot("rtx4070-m2-development", "warm", 2)
 
     # A3: RA workload optional (absent ok, extra key ok, explicit null rejected, typed mismatch rejected)
     _run_with_rep_mut(ra_s1, lambda o: o.pop("workload", None))
@@ -15076,17 +15083,21 @@ def test_checker_schema_plan_b_parity_and_real_public_ir(
         )
     with pytest.raises(entry.CheckError, match=r"k11\.rtx4070-attention-holdout\..*shape mismatch"):
         _run_with_rep_mut(ra_s1, lambda o: o["shape"].__setitem__(5, int(o["shape"][5])))
+    # U5: typed list comparison rejects extra trailing element on shape
+    with pytest.raises(entry.CheckError, match=r"k11\.rtx4070-attention-holdout\..*shape mismatch"):
+        _run_with_rep_mut(ra_s1, lambda o: o["shape"].append(0))
 
     # A4 & B6(AD workload): AD workload accepts extra keys, rejects missing/null/type-confused fields
+    # P1: AD report shape uses untyped equality (matching producer _identity_and_protocol)
     _run_with_rep_mut(ad_s1, lambda o: o["workload"].__setitem__("extra_note", "ignored"))
+    _run_with_rep_mut(ad_s1, lambda o: o["shape"].__setitem__(5, int(o["shape"][5])))
+    _run_with_rep_mut(ad_s1, lambda o: o["shape"].__setitem__(3, float(o["shape"][3])))
     with pytest.raises(entry.CheckError, match=r"k08\.ad\..*workload mismatch"):
         _run_with_rep_mut(ad_s1, lambda o: o.pop("workload", None))
     with pytest.raises(entry.CheckError, match=r"k08\.ad\..*workload mismatch"):
         _run_with_rep_mut(
             ad_s1, lambda o: o["workload"].__setitem__("causal", int(o["workload"]["causal"]))
         )
-    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*shape mismatch"):
-        _run_with_rep_mut(ad_s1, lambda o: o["shape"].__setitem__(5, int(o["shape"][5])))
 
     # A5: AD protocol.timer not gated (absent accepted)
     _run_with_rep_mut(ad_s1, lambda o: o["protocol"].pop("timer", None))
@@ -15118,17 +15129,19 @@ def test_checker_schema_plan_b_parity_and_real_public_ir(
             ),
         )
 
-    # B1: Attention IR metadata.config workload (value & exact type)
-    with pytest.raises(
-        entry.CheckError, match=r"r05\.rtx4070-attention-holdout\..*IR metadata\.config workload"
-    ):
-        _run_with_ir_mut(
-            "rtx4070-attention-holdout",
-            "rtx4070-attention",
-            lambda ir: ir["metadata"]["config"].__setitem__(
-                "N_CTX", ir["metadata"]["config"]["N_CTX"] + 1
-            ),
-        )
+    # B1 & U4: Attention IR metadata.config workload — all 6 fields individually (value & exact type)
+    for ir_wl_field in ("Z", "H", "H_kv", "N_CTX", "HEAD_DIM"):
+        with pytest.raises(
+            entry.CheckError,
+            match=r"r05\.rtx4070-attention-holdout\..*IR metadata\.config workload",
+        ):
+            _run_with_ir_mut(
+                "rtx4070-attention-holdout",
+                "rtx4070-attention",
+                lambda ir, f=ir_wl_field: ir["metadata"]["config"].__setitem__(
+                    f, ir["metadata"]["config"][f] + 1
+                ),
+            )
     with pytest.raises(
         entry.CheckError, match=r"r05\.gb10-v02-attention\..*IR metadata\.config workload"
     ):
@@ -15215,23 +15228,98 @@ def test_checker_schema_plan_b_parity_and_real_public_ir(
             lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("num_stages", 99),
         )
 
-    # B5: Cross-session 19-field JIT projection consistency on old sources
-    with pytest.raises(entry.CheckError, match=r"JIT projection differs across sessions"):
-        _run_with_rep_mut(
-            m2_s2, lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("compiler_version", "9.9.9")
-        )
-    with pytest.raises(entry.CheckError, match=r"JIT projection differs across sessions"):
-        _run_with_rep_mut(
-            m2_s2, lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("grid", [32, 1, 1])
-        )
-    # Normalized 1D vs 3D grid ([16] == [16, 1, 1]) and toolchain fallback must be accepted
+    # U2: Attention manifest row vs config_id key (block_m, block_n, num_warps, num_stages individually)
+    ad_rep0 = json.loads(base_loaded["contents"][ad_s1].decode("utf-8"))
+    ad_ok_cfg = _first_ok_cfg(ad_rep0)
+    for m_field in ("block_m", "block_n", "num_warps", "num_stages"):
+        bad_git_ev = copy.deepcopy(base_git_ev)
+        for row in bad_git_ev["plans"]["attention-suite"]["configs"]:
+            if row["config_id"] == ad_ok_cfg:
+                row[m_field] = row[m_field] + 1
+        with pytest.raises(entry.CheckError, match=r"attention manifest config disagrees with key"):
+            entry.reconstruct_reference_from_verified_inputs(bad_git_ev, base_loaded)
+
+    # B5 & U3: Cross-session 19-field JIT projection consistency (GEMM + attention, sessions 2 & 3,
+    #          all 19 projection fields, and top-level precedence over toolchain)
+    base_proj_jit: dict[str, object] = {
+        "tile": [128, 128, 64],
+        "num_warps": 4,
+        "num_stages": 2,
+        "group_m": 1,
+        "registers_per_thread": 64,
+        "shared_bytes": 4096,
+        "mma_shapes": ["16x8x16"],
+        "artifact_hash_version": "2",
+        "ptx_sha256": "a" * 64,
+        "ttgir_sha256": "b" * 64,
+        "grid": [16],
+        "compiler": "triton",
+        "compiler_version": "3.9.0",
+        "assembler": "ptxas",
+        "assembler_version": "12.8",
+        "target_sm_compiled": "sm_89",
+        "enable_fp_fusion": True,
+        "ptx_options": None,
+        "disable_ptxas_opt": False,
+    }
+    p0 = entry._jit_projection(base_proj_jit, label="u3.base")
+    assert set(p0.keys()) == set(entry._JIT_PROJECTION_FIELDS)
+    assert len(p0) == 19
+    alt_vals: dict[str, object] = {
+        "tile": [64, 64, 32],
+        "num_warps": 8,
+        "num_stages": 3,
+        "group_m": 4,
+        "registers_per_thread": 96,
+        "shared_bytes": 8192,
+        "mma_shapes": ["16x8x8"],
+        "artifact_hash_version": "3",
+        "ptx_sha256": "c" * 64,
+        "ttgir_sha256": "d" * 64,
+        "grid": [32, 1, 1],
+        "compiler": "other",
+        "compiler_version": "9.9.9",
+        "assembler": "other_as",
+        "assembler_version": "99.0",
+        "target_sm_compiled": "sm_121",
+        "enable_fp_fusion": False,
+        "ptx_options": "-O1",
+        "disable_ptxas_opt": True,
+    }
+    for pf, alt_v in alt_vals.items():
+        mut_jit = {**base_proj_jit, pf: alt_v}
+        assert entry._jit_projection(mut_jit, label=f"u3.{pf}") != p0
+    # Top-level precedence over toolchain (direct + end-to-end)
+    top_over_tc = {**base_proj_jit, "toolchain": {"compiler_version": "0.0.0"}}
+    assert entry._jit_projection(top_over_tc, label="u3.precedence") == p0
+
+    # End-to-end GEMM sessions 2 & 3 and attention sessions 2 & 3
+    for sess_path, field_name, bad_val in (
+        (m2_s2, "compiler_version", "9.9.9"),
+        (m2_s2, "grid", [32, 1, 1]),
+        (m2_s2, "ptx_sha256", "f" * 64),
+        (m2_s2, "num_stages", 99),
+        (m2_s2, "disable_ptxas_opt", True),
+        (m2_s3, "compiler_version", "9.9.9"),
+        (ad_s2, "compiler_version", "9.9.9"),
+        (ad_s3, "ptx_sha256", "f" * 64),
+    ):
+        with pytest.raises(entry.CheckError, match=r"JIT projection differs across sessions"):
+            _run_with_rep_mut(
+                sess_path,
+                lambda o, f=field_name, v=bad_val: o["configs"][_first_ok_cfg(o)].__setitem__(f, v),
+            )
+    # Normalized 1D vs 3D grid ([16] == [16, 1, 1]), toolchain fallback, and top-level over toolchain accepted
     _run_with_rep_mut(
         m2_s2,
         lambda o: (
             o["configs"][_first_ok_cfg(o)].__setitem__("grid", [16, 1, 1]),
             o["configs"][_first_ok_cfg(o)].__setitem__(
                 "toolchain",
-                {"compiler_version": o["configs"][_first_ok_cfg(o)].pop("compiler_version")},
+                {
+                    "compiler_version": o["configs"][_first_ok_cfg(o)].pop("compiler_version"),
+                    "assembler_version": "0.0.0-shadowed-by-top-level",
+                },
             ),
         ),
     )
