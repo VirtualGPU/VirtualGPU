@@ -64,7 +64,7 @@ GIT_CONFIG = (
     "\tmerge = refs/heads/main\n"
 ).encode()
 MAIN_REF = "refs/remotes/origin/main"
-TAG_REF = "refs/tags/v0.3-final"
+TAG_REF = "refs/tags/v0.3-final-2"
 LEGACY_TAG_REF = "refs/tags/v0.2-final"
 # The published v0.2 tag: its annotated tag object and the commit that it names.
 LEGACY_TAG = {
@@ -1234,7 +1234,7 @@ class _History:
 
     @_guarded
     def tag(self):
-        """Resolve the fixed v0.3 tag to its object and commit, which main must contain."""
+        """Resolve v0.3-final-2 to its object and commit, which main must contain."""
         tag_object = self._git.reference(TAG_REF)
         kind, payload = self._git.object(tag_object)
         revision = tag_object

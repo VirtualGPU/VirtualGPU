@@ -1312,8 +1312,8 @@ def _build_formal_forecast_env(
     )
     _git_cmd(work, "commit", "-m", "Add tagged expectations")
     tag_revision = _git_cmd(work, "rev-parse", "HEAD").decode().strip()
-    _git_cmd(work, "tag", "-a", "v0.3-final", "-m", "Synthetic v0.3-final tag")
-    tag_object = _git_cmd(work, "rev-parse", "refs/tags/v0.3-final").decode().strip()
+    _git_cmd(work, "tag", "-a", "v0.3-final-2", "-m", "Synthetic v0.3-final-2 tag")
+    tag_object = _git_cmd(work, "rev-parse", "refs/tags/v0.3-final-2").decode().strip()
 
     # 7. Build synthetic core wheel with python/virtualgpu/*.py matching the tag + synthetic _core.py.
     core_files = {}
@@ -1667,11 +1667,11 @@ def _build_formal_forecast_env(
     _git_cmd(work, "commit", "-m", "Approve prediction")
 
     _git_cmd(work, "push", "origin", "main:refs/heads/main")
-    _git_cmd(work, "push", "origin", "refs/tags/v0.3-final")
+    _git_cmd(work, "push", "origin", "refs/tags/v0.3-final-2")
 
-    # 11. Create an ordinary clean clone at checkout_dir checked out at v0.3-final.
+    # 11. Create an ordinary clean clone at checkout_dir checked out at v0.3-final-2.
     _git_cmd(base, "clone", origin_url, str(checkout_dir))
-    _git_cmd(checkout_dir, "checkout", "--detach", "refs/tags/v0.3-final")
+    _git_cmd(checkout_dir, "checkout", "--detach", "refs/tags/v0.3-final-2")
     # Ensure exact GIT_CONFIG expected by v03_approvals.admit_repository.
     (checkout_dir / ".git" / "config").write_bytes(
         v03_approvals.GIT_CONFIG.replace(

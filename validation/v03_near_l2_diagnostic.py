@@ -1022,7 +1022,7 @@ def verify_diagnostic_checkout(
     }
     score_commit = verify_score_approval(main, identity, release, release_sha, revision)
     if require_reviewed_code(score_commit, capture=False) != revision:
-        raise ValueError("Generate geometry only from the clean published v0.3-final checkout")
+        raise ValueError(f"Generate geometry only from the clean published {TAG} checkout")
     verify_prediction_profiles(revision, identity["profiles"])
 
     def read_tagged(commit, path):

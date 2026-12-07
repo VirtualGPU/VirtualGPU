@@ -16,6 +16,44 @@ TAG_COMMIT = "3" * 40
 FREEZE_SHA = "4" * 64
 
 
+@pytest.mark.parametrize("second_tag", (False, True))
+def test_scoring_resolves_only_the_second_attempt_tag(tmp_path, monkeypatch, second_tag):
+    from subprocess import check_output
+
+    def git(*args):
+        return check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgSign=false",
+                *args,
+            ],
+            cwd=tmp_path,
+        )
+
+    git("init", "--quiet", "--template=", "-b", "main")
+    git("remote", "add", "origin", tmp_path.as_uri())
+    git("commit", "--quiet", "--allow-empty", "-m", "First attempt")
+    git("tag", "-a", "v0.3-final", "-m", "Prior evidence")
+    first = git("rev-parse", "refs/tags/v0.3-final").strip()
+    git("commit", "--quiet", "--allow-empty", "-m", "Second attempt")
+    monkeypatch.setattr(v03_score, "git", git)
+    if second_tag:
+        git("tag", "-a", "v0.3-final-2", "-m", "Active stage tag")
+        assert v03_score.published_tag_revision() == git("rev-parse", "HEAD").decode().strip()
+    else:
+        with pytest.raises(CalledProcessError) as caught:
+            v03_score.published_tag_revision()
+        assert caught.value.cmd[-3:] == ["rev-parse", "--verify", "refs/tags/v0.3-final-2"]
+    assert git("rev-parse", "refs/tags/v0.3-final").strip() == first
+
+
 @pytest.mark.parametrize("change", (None, "path", "profile", "bytes"))
 def test_prediction_profile_bindings(monkeypatch, change):
     artifacts = {

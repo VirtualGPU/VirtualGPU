@@ -18,6 +18,7 @@ from validation.v02_score import (
 )
 from validation.v03_approvals import (
     SCORE_APPROVAL,
+    TAG_REF,
     ScoringAuthority,
     read_scoring_authority,
     read_scoring_run,
@@ -58,7 +59,7 @@ from validation.v03_plan import (
 )
 
 FREEZE = "validation/v03-freeze-amendment.json"
-TAG = "v0.3-final"
+TAG = TAG_REF.removeprefix("refs/tags/")
 CONTROL_IDS = {"ldmatrix"}
 PREDICTION_PROFILES = {
     "gb10": (
@@ -190,7 +191,7 @@ def published_tag_revision():
     tag_ref = f"refs/tags/{TAG}"
     tag = git("rev-parse", "--verify", tag_ref).decode().strip()
     if git("ls-remote", "--exit-code", "origin", tag_ref).decode().split() != [tag, tag_ref]:
-        raise ValueError("The local v0.3 tag differs from the published tag")
+        raise ValueError(f"The local {TAG} tag differs from the published tag")
     return git("rev-parse", f"{tag_ref}^{{commit}}").decode().strip()
 
 

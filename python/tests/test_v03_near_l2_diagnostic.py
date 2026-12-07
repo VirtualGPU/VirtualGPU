@@ -2695,10 +2695,10 @@ def _build_formal_geometry_env(
         geom_path.write_bytes(geom_path.read_bytes() + b"\n# unreviewed post-approval edit\n")
 
     _git_run(work, "add", ".")
-    _git_run(work, "commit", "-m", "Tag v0.3-final synthetic tree")
+    _git_run(work, "commit", "-m", "Tag v0.3-final-2 synthetic tree")
     tag_commit = _git_run(work, "rev-parse", "HEAD").decode().strip()
-    _git_run(work, "tag", "-a", "v0.3-final", "-m", "Synthetic v0.3-final tag")
-    tag_object = _git_run(work, "rev-parse", "refs/tags/v0.3-final").decode().strip()
+    _git_run(work, "tag", "-a", "v0.3-final-2", "-m", "Synthetic v0.3-final-2 tag")
+    tag_object = _git_run(work, "rev-parse", "refs/tags/v0.3-final-2").decode().strip()
 
     # 3. Build synthetic core wheel with real python/virtualgpu sources + stand-in _core.
     wheel_files = dict(real_vgpu_sources)
@@ -2954,7 +2954,7 @@ def _build_formal_geometry_env(
 
     _git_run(work, "push", "origin", "main", "--tags")
     _git_run(base, "clone", origin_url, str(checkout))
-    _git_run(checkout, "checkout", "--quiet", "v0.3-final")
+    _git_run(checkout, "checkout", "--quiet", "v0.3-final-2")
 
     # 8. Seed completed forecast run and IR files in O.
     tag_inband = "mutate_wheel" if mutate_wheel_midrun else "inband"
