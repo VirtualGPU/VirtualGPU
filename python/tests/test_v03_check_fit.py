@@ -118,7 +118,7 @@ SPEC_GIT_CONFIG_BYTES = (
     "\tmerge = refs/heads/main\n"
 ).encode("ascii")
 SPEC_LOCAL_MAIN_PIN_REF = "refs/remotes/origin/main"
-SPEC_V03_TAG_REF = "refs/tags/v0.3-final"
+SPEC_V03_TAG_REF = "refs/tags/v0.3-final-2"
 SPEC_K15_V02_TAG_REF = "refs/tags/v0.2-final"
 SPEC_K15_V02_TAG_OBJECT = "ea2ced7e13023f528b859e7ad8860f9373d773e8"
 SPEC_K15_V02_TAG_COMMIT = "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a"
@@ -147,9 +147,9 @@ SPEC_APPROVED_PROFILES: dict[str, tuple[str, str]] = {
     ),
 }
 SPEC_AUTH_PATHS: dict[str, str] = {
-    "matrix": "validation/v03-approvals/matrix.json",
-    "fit": "validation/v03-approvals/fit.json",
-    "prediction": "validation/v03-approvals/prediction.json",
+    "matrix": "validation/v03-approvals/attempt-2/matrix.json",
+    "fit": "validation/v03-approvals/attempt-2/fit.json",
+    "prediction": "validation/v03-approvals/attempt-2/prediction.json",
 }
 SPEC_STAGE_OUTPUT_NAMES: dict[str, list[str]] = {
     "matrix": [
@@ -1315,8 +1315,10 @@ def test_catfile_batch_multiplex_trailing_stdout_deadlocks_and_exception_masking
         reader._batch.read_object(c2)
 
     # G7c: duplicate tag header rejected
-    dup_tag = f"object {'1' * 40}\nobject {'2' * 40}\ntype commit\ntag v0.3-final\n\nmsg\n".encode(
-        "ascii"
+    dup_tag = (
+        f"object {'1' * 40}\nobject {'2' * 40}\ntype commit\ntag v0.3-final-2\n\nmsg\n".encode(
+            "ascii"
+        )
     )
     with pytest.raises(entry.CheckError, match="Duplicate object header"):
         entry._parse_tag_object(dup_tag)
@@ -1704,7 +1706,7 @@ def _build_end_to_end_temp_repo(tmp_path: Path, *, raw_entry: bool = False) -> d
         _git(repo, "commit", "-m", "pin checker part 1 and synthetic roots")
 
     tag_commit = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "tag", "-a", "v0.3-final", "-m", "synthetic v0.3-final", tag_commit)
+    _git(repo, "tag", "-a", "v0.3-final-2", "-m", "synthetic v0.3-final-2", tag_commit)
     tag_obj = _git(repo, "rev-parse", "--verify", SPEC_V03_TAG_REF)
 
     cmp_map = {
@@ -2921,7 +2923,7 @@ def test_im02_auth_paths_present_in_tag_rejected(tmp_path: Path, auth_stage: str
     t_commit = _commit_file(
         repo, SPEC_AUTH_PATHS[auth_stage], b'{"in_tag":true}\n', f"add {auth_stage}"
     )
-    _git(repo, "tag", "-a", "v0.3-final", "-m", "side tag", t_commit)
+    _git(repo, "tag", "-a", "v0.3-final-2", "-m", "side tag", t_commit)
     _git(repo, "checkout", "main")
     _git(repo, "merge", "--no-ff", "side", "-m", "merge side")
     _pin_local_main(repo)
@@ -3261,7 +3263,7 @@ def test_decisions23_a2_registration_must_be_ancestor_of_tag(tmp_path: Path):
     )
     _git(r1, "commit", "-m", "side tag tree")
     side_tag_c = _git(r1, "rev-parse", "HEAD")
-    _git(r1, "tag", "-f", "-a", "v0.3-final", "-m", "side tag", side_tag_c)
+    _git(r1, "tag", "-f", "-a", "v0.3-final-2", "-m", "side tag", side_tag_c)
     side_tag_obj = _git(r1, "rev-parse", "--verify", SPEC_V03_TAG_REF)
 
     _git(r1, "checkout", "main")
@@ -3330,7 +3332,7 @@ def test_b1_k02_k04_k05_git_history_and_tag_guards(tmp_path: Path, monkeypatch: 
     r_k04 = tmp_path / "k04_repo"
     _init_formal_temp_repo(r_k04)
     tc1 = _commit_file(r_k04, "a.txt", b"1\n", "c1")
-    _git(r_k04, "tag", "-a", "v0.3-final", "-m", "v0.3-final", tc1)
+    _git(r_k04, "tag", "-a", "v0.3-final-2", "-m", "v0.3-final-2", tc1)
     tc2 = _commit_file(r_k04, "b.txt", b"2\n", "c2")
     _pin_local_main(r_k04, tc2)
     # HEAD is at tc2 != tc1
@@ -3346,7 +3348,7 @@ def test_b1_k02_k04_k05_git_history_and_tag_guards(tmp_path: Path, monkeypatch: 
     _pin_local_main(r_k05, m1)
     _git(r_k05, "checkout", "-b", "unmerged")
     u1 = _commit_file(r_k05, "u.txt", b"u\n", "u1")
-    _git(r_k05, "tag", "-a", "v0.3-final", "-m", "unmerged tag", u1)
+    _git(r_k05, "tag", "-a", "v0.3-final-2", "-m", "unmerged tag", u1)
     _git(r_k05, "checkout", "--detach", u1)
     r5 = entry.StrictOfflineGitReader(str(r_k05), git_pin=git_pin)
     with pytest.raises(entry.CheckError, match="not reachable from pinned main"):
@@ -3367,7 +3369,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
     _git(r7, "checkout", "-b", "tag_side")
     _commit_file(r7, "side_only.txt", b"s\n", "side commit")
     new_tag_c = _git(r7, "rev-parse", "HEAD")
-    _git(r7, "tag", "-f", "-a", "v0.3-final", "-m", "side tag", new_tag_c)
+    _git(r7, "tag", "-f", "-a", "v0.3-final-2", "-m", "side tag", new_tag_c)
     new_tag_obj = _git(r7, "rev-parse", "--verify", SPEC_V03_TAG_REF)
     _git(r7, "checkout", "main")
     m_auth7 = copy.deepcopy(ctx7["matrix_auth"])
@@ -3396,7 +3398,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
         "tamper exec reg in tag",
     )
     tag9_c = _git(r9, "rev-parse", "HEAD")
-    _git(r9, "tag", "-f", "-a", "v0.3-final", "-m", "tag9", tag9_c)
+    _git(r9, "tag", "-f", "-a", "v0.3-final-2", "-m", "tag9", tag9_c)
     tag9_obj = _git(r9, "rev-parse", "--verify", SPEC_V03_TAG_REF)
     _git(r9, "checkout", "main")
     _git(
@@ -3442,7 +3444,7 @@ def test_b1_k07_k09_k10_k36_authorization_registration_and_profile_guards(tmp_pa
     _git(r36, "reset", "--hard", str(ctx36["tag_commit"]))
     _commit_file(r36, SPEC_APPROVED_PROFILES["gb10"][0], b'{"tampered":true}\n', "tamper profile")
     tag36_c = _git(r36, "rev-parse", "HEAD")
-    _git(r36, "tag", "-f", "-a", "v0.3-final", "-m", "tag36", tag36_c)
+    _git(r36, "tag", "-f", "-a", "v0.3-final-2", "-m", "tag36", tag36_c)
     tag36_obj = _git(r36, "rev-parse", "--verify", SPEC_V03_TAG_REF)
     m_auth36 = copy.deepcopy(ctx36["matrix_auth"])
     m_auth36["revision"] = tag36_c
@@ -4263,7 +4265,7 @@ def test_ex_repo_admission_catfile_and_object_parsers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Covers admission edge cases, _CatFileBatch protocol/close guards, and commit/tag/tree parsers."""
-    # Admission: .git/info file, .git/refs/remotes file, .git/refs/tags/v0.3-final symlink, v0.2-final symlink, packed-refs symlink
+    # Admission: .git/info file, .git/refs/remotes file, .git/refs/tags/v0.3-final-2 symlink, v0.2-final symlink, packed-refs symlink
     for kind, pat in (
         ("info_file", "must be a real non-symlink directory"),
         ("remotes_file", "must be a real non-symlink directory"),
@@ -4283,7 +4285,7 @@ def test_ex_repo_admission_catfile_and_object_parsers(
         elif kind == "ref_is_dir":
             (r / ".git" / "refs" / "remotes" / "origin" / "main").mkdir(parents=True)
         elif kind == "v03_tag_symlink":
-            (r / ".git" / "refs" / "tags" / "v0.3-final").symlink_to("/nonexistent")
+            (r / ".git" / "refs" / "tags" / "v0.3-final-2").symlink_to("/nonexistent")
         elif kind == "v02_tag_symlink":
             (r / ".git" / "refs" / "tags" / "v0.2-final").symlink_to("/nonexistent")
         elif kind == "packed_refs_symlink":
@@ -4455,7 +4457,7 @@ def test_ex_git_reader_and_ref_guards(tmp_path: Path, monkeypatch: pytest.Monkey
     wrong_t = _git(r_tag, "rev-parse", "--verify", "refs/tags/wrong-v03-name")
     _git(r_tag, "update-ref", SPEC_V03_TAG_REF, wrong_t)
     rd_t2 = entry.StrictOfflineGitReader(str(r_tag), git_pin=git_pin)
-    with pytest.raises(entry.CheckError, match="does not point to v0.3-final commit"):
+    with pytest.raises(entry.CheckError, match="does not point to v0.3-final-2 commit"):
         rd_t2.resolve_v03_tag()
 
     # K15 tag pointing to unreachable commit
@@ -15233,3 +15235,229 @@ def test_checker_schema_plan_b_parity_and_real_public_ir(
             ),
         ),
     )
+
+
+def test_plan_b_attempt2_paths_and_v03_final_2_tag(tmp_path: Path) -> None:
+    """Plan B attempt-2 paths and v0.3-final-2 tag isolation: reject old/mixed paths and legacy tag."""
+    assert entry.V03_TAG_REF == "refs/tags/v0.3-final-2"
+    assert entry.K15_V02_TAG_REF == "refs/tags/v0.2-final"
+    assert entry.AUTH_PATHS == {
+        "matrix": "validation/v03-approvals/attempt-2/matrix.json",
+        "fit": "validation/v03-approvals/attempt-2/fit.json",
+        "prediction": "validation/v03-approvals/attempt-2/prediction.json",
+    }
+
+    git_pin = {"executable": REAL_GIT, "sha256": REAL_GIT_SHA256}
+
+    # 1. Baseline synthetic checkout: old validation/v03-approvals/matrix.json in tag tree is harmless,
+    #    and adding an old v0.3-final tag alongside v0.3-final-2 does not interfere.
+    ctx = _build_end_to_end_temp_repo(tmp_path / "base_ok")
+    repo: Path = ctx["repo"]  # type: ignore[assignment]
+    tag_commit: str = ctx["tag_commit"]  # type: ignore[assignment]
+    scope_commit: str = ctx["scope_commit"]  # type: ignore[assignment]
+    common_ident: dict[str, object] = ctx["common_ident"]  # type: ignore[assignment]
+    matrix_auth: dict[str, object] = ctx["matrix_auth"]  # type: ignore[assignment]
+    mat_dep_sha: str = ctx["mat_dep_sha"]  # type: ignore[assignment]
+    tag_obj = _git(repo, "rev-parse", "--verify", "refs/tags/v0.3-final-2")
+    # Confirm old validation/v03-approvals/matrix.json is retained in the tagged tree and does not fail absence check
+    assert (repo / "validation" / "v03-approvals" / "matrix.json").exists()
+    # Add old v0.3-final tag pointing to an earlier commit; checker must ignore it and resolve v0.3-final-2
+    _git(repo, "tag", "-a", "v0.3-final", "-m", "legacy attempt-1 tag", scope_commit)
+    with entry.StrictOfflineGitReader(str(repo), git_pin=git_pin) as gr:
+        tag_oid, commit_oid = gr.resolve_v03_tag()
+        assert tag_oid == tag_obj
+        assert commit_oid == tag_commit
+        auths = entry.load_verified_authorizations(gr, up_to_stage="fit")
+        assert auths["matrix"][1]["path"] == "validation/v03-approvals/attempt-2/matrix.json"
+        assert auths["fit"][1]["path"] == "validation/v03-approvals/attempt-2/fit.json"
+    matrix_ref = auths["matrix"][1]
+    fit_ref = auths["fit"][1]
+
+    # 2. Only old v0.3-final tag exists (no v0.3-final-2): must be rejected
+    repo_old_tag = tmp_path / "only_old_tag"
+    shutil.copytree(repo, repo_old_tag)
+    _git(repo_old_tag, "tag", "-d", "v0.3-final-2")
+    _git(repo_old_tag, "tag", "-f", "-a", "v0.3-final", "-m", "legacy tag on HEAD", tag_commit)
+    with pytest.raises(entry.CheckError, match=r"Git command failed with exit status 128"):
+        with entry.StrictOfflineGitReader(str(repo_old_tag), git_pin=git_pin) as gr:
+            gr.resolve_v03_tag()
+
+    # 3. refs/tags/v0.3-final-2 pointing to an annotated tag object whose header says 'tag v0.3-final': rejected
+    repo_bad_hdr = tmp_path / "bad_tag_header"
+    shutil.copytree(repo, repo_bad_hdr)
+    legacy_tag_oid = _git(repo_bad_hdr, "rev-parse", "--verify", "refs/tags/v0.3-final")
+    _git(repo_bad_hdr, "update-ref", "refs/tags/v0.3-final-2", legacy_tag_oid)
+    with pytest.raises(entry.CheckError, match=r"does not point to v0\.3-final-2 commit"):
+        with entry.StrictOfflineGitReader(str(repo_bad_hdr), git_pin=git_pin) as gr:
+            gr.resolve_v03_tag()
+
+    # 4. Only old validation/v03-approvals/matrix.json (no attempt-2/matrix.json): rejected
+    repo_old_only = tmp_path / "old_path_only"
+    shutil.copytree(repo, repo_old_only)
+    _git(repo_old_only, "update-ref", "refs/remotes/origin/main", tag_commit)
+    with entry.StrictOfflineGitReader(str(repo_old_only), git_pin=git_pin) as gr:
+        with pytest.raises(entry.CheckError, match=r"attempt-2/matrix\.json: never introduced"):
+            entry.load_verified_authorizations(gr, up_to_stage="matrix")
+
+    # 5. Mixed paths: attempt-2/matrix.json + legacy validation/v03-approvals/fit.json (no attempt-2/fit.json): rejected
+    repo_mix = tmp_path / "mixed_paths"
+    shutil.copytree(repo, repo_mix)
+    _git(repo_mix, "checkout", "-b", "mix-main", matrix_ref["commit"])
+    _commit_file(
+        repo_mix,
+        "validation/v03-approvals/fit.json",
+        _canon_json({"legacy": True}),
+        "add legacy fit approval path",
+    )
+    mix_main = _git(repo_mix, "rev-parse", "HEAD")
+    _git(repo_mix, "update-ref", "refs/remotes/origin/main", mix_main)
+    _git(repo_mix, "checkout", "--detach", tag_commit)
+    with entry.StrictOfflineGitReader(str(repo_mix), git_pin=git_pin) as gr:
+        m_only = entry.load_verified_authorizations(gr, up_to_stage="matrix")
+        assert m_only["matrix"][1]["path"] == "validation/v03-approvals/attempt-2/matrix.json"
+        with pytest.raises(entry.CheckError, match=r"attempt-2/fit\.json: never introduced"):
+            entry.load_verified_authorizations(gr, up_to_stage="fit")
+
+    # 6. Active attempt-2 path present in v0.3-final-2 tag tree: rejected by DECISIONS-16 A1 absence gate
+    repo_in_tag = tmp_path / "active_in_tag"
+    shutil.copytree(repo, repo_in_tag)
+    _git(repo_in_tag, "checkout", "-b", "bad-tag-branch", tag_commit)
+    _commit_file(
+        repo_in_tag,
+        "validation/v03-approvals/attempt-2/prediction.json",
+        _canon_json({"premature": True}),
+        "premature active prediction auth in tag",
+    )
+    bad_tag_c = _git(repo_in_tag, "rev-parse", "HEAD")
+    _git(repo_in_tag, "update-ref", "refs/remotes/origin/main", bad_tag_c)
+    _git(repo_in_tag, "tag", "-f", "-a", "v0.3-final-2", "-m", "bad tag", bad_tag_c)
+    _git(repo_in_tag, "checkout", "--detach", bad_tag_c)
+    with entry.StrictOfflineGitReader(str(repo_in_tag), git_pin=git_pin) as gr:
+        with pytest.raises(
+            entry.CheckError,
+            match=r"auth\.prediction: authorization path must not exist in v0\.3 tag tree",
+        ):
+            entry.load_verified_authorizations(gr, up_to_stage="matrix")
+
+    # 7. Stage1/Stage2 receipts & producer run index/marker reject old authorization paths
+    cmp_map = matrix_auth["comparison_code_sha256"]
+    s1_rec = {
+        "identity": common_ident,
+        "timestamp_utc": "2026-11-30T11:00:00.000000+00:00",
+        "status": "PASS",
+        "authorization": {
+            "path": "validation/v03-approvals/matrix.json",
+            "commit": matrix_ref["commit"],
+            "sha256": matrix_ref["sha256"],
+        },
+        "deployment_sha256": mat_dep_sha,
+        "comparison_code_sha256": cmp_map,
+        "private_environment_sha256": "1" * 64,
+        "stage": 1,
+        "matrix_run": {"path": "v03-matrix-run.json", "sha256": "2" * 64},
+        "matrix": {"path": "v03-fit-matrix.json", "sha256": "3" * 64},
+        "row_inventory": {"path": "v03-fit-row-inventory.json", "sha256": "4" * 64},
+        "environment_receipt": {"path": "v03-matrix-environment-receipt.json", "sha256": "5" * 64},
+        "families": {
+            "gemm": {"pass": True, "row_count": 1, "max_abs_diff": 0.0, "max_rel_diff": 0.0},
+            "attention": {"pass": True, "row_count": 1, "max_abs_diff": 0.0, "max_rel_diff": 0.0},
+        },
+    }
+    with pytest.raises(entry.CheckError, match=r"stage1_receipt\.authorization\.path"):
+        entry.validate_stage1_receipt(s1_rec)
+
+    s2_rec = {
+        **s1_rec,
+        "authorization": {
+            "path": "validation/v03-approvals/fit.json",
+            "commit": fit_ref["commit"],
+            "sha256": fit_ref["sha256"],
+        },
+        "stage": 2,
+        "fit_run": {"path": "v03-fit-run.json", "sha256": "6" * 64},
+        "fits": {"path": "v03-fits.json", "sha256": "7" * 64},
+        "stage1_receipt": {"path": "v03-fit-stage1-receipt.json", "sha256": "8" * 64},
+        "epsilon": 1e-6,
+        "penalty": 1e-4,
+    }
+    with pytest.raises(entry.CheckError, match=r"stage2_receipt\.authorization\.path"):
+        entry.validate_stage2_receipt(s2_rec)
+
+    pub_dir = tmp_path / "pub_old_auth"
+    pub_dir.mkdir()
+    old_auth_ref = {
+        "path": "validation/v03-approvals/matrix.json",
+        "commit": matrix_ref["commit"],
+        "sha256": matrix_ref["sha256"],
+    }
+    new_auth_ref = {
+        "path": "validation/v03-approvals/attempt-2/matrix.json",
+        "commit": matrix_ref["commit"],
+        "sha256": matrix_ref["sha256"],
+    }
+    marker_name = f".v03-matrix-{matrix_ref['sha256']}.started.json"
+    marker_old_raw = _canon_json(
+        {
+            "status": "started",
+            "stage": "matrix",
+            "timestamp_utc": "2026-11-30T11:00:00.000000+00:00",
+            "identity": common_ident,
+            "authorization": old_auth_ref,
+            "deployment_sha256": mat_dep_sha,
+        }
+    )
+    (pub_dir / marker_name).write_bytes(marker_old_raw)
+    marker_old_sha = hashlib.sha256(marker_old_raw).hexdigest()
+    artifacts = sorted(
+        [
+            {"path": marker_name, "sha256": marker_old_sha},
+            {"path": "v03-fit-matrix.json", "sha256": "a" * 64},
+            {"path": "v03-fit-row-inventory.json", "sha256": "b" * 64},
+            {"path": "v03-matrix-environment-receipt.json", "sha256": "c" * 64},
+        ],
+        key=lambda x: x["path"],
+    )
+    # 7a. Run index carries old authorization path -> rejected
+    run_old_raw = _canon_json(
+        {
+            "status": "complete",
+            "stage": "matrix",
+            "timestamp_utc": "2026-11-30T11:00:00.000000+00:00",
+            "identity": common_ident,
+            "authorization": old_auth_ref,
+            "deployment_sha256": mat_dep_sha,
+            "artifacts": artifacts,
+        }
+    )
+    (pub_dir / "v03-matrix-run.json").write_bytes(run_old_raw)
+    with entry.VerifiedDirectory(str(pub_dir), label="pub_old_auth") as vpub:
+        with pytest.raises(entry.CheckError, match=r"matrix_run\.authorization\.path"):
+            entry.load_and_verify_producer_run(
+                vpub,
+                expected_stage="matrix",
+                expected_auth=matrix_auth,
+                expected_auth_ref=new_auth_ref,
+                expected_deployment_sha256=mat_dep_sha,
+            )
+    # 7b. Run index carries new path, started marker carries old path (mixed) -> rejected
+    run_mix_raw = _canon_json(
+        {
+            "status": "complete",
+            "stage": "matrix",
+            "timestamp_utc": "2026-11-30T11:00:00.000000+00:00",
+            "identity": common_ident,
+            "authorization": new_auth_ref,
+            "deployment_sha256": mat_dep_sha,
+            "artifacts": artifacts,
+        }
+    )
+    (pub_dir / "v03-matrix-run.json").write_bytes(run_mix_raw)
+    with entry.VerifiedDirectory(str(pub_dir), label="pub_old_auth") as vpub:
+        with pytest.raises(entry.CheckError, match=r"matrix_run\.marker\.authorization\.path"):
+            entry.load_and_verify_producer_run(
+                vpub,
+                expected_stage="matrix",
+                expected_auth=matrix_auth,
+                expected_auth_ref=new_auth_ref,
+                expected_deployment_sha256=mat_dep_sha,
+            )

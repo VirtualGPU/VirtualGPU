@@ -117,7 +117,7 @@ GIT_STDOUT_LIMIT = 64 * 1024 * 1024  # 64 MiB
 GIT_STDERR_LIMIT = 64 * 1024  # 64 KiB
 
 LOCAL_MAIN_PIN_REF = "refs/remotes/origin/main"
-V03_TAG_REF = "refs/tags/v0.3-final"
+V03_TAG_REF = "refs/tags/v0.3-final-2"
 K15_V02_TAG_REF = "refs/tags/v0.2-final"
 K15_V02_TAG_OBJECT = "ea2ced7e13023f528b859e7ad8860f9373d773e8"
 K15_V02_TAG_COMMIT = "e70824b9c3ea5d6818a5bef306ee21c9e5d2d74a"
@@ -143,9 +143,9 @@ APPROVED_PROFILES: dict[str, tuple[str, str]] = {
 }
 
 AUTH_PATHS: dict[str, str] = {
-    "matrix": "validation/v03-approvals/matrix.json",
-    "fit": "validation/v03-approvals/fit.json",
-    "prediction": "validation/v03-approvals/prediction.json",
+    "matrix": "validation/v03-approvals/attempt-2/matrix.json",
+    "fit": "validation/v03-approvals/attempt-2/fit.json",
+    "prediction": "validation/v03-approvals/attempt-2/prediction.json",
 }
 
 AUTH_STATUSES: dict[str, str] = {
@@ -1883,7 +1883,7 @@ def _admit_repository_open(
                 refs_fd, ("remotes", "origin", "main"), label="repo_admission.refs.origin.main"
             )
             _check_optional_real_ref_chain(
-                refs_fd, ("tags", "v0.3-final"), label="repo_admission.refs.tags.v03"
+                refs_fd, ("tags", "v0.3-final-2"), label="repo_admission.refs.tags.v03"
             )
             _check_optional_real_ref_chain(
                 refs_fd, ("tags", "v0.2-final"), label="repo_admission.refs.tags.v02"
@@ -2893,7 +2893,7 @@ class StrictOfflineGitReader:
                     raise CheckError("First-parent chain terminated before root commit")
 
     def resolve_v03_tag(self) -> tuple[str, str]:
-        """Resolve refs/tags/v0.3-final into (tag_object_oid, target_commit_oid)."""
+        """Resolve refs/tags/v0.3-final-2 into (tag_object_oid, target_commit_oid)."""
         self._ensure_usable()
         if self._v03_tag_cache is not None:
             return self._v03_tag_cache
@@ -2901,9 +2901,9 @@ class StrictOfflineGitReader:
         obj_type, payload = self._read_batch_object(ref_oid)
         if obj_type == "tag":
             target_oid, target_type, tag_name = _parse_tag_object(payload)
-            if target_type != "commit" or tag_name != "v0.3-final":
+            if target_type != "commit" or tag_name != "v0.3-final-2":
                 self._abort()
-                raise CheckError("v0.3 tag object does not point to v0.3-final commit")
+                raise CheckError("v0.3 tag object does not point to v0.3-final-2 commit")
             commit_oid = target_oid
         elif obj_type == "commit":
             commit_oid = ref_oid
@@ -3356,7 +3356,7 @@ def load_verified_authorizations(
     """Load and verify post-tag authorizations for offline checker ('matrix' or 'fit').
 
     Verifies:
-      - ``refs/tags/v0.3-final`` matches ``HEAD``, ``revision``, and ``tag_object``
+      - ``refs/tags/v0.3-final-2`` matches ``HEAD``, ``revision``, and ``tag_object``
       - All three stage authorization paths are absent from the tag tree (DECISIONS-16 A1)
       - Both registrations are immutable first-parent additions and byte-identical in tag
       - Both approved profiles, matrix environment_expectation, AND every entry in both
