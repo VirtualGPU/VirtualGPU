@@ -8436,7 +8436,7 @@ def test_p2_c2_input_gates_and_historical_primitives(tmp_path: Path):
         },
         "resources": {"registers_per_thread": 64, "static_smem_bytes": 4096},
         "launch": {"grid": [16, 1, 1], "dynamic_smem_bytes": 1024},
-        "body": {"pipeline_loop": {"ops": [{"op": "mma", "inst_mnk": [16, 8, 16]}]}},
+        "body": {"pipeline_loop": {"ops": [{"kind": "mma", "inst_mnk": [16, 8, 16]}]}},
     }
     jit_obj = {
         "status": "ok",
@@ -9652,13 +9652,49 @@ def _build_synthetic_9source_env(
         h = sum(ord(ch) for ch in cfg_id)
         return (64 if h % 2 == 0 else 48, 4096 if h % 3 == 0 else 8192)
 
+    suite_cases_by_id = {c["case_id"]: c for c in git_ev["plans"]["attention-suite"]["cases"]}
+    gb10_attn_cases_by_id = {
+        c["case_id"]: c
+        for c in git_ev["plans"]["v02-attention-holdout"]["devices"]["gb10"]["cases"]
+    }
+    gemm_cfg_pool = [c["config_id"] for c in git_ev["plans"]["v02-gemm-holdout"]["configs"]]
+
     ir_configs_by_cohort_case: dict[tuple[str, str], list[str]] = {}
     for line in tsv_lines[1:]:
         cohort, cid, cfg_id, _orig_sha = line.split("\t")
         ir_configs_by_cohort_case.setdefault((cohort, cid), []).append(cfg_id)
         ir_regs, ir_smem = _synth_res(cfg_id)
+        ir_arch = "sm_121" if cohort.startswith("gb10") else "sm_89"
+        if cohort.endswith("-attention"):
+            bm, bn, nw, ns = entry._decode_attn_cfg_id(cfg_id)
+            cobj = (
+                gb10_attn_cases_by_id[cid] if cohort.startswith("gb10") else suite_cases_by_id[cid]
+            )
+            ir_cfg_meta: dict[str, object] = {
+                "BM": bm,
+                "BN": bn,
+                "H": cobj["query_heads"],
+                "HEAD_DIM": cobj["head_dim"],
+                "H_kv": cobj["kv_heads"],
+                "N_CTX": cobj["seq_len"],
+                "Z": cobj["batch"],
+                "causal": cobj["causal"],
+                "num_stages": ns,
+                "num_warps": nw,
+            }
+        else:
+            tile_dims, nw, ns, gm = entry._decode_gemm_cfg_id(cfg_id)
+            ir_cfg_meta = {
+                "BM": tile_dims[0],
+                "BN": tile_dims[1],
+                "BK": tile_dims[2],
+                "GROUP_M": gm,
+                "num_stages": ns,
+                "num_warps": nw,
+            }
         ir_obj = {
             "metadata": {
+                "target_arch": ir_arch,
                 "toolchain": {
                     "artifact_hash_version": "2",
                     "ptx_sha256": "a" * 64,
@@ -9667,13 +9703,13 @@ def _build_synthetic_9source_env(
                     "compiler_version": "3.9.0",
                     "assembler": "ptxas",
                     "assembler_version": "12.8",
-                    "target_sm_compiled": "sm_121" if cohort.startswith("gb10") else "sm_89",
+                    "target_sm_compiled": ir_arch,
                 },
-                "config": {"enable_fp_fusion": True, "ptx_options": None},
+                "config": ir_cfg_meta,
             },
             "resources": {"registers_per_thread": ir_regs, "static_smem_bytes": ir_smem},
             "launch": {"grid": [16, 1, 1], "dynamic_smem_bytes": 0},
-            "body": {"pipeline_loop": {"ops": [{"op": "mma", "inst_mnk": [16, 8, 16]}]}},
+            "body": {"pipeline_loop": {"ops": [{"kind": "mma", "inst_mnk": [16, 8, 16]}]}},
         }
         rel = f"ir/{cohort}/{cid}/{cfg_id}.json"
         fp = ir_root / rel
@@ -9696,13 +9732,6 @@ def _build_synthetic_9source_env(
     old_gemm_file_shas: dict[str, str] = {}
     old_attn_file_shas: dict[str, str] = {}
     file_digests: list[tuple[str, str]] = []
-
-    suite_cases_by_id = {c["case_id"]: c for c in git_ev["plans"]["attention-suite"]["cases"]}
-    gb10_attn_cases_by_id = {
-        c["case_id"]: c
-        for c in git_ev["plans"]["v02-attention-holdout"]["devices"]["gb10"]["cases"]
-    }
-    gemm_cfg_pool = [c["config_id"] for c in git_ev["plans"]["v02-gemm-holdout"]["configs"]]
 
     def _gemm_cfgs_for(src: str, cid: str, idx: int) -> list[str]:
         if src in ("rtx4070-v02-gemm", "gb10-v02-gemm"):
@@ -9783,7 +9812,7 @@ def _build_synthetic_9source_env(
                         cfgs_map[cfg_id] = {"status": "launch_failed"}
                     for cfg_id in elig_cfgs:
                         c_regs, c_smem = _synth_res(cfg_id)
-                        cfgs_map[cfg_id] = {
+                        jit_entry: dict[str, object] = {
                             "status": "ok",
                             "artifact_hash_version": "2",
                             "ptx_sha256": "a" * 64,
@@ -9801,6 +9830,17 @@ def _build_synthetic_9source_env(
                             "disable_ptxas_opt": False,
                             "mma_shapes": ["16x8x16"],
                         }
+                        if fam == "gemm":
+                            g_tile, g_nw, g_ns, g_gm = entry._decode_gemm_cfg_id(cfg_id)
+                            jit_entry["tile"] = g_tile
+                            jit_entry["num_warps"] = g_nw
+                            jit_entry["num_stages"] = g_ns
+                            jit_entry["group_m"] = g_gm
+                        else:
+                            _a_bm, _a_bn, a_nw, a_ns = entry._decode_attn_cfg_id(cfg_id)
+                            jit_entry["num_warps"] = a_nw
+                            jit_entry["num_stages"] = a_ns
+                        cfgs_map[cfg_id] = jit_entry
 
                     samples: list[dict[str, object]] = []
                     for cfg_id in elig_cfgs:
@@ -9862,7 +9902,9 @@ def _build_synthetic_9source_env(
                             "timer": "cuda_graph_single_launch",
                             "l2_bytes": 37748736,
                             "eviction_bytes": 134217728,
-                            "thermal_warmup_seconds": 60,
+                            "thermal_warmup_seconds": 2
+                            if src == "rtx4070-attention-development"
+                            else 60,
                         },
                         "configs": cfgs_map,
                         "samples": samples,
@@ -12878,7 +12920,7 @@ def test_p2_b1_unit_reconstruction_primitives_and_git_evidence(
         },
         "resources": {"registers_per_thread": 64, "static_smem_bytes": 4096},
         "launch": {"grid": [16, 1, 1], "dynamic_smem_bytes": 0},
-        "body": {"pipeline_loop": {"ops": [{"op": "mma", "inst_mnk": [16, 8, 16]}]}},
+        "body": {"pipeline_loop": {"ops": [{"kind": "mma", "inst_mnk": [16, 8, 16]}]}},
     }
     assert entry.check_r05_artifact_match(valid_jit, valid_ir) == (["16x8x16"], 64, 4096)
     # R131
@@ -12930,12 +12972,12 @@ def test_p2_b1_unit_reconstruction_primitives_and_git_evidence(
         entry.check_r05_artifact_match(valid_jit, ir_r143)
     # R144: invalid inst_mnk
     ir_r144 = copy.deepcopy(valid_ir)
-    ir_r144["body"]["pipeline_loop"]["ops"] = [{"op": "mma", "inst_mnk": [16, 0, 16]}]
+    ir_r144["body"]["pipeline_loop"]["ops"] = [{"kind": "mma", "inst_mnk": [16, 0, 16]}]
     with pytest.raises(entry.CheckError, match="inst_mnk"):
         entry.check_r05_artifact_match(valid_jit, ir_r144)
     # R145: no MMA ops
     ir_r145 = copy.deepcopy(valid_ir)
-    ir_r145["body"]["pipeline_loop"]["ops"] = [{"op": "load"}]
+    ir_r145["body"]["pipeline_loop"]["ops"] = [{"kind": "load"}]
     with pytest.raises(entry.CheckError, match="MMA"):
         entry.check_r05_artifact_match(valid_jit, ir_r145)
 
@@ -13953,11 +13995,11 @@ def test_p2_c1_c4_and_decisions36a_legacy_format_and_closed_stdio(
     with pytest.raises(entry.CheckError, match=r"k14\..*protocol policy failed"):
         _run_with_rep_mut(gg_s1, _drop_thermal)
 
-    # C2: timer must be exact "cuda_graph_single_launch" ("cuda_graph" rejected)
+    # C2: timer must be exact "cuda_graph_single_launch" for Phase 2 and v0.2 IR cohorts;
+    # AD does not gate on protocol.timer per r7 line 165 & producer v03_fit_historical.py:549-557 (A5).
     with pytest.raises(entry.CheckError, match=r"k07\..*protocol check failed"):
         _run_with_rep_mut(p2_pri, lambda o: o["protocol"].__setitem__("timer", "cuda_graph"))
-    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*seed/blocks/warmup"):
-        _run_with_rep_mut(ad_s1, lambda o: o["protocol"].__setitem__("timer", "cuda_graph"))
+    _run_with_rep_mut(ad_s1, lambda o: o["protocol"].__setitem__("timer", "cuda_graph"))
     with pytest.raises(entry.CheckError, match=r"k14\..*protocol policy failed"):
         _run_with_rep_mut(gg_s1, lambda o: o["protocol"].__setitem__("timer", "cuda_graph"))
 
@@ -14162,11 +14204,16 @@ def test_p2_d1_d2_n2_n5_final_review_fixes(tmp_path: Path, monkeypatch: pytest.M
     h_add = sum(ord(ch) for ch in added_cfg)
     add_regs = 64 if h_add % 2 == 0 else 48
     add_smem = 4096 if h_add % 3 == 0 else 8192
+    add_tdims, add_nw, add_ns, add_gm = entry._decode_gemm_cfg_id(added_cfg)
     for rel in m2_cold_slots:
         obj = json.loads(cloned_r306["contents"][rel].decode("utf-8"))
         sample_cfg = copy.deepcopy(next(iter(obj["configs"].values())))
         sample_cfg["registers_per_thread"] = add_regs
         sample_cfg["shared_bytes"] = add_smem
+        sample_cfg["tile"] = add_tdims
+        sample_cfg["num_warps"] = add_nw
+        sample_cfg["num_stages"] = add_ns
+        sample_cfg["group_m"] = add_gm
         obj["configs"][added_cfg] = sample_cfg
         for blk in range(10):
             obj["samples"].append(
@@ -14312,10 +14359,16 @@ def test_p2_d1_d2_n2_n5_final_review_fixes(tmp_path: Path, monkeypatch: pytest.M
         _run_with_rep_mut(ad_s1, lambda o: o["workload"].__setitem__("seq_len", 1))
     with pytest.raises(entry.CheckError, match=r"k08\.ad\..*workload mismatch"):
         _run_with_rep_mut(ad_s1, lambda o: o.pop("workload", None))
-    with pytest.raises(entry.CheckError, match=r"k08\.ra\..*workload mismatch"):
+    with pytest.raises(
+        entry.CheckError, match=r"k11\.rtx4070-attention-holdout\..*workload mismatch"
+    ):
         _run_with_rep_mut(ra_s1, lambda o: o["workload"].__setitem__("causal", "wrong"))
-    with pytest.raises(entry.CheckError, match=r"k08\.ra\..*workload mismatch"):
-        _run_with_rep_mut(ra_s1, lambda o: o.pop("workload", None))
+    # A3 (r7 line 225-226): RA workload is optional when absent, rejected when explicit None
+    _run_with_rep_mut(ra_s1, lambda o: o.pop("workload", None))
+    with pytest.raises(
+        entry.CheckError, match=r"k11\.rtx4070-attention-holdout\..*workload mismatch"
+    ):
+        _run_with_rep_mut(ra_s1, lambda o: o.__setitem__("workload", None))
 
 
 def test_decisions34_libraries_declaration_rules():
@@ -14877,3 +14930,306 @@ def test_r7_parity_cache_probe_overflow_and_sha_before_parse(
         ):
             entry.load_historical_git_evidence(str(repo), git_pin=git_pin, tag_commit=tag_commit)
     assert "k15.v02_frozen_fit" not in parsed_roles_fit
+
+
+def test_checker_schema_plan_b_parity_and_real_public_ir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan B (A1, A2-A5, B1-B6): real public IR samples + full synthetic 9-source regression tests."""
+    fixtures_dir = Path(__file__).resolve().parent / "fixtures"
+    real_gemm_path = fixtures_dir / "real_v02_rtx4070_gemm_ir.json"
+    real_attn_path = fixtures_dir / "real_v02_rtx4070_attention_ir.json"
+    real_gemm_bytes = real_gemm_path.read_bytes()
+    real_attn_bytes = real_attn_path.read_bytes()
+    assert (
+        hashlib.sha256(real_gemm_bytes).hexdigest()
+        == "d559f66f626470034c4fb4610f8d69df8ede52b909a7e1394b784203bd5e484a"
+    )
+    assert (
+        hashlib.sha256(real_attn_bytes).hexdigest()
+        == "195b5fce217a5db6f480fc324aa8df57f88d2069c4691168c322a9a6cc0a9675"
+    )
+    real_gemm_ir = json.loads(real_gemm_bytes)
+    real_attn_ir = json.loads(real_attn_bytes)
+
+    def _jit_for_real_ir(ir_obj: dict[str, object]) -> dict[str, object]:
+        tc = ir_obj["metadata"]["toolchain"]
+        return {
+            "status": "ok",
+            "artifact_hash_version": tc["artifact_hash_version"],
+            "ptx_sha256": tc["ptx_sha256"],
+            "ttgir_sha256": tc["ttgir_sha256"],
+            "grid": list(ir_obj["launch"]["grid"]),
+            "registers_per_thread": ir_obj["resources"]["registers_per_thread"],
+            "shared_bytes": ir_obj["resources"]["static_smem_bytes"]
+            + ir_obj["launch"]["dynamic_smem_bytes"],
+            "compiler": tc["compiler"],
+            "compiler_version": tc["compiler_version"],
+            "assembler": tc["assembler"],
+            "assembler_version": tc["assembler_version"],
+            "target_sm_compiled": tc["target_sm_compiled"],
+            "enable_fp_fusion": True,
+            "ptx_options": None,
+            "disable_ptxas_opt": False,
+            "mma_shapes": ["16x8x16"],
+        }
+
+    # Real public GEMM IR + A1 ('kind' == 'mma')
+    real_gemm_jit = _jit_for_real_ir(real_gemm_ir)
+    assert entry.check_r05_artifact_match(real_gemm_jit, real_gemm_ir) == (["16x8x16"], 80, 16384)
+
+    # A1 negative: legacy 'op': 'mma' without 'kind': 'mma' must fail
+    bad_op_ir = copy.deepcopy(real_gemm_ir)
+    for op in bad_op_ir["body"]["pipeline_loop"]["ops"]:
+        if op.get("kind") == "mma":
+            op["op"] = op.pop("kind")
+    with pytest.raises(entry.CheckError, match="empty IR MMA shape list"):
+        entry.check_r05_artifact_match(real_gemm_jit, bad_op_ir)
+
+    # A2: value-equal fields match score.check_artifact (no extra type() gate), value mismatch still rejected
+    float_regs_jit = dict(real_gemm_jit, registers_per_thread=80.0)
+    assert entry.check_r05_artifact_match(float_regs_jit, real_gemm_ir) == (["16x8x16"], 80, 16384)
+    with pytest.raises(entry.CheckError, match="mismatch for registers_per_thread"):
+        entry.check_r05_artifact_match(dict(real_gemm_jit, registers_per_thread=81), real_gemm_ir)
+
+    # Real public Attention IR + B1/B2/B3 direct check
+    real_attn_jit = _jit_for_real_ir(real_attn_ir)
+    assert entry.check_r05_artifact_match(real_attn_jit, real_attn_ir) == (["16x8x16"], 140, 24576)
+    real_attn_wl = {
+        "batch": 1,
+        "query_heads": 12,
+        "kv_heads": 12,
+        "seq_len": 641,
+        "head_dim": 64,
+        "causal": False,
+    }
+    real_attn_cfg = {"block_m": 128, "block_n": 32, "num_warps": 8, "num_stages": 2}
+    entry.check_r05_attention_ir_metadata(
+        real_attn_ir,
+        expected_target_arch="sm_89",
+        expected_workload=real_attn_wl,
+        expected_cfg=real_attn_cfg,
+        label="real.attn",
+    )
+
+    # Full 9-source synthetic environment for end-to-end A3-A5 & B1-B6 verification
+    env = _build_synthetic_9source_env(tmp_path / "plan_b_env", monkeypatch)
+    base_git_ev = env["git_ev"]
+    base_loaded = env["loaded_hist"]
+    plan = base_loaded["plan"]
+
+    def _slot(src: str, reg: str, idx: int) -> str:
+        cid = sorted(plan["source_cases"][src].keys())[0]
+        return plan["report_slots"][(src, cid, reg)][idx]
+
+    def _run_with_rep_mut(rel: str, mut_fn: object) -> None:
+        rep = json.loads(base_loaded["contents"][rel].decode("utf-8"))
+        mut_fn(rep)  # type: ignore[operator]
+        raw = json.dumps(rep, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+        rsha = hashlib.sha256(raw).hexdigest()
+        cloned = {
+            **base_loaded,
+            "contents": {**base_loaded["contents"], rel: raw},
+            "old_indexes": copy.deepcopy(base_loaded["old_indexes"]),
+        }
+        idx_key = rel[len("reports/") :]
+        for fam_k in ("gemm", "attention"):
+            if idx_key in cloned["old_indexes"][fam_k]["historical_file_sha256"]:
+                cloned["old_indexes"][fam_k]["historical_file_sha256"][idx_key] = rsha
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned)
+
+    def _run_with_ir_mut(src: str, cohort: str, mut_fn: object) -> None:
+        cid = sorted(plan["source_cases"][src].keys())[0]
+        rep0 = json.loads(
+            base_loaded["contents"][plan["report_slots"][(src, cid, "warm")][0]].decode("utf-8")
+        )
+        ok_cfg = next(k for k, v in sorted(rep0["configs"].items()) if v.get("status") == "ok")
+        target_key = (cohort, cid, ok_cfg)
+        orig_ir, orig_sha = base_loaded["ir_entries"][target_key]
+        mut_ir = copy.deepcopy(orig_ir)
+        mut_fn(mut_ir)  # type: ignore[operator]
+        cloned = {
+            **base_loaded,
+            "ir_entries": {**base_loaded["ir_entries"], target_key: (mut_ir, orig_sha)},
+        }
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned)
+
+    ad_s1 = _slot("rtx4070-attention-development", "warm", 0)
+    ra_s1 = _slot("rtx4070-attention-holdout", "warm", 0)
+    ga_s1 = _slot("gb10-v02-attention", "warm", 0)
+    m2_s2 = _slot("rtx4070-m2-development", "warm", 1)
+
+    # A3: RA workload optional (absent ok, extra key ok, explicit null rejected, typed mismatch rejected)
+    _run_with_rep_mut(ra_s1, lambda o: o.pop("workload", None))
+    _run_with_rep_mut(ra_s1, lambda o: o["workload"].__setitem__("extra_note", "ignored"))
+    with pytest.raises(
+        entry.CheckError, match=r"k11\.rtx4070-attention-holdout\..*workload mismatch"
+    ):
+        _run_with_rep_mut(ra_s1, lambda o: o.__setitem__("workload", None))
+    with pytest.raises(
+        entry.CheckError, match=r"k11\.rtx4070-attention-holdout\..*workload mismatch"
+    ):
+        _run_with_rep_mut(
+            ra_s1, lambda o: o["workload"].__setitem__("causal", int(o["workload"]["causal"]))
+        )
+    with pytest.raises(entry.CheckError, match=r"k11\.rtx4070-attention-holdout\..*shape mismatch"):
+        _run_with_rep_mut(ra_s1, lambda o: o["shape"].__setitem__(5, int(o["shape"][5])))
+
+    # A4 & B6(AD workload): AD workload accepts extra keys, rejects missing/null/type-confused fields
+    _run_with_rep_mut(ad_s1, lambda o: o["workload"].__setitem__("extra_note", "ignored"))
+    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*workload mismatch"):
+        _run_with_rep_mut(ad_s1, lambda o: o.pop("workload", None))
+    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*workload mismatch"):
+        _run_with_rep_mut(
+            ad_s1, lambda o: o["workload"].__setitem__("causal", int(o["workload"]["causal"]))
+        )
+    with pytest.raises(entry.CheckError, match=r"k08\.ad\..*shape mismatch"):
+        _run_with_rep_mut(ad_s1, lambda o: o["shape"].__setitem__(5, int(o["shape"][5])))
+
+    # A5: AD protocol.timer not gated (absent accepted)
+    _run_with_rep_mut(ad_s1, lambda o: o["protocol"].pop("timer", None))
+
+    # B6(AD warmup == 2): 60, 2.5, True rejected; 2 accepted (baseline)
+    for bad_tw in (60, 2.5, True):
+        with pytest.raises(entry.CheckError, match=r"k08\.ad\..*seed/blocks/warmup"):
+            _run_with_rep_mut(
+                ad_s1, lambda o, v=bad_tw: o["protocol"].__setitem__("thermal_warmup_seconds", v)
+            )
+
+    # B6(GA optional workload): absent ok, valid+extra ok, explicit null or bad value/type rejected
+    ga_cid = sorted(plan["source_cases"]["gb10-v02-attention"].keys())[0]
+    ga_cobj = {
+        c["case_id"]: c
+        for c in base_git_ev["plans"]["v02-attention-holdout"]["devices"]["gb10"]["cases"]
+    }[ga_cid]
+    ga_valid_wl = {
+        k: ga_cobj[k] for k in ("batch", "query_heads", "kv_heads", "seq_len", "head_dim", "causal")
+    }
+    _run_with_rep_mut(ga_s1, lambda o: o.__setitem__("workload", {**ga_valid_wl, "extra": 1}))
+    with pytest.raises(entry.CheckError, match=r"k11\.gb10-v02-attention\..*workload mismatch"):
+        _run_with_rep_mut(ga_s1, lambda o: o.__setitem__("workload", None))
+    with pytest.raises(entry.CheckError, match=r"k11\.gb10-v02-attention\..*workload mismatch"):
+        _run_with_rep_mut(
+            ga_s1,
+            lambda o: o.__setitem__(
+                "workload", {**ga_valid_wl, "causal": int(ga_valid_wl["causal"])}
+            ),
+        )
+
+    # B1: Attention IR metadata.config workload (value & exact type)
+    with pytest.raises(
+        entry.CheckError, match=r"r05\.rtx4070-attention-holdout\..*IR metadata\.config workload"
+    ):
+        _run_with_ir_mut(
+            "rtx4070-attention-holdout",
+            "rtx4070-attention",
+            lambda ir: ir["metadata"]["config"].__setitem__(
+                "N_CTX", ir["metadata"]["config"]["N_CTX"] + 1
+            ),
+        )
+    with pytest.raises(
+        entry.CheckError, match=r"r05\.gb10-v02-attention\..*IR metadata\.config workload"
+    ):
+        _run_with_ir_mut(
+            "gb10-v02-attention",
+            "gb10-attention",
+            lambda ir: ir["metadata"]["config"].__setitem__(
+                "causal", int(ir["metadata"]["config"]["causal"])
+            ),
+        )
+
+    # B2: Attention IR metadata.config block geometry & warps/stages
+    for ir_field in ("BM", "BN", "num_warps", "num_stages"):
+        with pytest.raises(
+            entry.CheckError,
+            match=rf"r05\.rtx4070-attention-holdout\..*IR metadata\.config\.{ir_field}",
+        ):
+            _run_with_ir_mut(
+                "rtx4070-attention-holdout",
+                "rtx4070-attention",
+                lambda ir, f=ir_field: ir["metadata"]["config"].__setitem__(
+                    f, ir["metadata"]["config"][f] + 1
+                ),
+            )
+
+    # B3: Attention IR metadata.target_arch
+    with pytest.raises(entry.CheckError, match=r"r05\.rtx4070-attention-holdout\..*target_arch"):
+        _run_with_ir_mut(
+            "rtx4070-attention-holdout",
+            "rtx4070-attention",
+            lambda ir: ir["metadata"].__setitem__("target_arch", "sm_121"),
+        )
+    with pytest.raises(entry.CheckError, match=r"r05\.gb10-v02-attention\..*target_arch"):
+        _run_with_ir_mut(
+            "gb10-v02-attention",
+            "gb10-attention",
+            lambda ir: ir["metadata"].__setitem__("target_arch", "sm_89"),
+        )
+
+    # B4: Report JIT geometry vs config key (mutate all 3 sessions so B5 cross-session check passes)
+    def _first_ok_cfg(rep: dict[str, object]) -> str:
+        return next(
+            k
+            for k, v in sorted(rep["configs"].items())
+            if v.get("status") == "ok"  # type: ignore[union-attr]
+        )
+
+    def _run_with_all_3_mut(src: str, mut_fn: object, *, reg: str = "warm") -> None:
+        cid = sorted(plan["source_cases"][src].keys())[0]
+        slots = plan["report_slots"][(src, cid, reg)]
+        new_contents = dict(base_loaded["contents"])
+        new_old_idx = copy.deepcopy(base_loaded["old_indexes"])
+        for rel in slots:
+            rep = json.loads(new_contents[rel].decode("utf-8"))
+            mut_fn(rep)  # type: ignore[operator]
+            raw = json.dumps(rep, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+            rsha = hashlib.sha256(raw).hexdigest()
+            new_contents[rel] = raw
+            idx_key = rel[len("reports/") :]
+            for fam_k in ("gemm", "attention"):
+                if idx_key in new_old_idx[fam_k]["historical_file_sha256"]:
+                    new_old_idx[fam_k]["historical_file_sha256"][idx_key] = rsha
+        cloned = {**base_loaded, "contents": new_contents, "old_indexes": new_old_idx}
+        entry.reconstruct_reference_from_verified_inputs(base_git_ev, cloned)
+
+    with pytest.raises(entry.CheckError, match=r"report JIT geometry disagrees with key"):
+        _run_with_all_3_mut(
+            "rtx4070-m2-development",
+            lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("tile", [1, 1, 1]),
+        )
+    with pytest.raises(entry.CheckError, match=r"report JIT geometry disagrees with key"):
+        _run_with_all_3_mut(
+            "rtx4070-v02-gemm",
+            lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("num_warps", 99),
+        )
+    with pytest.raises(entry.CheckError, match=r"report JIT geometry disagrees with manifest"):
+        _run_with_all_3_mut(
+            "rtx4070-attention-development",
+            lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("num_warps", 99),
+        )
+    with pytest.raises(entry.CheckError, match=r"report JIT geometry disagrees with manifest"):
+        _run_with_all_3_mut(
+            "gb10-v02-attention",
+            lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("num_stages", 99),
+        )
+
+    # B5: Cross-session 19-field JIT projection consistency on old sources
+    with pytest.raises(entry.CheckError, match=r"JIT projection differs across sessions"):
+        _run_with_rep_mut(
+            m2_s2, lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("compiler_version", "9.9.9")
+        )
+    with pytest.raises(entry.CheckError, match=r"JIT projection differs across sessions"):
+        _run_with_rep_mut(
+            m2_s2, lambda o: o["configs"][_first_ok_cfg(o)].__setitem__("grid", [32, 1, 1])
+        )
+    # Normalized 1D vs 3D grid ([16] == [16, 1, 1]) and toolchain fallback must be accepted
+    _run_with_rep_mut(
+        m2_s2,
+        lambda o: (
+            o["configs"][_first_ok_cfg(o)].__setitem__("grid", [16, 1, 1]),
+            o["configs"][_first_ok_cfg(o)].__setitem__(
+                "toolchain",
+                {"compiler_version": o["configs"][_first_ok_cfg(o)].pop("compiler_version")},
+            ),
+        ),
+    )
