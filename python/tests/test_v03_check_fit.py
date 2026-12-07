@@ -4450,7 +4450,7 @@ def test_ex_git_reader_and_ref_guards(tmp_path: Path, monkeypatch: pytest.Monkey
     blob_oid = hashlib.sha1(b"blob 2\0a\n").hexdigest()
     _git(r_tag, "update-ref", SPEC_V03_TAG_REF, blob_oid)
     rd_t1 = entry.StrictOfflineGitReader(str(r_tag), git_pin=git_pin)
-    with pytest.raises(entry.CheckError, match="must resolve to a tag or commit"):
+    with pytest.raises(entry.CheckError, match="must resolve to an annotated tag object"):
         rd_t1.resolve_v03_tag()
 
     _git(r_tag, "tag", "-a", "wrong-v03-name", "-m", "m", tc1)
@@ -15377,6 +15377,14 @@ def test_plan_b_attempt2_paths_and_v03_final_2_tag(tmp_path: Path) -> None:
     _git(repo_bad_hdr, "update-ref", "refs/tags/v0.3-final-2", legacy_tag_oid)
     with pytest.raises(entry.CheckError, match=r"does not point to v0\.3-final-2 commit"):
         with entry.StrictOfflineGitReader(str(repo_bad_hdr), git_pin=git_pin) as gr:
+            gr.resolve_v03_tag()
+
+    # 3b. Lightweight ref (refs/tags/v0.3-final-2 pointing directly to commit): rejected
+    repo_lightweight = tmp_path / "lightweight_tag"
+    shutil.copytree(repo, repo_lightweight)
+    _git(repo_lightweight, "tag", "-f", "v0.3-final-2", tag_commit)
+    with pytest.raises(entry.CheckError, match=r"must resolve to an annotated tag object"):
+        with entry.StrictOfflineGitReader(str(repo_lightweight), git_pin=git_pin) as gr:
             gr.resolve_v03_tag()
 
     # 4. Only old validation/v03-approvals/matrix.json (no attempt-2/matrix.json): rejected

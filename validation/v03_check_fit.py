@@ -2899,17 +2899,14 @@ class StrictOfflineGitReader:
             return self._v03_tag_cache
         ref_oid = self._rev_parse_ref(V03_TAG_REF)
         obj_type, payload = self._read_batch_object(ref_oid)
-        if obj_type == "tag":
-            target_oid, target_type, tag_name = _parse_tag_object(payload)
-            if target_type != "commit" or tag_name != "v0.3-final-2":
-                self._abort()
-                raise CheckError("v0.3 tag object does not point to v0.3-final-2 commit")
-            commit_oid = target_oid
-        elif obj_type == "commit":
-            commit_oid = ref_oid
-        else:
+        if obj_type != "tag":
             self._abort()
-            raise CheckError("v0.3 tag ref must resolve to a tag or commit")
+            raise CheckError("v0.3 tag ref must resolve to an annotated tag object")
+        target_oid, target_type, tag_name = _parse_tag_object(payload)
+        if target_type != "commit" or tag_name != "v0.3-final-2":
+            self._abort()
+            raise CheckError("v0.3 tag object does not point to v0.3-final-2 commit")
+        commit_oid = target_oid
         if commit_oid not in self._commits:
             self._abort()
             raise CheckError("v0.3 tag commit is not reachable from pinned main")
