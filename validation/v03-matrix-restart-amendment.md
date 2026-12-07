@@ -1,10 +1,18 @@
-# Proposed v0.3 matrix restart amendment
+# v0.3 matrix restart amendment
 
-**Status: pending owner approval.** Both project owners must approve
-this amendment before merge. It records one specific restart after a
-checker defect. It grants no permission to build, run a stage, open
-labels or score. Technical review and stage authorization remain
-separate from approval of this amendment.
+**Status: approved.** Both project owners approved these rules before
+merge. This amendment records one specific restart after a checker
+defect. It grants no authority to build, run a stage, open labels or
+score. Technical review and stage authorization are separate from
+approval of this amendment.
+
+Both owners approved the complete amendment:
+[LukeGus](https://github.com/VirtualGPU/VirtualGPU/pull/106#pullrequestreview-6229105735) and
+[ZacharyZcR](https://github.com/VirtualGPU/VirtualGPU/pull/106#issuecomment-7495140046).
+The approved text differs from this file only in this status header.
+
+Introduce this amendment once on the first-parent history of main
+and keep its bytes unchanged after merge.
 
 Before merge, update the status and title and link both owners' public
 approvals of the final restart rules. Introduce this amendment once on
