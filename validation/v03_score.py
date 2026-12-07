@@ -22,6 +22,7 @@ from validation.v03_approvals import (
     ScoringAuthority,
     read_scoring_authority,
     read_scoring_run,
+    require_active_tag_target,
 )
 from validation.v03_archives import verify_archives
 from validation.v03_artifacts import (
@@ -192,7 +193,13 @@ def published_tag_revision():
     tag = git("rev-parse", "--verify", tag_ref).decode().strip()
     if git("ls-remote", "--exit-code", "origin", tag_ref).decode().split() != [tag, tag_ref]:
         raise ValueError(f"The local {TAG} tag differs from the published tag")
-    return git("rev-parse", f"{tag_ref}^{{commit}}").decode().strip()
+    kind = git("--no-replace-objects", "cat-file", "-t", tag).decode().strip()
+    payload = git("--no-replace-objects", "cat-file", "tag", tag) if kind == "tag" else b""
+    revision = require_active_tag_target(kind, payload)
+    peeled = git("--no-replace-objects", "rev-parse", f"{tag}^{{commit}}").decode().strip()
+    if revision != peeled:
+        raise ValueError("The annotated tag target differs from the peeled commit")
+    return revision
 
 
 def _verified_freeze_with_authority(main, release, release_sha, root):

@@ -1237,14 +1237,32 @@ class _History:
         """Resolve v0.3-final-2 to its object and commit, which main must contain."""
         tag_object = self._git.reference(TAG_REF)
         kind, payload = self._git.object(tag_object)
-        revision = tag_object
-        if kind == "tag":
-            revision = self._tag_target(payload)
-        elif kind != "commit":
-            raise AuthorityError("The tag does not name a commit")
-        if not _is(COMMIT, revision) or revision not in self._commits:
+        revision = require_active_tag_target(kind, payload)
+        if revision not in self._commits:
             raise AuthorityError("The tagged commit is absent from pinned main history")
         return tag_object, revision
+
+
+def require_active_tag_target(kind, payload):
+    """Read the commit from the annotated tag object of the second attempt."""
+    if kind != "tag":
+        raise AuthorityError("The active ref must name an annotated tag")
+    headers = payload.partition(b"\n\n")[0].split(b"\n")
+    expected_name = TAG_REF.removeprefix("refs/tags/").encode("ascii")
+    if [line for line in headers if line.startswith(b"tag ")] != [b"tag " + expected_name]:
+        raise AuthorityError("The annotated tag must have exactly one active tag name")
+    targets = [line[7:] for line in headers if line.startswith(b"object ")]
+    types = [line[5:] for line in headers if line.startswith(b"type ")]
+    if (
+        len(targets) != 1
+        or types != [b"commit"]
+        or headers[:2] != [b"object " + targets[0], b"type commit"]
+    ):
+        raise AuthorityError("The tag does not name a commit")
+    revision = targets[0].decode("ascii", "replace")
+    if not _is(COMMIT, revision):
+        raise AuthorityError("The tag does not name a commit")
+    return revision
 
 
 @_guarded

@@ -1432,6 +1432,49 @@ def test_producer_refuses_a_checkout_with_only_the_first_attempt_tag(tmp_path, m
 
 
 @pytest.mark.parametrize(
+    "target,reason",
+    (
+        ("tag_object", "exactly one active tag name"),
+        ("revision", "must name an annotated tag"),
+    ),
+)
+def test_producer_refuses_an_active_ref_with_a_retired_or_lightweight_object(
+    tmp_path, monkeypatch, target, reason
+):
+    chain = Chain(tmp_path, monkeypatch, tag_name="v0.3-final")
+    chain.repo.git("update-ref", "refs/tags/v0.3-final-2", getattr(chain, target))
+    with pytest.raises(approvals.AuthorityError, match=reason):
+        approvals.read_tag(chain.checkout())
+    assert chain.repo.git("rev-parse", "refs/tags/v0.3-final").strip() == chain.tag_object
+
+
+@pytest.mark.parametrize(
+    "header",
+    (
+        b"",
+        b"tag v0.3-final-2\ntag v0.3-final-2\n",
+        b"tag v0.3-final\ntag v0.3-final-2\n",
+        b"tag v0.3-final-2\r\n",
+    ),
+)
+def test_active_tag_object_requires_one_exact_header(header):
+    commit = b"a" * 40
+    prefix = b"object " + commit + b"\ntype commit\n"
+    body = b"\nFixture message\ntag v0.3-final-2\n"
+    with pytest.raises(approvals.AuthorityError, match="exactly one active tag name"):
+        approvals.require_active_tag_target("tag", prefix + header + body)
+    assert approvals.require_active_tag_target(
+        "tag", prefix + b"tag v0.3-final-2\n" + body
+    ) == commit.decode("ascii")
+
+
+def test_active_tag_object_preserves_commit_header_order():
+    payload = b"type commit\nobject " + b"a" * 40 + b"\ntag v0.3-final-2\n\nFixture\n"
+    with pytest.raises(approvals.AuthorityError, match="does not name a commit"):
+        approvals.require_active_tag_target("tag", payload)
+
+
+@pytest.mark.parametrize(
     "order",
     (
         ("fit", "matrix", "prediction"),

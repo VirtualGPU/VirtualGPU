@@ -16,7 +16,7 @@ TAG_COMMIT = "3" * 40
 FREEZE_SHA = "4" * 64
 
 
-@pytest.mark.parametrize("second_tag", (False, True))
+@pytest.mark.parametrize("second_tag", ("missing", "active", "retired-object", "lightweight"))
 def test_scoring_resolves_only_the_second_attempt_tag(tmp_path, monkeypatch, second_tag):
     from subprocess import check_output
 
@@ -44,13 +44,23 @@ def test_scoring_resolves_only_the_second_attempt_tag(tmp_path, monkeypatch, sec
     first = git("rev-parse", "refs/tags/v0.3-final").strip()
     git("commit", "--quiet", "--allow-empty", "-m", "Second attempt")
     monkeypatch.setattr(v03_score, "git", git)
-    if second_tag:
+    if second_tag == "active":
         git("tag", "-a", "v0.3-final-2", "-m", "Active stage tag")
         assert v03_score.published_tag_revision() == git("rev-parse", "HEAD").decode().strip()
-    else:
+    elif second_tag == "missing":
         with pytest.raises(CalledProcessError) as caught:
             v03_score.published_tag_revision()
         assert caught.value.cmd[-3:] == ["rev-parse", "--verify", "refs/tags/v0.3-final-2"]
+    else:
+        target = first.decode() if second_tag == "retired-object" else "HEAD"
+        reason = (
+            "exactly one active tag name"
+            if second_tag == "retired-object"
+            else "must name an annotated tag"
+        )
+        git("update-ref", "refs/tags/v0.3-final-2", target)
+        with pytest.raises(ValueError, match=reason):
+            v03_score.published_tag_revision()
     assert git("rev-parse", "refs/tags/v0.3-final").strip() == first
 
 
@@ -169,7 +179,11 @@ def test_score_code_gate_before_profile_or_report_access(monkeypatch, tmp_path, 
             ): f"A\t{v03_score.SCORE_APPROVAL}\n",
             ("rev-parse", "--verify", tag_ref): f"{TAG_COMMIT}\n",
             ("ls-remote", "--exit-code", "origin", tag_ref): f"{TAG_COMMIT}\t{tag_ref}\n",
-            ("rev-parse", f"{tag_ref}^{{commit}}"): f"{TAG_COMMIT}\n",
+            ("--no-replace-objects", "cat-file", "-t", TAG_COMMIT): "tag\n",
+            ("--no-replace-objects", "cat-file", "tag", TAG_COMMIT): (
+                f"object {TAG_COMMIT}\ntype commit\ntag v0.3-final-2\n\nFixture\n"
+            ),
+            ("--no-replace-objects", "rev-parse", f"{TAG_COMMIT}^{{commit}}"): f"{TAG_COMMIT}\n",
             ("log", "--first-parent", "--format=%H", "main", "--", v03_score.SCORE_APPROVAL): (
                 f"{OTHER_COMMIT}\n{APPROVAL_COMMIT}\n"
                 if change == "edited-approval"
