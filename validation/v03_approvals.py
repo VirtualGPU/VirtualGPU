@@ -83,9 +83,9 @@ REGULAR_MODES = (b"100644", b"100755")
 
 STAGES = ("matrix", "fit", "forecast", "geometry")
 APPROVALS = {
-    "matrix": ("validation/v03-approvals/matrix.json", "matrix_approved"),
-    "fit": ("validation/v03-approvals/fit.json", "fit_approved"),
-    "prediction": ("validation/v03-approvals/prediction.json", "prediction_approved"),
+    "matrix": ("validation/v03-approvals/attempt-2/matrix.json", "matrix_approved"),
+    "fit": ("validation/v03-approvals/attempt-2/fit.json", "fit_approved"),
+    "prediction": ("validation/v03-approvals/attempt-2/prediction.json", "prediction_approved"),
 }
 STAGE_APPROVAL = {
     "matrix": "matrix",
@@ -125,7 +125,7 @@ ROOT_SCHEMA = "v03-root-id-v1"
 ROOT_PURPOSES = ("public_output", "private_evidence")
 
 RELEASE = "validation/v03-manifest-release.json"
-SCORE_APPROVAL = "validation/v03-score-approval.json"
+SCORE_APPROVAL = "validation/v03-score-approval-attempt-2.json"
 FIT_EXPECTATION = "validation/v03-fit-environment.json"
 TOOLCHAIN_EXPECTATION = "validation/v03-prediction-toolchain.json"
 STAGE_EXPECTATION = {

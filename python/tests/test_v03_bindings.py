@@ -1,6 +1,8 @@
 """Exercise v0.3 scoring bindings with synthetic artifacts only."""
 
 import json
+from pathlib import Path
+from subprocess import CalledProcessError
 
 import pytest
 
@@ -171,7 +173,7 @@ def test_score_code_gate_before_profile_or_report_access(monkeypatch, tmp_path, 
         v03_score.verified_freeze("main", {"code_commit": SCORE_COMMIT}, "release-digest", tmp_path)
 
 
-@pytest.mark.parametrize("mutation", ("edit-revert", "rename", "delete-recreate"))
+@pytest.mark.parametrize("mutation", ("edit-revert", "rename", "delete-recreate", "retired-path"))
 def test_published_approval_history(monkeypatch, tmp_path, mutation):
     import json
     from subprocess import check_output
@@ -192,6 +194,10 @@ def test_published_approval_history(monkeypatch, tmp_path, mutation):
     git("add", "--", v03_score.PLAN)
     git("commit", "--quiet", "-m", "Release fixture")
     release = {"code_commit": revision()}
+    if mutation == "retired-path":
+        source = tmp_path / "validation/v03_score.py"
+        source.write_bytes(Path(v03_score.__file__).read_bytes())
+        git("add", "--", "validation/v03_score.py")
     git("commit", "--quiet", "--allow-empty", "-m", "Reviewed scoring tree")
     score_commit = revision()
     freeze = {
@@ -208,6 +214,24 @@ def test_published_approval_history(monkeypatch, tmp_path, mutation):
     raw = json.dumps(approval).encode()
     freeze["score_approval_sha256"] = sha256(raw)
     path = tmp_path / v03_score.SCORE_APPROVAL
+    monkeypatch.setattr(v03_plan, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(v03_score, "git", git)
+
+    if mutation == "retired-path":
+        retired = "validation/v03-score-approval.json"
+        (tmp_path / retired).write_bytes(raw)
+        git("add", "--", retired)
+        git("commit", "--quiet", "-m", "Retain first-attempt approval")
+        git("commit", "--quiet", "--allow-empty", "-m", "Replacement tagged tree")
+        tagged = revision()
+        assert git("show", f"{tagged}:{retired}") == raw
+        with pytest.raises(CalledProcessError) as caught:
+            v03_score.verify_score_approval("main", freeze, release, FREEZE_SHA, tagged)
+        assert caught.value.cmd[-2:] == [
+            "show",
+            "main:validation/v03-score-approval-attempt-2.json",
+        ]
+        return
 
     def commit_bytes(data, message):
         path.write_bytes(data)
@@ -217,8 +241,6 @@ def test_published_approval_history(monkeypatch, tmp_path, mutation):
     commit_bytes(raw, "Introduce approval")
     git("commit", "--quiet", "--allow-empty", "-m", "Tagged tree fixture without a tag")
     tagged = revision()
-    monkeypatch.setattr(v03_plan, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(v03_score, "git", git)
     assert (
         v03_score.verify_score_approval("main", freeze, release, FREEZE_SHA, tagged) == score_commit
     )

@@ -17,6 +17,7 @@ from validation.v02_score import (
     verify_reports,
 )
 from validation.v03_approvals import (
+    SCORE_APPROVAL,
     ScoringAuthority,
     read_scoring_authority,
     read_scoring_run,
@@ -57,7 +58,6 @@ from validation.v03_plan import (
 )
 
 FREEZE = "validation/v03-freeze-amendment.json"
-SCORE_APPROVAL = "validation/v03-score-approval.json"
 TAG = "v0.3-final"
 CONTROL_IDS = {"ldmatrix"}
 PREDICTION_PROFILES = {

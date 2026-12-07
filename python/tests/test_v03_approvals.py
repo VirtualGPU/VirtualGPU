@@ -152,9 +152,9 @@ def test_fixed_names_and_limits_are_written_out_here_and_not_taken_from_the_code
     """Other tests build records from these constants. This is where their values are fixed."""
     assert approvals.STAGES == ("matrix", "fit", "forecast", "geometry")
     assert approvals.APPROVALS == {
-        "matrix": ("validation/v03-approvals/matrix.json", "matrix_approved"),
-        "fit": ("validation/v03-approvals/fit.json", "fit_approved"),
-        "prediction": ("validation/v03-approvals/prediction.json", "prediction_approved"),
+        "matrix": ("validation/v03-approvals/attempt-2/matrix.json", "matrix_approved"),
+        "fit": ("validation/v03-approvals/attempt-2/fit.json", "fit_approved"),
+        "prediction": ("validation/v03-approvals/attempt-2/prediction.json", "prediction_approved"),
     }
     assert list(approvals.APPROVALS) == ["matrix", "fit", "prediction"]
     assert approvals.STAGE_APPROVAL == {
@@ -234,7 +234,7 @@ def test_fixed_names_and_limits_are_written_out_here_and_not_taken_from_the_code
     }
     assert (approvals.FIT_EXPECTATION, approvals.TOOLCHAIN_EXPECTATION) == (fit, tools)
     assert approvals.RELEASE == "validation/v03-manifest-release.json"
-    assert approvals.SCORE_APPROVAL == "validation/v03-score-approval.json"
+    assert approvals.SCORE_APPROVAL == "validation/v03-score-approval-attempt-2.json"
     assert approvals.REGISTRATION_PATHS == {
         "scope": "validation/v03-training-profile-amendment.md",
         "execution": "validation/v03-training-execution-amendment.md",
@@ -835,7 +835,7 @@ def test_history_exists_only_for_the_main_pin_matched_to_the_remote(cloned):
 
 
 def test_path_added_once_is_found_through_merges_and_squashes(repository, monkeypatch):
-    path = "validation/v03-approvals/prediction.json"
+    path = "validation/v03-approvals/attempt-2/prediction.json"
     repository.git("checkout", "--quiet", "-b", "side")
     repository.commit("Draft on a branch", {path: b"draft\n"})
     side = repository.commit("Final on a branch", {path: b"final\n"})
@@ -875,7 +875,7 @@ def test_path_added_once_is_found_through_merges_and_squashes(repository, monkey
     ),
 )
 def test_path_that_was_not_added_exactly_once_is_refused(tmp_path, monkeypatch, change):
-    path = "validation/v03-approvals/prediction.json"
+    path = "validation/v03-approvals/attempt-2/prediction.json"
     repo = Repository(tmp_path)
     if change == "in-root-commit":
         repo.commit("Root", {path: b"record\n"})
@@ -1390,6 +1390,32 @@ def test_three_authorizations_are_read_in_order_with_one_identity(chain):
     assert list(chain.read("matrix")) == ["matrix"]
     assert approvals.stage_deployment_sha256("geometry", result["prediction"][0]) == "4" * 64
     assert approvals.stage_deployment_sha256("fit", result["fit"][0]) == SHA
+
+
+def test_replacement_tag_keeps_retired_approvals_without_activating_them(chain):
+    old_matrix = "validation/v03-approvals/matrix.json"
+    old_score = "validation/v03-score-approval.json"
+    previous = canonical_json(chain.record("matrix"))
+    first_tag = chain.tag_object
+    chain.revision = chain.repo.commit(
+        "Retain the first attempt in the replacement tree",
+        {old_matrix: previous, old_score: b"first score approval\n"},
+    )
+    chain.repo.git("tag", "-f", "-a", "v0.3-final", "-m", "replacement tag")
+    chain.tag_object = chain.repo.git("rev-parse", "refs/tags/v0.3-final").strip()
+    assert first_tag != chain.tag_object
+    chain.identity.update(revision=chain.revision, tag_object=chain.tag_object)
+    chain.identity["build"]["commit"] = chain.revision
+    assert chain.repo.git("show", f"{chain.revision}:{old_matrix}") == previous.decode()
+    assert chain.repo.git("show", f"{chain.revision}:{old_score}") == "first score approval\n"
+    with pytest.raises(approvals.AuthorityError, match="published record is absent"):
+        chain.read("matrix")
+    chain.publish("matrix")
+    chain.publish("fit")
+    chain.publish("prediction")
+    result = chain.read()
+    assert result["matrix"][0]["tag_object"] == chain.tag_object
+    assert result["matrix"][1]["path"] == "validation/v03-approvals/attempt-2/matrix.json"
 
 
 @pytest.mark.parametrize(
@@ -2644,7 +2670,7 @@ def test_published_authorization_time_is_checked_by_the_authority_read(
     record["timestamp_utc"] = written
     chain.publish(name, record)
     stage = "forecast" if name == "prediction" else name
-    path = f"validation/v03-approvals/{name}.json"
+    path = f"validation/v03-approvals/attempt-2/{name}.json"
     with pytest.raises(approvals.AuthorityError, match="^" + re.escape(f"{path}: {reason}") + "$"):
         approvals.read_authority(chain.at_tag(), stage)
 
@@ -5614,6 +5640,31 @@ def test_a_stage_with_an_earlier_marker_or_output_cannot_start(public_root, exis
     assert sorted(os.listdir(directory)) == before
 
 
+@pytest.mark.parametrize("retained", ("marker", "output", "completed-run"))
+def test_second_matrix_attempt_refuses_first_attempt_artifacts(public_root, monkeypatch, retained):
+    root, directory = public_root
+    with monkeypatch.context() as retired:
+        old_path = "validation/v03-approvals/matrix.json"
+        retired.setitem(approvals.APPROVALS, "matrix", (old_path, "matrix_approved"))
+        marker = approvals.reserve_marker(
+            root, "matrix", IDENTITY, "4" * 64, authorization("matrix", "9" * 64)
+        )
+        if retained != "marker":
+            expected = write_outputs(directory, "matrix")
+        if retained == "completed-run":
+            index = approvals.publish_index(root, "matrix", marker, expected)
+            assert approvals.read_run(root, "matrix", index["sha256"]).reference == index
+    if retained == "output":
+        (directory / marker["path"]).unlink()
+    before = {path.name: path.read_bytes() for path in directory.iterdir()}
+    with pytest.raises(FileExistsError, match="already has a marker or outputs"):
+        approvals.reserve_marker(root, "matrix", IDENTITY, "4" * 64, authorization("matrix"))
+    if retained == "completed-run":
+        with pytest.raises(approvals.AuthorityError, match="unexpected authorization reference"):
+            approvals.read_run(root, "matrix", index["sha256"])
+    assert {path.name: path.read_bytes() for path in directory.iterdir()} == before
+
+
 def test_another_stage_does_not_block_and_geometry_binds_the_forecast_index(public_root):
     root, directory = public_root
     forecast = approvals.reserve_marker(
@@ -6404,8 +6455,8 @@ def test_scoring_authority_reuses_the_verified_main_and_requires_pre_freeze_appr
     else:
         message = {
             "wrong-pin": "verified scoring main pin changed",
-            "same-commit": r"validation/v03-approvals/prediction\.json: required Git order",
-            "earlier-freeze": r"validation/v03-approvals/prediction\.json: required Git order",
+            "same-commit": r"validation/v03-approvals/attempt-2/prediction\.json: required Git order",
+            "earlier-freeze": r"validation/v03-approvals/attempt-2/prediction\.json: required Git order",
             "absent-freeze": "absent from pinned main history",
             "malformed-pin": "requires its verified main pin and freeze commit",
             "malformed-freeze": "requires its verified main pin and freeze commit",

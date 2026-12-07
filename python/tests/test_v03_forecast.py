@@ -1094,8 +1094,8 @@ def _build_formal_forecast_env(
         },
     }
     score_approval_raw = canonical_ir(score_approval_doc)
-    write_rel("validation/v03-score-approval.json", score_approval_raw)
-    _git_cmd(work, "add", "validation/v03-score-approval.json")
+    write_rel("validation/v03-score-approval-attempt-2.json", score_approval_raw)
+    _git_cmd(work, "add", "validation/v03-score-approval-attempt-2.json")
     _git_cmd(work, "commit", "-m", "Add score approval")
 
     # 5. Build synthetic third-party wheels (cuda-bindings, jsonschema, numpy, pynvml, torch, triton).
@@ -1513,8 +1513,8 @@ def _build_formal_forecast_env(
         "output_names": v03_approvals.output_names("matrix"),
     }
     matrix_raw = canonical_json(matrix_auth)
-    write_rel("validation/v03-approvals/matrix.json", matrix_raw)
-    _git_cmd(work, "add", "validation/v03-approvals/matrix.json")
+    write_rel("validation/v03-approvals/attempt-2/matrix.json", matrix_raw)
+    _git_cmd(work, "add", "validation/v03-approvals/attempt-2/matrix.json")
     _git_cmd(work, "commit", "-m", "Approve matrix")
 
     fit_auth = {
@@ -1535,12 +1535,12 @@ def _build_formal_forecast_env(
         ),
     }
     fit_raw = canonical_json(fit_auth)
-    write_rel("validation/v03-approvals/fit.json", fit_raw)
-    _git_cmd(work, "add", "validation/v03-approvals/fit.json")
+    write_rel("validation/v03-approvals/attempt-2/fit.json", fit_raw)
+    _git_cmd(work, "add", "validation/v03-approvals/attempt-2/fit.json")
     _git_cmd(work, "commit", "-m", "Approve fit")
     fit_auth_commit = _git_cmd(work, "rev-parse", "HEAD").decode().strip()
     fit_auth_ref = {
-        "path": "validation/v03-approvals/fit.json",
+        "path": "validation/v03-approvals/attempt-2/fit.json",
         "commit": fit_auth_commit,
         "sha256": sha256(fit_raw),
     }
@@ -1662,8 +1662,8 @@ def _build_formal_forecast_env(
     }
     pred_raw = canonical_json(pred_auth)
     pred_auth_sha = sha256(pred_raw)
-    write_rel("validation/v03-approvals/prediction.json", pred_raw)
-    _git_cmd(work, "add", "validation/v03-approvals/prediction.json")
+    write_rel("validation/v03-approvals/attempt-2/prediction.json", pred_raw)
+    _git_cmd(work, "add", "validation/v03-approvals/attempt-2/prediction.json")
     _git_cmd(work, "commit", "-m", "Approve prediction")
 
     _git_cmd(work, "push", "origin", "main:refs/heads/main")
