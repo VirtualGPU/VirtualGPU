@@ -63,10 +63,10 @@ The full design is in [docs/design.md](docs/design.md), and the [docs index](doc
 
 ## Installation
 
-Wheels for Linux on `x86_64` and `aarch64` (Python 3.10 to 3.13) are on [GitHub Releases](https://github.com/VirtualGPU/VirtualGPU/releases). It is not on PyPI yet.
+Wheels for Linux on `x86_64` and `aarch64` (Python 3.10 to 3.13) are on [GitHub Releases](https://github.com/VirtualGPU/VirtualGPU/releases). It is not on PyPI yet. Download the wheel for your platform and pass its filename to pip.
 
 ```bash
-pip install "virtualgpu-0.2.0-cp310-abi3-manylinux_2_34_x86_64.whl[triton]"
+pip install "./path/to/downloaded-virtualgpu-wheel.whl[triton]"
 ```
 
 To build from source you need a Rust toolchain:

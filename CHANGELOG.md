@@ -2,6 +2,13 @@
 
 ## 0.3.0
 
+### Validation
+
+GB10 passed and RTX 4070 failed. The 0.3.0 exit test required both GPUs to pass, so it failed. 7 of 8 workload and cache combinations passed. RTX 4070 attention clean-cold gained 0.0259 in median Kendall tau-b over the NeuSight-style baseline, 0.0241 below the required 0.05.
+The [v0.3 holdout results](docs/results/v0.3.md) include the H7 ldmatrix control and the descriptive near-L2 cases.
+
+A failed freeze requirement was relaxed before any holdout prediction.
+
 ### Added
 
 - Optional `pipeline.barrier_step_ns` profile field: each barrier per pipeline step beyond the first costs this much, by warp count
@@ -33,6 +40,11 @@
 - NVIDIA L4 (`sm_89`) profile
 - NVIDIA L40S (`sm_89`) profile
 - NVIDIA GeForce RTX 3070 (`sm_86`) profile
+- Registered historical fitting rules for v0.3, including exact binary64 serialization, the Phase 2 UUID check, and fixed Git paths for approvals and provenance (#96)
+- Formal historical matrix, fit, prediction, near-L2 geometry and independent fit-checking pipelines, with the registered RTX 4070 carry-over prediction profile (#101)
+- Published fit environment and prediction toolchain pins (#102)
+- Historical attempt-1 score and matrix approval records (#103, #105), and a restart amendment with separate attempt-2 approvals and the annotated `v0.3-final-2` freeze tag (#106)
+- Attempt-2 score, matrix, fit and prediction approvals, the pre-opening forecast freeze, and the separate label-opening record (#109 through #114)
 
 ### Changed
 
@@ -48,14 +60,22 @@
 
 ### Fixed
 
+- Verify native-only wheel contents and bounded runtime module shapes in the forecast toolchain (#102)
+- Accept the registered CPython 3.12.3 standard-library alias identities in the fit environment verifier (#104)
+- Correct independent checker IR and historical-input validation before the second attempt (#106)
+- Verify the completed forecast and geometry indices and their cross-binding before publishing the freeze (#108)
 - Preserve DRAM bytes and member round-trip costs when R1 groups main-loop loads
 - Average equally near barrier step costs and keep existing perturbation draws unchanged when the barrier field is present
 - Preserve the default L2 overlap summation order when tracking SM-local readers for R1
 - The KernelIR's shared memory reads count the MMA operands' `ldmatrix` bytes per warp from the PTX, instead of each operand tile once per CTA (2 to 6 times fewer bytes on the v0.2 holdout configs)
-- Cross-wave L2 reuse: chunks that end together share one stream clock, and re-reads hit per K slice under LRU with the effective L2 capacity. Kept on GB10 microbenchmarks that agree in direction but fail the cross-run capture rule: forward re-reads at 1.5 times L2 or more do not hit in any run (the old clock charged 50% to 90%); from about 0.75 to 1.25 times L2 the hardware steady state is bistable across runs, a known limit; the reversed-walk detail is provisional; the sealed v0.3 holdout decides
+- Cross-wave L2 reuse: chunks that end together share one stream clock, and re-reads hit per K slice under LRU with the effective L2 capacity. Kept on GB10 microbenchmarks that agree in direction but fail the cross-run capture rule: forward re-reads at 1.5 times L2 or more do not hit in any run (the old clock charged 50% to 90%); from about 0.75 to 1.25 times L2 the hardware steady state is bistable across runs, a known limit; the reversed-walk detail is provisional. See the [sealed holdout results and descriptive near-L2 cases](docs/results/v0.3.md#near-l2-cases)
 - Mark the GB10 MLP medians from five independent sweeps as provisional after the dispersion audit and propose long-launch recapture on both GPUs
 - Scale the DRAM streaming bandwidth buffer to at least 16x L2 capacity, map per-architecture unified L1 capacity in `collect_profile.py`, re-collect `rtxpro6000.json` with locked SM clocks and `rtx3070.json` on an idle GPU
 - The L2 miss merging model no longer fails on GPUs with more than 128 SMs
+
+### Security
+
+- Update `serde_json` to 1.0.157 for the dependency advisories addressed in #107.
 
 ## 0.2.0
 
