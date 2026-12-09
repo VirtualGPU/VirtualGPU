@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+### Fixed
+
+- Make pairwise 5% verdicts symmetric when swapping variants and derive canonical config IDs in autotune so tied shortlists do not depend on input order
+- The package reports version 0.3.0 when the native core is missing, instead of 0.2.0
+
 ## 0.3.0
 
 Result on fresh holdouts: GB10 passed and the RTX 4070 failed, so the 0.3.0 exit test failed. The RTX 4070 missed one of its four checks: on attention with a cold cache its ranking gain over the NeuSight-style baseline was 0.026, below the required 0.05. All other checks passed. Details are in [docs/results/v0.3.md](https://github.com/VirtualGPU/VirtualGPU/blob/main/docs/results/v0.3.md).
@@ -52,7 +59,6 @@ A failed freeze requirement was relaxed before any holdout prediction.
 
 ### Fixed
 
-- Make pairwise 5% verdicts symmetric when swapping variants and derive canonical config IDs in autotune so tied shortlists do not depend on input order
 - Preserve DRAM bytes and member round-trip costs when R1 groups main-loop loads
 - Average equally near barrier step costs and keep existing perturbation draws unchanged when the barrier field is present
 - Preserve the default L2 overlap summation order when tracking SM-local readers for R1

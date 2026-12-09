@@ -3,7 +3,7 @@
 try:
     from virtualgpu._core import __version__
 except ImportError:
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"
 
 from virtualgpu.api import (
     extract_gemm_configs,
