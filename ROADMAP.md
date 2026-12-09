@@ -128,7 +128,7 @@ Most inference kernels are tuned for data center cards, so the model has to work
 - [ ] Registered diagnosis of launch timing under WSL on the RTX 4070 (`launch` and `launch_cost_by_frame`), then measure its carried launch and spill fields if the capture design is fixed (#27)
 - [ ] Registered profile change that takes in the measured local memory rates on GB10 and the RTX 4070 ([GB10](docs/results/analysis/v0.3-local-bw-gb10-result.md), [RTX 4070](docs/results/analysis/v0.3-local-bw-rtx4070-result.md))
 - [ ] Recollect `spill_reload_latency_by_count` with the launch cost taken out, and measure `non_mma_issue_rate_per_sm_gips` and the estimated local memory rates, on the other bundled profiles
-- [ ] Publish wheels to PyPI from the release workflow with build attestations, so testers install with one command (no announcement yet)
+- [ ] Publish wheels to PyPI from the release workflow with build attestations, so testers install with one command (no announcement yet). The workflow job is in; it waits on the PyPI trusted publisher and the next tag
 
 - [ ] Exit test: sealed holdouts for GEMM and attention on H100 and A100 with a model frozen before their labels exist, passing.
 
