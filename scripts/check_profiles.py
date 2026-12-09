@@ -30,6 +30,9 @@ KNOWN_SKU_DRAM_PEAK_GBPS: dict[str, float] = {
     "NVIDIA GeForce RTX 4070": 504.2,
     "NVIDIA RTX PRO 5000 72GB Blackwell": 1344.0,
     "NVIDIA RTX PRO 6000 Blackwell Server Edition": 1792.0,
+    "NVIDIA T4": 320.0,
+    "NVIDIA Tesla T4": 320.0,
+    "Tesla T4": 320.0,
 }
 
 # Measured values that are derived from other timed values rather than timed themselves

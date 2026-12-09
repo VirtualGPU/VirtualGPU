@@ -14,12 +14,13 @@ To add your GPU, see [contributing a profile](../docs/guides/contributing-a-prof
 | [`gb10-0.23.0.json`](gb10-0.23.0.json) | NVIDIA GB10 (DGX Spark) | `sm_121` | Unified (LPDDR5X) | `0.23.0` | `partial` (spill reloads carried as provisional) | Unlocked (2389.1 to 2563.5 MHz SM / 8533 MHz Mem) | `580.173.02` / `13.0` |
 | [`l4.json`](l4.json) | NVIDIA L4 | `sm_89` | Discrete (GDDR6) | `0.21.0-posthoc` | `partial` | Unlocked (Linux, 1845 to 2040 MHz SM / 6251 MHz Mem) | `580.82.07` / `13.0` |
 | [`l40s.json`](l40s.json) | NVIDIA L40S | `sm_89` | Discrete (GDDR6) | `0.21.0-posthoc` | `partial` | Locked with `nvidia-smi` on native Linux (2100 MHz SM / 9001 MHz Mem). The collector still records `locked: false` | `595.91.07` / `13.5` |
-| [`rtx3070.json`](rtx3070.json) | NVIDIA GeForce RTX 3070 | `sm_86` | Discrete (GDDR6) | `0.21.0-posthoc` | `partial` | Unlocked (WSL2, 1770 to 2025 MHz SM / 7001 to 7201 MHz Mem) | `610.88` / `13.2` |
+| [`rtx3070.json`](rtx3070.json) | NVIDIA GeForce RTX 3070 | `sm_86` | Discrete (GDDR6) | `0.21.0-posthoc` (pre-`0.24.0` fixed L2 buffers; see note) | `partial` | Unlocked (WSL2, 1770 to 2025 MHz SM / 7001 to 7201 MHz Mem) | `610.88` / `13.2` |
 | [`rtx4060-laptop.json`](rtx4060-laptop.json) | NVIDIA GeForce RTX 4060 Laptop GPU | `sm_89` | Discrete (GDDR6) | `0.21.0-posthoc` | `partial` | Unlocked (WSL2, 2250 to 2550 MHz SM / 8000 MHz Mem) | `592.82` / `13.5` |
 | [`rtx4070.json`](rtx4070.json) | NVIDIA GeForce RTX 4070 | `sm_89` | Discrete (GDDR6X) | `0.21.0-posthoc` | `partial` | Unlocked (WSL2, 2550 to 2865 MHz SM / 10251 MHz Mem) | `610.88` / `13.5` |
 | [`rtx4090.json`](rtx4090.json) | NVIDIA GeForce RTX 4090 | `sm_89` | Discrete (GDDR6X) | `0.21.0-posthoc` | `partial` | Unlocked (Windows, 2610 to 2790 MHz SM / 10501 MHz Mem) | `621.24` / `13.5` |
 | [`rtxpro5000-72gb.json`](rtxpro5000-72gb.json) | NVIDIA RTX PRO 5000 72GB Blackwell | `sm_120` | Discrete (GDDR7) | `0.21.0-posthoc` | `partial` | Unlocked (Linux, 2370 to 2640 MHz SM / 13365 to 14001 MHz Mem) | `615.78.08` / `13.5` |
 | [`rtxpro6000.json`](rtxpro6000.json) | NVIDIA RTX PRO 6000 Blackwell Server Edition | `sm_120` | Discrete (GDDR7) | `0.21.0-posthoc` | `partial` | Locked with `nvidia-smi` on native Linux (1702 to 1710 MHz SM / 12481 MHz Mem). The collector still records `locked: false` | `580.82.07` / `13.0` |
+| [`t4.json`](t4.json) | Tesla T4 | `sm_75` | Discrete (GDDR6) | `0.24.0-posthoc` | `partial` | Locked with `nvidia-smi` on native Linux (1215 MHz SM / 5000 MHz Mem). The collector still records `locked: false` | `580.82.07` / `13.0` |
 
 Only the RTX 4070, GB10, and Huawei Ascend 910B3 ([`docs/results/ascend910b3-holdout.md`](../docs/results/ascend910b3-holdout.md), passed all 4 GEMM and Attention warm/cold cohorts on `0.3.2-ascend`) profiles have passed a formal sealed holdout. The other profiles are measured but not validated yet; any other unvalidated Ascend architecture continues to carry the `unvalidated_feature` flag and `unvalidated_target_ascend` diagnostic.
 
@@ -27,6 +28,15 @@ The released GB10 holdout capture policy still uses the original
 `gb10.json` bytes. Select `profiles/gb10-0.23.0.json` explicitly for
 the 0.23.0 input. This revision carries only the provisional spill reload
 curve from 0.22.0-posthoc and has yet to receive a formal holdout result.
+
+Revision `0.24.0-posthoc` (`suite_version: "0.24.0"`) scales warm-L2
+buffers to at most `0.25x` physical L2 (`64 KiB` L2 rescan steps) on GPUs
+with `< 24 MiB` of L2 and adds `sm_75` (`16x8x8` FP16 MMA and `bar.sync`
+empty-stage overhead). [`rtx3070.json`](rtx3070.json) (`4 MiB` L2) was
+collected under `0.21.0-posthoc` with the earlier fixed `8 MiB` / `4 MiB`
+warm-L2 buffers, which exceed its L2 capacity (`l2_bw_by_bytes_in_flight`
+plateaus near the `432 GB/s` DRAM ceiling), and should be re-collected
+under `0.24.0+` when hardware is available.
 
 ## Where each field comes from
 
