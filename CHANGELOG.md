@@ -2,6 +2,10 @@
 
 ## 0.4.0
 
+### Added
+
+- PyPI Trusted Publishing with PEP 740 build attestations, `aarch64` wheel verification, and `sdist` and `twine check --strict` validation in the release workflow
+
 ### Fixed
 
 - Make pairwise 5% verdicts symmetric when swapping variants and derive canonical config IDs in autotune so tied shortlists do not depend on input order
