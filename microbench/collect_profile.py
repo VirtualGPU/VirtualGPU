@@ -20,8 +20,8 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 from virtualgpu.profile import validate_profile  # noqa: E402
 
 DEFAULT_BIN = Path(__file__).resolve().parent / "build" / "vgpu_bench"
-SUITE_VERSION = "0.21.0"
-PROFILE_REVISION = "0.21.0-posthoc"
+SUITE_VERSION = "0.24.0"
+PROFILE_REVISION = "0.24.0-posthoc"
 LONG_LAUNCH_REVISION = "0.23.0"
 # The timed modes build_profile reads, in its argument order after the dispatch raw.
 BUILD_MODES = (
@@ -350,11 +350,48 @@ def is_wsl() -> bool:
 
 
 def arch_carveout_options(major: int, minor: int, smem_per_sm: int) -> list[int]:
+    if (major, minor) == (7, 5):
+        return [32768, 65536]
     if major == 8 and minor == 9:
         return [0, 8192, 16384, 32768, 65536, 102400]
     if major == 12:
         return [0, 8192, 16384, 32768, 65536, 102400]
     return sorted({0, smem_per_sm // 4, smem_per_sm // 2, smem_per_sm})
+
+
+def arch_mma_shapes(major: int, minor: int) -> list[dict[str, Any]]:
+    if (major, minor) == (7, 5):
+        return [
+            {
+                "op_class": "mma.sync",
+                "a_dtype": "f16",
+                "b_dtype": "f16",
+                "acc_dtype": "f32",
+                "m": 16,
+                "n": 8,
+                "k": 8,
+            },
+        ]
+    return [
+        {
+            "op_class": "mma.sync",
+            "a_dtype": "f16",
+            "b_dtype": "f16",
+            "acc_dtype": "f32",
+            "m": 16,
+            "n": 8,
+            "k": 16,
+        },
+        {
+            "op_class": "mma.sync",
+            "a_dtype": "bf16",
+            "b_dtype": "bf16",
+            "acc_dtype": "f32",
+            "m": 16,
+            "n": 8,
+            "k": 16,
+        },
+    ]
 
 
 def arch_unified_l1_bytes(major: int, minor: int, smem_per_sm: int) -> int:
@@ -655,15 +692,20 @@ def build_profile(
         throttle_events=throttle_events,
     )
 
-    # Measured cp.async (from L2), smem BW (128-bit read-only), latency hierarchy, and launch overhead.
-    cp_async_mv = make_measured(
-        cp_async_raw["cp_async_bw_per_sm_gbps_samples"],
-        unit="GB/s",
-        method="cuda_ptx_cp_async_cg_16b_from_l2",
-        perturb_group="async_cp",
-        clock_range=sm_range,
-        locked=False,
-        throttle_events=throttle_events,
+    # Measured cp.async (from L2, sm_80+ only), smem BW (128-bit read-only), latency hierarchy, and launch overhead.
+    cp_async_samples = cp_async_raw["cp_async_bw_per_sm_gbps_samples"]
+    cp_async_mv = (
+        None
+        if major < 8 and not cp_async_samples
+        else make_measured(
+            cp_async_samples,
+            unit="GB/s",
+            method="cuda_ptx_cp_async_cg_16b_from_l2",
+            perturb_group="async_cp",
+            clock_range=sm_range,
+            locked=False,
+            throttle_events=throttle_events,
+        )
     )
     smem_bw_mv = make_measured(
         cp_async_raw["smem_bw_per_sm_gbps_samples"],
@@ -984,6 +1026,7 @@ def build_profile(
             }
         )
 
+    fixed_sync_method = "cuda_empty_commit_wait_bar_sync" if major >= 8 else "cuda_empty_bar_sync"
     fixed_sync_ns: list[dict[str, Any]] = []
     for pt in stage_oh_raw["fixed_sync_ns"]:
         fixed_sync_ns.append(
@@ -993,7 +1036,7 @@ def build_profile(
                 "overhead_ns": make_measured(
                     pt["overhead_ns_samples"],
                     unit="ns",
-                    method="cuda_empty_commit_wait_bar_sync",
+                    method=fixed_sync_method,
                     perturb_group=None,
                     clock_range=sm_range,
                     locked=False,
@@ -1002,14 +1045,19 @@ def build_profile(
             }
         )
 
-    min_async_rt_mv = make_measured(
-        stage_oh_raw["min_async_roundtrip_ns_samples"],
-        unit="ns",
-        method="cuda_16b_hot_l2_cp_async_d1",
-        perturb_group=None,
-        clock_range=sm_range,
-        locked=False,
-        throttle_events=throttle_events,
+    min_async_samples = stage_oh_raw["min_async_roundtrip_ns_samples"]
+    min_async_rt_mv = (
+        None
+        if major < 8 and not min_async_samples
+        else make_measured(
+            min_async_samples,
+            unit="ns",
+            method="cuda_16b_hot_l2_cp_async_d1",
+            perturb_group=None,
+            clock_range=sm_range,
+            locked=False,
+            throttle_events=throttle_events,
+        )
     )
 
     dram_closed_loop_mma: list[dict[str, Any]] = []
@@ -1563,20 +1611,31 @@ def build_profile(
         "dram_bw_write_gbps": full_write_mv,
         "dram_bw_by_active_sms": read_curve_points,
         "dram_bw_by_bytes_in_flight": dram_mlp_curve,
-        "dram_bw_by_bytes_in_flight_strided": dram_strided_mlp,
-        "dram_closed_loop": dram_closed_loop,
-        "dram_closed_loop_mma": dram_closed_loop_mma,
-        "l2_bw_read_gbps": full_l2_read_mv,
-        "l2_bw_write_gbps": full_l2_write_mv,
-        "l2_bw_by_active_sms": l2_curve_points,
     }
+    if major >= 8 or dram_strided_mlp:
+        memory_measured["dram_bw_by_bytes_in_flight_strided"] = dram_strided_mlp
+    memory_measured["dram_closed_loop"] = dram_closed_loop
+    if major >= 8 or dram_closed_loop_mma:
+        memory_measured["dram_closed_loop_mma"] = dram_closed_loop_mma
+    memory_measured.update(
+        {
+            "l2_bw_read_gbps": full_l2_read_mv,
+            "l2_bw_write_gbps": full_l2_write_mv,
+            "l2_bw_by_active_sms": l2_curve_points,
+        }
+    )
     if l2_cp_async_curve_points:
         memory_measured["l2_bw_by_active_sms_cp_async"] = l2_cp_async_curve_points
     memory_measured.update(
         {
             "l2_bw_by_bytes_in_flight": l2_mlp_curve,
             "l2_closed_loop": l2_closed_loop,
-            "l2_merge_by_sharing": l2_merge_by_sharing,
+        }
+    )
+    if major >= 8 or l2_merge_by_sharing:
+        memory_measured["l2_merge_by_sharing"] = l2_merge_by_sharing
+    memory_measured.update(
+        {
             "l2_effective_capacity_bytes": l2_eff_mv,
             "smem_bw_per_sm_gbps": smem_bw_mv,
             "dram_latency_ns": dram_lat_mv,
@@ -1663,26 +1722,7 @@ def build_profile(
                 "tcgen05_tmem": major == 10,
                 "cluster": major in (9, 10),
             },
-            "mma_shapes": [
-                {
-                    "op_class": "mma.sync",
-                    "a_dtype": "f16",
-                    "b_dtype": "f16",
-                    "acc_dtype": "f32",
-                    "m": 16,
-                    "n": 8,
-                    "k": 16,
-                },
-                {
-                    "op_class": "mma.sync",
-                    "a_dtype": "bf16",
-                    "b_dtype": "bf16",
-                    "acc_dtype": "f32",
-                    "m": 16,
-                    "n": 8,
-                    "k": 16,
-                },
-            ],
+            "mma_shapes": arch_mma_shapes(major, minor),
         },
         "measured": {
             "memory": memory_measured,

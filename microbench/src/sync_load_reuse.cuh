@@ -71,11 +71,7 @@ __device__ __forceinline__ void stage_loop(const uint4* base_a, const uint4* bas
     for (int m = 0; m < kMmaIters; ++m) {
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(c[j][0]), "+f"(c[j][1]), "+f"(c[j][2]), "+f"(c[j][3])
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        ptx_mma_f16_f32(c[j][0], c[j][1], c[j][2], c[j][3], a0, a1, a2, a3, b0, b1);
       }
     }
   }

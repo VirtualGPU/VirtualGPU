@@ -46,7 +46,7 @@ Required means the profile ships at 1.0 and has a sealed holdout. Profile only m
 | Ampere `sm_86` | A10G | Required | To do |
 | Ampere `sm_86` | RTX 3090 | Profile only | To do |
 | Ampere `sm_86` | RTX 3070 | Profile only | Profile |
-| Turing `sm_75` | T4 | Profile only | To do |
+| Turing `sm_75` | T4 | Profile only | Profile |
 | Ada `sm_89` | RTX 4070 | Required | Validated (dev GPU) |
 | Ada `sm_89` | RTX 4090 | Required | Profile |
 | Ada `sm_89` | L4 | Required | Profile |

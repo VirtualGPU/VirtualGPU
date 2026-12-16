@@ -37,6 +37,7 @@ Common `--arch` values:
 
 | Architecture | Example GPUs | `--arch` |
 |---|---|---|
+| Turing | T4 | `sm_75` |
 | Ampere | A100, A800, RTX 3090 | `sm_80` / `sm_86` |
 | Ada | L40S, L20, RTX 4090, RTX 4070 | `sm_89` |
 | Hopper | H100, H800, H200, H20 | `sm_90` |

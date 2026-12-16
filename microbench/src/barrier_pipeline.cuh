@@ -36,10 +36,10 @@ __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __
       size_t off = static_cast<size_t>(v) * (NUM_WARPS * 32) + tid;
       uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem + off));
       const void* gptr = src + ((base + off) & buf_mask);
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gptr) : "memory");
+      ptx_cp_async_cg_16(saddr, gptr);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    ptx_cp_async_commit();
+    ptx_cp_async_wait_group<0>();
     if constexpr (B >= 1) asm volatile("bar.sync 0;\n" ::: "memory");
 
     #pragma unroll
@@ -63,26 +63,10 @@ __global__ void barrier_pipeline_kernel(const uint4* __restrict__ src, float* __
     }
 
     for (int m = 0; m < mma_iters; ++m) {
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c00), "+f"(c01), "+f"(c02), "+f"(c03)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c10), "+f"(c11), "+f"(c12), "+f"(c13)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c20), "+f"(c21), "+f"(c22), "+f"(c23)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-      asm volatile(
-          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-          : "+f"(c30), "+f"(c31), "+f"(c32), "+f"(c33)
-          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      ptx_mma_f16_f32(c00, c01, c02, c03, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c10, c11, c12, c13, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c20, c21, c22, c23, a0, a1, a2, a3, b0, b1);
+      ptx_mma_f16_f32(c30, c31, c32, c33, a0, a1, a2, a3, b0, b1);
     }
 
     #pragma unroll
