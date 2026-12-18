@@ -35,6 +35,8 @@ A kernel like a matrix multiply (GEMM) or attention has settings that change its
 
 VirtualGPU tries to rule out most candidates on a CPU first, so only a few need to run on the GPU.
 
+The same idea is where the project is going: a scorer for kernel search and AI agents that write kernels. They produce far more candidates than anyone can time on a GPU. VirtualGPU can rank them on a CPU, with the same answer every run and a reason for each verdict. Today it covers Triton GEMM and attention on the GPUs listed below. The [roadmap](ROADMAP.md) has the steps to any Triton kernel and to data center GPUs.
+
 We test this honestly: the pass rules are written down first, and the real GPU timings stay sealed until every prediction is archived. Each round is scored on how well the predicted order matches the real one (Kendall tau-b), how much slower the best of the top 5 picks is than the true fastest (top-5 regret), and how often the GPU agrees when VirtualGPU says one config is faster. It is compared against a roofline model and a learned NeuSight-style predictor.
 
 In the latest round, [v0.3](docs/results/v0.3.md), the GPU agreed with 88% to 97% of VirtualGPU's "A is faster than B" calls, against 57% to 76% for the baselines. The best of its top 5 picks was within 1% of the true fastest config in every case group. GB10 passed. The RTX 4070 failed one of its four checks: on attention with a cold cache it beat the learned baseline's ranking by 0.026, short of the required 0.05. So the formal result is GB10 Pass, RTX 4070 Fail. Earlier rounds are in [v0.2](docs/results/v0.2.md), [Phase 1](docs/results/phase1.md) and [Phase 2](docs/results/phase2.md).
