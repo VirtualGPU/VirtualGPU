@@ -4,6 +4,7 @@
 
 ### Added
 
+- Detect Hopper TMA loads and stores, WGMMA and waits, warp specialization, register reallocation, persistent tile loops and deferred epilogues in Triton AOT output. KernelIR records these mechanisms and marks affected kernels unsupported.
 - NVIDIA Tesla T4 (`sm_75`) profile and Turing microbenchmark support (`16x8x8` FP16 MMA, synchronous loop barriers and small-L2 working-set sizing, suite `0.24.0`)
 - PyPI Trusted Publishing with PEP 740 build attestations, `aarch64` wheel verification, and `sdist` and `twine check --strict` validation in the release workflow
 - Analytic prefilter warnings for GEMM config menus (default on, `--no-prefilter` to disable): closed-form capacity estimates against the profile's `specs` limits add `prefilter_*` tags to each entry's `diagnostics` (`prefilter_smem_floor_over_limit` when the single-stage estimate `(BM+BN)·BK·elem_bytes` exceeds `max_shared_mem_per_block_bytes`, `prefilter_smem_stage_clamp_risk`, `prefilter_register_spill_risk`). The estimate is not a lower bound (a kernel that transforms an operand before `tl.dot` can compile to less shared memory), so the prefilter never skips compilation or marks a config `unsupported`; the warned count lands in `provenance.prefilter`

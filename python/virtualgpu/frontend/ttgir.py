@@ -57,6 +57,7 @@ class TtgirSummary:
     loop_ptx_st_shared_bytes: int = 0
     loop_ptx_ld_shared_bytes: int = 0
     loop_ptx_ldmatrix_bytes: int = 0
+    features: list[str] = field(default_factory=list)
 
 
 _DTYPE_BITS: dict[str, int] = {
@@ -137,10 +138,17 @@ def dtype_bits(dtype: str) -> int:
     raise ValueError(f"Unknown dtype: {dtype!r}")
 
 
-def _extract_loop_bodies(ttgir: str) -> list[str]:
-    """Return text inside each top-level scf.for loop body in tt.func."""
+@dataclass(frozen=True)
+class _Loop:
+    header: str
+    body: str
+    following: str
+
+
+def _extract_loops(ttgir: str) -> list[_Loop]:
+    """Keep the bounds and following operation of each outermost scf.for."""
     lines = ttgir.splitlines()
-    bodies: list[str] = []
+    loops: list[_Loop] = []
     i = 0
     n = len(lines)
     while i < n:
@@ -160,15 +168,16 @@ def _extract_loop_bodies(ttgir: str) -> list[str]:
                         break
                 body_lines.append(cur)
                 i += 1
-            bodies.append("\n".join(body_lines))
+            following = lines[i + 1].strip() if i + 1 < n else ""
+            loops.append(_Loop(line, "\n".join(body_lines), following))
         i += 1
-    return bodies
+    return loops
 
 
 def _extract_loop_body(ttgir: str) -> str:
     """Return the text inside the primary scf.for loop, or empty string if none."""
-    bodies = _extract_loop_bodies(ttgir)
-    return bodies[0] if bodies else ""
+    loops = _extract_loops(ttgir)
+    return loops[0].body if loops else ""
 
 
 def _count_ptx_loop_scalar_ops(ptx_loop: str) -> tuple[int, int, int]:
@@ -578,6 +587,48 @@ def _extract_all_dots(
     return dots, override_diag
 
 
+def _hopper_features(ttgir: str, ptx: str, loops: list[_Loop]) -> list[str]:
+    """Read emitted operations, including waits lowered only in PTX."""
+    # Debug paths and source comments can contain instruction names.
+    ptx = re.sub(r'//.*|"[^"\n]*"', "", ptx)
+    ttgir = re.sub(r'//.*|"[^"\n]*"', "", ttgir)
+    features = []
+    if re.search(r"\bttng\.warp_group_dot\b", ttgir) or _RE_PTX_WGMMA.search(ptx):
+        features.append("wgmma")
+    if "ttng.warp_group_dot_wait" in ttgir or "wgmma.wait_group." in ptx:
+        features.append("wgmma_wait")
+    if "ttng.async_tma_copy_global_to_local" in ttgir or re.search(
+        r"\bcp\.async\.bulk\.tensor\.\d+d\.shared::(?:cta|cluster)\.global\b", ptx
+    ):
+        features.append("tma_load")
+    store = "ttng.async_tma_copy_local_to_global"
+    if store in ttgir or re.search(r"\bcp\.async\.bulk\.tensor\.\d+d\.global\.shared\b", ptx):
+        features.append("tma_store")
+    if "ttg.warp_specialize" in ttgir:
+        features.append("warp_specialization")
+    if re.search(r"\bsetmaxnreg\.(?:inc|dec)\.", ptx):
+        features.append("setmaxnreg")
+
+    # Match the PID-seeded tile loop in each partition, including consumers
+    # outside the first loop seen by the scalar evaluator.
+    pids = set(re.findall(r"(%\w+) = tt\.get_program_id\b", ttgir))
+    for loop in loops:
+        bounds = re.search(r"scf\.for %\w+ = (%\w+) to ", loop.header)
+        if not bounds or bounds[1] not in pids:
+            continue
+        if "tt.store " not in loop.body and store not in loop.body:
+            continue
+        features.append("persistent_kernel")
+        # A read wait before reuse protects the previous tile. A drain
+        # after the loop allows this tile's store to cross the backedge.
+        wait = "ttng.async_tma_store_wait"
+        _, issued, tail = loop.body.rpartition(store)
+        if issued and wait not in tail and loop.following.startswith(wait):
+            features.append("epilogue_overlap")
+        break
+    return features
+
+
 def parse_ttgir_summary(
     ttgir: str,
     ptx: str,
@@ -586,7 +637,13 @@ def parse_ttgir_summary(
 ) -> TtgirSummary:
     """Parse post-pipelining TTGIR and PTX into a structured summary."""
     diagnostics: list[str] = []
-    unsupported: list[str] = []
+    loops = _extract_loops(ttgir)
+    target = re.search(r"^\s*\.target\s+(\w+)", ptx, re.MULTILINE)
+    hopper = target[1] in ("sm_90", "sm_90a") if target else 'ttg.target = "cuda:90"' in ttgir
+    features = _hopper_features(ttgir, ptx, loops) if hopper else []
+    unsupported = list(
+        dict.fromkeys("tma" if f in ("tma_load", "tma_store") else f for f in features)
+    )
 
     m_warps = _RE_NUM_WARPS.search(ttgir)
     num_warps = int(m_warps.group(1)) if m_warps else 4
@@ -612,9 +669,8 @@ def parse_ttgir_summary(
     else:
         async_copy = "none"
 
-    loop_bodies = _extract_loop_bodies(ttgir)
-    loop_body = loop_bodies[0] if loop_bodies else ""
-    num_top_level_loops = len(loop_bodies)
+    loop_body = loops[0].body if loops else ""
+    num_top_level_loops = len(loops)
 
     # Extract materialized multi-buffer depth from 3D SMEM memdesc allocations
     # (excluding 1-element i64 mbarrier arrays).
@@ -708,6 +764,7 @@ def parse_ttgir_summary(
         smem_load_bytes_per_iter=smem_load_bytes,
         loop_barriers=loop_barriers,
         diagnostics=diagnostics,
+        features=features,
         unsupported_features=unsupported,
         store_transfer_width_bytes=store_transfer_width_bytes,
         mma_dots=mma_dots,

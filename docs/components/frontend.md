@@ -28,12 +28,13 @@ Output conforms directly to `KernelIR` v0.1 in `kernel-ir.md`:
 | `KernelIR` Section | Frontend Mapping |
 |---|---|
 | `metadata` | `kernel_name`, `target_arch`, `frontend = "triton"`, `config`, `triton_version`, `ptxas_version` |
-| `launch` | `grid`, `cluster_shape`, `num_warps`, `warp_groups` (1 `unified` group for standard kernels; split `producer`/`consumer` groups when warp-specialized), `dynamic_smem_bytes` |
+| `launch` | `grid`, `cluster_shape`, `num_warps`, `warp_groups` (one `unified` group, including a placeholder for rejected Hopper kernels), `dynamic_smem_bytes` |
 | `resources` | `source = "ptxas"`, `registers_per_thread`, `static_smem_bytes`, `stack_frame_bytes`, `spill_stores_bytes`, `spill_loads_bytes`, `spill_scope` (`none` \| `prologue_epilogue` \| `inner_loop_confirmed` \| `inner_loop_assumed`), `barriers`, and `spill_loop_count` when a loop-scoped spill is shared by more than one top-level loop (causal attention) |
 | `tensors` | `id`, `dtype`, `element_bits`, `shape`, `strides`, `base_addr`, `cache_policy` (`ca`/`cg`/`cs`/`cv` from TTGIR load/store cache modifiers) |
 | `body` | `outer_loop` (`trip_count_mode`: `uniform` \| `per_cta`, unifying standard `=1` and persistent `>1`); `prologue` / `pipeline_loop` (post-pipelining `num_stages`, `prefetch_distance`, `async_copy`: `none` \| `cp_async` \| `tma`, `ops` with `op_id`, `kind`, `warp_group_id`, `stage_offset`, `bytes_per_cta`, `transfer_width_bytes`, `tile_mnk`, `inst_mnk`, `op_class`, dtypes) / `epilogue` (with `overlaps_next_tile`) |
 | `access_map` | Default `strided_2d_per_outer_tile` entries `[tile_coord_0, tile_coord_1, base_byte_offset, rows, row_bytes, row_stride_bytes, inner_step_byte_stride, is_masked]` evaluated per `(cta_id, outer_iter)` with boundary masks clamped into effective `rows`/`row_bytes`; degrades to `explicit_blocks` for irregular access |
 | `diagnostics` | Soft confidence-lowering flags where simulation still runs (e.g., `ptxas_only_spill`, `unpipelined_fallback`) |
+| `features` | Optional [Hopper mechanisms](hopper-frontend.md) observed in TTGIR or PTX |
 | `unsupported_features` | Hard-stop flags causing the simulator to return `unsupported` rather than guess (e.g., `atomic_work_stealing`, `cluster_smem`, `data_dependent_address`) |
 
 GEMM extraction on NVIDIA and Ascend models row-major operands with unit column stride. Each row may have padding. For example, an FP16 A matrix with 32 columns and strides `(48, 1)` advances 96 bytes per row. The access map and tensor metadata use the same leading stride, and each virtual tensor starts beyond the preceding tensor's physical span. Transposed, overlapping, reversed and broadcast layouts are reported as unsupported.
@@ -68,11 +69,11 @@ The AOT cache follows Triton's JIT dependency key, including called JIT helpers.
 - **Trade-off**: Handles arbitrary integer swizzle logic cleanly. If an address slice depends on a runtime memory load (e.g., MoE routing or paged KV indices), evaluation stops on that operand and emits `data_dependent_address` in `unsupported_features` instead of guessing.
 
 ### D4. Persistent Kernel and Warp Specialization Recognition
-- **Decision**: Detect persistent kernels structurally in TTGIR: an outer `scf.for` loop whose bounds/step depend on `tt.get_program_id` / `tt.get_num_programs` (or a `NUM_SMS` constant) and whose body wraps both tile-coordinate computation, an inner reduction `scf.for`, and an output tile store. Detect warp specialization from explicit TTGIR warp-partition ops (e.g., `ttg.warp_specialize` / producer-consumer barrier pairs) and record the producer/consumer warp split.
-- **Alternatives**:
-  1. *Assume 1-CTA-1-tile everywhere*: Rejected (fails on persistent GEMM and multi-tile kernels).
-  2. *Require user annotations*: Rejected as primary mechanism because it breaks drop-in autotuning (optional hints may be supported as a fallback).
-- **Trade-off**: Covers standard static-strided persistent loops cleanly; dynamic atomic work-stealing loops cannot be statically resolved and emit `atomic_work_stealing` in `unsupported_features`.
+On Hopper the frontend detects program-ID tile loops with an output store and
+explicit TTGIR warp partitions. It reports both as unsupported. See
+[Hopper detection](hopper-frontend.md) for the observed patterns and limits.
+The scalar evaluator also reports nested loops through the existing
+`persistent_kernel_unmodeled` diagnostic.
 
 ### D5. Register Spill Extraction and Attribution
 - **Decision**: Parse `ptxas --verbose` for `registers`, `smem`, `stack frame`, `spill stores` (bytes), and `spill loads` (bytes). When spills are non-zero, scan the emitted PTX (public ISA) for `ld.local`/`st.local` placement relative to the inner loop:

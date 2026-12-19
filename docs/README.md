@@ -17,6 +17,7 @@ How each part works today. When the code changes, the doc for that part changes 
 | Doc | Part |
 | --- | --- |
 | [components/frontend.md](components/frontend.md) | Triton frontend, GEMM and fused attention |
+| [components/hopper-frontend.md](components/hopper-frontend.md) | Hopper AOT evidence, KernelIR feature flags and model limits |
 | [components/kernel-ir.md](components/kernel-ir.md) | `KernelIR` format and the L2 reuse model |
 | [components/model-core.md](components/model-core.md) | Event-driven performance model and perturbation draws |
 | [components/profiles.md](components/profiles.md) | GPU profile format and the microbenchmark suite |
