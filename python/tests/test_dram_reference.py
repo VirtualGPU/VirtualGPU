@@ -276,7 +276,9 @@ def test_collector_uses_reference_receipts_only_for_opted_in_profiles(tmp_path, 
         collect_profile, "build_profile", lambda *args: json.loads(GB10.read_text())
     )
     monkeypatch.setattr(
-        collect_profile, "run_bench_with_clock_polling", lambda *args, **kw: ({}, [])
+        collect_profile,
+        "run_bench_with_clock_polling",
+        lambda *args, **kw: ({"major": 12, "minor": 1}, []),
     )
     monkeypatch.setattr("microbench.profile_launch.attach_all", lambda *args: None)
     monkeypatch.setattr(dram_reference, "require_lock", lambda: None)

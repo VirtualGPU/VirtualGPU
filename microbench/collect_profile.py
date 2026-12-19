@@ -19,6 +19,11 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from virtualgpu.profile import validate_profile  # noqa: E402
 
+try:
+    import long_launch
+except ImportError:  # imported as microbench.collect_profile
+    from microbench import long_launch
+
 DEFAULT_BIN = Path(__file__).resolve().parent / "build" / "vgpu_bench"
 SUITE_VERSION = "0.24.0"
 PROFILE_REVISION = "0.24.0-posthoc"
@@ -538,6 +543,7 @@ def build_profile(
     major = int(query["major"])
     minor = int(query["minor"])
     arch = f"sm_{major}{minor}"
+    skipped = long_launch.not_applicable(major, minor)
     sm_count = int(query["sm_count"])
     max_warps_per_sm = int(query["max_warps_per_sm"])
     l2_size = int(query["l2_size_bytes"])
@@ -1612,10 +1618,10 @@ def build_profile(
         "dram_bw_by_active_sms": read_curve_points,
         "dram_bw_by_bytes_in_flight": dram_mlp_curve,
     }
-    if major >= 8 or dram_strided_mlp:
+    if "strided-mlp" not in skipped or dram_strided_mlp:
         memory_measured["dram_bw_by_bytes_in_flight_strided"] = dram_strided_mlp
     memory_measured["dram_closed_loop"] = dram_closed_loop
-    if major >= 8 or dram_closed_loop_mma:
+    if "closed-loop-mma" not in skipped or dram_closed_loop_mma:
         memory_measured["dram_closed_loop_mma"] = dram_closed_loop_mma
     memory_measured.update(
         {
@@ -1632,7 +1638,7 @@ def build_profile(
             "l2_closed_loop": l2_closed_loop,
         }
     )
-    if major >= 8 or l2_merge_by_sharing:
+    if "l2-merge" not in skipped or l2_merge_by_sharing:
         memory_measured["l2_merge_by_sharing"] = l2_merge_by_sharing
     memory_measured.update(
         {
@@ -1878,14 +1884,16 @@ def long_launch_profile(
             if carried is None
             else f"{run_dir}: {carried} failed rule 3; give --carry-from PROFILE"
         )
-    missing = [mode for mode in BUILD_MODES if mode not in state["modes"]]
+    manifest = (run_dir / "freeze-manifest.json").read_bytes()
+    manifest_data = json.loads(manifest)
+    manifest_digest = hashlib.sha256(manifest).hexdigest()
+    # Modes the pilot found not to apply on the captured device (long_launch.MIN_CAPABILITY).
+    skipped = manifest_data.get("not_applicable", {})
+    missing = [mode for mode in BUILD_MODES if mode not in state["modes"] and mode not in skipped]
     if missing:
         raise SystemExit(
             f"{run_dir}: no long-launch capture of {missing}; a profile mixes no protocols"
         )
-    manifest = (run_dir / "freeze-manifest.json").read_bytes()
-    manifest_data = json.loads(manifest)
-    manifest_digest = hashlib.sha256(manifest).hexdigest()
     if "dram_reference" in manifest_data:
         dram_reference.require_lock()
         if (
@@ -1896,6 +1904,11 @@ def long_launch_profile(
             raise ValueError("DRAM references require the frozen CUDA binary and GB10 device")
     merged = {m: json.loads((run_dir / f"merged-{m}.json").read_text()) for m in state["modes"]}
     query, _ = run_bench_with_clock_polling(binary, "query", device, poll_interval_s=0.05)
+    if skipped != long_launch.not_applicable(query["major"], query["minor"]):
+        raise SystemExit(
+            f"{run_dir}: the capture skipped {sorted(skipped)}, which does not match the modes "
+            f"that do not apply on sm_{query['major']}{query['minor']}"
+        )
     dispatch, _ = run_bench_with_clock_polling(binary, "cta-dispatch", device, ["--repeats", "5"])
     probes = [
         clock
@@ -1907,8 +1920,9 @@ def long_launch_profile(
     # limit, memory clock and throttle state from the reading after each mode's process.
     gpu = [r["gpu"] for rnd in state["rounds"] for r in rnd["results"].values() if r.get("gpu")]
     smi_samples = [{**g, "sm_clock_mhz": None} for g in gpu] + [{"sm_clock_mhz": c} for c in probes]
+    raws = {**{m: profile_launch.empty_raw(m) for m in skipped}, **merged}
     profile = build_profile(
-        query, merged["dram-bw"], dispatch, *[merged[m] for m in BUILD_MODES[1:]], smi_samples
+        query, raws["dram-bw"], dispatch, *[raws[m] for m in BUILD_MODES[1:]], smi_samples
     )
     record = carry_over(profile, carried, carry_from) if carried else None
     profile_launch.attach_all(profile, {m: raw for m, raw in merged.items() if m != carried})
@@ -1934,6 +1948,7 @@ def long_launch_profile(
         "rule_three": state["rule_three"],
         "l2_knee_fallback_rounds": knee_fallback_rounds,
         **({"carried_over": [record]} if record else {}),
+        **({"not_applicable": profile_launch.not_captured(skipped)} if skipped else {}),
     }
     dram_reference.attach(profile, run_dir, manifest_data, manifest_digest, state)
     validate_profile(profile)

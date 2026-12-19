@@ -236,6 +236,26 @@ DESIGN_FIELDS = {
     },
 }
 
+# Modes whose timed kernel needs a newer GPU than some the suite runs on: mode -> (lowest
+# compute capability, reason). Below it `vgpu_bench` prints the mode's point list empty, so
+# the mode is not captured and its profile fields are left out. Every other mode applies on
+# every device; an empty pilot or capture of a mode that applies stays an error.
+CP_ASYNC = "its timed kernel copies global memory with cp.async, which needs sm_80"
+MIN_CAPABILITY = {
+    "strided-mlp": ((8, 0), f"{CP_ASYNC} (strided_mlp_cp_async_kernel)"),
+    "l2-merge": ((8, 0), f"{CP_ASYNC} (l2_merge_cp_async_kernel)"),
+    "closed-loop-mma": ((8, 0), f"{CP_ASYNC} (closed_loop_mma_kernel)"),
+}
+
+
+def not_applicable(major, minor):
+    """The modes that do not apply on a device of compute capability major.minor, with why."""
+    return {
+        mode: reason
+        for mode, (lowest, reason) in MIN_CAPABILITY.items()
+        if (int(major), int(minor)) < lowest
+    }
+
 
 def points(node, path=()):
     """Yield (path, point) for every timed point in document order."""
