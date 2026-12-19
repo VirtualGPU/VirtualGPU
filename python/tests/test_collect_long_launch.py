@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from microbench import collect_profile as cp
 
 
@@ -14,6 +16,7 @@ class LongLaunchProfileTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name)
         (path / "capture-state.json").write_text(json.dumps(state))
+        (path / "freeze-manifest.json").write_text(json.dumps({"modes": {}}))
         return path
 
     def test_refuses_a_capture_that_did_not_pass(self):
@@ -27,6 +30,86 @@ class LongLaunchProfileTests(unittest.TestCase):
             cp.long_launch_profile(Path("vgpu_bench"), 0, path)
         self.assertIn("'dram-bw'", str(ctx.exception))
         self.assertNotIn("'mma'", str(ctx.exception))
+
+
+def assemble(tmp_path, monkeypatch, capability, skipped, modes=None):
+    """long_launch_profile on a fake device of `capability` for a passed capture whose
+    manifest records `skipped` as not applicable; returns the profile and the raws
+    build_profile and attach_all received."""
+    from microbench import dram_reference, profile_launch
+
+    modes = [m for m in cp.BUILD_MODES if m not in skipped] if modes is None else modes
+    state = {"status": "passed", "modes": modes, "rounds": [], "rule_three": {}}
+    (tmp_path / "capture-state.json").write_text(json.dumps(state))
+    manifest = {"modes": {}, "not_applicable": skipped}
+    (tmp_path / "freeze-manifest.json").write_text(json.dumps(manifest))
+    for mode in modes:
+        (tmp_path / f"merged-{mode}.json").write_text(json.dumps({"mode": mode}))
+    major, minor = capability
+    seen = {}
+
+    def bench(_binary, mode, *_args, **_kwargs):
+        return ({"major": major, "minor": minor} if mode == "query" else {}), []
+
+    def build(_query, dram, _dispatch, *rest):
+        seen["built"] = dict(zip(cp.BUILD_MODES, [dram, *rest[:-1]], strict=True))
+        return {
+            "identity": {"arch": f"sm_{major}{minor}"},
+            "specs": {"l2_size_bytes": 1},
+            "measured": {"memory": {"l2_effective_capacity_bytes": {}}},
+            "provenance": {},
+        }
+
+    monkeypatch.setattr(cp, "run_bench_with_clock_polling", bench)
+    monkeypatch.setattr(cp, "build_profile", build)
+    monkeypatch.setattr(cp, "near_capacity_knee", lambda *_: 0)
+    monkeypatch.setattr(cp, "validate_profile", lambda _: None)
+    monkeypatch.setattr(dram_reference, "attach", lambda *_: None)
+    monkeypatch.setattr(
+        profile_launch, "attach_all", lambda _, merged: seen.setdefault("attached", list(merged))
+    )
+    return cp.long_launch_profile(Path("vgpu_bench"), 0, tmp_path), seen
+
+
+def test_assembler_leaves_out_the_modes_that_do_not_apply_on_sm75(tmp_path, monkeypatch):
+    from microbench import long_launch
+    from scripts.check_profiles import not_applicable_errors
+
+    skipped = long_launch.not_applicable(7, 5)
+    profile, seen = assemble(tmp_path, monkeypatch, (7, 5), skipped)
+    assert seen["built"]["strided-mlp"] == {"dram_bw_by_bytes_in_flight_strided": []}
+    assert seen["built"]["l2-merge"] == {"l2_merge_by_sharing": []}
+    assert seen["built"]["closed-loop-mma"] == {"dram_closed_loop_mma": []}
+    assert seen["built"]["mma"] == {"mode": "mma"}
+    assert not set(skipped) & set(seen["attached"])
+    records = profile["provenance"]["capture_protocol"]["not_applicable"]
+    assert [(r["mode"], r["fields"]) for r in records] == [
+        ("strided-mlp", ["memory.dram_bw_by_bytes_in_flight_strided"]),
+        ("l2-merge", ["memory.l2_merge_by_sharing"]),
+        ("closed-loop-mma", ["memory.dram_closed_loop_mma"]),
+    ]
+    assert all(r["reason"] == skipped[r["mode"]] for r in records)
+    assert not_applicable_errors(profile) == []
+
+
+def test_assembler_records_nothing_on_sm89(tmp_path, monkeypatch):
+    profile, seen = assemble(tmp_path, monkeypatch, (8, 9), {})
+    assert "not_applicable" not in profile["provenance"]["capture_protocol"]
+    assert seen["attached"] == list(cp.BUILD_MODES)
+
+
+def test_assembler_requires_every_mode_that_applies(tmp_path, monkeypatch):
+    # Skipping the cp.async modes by hand, without the pilot's record, mixes protocols.
+    modes = [m for m in cp.BUILD_MODES if m != "l2-merge"]
+    with pytest.raises(SystemExit, match=r"no long-launch capture of \['l2-merge'\]"):
+        assemble(tmp_path, monkeypatch, (7, 5), {}, modes)
+
+
+def test_assembler_refuses_a_skip_record_of_another_device(tmp_path, monkeypatch):
+    from microbench import long_launch
+
+    with pytest.raises(SystemExit, match="do not apply on sm_89"):
+        assemble(tmp_path, monkeypatch, (8, 9), long_launch.not_applicable(7, 5))
 
 
 def test_near_capacity_knee_covers_each_rounds_knee_and_flags_a_covered_bracket():

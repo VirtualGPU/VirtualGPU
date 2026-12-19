@@ -5,7 +5,9 @@
     python microbench/long_capture.py reduce RUN_DIR            # merged raws for build_profile
 
 `pilot` writes each mode's schedule and freeze record and a manifest that binds
-them, the binary and the protocol before any timed capture. `capture` runs the
+them, the binary and the protocol before any timed capture; modes that do not apply
+on the device (long_launch.MIN_CAPABILITY) are not frozen, and the manifest names
+them with the reason under `not_applicable`. `capture` runs the
 rounds: each round passes the gates once (thermal; host on GPUs that share memory
 with the CPU; desktop under WSL), then runs every mode that still lacks valid
 rounds as its own process under its frozen schedule with the SM clock probe. A
@@ -207,6 +209,9 @@ def capture(run_dir, manifest, state, run, gates, telemetry=dict):
     (host_quiet.run_traced), `gates()` passes the round gates or raises, `telemetry()`
     reads the GPU's driver, power limit, clocks and throttle state after each process."""
     device, l2_bytes = manifest["device"]["name"], manifest["device"]["l2_size_bytes"]
+    skipped = [m for m in state["modes"] if m in manifest.get("not_applicable", {})]
+    if skipped:
+        raise ValueError(f"{skipped} do not apply on {device}; they are not captured")
     resumed = True
     while True:
         action = next_action(state)
@@ -382,6 +387,8 @@ def pilot(binary, run_dir, modes, *, dram_references=False):
     if dram_references:
         dram_reference.require_lock()
     device = query(binary)
+    skipped = long_launch.not_applicable(device["major"], device["minor"])
+    modes = [mode for mode in modes if mode not in skipped]
     options = (
         {"dram_reference": dram_reference.freeze_options(device, modes)} if dram_references else {}
     )
@@ -404,12 +411,16 @@ def pilot(binary, run_dir, modes, *, dram_references=False):
         {
             "binary": str(binary),
             "binary_sha256": sha256(Path(binary).read_bytes()),
-            "device": {k: device[k] for k in ("name", "integrated", "l2_size_bytes", "sm_count")},
+            "device": {
+                k: device[k]
+                for k in ("name", "major", "minor", "integrated", "l2_size_bytes", "sm_count")
+            },
             "rounds": ROUNDS,
             "extra_rounds": EXTRA_ROUNDS,
             "samples": SAMPLES,
             "warmup": WARMUP,
             "modes": entries,
+            "not_applicable": skipped,
             **options,
         },
     )

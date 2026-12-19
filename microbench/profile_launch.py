@@ -168,6 +168,24 @@ FLAG = {
 WIDEN = {"low_in_flight_unstable", "bistable_band"}
 
 
+def not_captured(skipped):
+    """`capture_protocol.not_applicable` for the modes `skipped` (mode -> reason) that do not
+    apply on the device: each mode, why, and the profile fields it would have measured."""
+    return [
+        {
+            "mode": mode,
+            "reason": reason,
+            "fields": sorted({f"{s}.{f}" for (m, _), (s, f) in PROFILE_PATH.items() if m == mode}),
+        }
+        for mode, reason in skipped.items()
+    ]
+
+
+def empty_raw(mode):
+    """The output of a mode that does not apply: each of its point lists empty."""
+    return {raw: [] for m, raw in PROFILE_PATH if m == mode}
+
+
 def metric(mode, key):
     if key == "gbps_samples":
         return "bw_gbps"

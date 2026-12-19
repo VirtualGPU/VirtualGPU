@@ -6,8 +6,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from microbench import long_capture as lc
-from microbench import long_launch
+from microbench import long_launch, profile_launch
 
 
 def test_l2_capacity_sweep_near_capacity_exempts_only_gb10_rule_three():
@@ -297,3 +299,71 @@ class LongCaptureTests(unittest.TestCase):
         self.assertEqual(lc.rule_three("l2", [base, moved], "test", l2)["points"], 3)
         judged = lc.rule_three("l2", [base, moved], "NVIDIA GB10", l2)
         self.assertEqual((judged["points"], judged["failing"]), (2, 0))
+
+
+SM75 = {"name": "Tesla T4", "major": 7, "minor": 5, "integrated": False}
+SM89 = {"name": "NVIDIA GeForce RTX 4070", "major": 8, "minor": 9, "integrated": False}
+CP_ASYNC_MODES = ["strided-mlp", "l2-merge", "closed-loop-mma"]
+
+
+def fake_pilot(tmp_path, monkeypatch, device):
+    """Run `pilot` against a fake binary on `device` whose cp.async modes print their point
+    lists empty, as vgpu_bench does below sm_80. Returns the modes it ran."""
+    binary = tmp_path / "vgpu_bench"
+    binary.write_bytes(b"bench")
+    ran = []
+
+    def run_traced(cmd):
+        mode = cmd[cmd.index("--mode") + 1]
+        ran.append(mode)
+        if mode == "mma-chain":
+            return {"stdout": json.dumps(chain_raw([[1.3e6] * 3] * 3))}
+        return {"stdout": json.dumps({"samples": 3, **profile_launch.empty_raw(mode)})}
+
+    monkeypatch.setattr(lc, "query", lambda _: {**device, "l2_size_bytes": 1, "sm_count": 40})
+    monkeypatch.setattr(lc.host_quiet, "run_traced", run_traced)
+    lc.pilot(binary, tmp_path / "run", ["mma-chain", *CP_ASYNC_MODES])
+    return ran
+
+
+def test_pilot_skips_modes_that_do_not_apply_and_records_why(tmp_path, monkeypatch):
+    assert fake_pilot(tmp_path, monkeypatch, SM75) == ["mma-chain"]
+    manifest = json.loads((tmp_path / "run" / "freeze-manifest.json").read_text())
+    assert list(manifest["modes"]) == ["mma-chain"]
+    assert sorted(manifest["not_applicable"]) == sorted(CP_ASYNC_MODES)
+    assert all("cp.async" in reason for reason in manifest["not_applicable"].values())
+    assert (manifest["device"]["major"], manifest["device"]["minor"]) == (7, 5)
+    assert not (tmp_path / "run" / "strided-mlp.schedule").exists()
+
+
+def test_pilot_keeps_an_empty_mode_fatal_where_it_applies(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="strided-mlp: no timed points in the pilot output"):
+        fake_pilot(tmp_path, monkeypatch, SM89)
+
+
+@pytest.mark.parametrize("device", [SM75, SM89])
+def test_capture_runs_the_frozen_modes_on_either_device(tmp_path, monkeypatch, device):
+    for mode in ("a", "b"):
+        fields = lc.long_launch.DESIGN_FIELDS["mma-chain"]
+        monkeypatch.setitem(lc.long_launch.DESIGN_FIELDS, mode, fields)
+    fx = Fixture(tmp_path, {})
+    fx.manifest["device"].update(device)
+    fx.manifest["not_applicable"] = long_launch.not_applicable(device["major"], device["minor"])
+    state = capture(fx)
+    assert (state["status"], fx.calls) == ("passed", ["a", "b"] * 5)
+
+
+def test_capture_refuses_a_mode_that_does_not_apply(tmp_path):
+    fx = Fixture(tmp_path, {})
+    fx.manifest["device"].update(SM75)
+    fx.manifest["not_applicable"] = long_launch.not_applicable(7, 5)
+    with pytest.raises(ValueError, match="'l2-merge'.* do not apply on Tesla T4"):
+        capture(fx, {"modes": ["a", "l2-merge"], "rounds": []})
+    assert fx.calls == []
+
+
+def test_mode_applicability_follows_compute_capability():
+    assert sorted(long_launch.not_applicable(7, 5)) == sorted(CP_ASYNC_MODES)
+    for major, minor in ((8, 0), (8, 9), (12, 1)):
+        assert long_launch.not_applicable(major, minor) == {}
+    assert set(long_launch.MIN_CAPABILITY) <= set(lc.MODES)

@@ -14,7 +14,13 @@ from microbench.collect_profile import (
     arch_unified_l1_bytes,
     build_profile,
 )
-from scripts.check_profiles import SANITY_CHECK_ALLOWLIST, check, launch_errors, sanity_errors
+from scripts.check_profiles import (
+    SANITY_CHECK_ALLOWLIST,
+    check,
+    launch_errors,
+    not_applicable_errors,
+    sanity_errors,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_PROFILE = REPO_ROOT / "schemas" / "examples" / "profile_example.json"
@@ -155,6 +161,33 @@ def test_long_launch_check_skips_every_value_of_a_derived_field() -> None:
     }
     assert profile["measured"]["compute"]["serial_stage_overhead_ns"][0]["intercept_ns"]
     assert not any("serial_stage_overhead_ns" in e for e in launch_errors(profile))
+
+
+def test_long_launch_profile_names_the_modes_that_do_not_apply_on_its_arch() -> None:
+    from microbench import long_launch, profile_launch
+
+    protocol = {
+        "minimum_launch_ns": 1e6,
+        "freeze_manifest_sha256": "0" * 64,
+        "rounds": [],
+        "rule_three": {},
+    }
+    t4 = load_profile(REPO_ROOT / "profiles" / "t4.json")
+    t4["provenance"]["capture_protocol"] = copy.deepcopy(protocol)
+    assert any("expected" in e for e in not_applicable_errors(t4))  # no record on sm_75
+    record = profile_launch.not_captured(long_launch.not_applicable(7, 5))
+    t4["provenance"]["capture_protocol"]["not_applicable"] = record
+    assert not_applicable_errors(t4) == []
+    t4["measured"]["memory"]["l2_merge_by_sharing"] = []
+    assert not_applicable_errors(t4) == [
+        "measured.memory.l2_merge_by_sharing: its mode l2-merge does not apply on this architecture"
+    ]
+
+    gb10 = load_profile(REPO_ROOT / "profiles" / "gb10.json")
+    gb10["provenance"]["capture_protocol"] = copy.deepcopy(protocol)
+    assert not_applicable_errors(gb10) == []
+    gb10["provenance"]["capture_protocol"]["not_applicable"] = record
+    assert any("expected []" in e for e in not_applicable_errors(gb10))
 
 
 def test_sanity_rejects_mma_drop_with_more_warps() -> None:

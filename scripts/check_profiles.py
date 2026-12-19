@@ -99,6 +99,27 @@ def launch_errors(profile: dict[str, Any]) -> list[str]:
     return errors
 
 
+def not_applicable_errors(profile: dict[str, Any]) -> list[str]:
+    """A long-launch profile names exactly the modes that do not apply on its architecture
+    (microbench/long_launch.py, MIN_CAPABILITY), with their reasons and fields, and has none
+    of those fields."""
+    sys.path.insert(0, str(ROOT / "microbench"))
+    import long_launch
+    from profile_launch import not_captured
+
+    digits = profile["identity"]["arch"].removeprefix("sm_")
+    expected = not_captured(long_launch.not_applicable(int(digits[:-1]), int(digits[-1])))
+    recorded = profile["provenance"]["capture_protocol"].get("not_applicable", [])
+    if recorded != expected:
+        return [f"capture_protocol.not_applicable is {recorded}, expected {expected}"]
+    fields = [(r["mode"], *f.split(".")) for r in recorded for f in r["fields"]]
+    return [
+        f"measured.{section}.{name}: its mode {mode} does not apply on this architecture"
+        for mode, section, name in fields
+        if name in profile["measured"].get(section, {})
+    ]
+
+
 def carried_errors(profile: dict[str, Any]) -> list[str]:
     """Provisional values (long-launch-capture.md, section 6): each is in a field that
     `capture_protocol.carried_over` names, with its mode and source, that mode failed rule 3
@@ -306,6 +327,7 @@ def check(path: Path | str, *, skip_sanity: bool = False) -> tuple[list[str], st
         errors.extend(
             launch[:20] + ([f"{len(launch) - 20} more launch errors"] if len(launch) > 20 else [])
         )
+        errors.extend(not_applicable_errors(profile))
 
     if not skip_sanity:
         errors.extend(sanity_errors(profile))
