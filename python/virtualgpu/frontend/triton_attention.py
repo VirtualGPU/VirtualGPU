@@ -659,12 +659,13 @@ def _assemble_attention_kernel_ir(
                 "ops": pipeline_ops,
             },
             "epilogue": {
-                "overlaps_next_tile": False,
+                "overlaps_next_tile": "epilogue_overlap" in summary.features,
                 "ops": epilogue_ops,
             },
         },
         "access_map": access_map,
         "diagnostics": diagnostics,
+        **({"features": summary.features} if summary.features else {}),
         "unsupported_features": unsupported_features,
     }
 

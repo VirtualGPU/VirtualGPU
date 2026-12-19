@@ -4,6 +4,7 @@
 
 ### Added
 
+- Detect Hopper TMA loads and stores, WGMMA and waits, warp specialization, register reallocation, persistent tile loops and deferred epilogues in Triton AOT output. KernelIR records these mechanisms and marks affected kernels unsupported.
 - NVIDIA Tesla T4 (`sm_75`) profile and Turing microbenchmark support (`16x8x8` FP16 MMA, synchronous loop barriers and small-L2 working-set sizing, suite `0.24.0`)
 - PyPI Trusted Publishing with PEP 740 build attestations, `aarch64` wheel verification, and `sdist` and `twine check --strict` validation in the release workflow
 

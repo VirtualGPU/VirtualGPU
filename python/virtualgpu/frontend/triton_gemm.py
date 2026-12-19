@@ -33,7 +33,7 @@ from virtualgpu.frontend.gemm_layout import (
 from virtualgpu.frontend.scalar_eval import evaluate_ttgir_cta_offsets
 from virtualgpu.frontend.ttgir import dtype_bits, parse_ttgir_summary
 
-KERNEL_IR_CACHE_VERSION = "6"
+KERNEL_IR_CACHE_VERSION = "7"
 _IR_MEMORY_CACHE: dict[str, tuple[dict[str, Any], str]] = {}
 
 
@@ -466,12 +466,13 @@ def _assemble_gemm_kernel_ir(
                 "ops": pipeline_ops,
             },
             "epilogue": {
-                "overlaps_next_tile": False,
+                "overlaps_next_tile": "epilogue_overlap" in summary.features,
                 "ops": epilogue_ops,
             },
         },
         "access_map": access_map,
         "diagnostics": diagnostics,
+        **({"features": summary.features} if summary.features else {}),
         "unsupported_features": unsupported_features,
     }
 

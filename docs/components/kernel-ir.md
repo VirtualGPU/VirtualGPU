@@ -160,6 +160,8 @@ Terminology note: `cta` refers to a thread block (NVIDIA), workgroup (AMD), or b
   },
   // Soft warnings: model still runs, but the model core lowers confidence / widens uncertainty.
   "diagnostics": [],                     // e.g., ["assembler_only_spill", "unpipelined_fallback"]
+  // Optional evidence from compiled code. Omitted when empty.
+  "features": [],                        // e.g., ["wgmma", "wgmma_wait", "tma_load"]
   // Hard blockers: model cannot represent these; the model core returns status="unsupported" with reasons.
   "unsupported_features": []             // e.g., ["atomic_work_stealing", "distributed_smem", "data_dependent_address"]
 }

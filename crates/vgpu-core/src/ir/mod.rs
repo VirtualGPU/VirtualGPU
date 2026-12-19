@@ -17,6 +17,8 @@ pub struct KernelIR {
     pub body: KernelBody,
     pub access_map: BTreeMap<String, AccessEntry>,
     pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
     pub unsupported_features: Vec<String>,
 }
 

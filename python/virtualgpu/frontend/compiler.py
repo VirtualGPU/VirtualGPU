@@ -230,7 +230,7 @@ def find_bundled_ptxas(arch_num: int) -> tuple[str, str]:
     import triton
 
     bin_dir = os.path.join(os.path.dirname(triton.__file__), "backends", "nvidia", "bin")
-    candidates = ("ptxas-blackwell", "ptxas") if arch_num >= 100 else ("ptxas",)
+    candidates = ("ptxas-blackwell", "ptxas") if arch_num >= 90 else ("ptxas",)
     for name in candidates:
         path = os.path.join(bin_dir, name)
         if os.path.isfile(path):

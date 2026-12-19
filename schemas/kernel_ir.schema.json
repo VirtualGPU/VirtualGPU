@@ -400,6 +400,14 @@
         "minLength": 1
       }
     },
+    "features": {
+      "type": "array",
+      "description": "Mechanisms detected in compiled code. Informational only. Unsupported mechanisms must also have a blocker in unsupported_features.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "unsupported_features": {
       "type": "array",
       "description": "Hard blockers: model core returns status=unsupported with these reasons.",
