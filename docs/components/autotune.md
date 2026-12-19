@@ -104,9 +104,24 @@ Both online and offline modes produce the same structured, JSON-serializable `Au
 | `status` | `"ok"` \| `"unsupported"` (if no candidate config could be modeled) |
 | `best_config` | Top-ranked `triton.Config` (and serialized dict) by `nominal_latency_ns` |
 | `shortlist` | Ordered list of `top_k` candidate config IDs recommended for real-hardware verification, plus human-readable advice string (e.g., `"Verify top 5 candidates on hardware; 3 configs are indistinguishable from #1 within 5%."`) |
-| `ranking` | Per-config entries sorted by `(nominal_latency_ns, config_id)` with canonical content-derived `config_id` tie-breaking (unsupported configs last, sorted by `config_id`): `config_id`, `config`, `status` (`ok` \| `unsupported`), `reason` (if unsupported), `nominal_latency_ns`, `draws` (`{"0": ..., "1": ..., ...}`), `primary_bottleneck` (dominant resource from `bound_fraction` and its share), `bound_fraction`, `occupancy` (`ctas_per_sm`, `limiter`, `waves`, `tail_efficiency`), `resources` (`registers_per_thread`, `static_smem_bytes`, `spill_stores_bytes`, `spill_loads_bytes`), `flags`, `diagnostics`, `unsupported_features` |
-| `indistinguishable_pairs` | Pairs `(config_a, config_b)` where `_core.pair_verdict(draws_a, draws_b) == "indistinguishable"` (computed across all pairs in `shortlist` and between `#1` and every `ok` config, so users see the full tie band around the winner) |
-| `provenance` | `profile_revision`, `profile_sha256`, `target_arch`, `l2_state`, `draws`, `seed`, `virtualgpu_version`, `core_version`, `triton_version`, `assembler`, `assembler_version`, `artifact_hash_version`, `kernel_source_sha256`, `timestamp_utc` |
+| `ranking` | Per-config entries sorted by `(nominal_latency_ns, config_id)` with canonical content-derived `config_id` tie-breaking (unsupported configs last, sorted by `config_id`): `config_id`, `config`, `status` (`ok` \| `unsupported`), `reason` (if unsupported), `nominal_latency_ns`, `draws` (`{"0": ..., "1": ..., ...}`), `tier_draws` (tiered mode: the draw count the entry's record carries), `primary_bottleneck` (dominant resource from `bound_fraction` and its share), `bound_fraction`, `occupancy` (`ctas_per_sm`, `limiter`, `waves`, `tail_efficiency`), `resources` (`registers_per_thread`, `static_smem_bytes`, `spill_stores_bytes`, `spill_loads_bytes`), `flags`, `diagnostics` (including `prefilter_*` warnings), `unsupported_features` |
+| `indistinguishable_pairs` | Pairs `(config_a, config_b)` where `_core.pair_verdict(draws_a, draws_b) == "indistinguishable"` (computed across all pairs in `shortlist` and between `#1` and every `ok` config with the same draw count, so users see the full tie band around the winner) |
+| `provenance` | `profile_revision`, `profile_sha256`, `target_arch`, `l2_state`, `draws`, `seed`, `virtualgpu_version`, `core_version`, `triton_version`, `assembler`, `assembler_version`, `artifact_hash_version`, `kernel_source_sha256`, `prefilter` (`enabled`, `warned`), `tiered` (`enabled`, `tiers`, `pruned_not_compared`), `hardware_bench`, `timestamp_utc` |
+
+### Analytic prefilter (default on, `--no-prefilter` to disable)
+
+Before AOT compilation the menu is checked with closed-form capacity math (`classify_gemm_configs` in `autotune.py`), using the profile's `specs` limits. The prefilter only warns: every config is still compiled and simulated, and the warnings are appended to the entry's `diagnostics`:
+
+- `prefilter_smem_floor_over_limit`: the single-stage estimate `(BM+BN)*BK*elem_bytes` exceeds `max_shared_mem_per_block_bytes`. This is the size of one stage when both operands reach `tl.dot` unchanged, but it is not a lower bound: a kernel that transforms an operand first (for example `a = a * 0.5`) can compile to half of it. The core's occupancy check decides on the compiled size;
+- `prefilter_smem_stage_clamp_risk`: the single-stage estimate fits but the requested-stage buffers exceed the limit, so the pipeliner may clamp stages (`frontend.md`);
+- `prefilter_register_spill_risk`: the fp32 accumulators alone (`BM*BN/(num_warps*32)`) exceed `max_registers_per_thread` (spills, never a compile failure);
+- `prefilter_incomplete` / `prefilter_dtype_unknown`: missing tile/warp keys or an unknown dtype, so the estimates were skipped.
+
+`provenance.prefilter.warned` counts configs with at least one warning.
+
+### Tiered prediction (opt-in, `--tiered` / `tiered=True`)
+
+For menus large enough to prune (more than `max(2*top_k, 8)` compiled configs, `draws > 0`), draws are rationed across successive-halving tiers instead of running every config at full draws: all configs are first ranked on nominal values (draw 0), the top 25% are promoted to 8 draws, and the final `max(top_k, 5%)` survivors are predicted at the caller's full draw count. The perturbation worlds depend on (profile, draws, seed) and never on the configs, so configs within one tier share them, and the shortlist carries full-draws records. Draw i of an 8-draw tier is not draw i of the full run, so pairwise verdicts only compare entries with the same draw count: configs pruned before the final tier are not compared with #1, and their number is stated in the advice and in `provenance.tiered.pruned_not_compared`. Pruned entries keep their last tier's record, annotated with `tier_draws`; `provenance.tiered` logs the tier plan. Small menus collapse into a single full-draws pass identical to the untiered path.
 
 ## 5. Caching, Reproducibility, and Fallback Policy
 

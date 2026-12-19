@@ -346,6 +346,290 @@ def test_online_pruner_shortlists_and_falls_back_loudly_on_total_failure(tmp_pat
         strict_pruner(_TEST_CONFIGS, nargs)
 
 
+def test_autotune_offline_tiered_matches_full_and_records_tiers(tmp_path: Path) -> None:
+    """Tiered mode engages on a 12-config menu and agrees with the full run."""
+
+    class _CoreWithBatch(_DeterministicCore):
+        @staticmethod
+        def predict_batch(
+            ir_jsons: list[str],
+            profile_json: str,
+            *,
+            l2_state: str = "cold",
+            draws: int = 32,
+            seed: int = 17,
+        ) -> list[dict[str, Any]]:
+            return [
+                _DeterministicCore.predict(
+                    js, profile_json, l2_state=l2_state, draws=draws, seed=seed
+                )
+                for js in ir_jsons
+            ]
+
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8},
+            num_warps=4,
+            num_stages=3,
+        )
+        for bm in (64, 128, 256)
+        for bn in (32, 64, 128, 256)
+    ]
+    common = dict(
+        shape=(1024, 1024, 512),
+        profile=PROFILE_EXAMPLE_PATH,
+        l2_state="cold",
+        draws=8,
+        seed=17,
+        top_k=2,
+        cache_dir=tmp_path / "cache",
+        core_module=_CoreWithBatch,
+    )
+    full = autotune_offline(_autotuned_gemm, configs=configs, **common)
+    tiered = autotune_offline(_autotuned_gemm, configs=configs, tiered=True, **common)
+
+    # Tiering engaged: 12 configs > max(2*top_k, 8), and the tier plan is logged.
+    assert tiered.provenance["tiered"]["enabled"] is True
+    assert len(tiered.provenance["tiered"]["tiers"]) >= 2
+    assert not full.provenance["tiered"]["enabled"]
+    # Same menu, same verdicts, same shortlist as the full-draws run.
+    assert tiered.status == "ok"
+    assert len(tiered.ranking) == len(full.ranking) == 12
+    assert tiered.shortlist == full.shortlist
+    assert tiered.best_config_id == full.best_config_id
+    # Every tiered entry records which tier's draws it carries.
+    assert all("tier_draws" in entry for entry in tiered.ranking)
+    # The full-draws final tier covers the whole shortlist.
+    full_draw_entries = [e for e in tiered.ranking if e.get("tier_draws") == 8]
+    assert {e["config_id"] for e in full_draw_entries} >= set(tiered.shortlist)
+
+
+def test_autotune_offline_prefilter_warns_and_still_compiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A config over the single-stage estimate is compiled and only warned about."""
+    import sys
+
+    autotune_mod = sys.modules["virtualgpu.autotune"]
+    compiled: list[str] = []
+
+    real_extract = autotune_mod.extract_gemm_kernel_ir_batch
+
+    def recording_extract(fn: Any, *, configs: list[dict[str, int]], **kwargs: Any) -> list[Any]:
+        for flat in configs:
+            bm = flat.get("BLOCK_SIZE_M", flat.get("BLOCK_M"))
+            bn = flat.get("BLOCK_SIZE_N", flat.get("BLOCK_N"))
+            bk = flat.get("BLOCK_SIZE_K", flat.get("BLOCK_K"))
+            compiled.append(f"m{bm}n{bn}k{bk}")
+        return real_extract(fn, configs=configs, **kwargs)
+
+    monkeypatch.setattr(autotune_mod, "extract_gemm_kernel_ir_batch", recording_extract)
+
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk, "GROUP_SIZE_M": 8},
+            num_warps=4,
+            num_stages=1,
+        )
+        for bm, bn, bk in ((64, 64, 32), (128, 128, 32), (256, 256, 128))
+    ]
+    report = autotune_offline(
+        _autotuned_gemm,
+        configs=configs,
+        shape=(1024, 1024, 512),
+        profile=PROFILE_EXAMPLE_PATH,
+        draws=8,
+        top_k=2,
+        cache_dir=tmp_path / "cache",
+        core_module=_DeterministicCore,
+    )
+    # The 256x256x128 config's single-stage estimate (131072 B) exceeds the
+    # 101376 B per-block limit. It is still compiled; the occupancy check on
+    # the compiled size decides, and the prefilter only adds a diagnostic.
+    assert compiled == ["m64n64k32", "m128n128k32", "m256n256k128"]
+    tail = report.ranking[-1]
+    assert tail["status"] == "unsupported"
+    assert tail["reason"] == "TooMuchSharedMemory"
+    assert "prefilter_smem_floor_over_limit" in tail["diagnostics"]
+    assert report.provenance["prefilter"] == {"enabled": True, "warned": 1}
+
+    report_off = autotune_offline(
+        _autotuned_gemm,
+        configs=configs,
+        shape=(1024, 1024, 512),
+        profile=PROFILE_EXAMPLE_PATH,
+        draws=8,
+        top_k=2,
+        cache_dir=tmp_path / "cache-off",
+        core_module=_DeterministicCore,
+        prefilter=False,
+    )
+    tail_off = report_off.ranking[-1]
+    assert tail_off["status"] == "unsupported"
+    assert tail_off["reason"] == "TooMuchSharedMemory"
+    assert not any(d.startswith("prefilter_") for d in tail_off["diagnostics"])
+    assert report_off.provenance["prefilter"] == {"enabled": False, "warned": 0}
+
+
+@triton.jit
+def _scaled_a_gemm(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    pid_m = pid // num_pid_n
+    pid_n = pid % num_pid_n
+
+    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+
+    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
+        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
+        a = a * 0.5
+        acc = tl.dot(a, b, acc)
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        b_ptrs += BLOCK_SIZE_K * stride_bk
+    c = acc.to(tl.float16)
+
+    offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+    tl.store(c_ptrs, c, mask=(offs_cm[:, None] < M) & (offs_cn[None, :] < N))
+
+
+def test_autotune_offline_prefilter_keeps_transformed_operand_config(tmp_path: Path) -> None:
+    """The single-stage estimate is not a lower bound once an operand is transformed.
+
+    With ``a = a * 0.5`` before ``tl.dot``, BM=BN=256, BK=128 in fp16 compiles to
+    half of the 131072 B estimate, which fits the RTX 4070's 101376 B per-block
+    limit. The default prefilter must still compile, simulate and rank it.
+    """
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk},
+            num_warps=8,
+            num_stages=1,
+        )
+        for bm, bn, bk in ((128, 128, 32), (256, 256, 128))
+    ]
+    report = autotune_offline(
+        _scaled_a_gemm,
+        configs=configs,
+        shape=(1024, 1024, 512),
+        profile="rtx4070",
+        draws=0,
+        top_k=2,
+        cache_dir=tmp_path / "cache",
+    )
+    big = next(e for e in report.ranking if e["config"]["BLOCK_SIZE_M"] == 256)
+    assert big["resources"]["static_smem_bytes"] < (256 + 256) * 128 * 2
+    assert big["status"] == "ok"
+    assert "prefilter_smem_floor_over_limit" in big["diagnostics"]
+
+
+class _StrictBatchCore(_DeterministicCore):
+    """Batch stub whose pair_verdict rejects mismatched draw counts like the real core."""
+
+    @staticmethod
+    def predict_batch(
+        ir_jsons: list[str],
+        profile_json: str,
+        *,
+        l2_state: str = "cold",
+        draws: int = 32,
+        seed: int = 17,
+    ) -> list[dict[str, Any]]:
+        return [
+            _DeterministicCore.predict(js, profile_json, l2_state=l2_state, draws=draws, seed=seed)
+            for js in ir_jsons
+        ]
+
+    @staticmethod
+    def pair_verdict(a: list[float], b: list[float]) -> str:
+        if len(a) != len(b):
+            raise ValueError("both variants need the same draws")
+        return _DeterministicCore.pair_verdict(a, b)
+
+
+_TIERED_MENU = [
+    triton.Config(
+        {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8},
+        num_warps=4,
+        num_stages=3,
+    )
+    for bm in (64, 128, 256)
+    for bn in (32, 64, 128, 256)
+]
+
+
+def _assert_pruned_configs_not_compared(report: AutotuneReport, draws: int) -> None:
+    pruned = [
+        e["config_id"] for e in report.ranking if e["status"] == "ok" and e["tier_draws"] != draws
+    ]
+    assert pruned
+    assert report.provenance["tiered"]["pruned_not_compared"] == len(pruned)
+    assert f"{len(pruned)} config(s) pruned" in report.advice
+    paired = {cid for pair in report.indistinguishable_pairs for cid in pair}
+    assert paired.isdisjoint(pruned)
+
+
+def test_autotune_offline_tiered_compares_only_equal_draw_counts(tmp_path: Path) -> None:
+    """draws=32 leaves entries with 0, 9 and 33 draw values; only equal lengths are paired."""
+    report = autotune_offline(
+        _autotuned_gemm,
+        configs=_TIERED_MENU,
+        shape=(1024, 1024, 512),
+        profile=PROFILE_EXAMPLE_PATH,
+        draws=32,
+        seed=17,
+        top_k=2,
+        tiered=True,
+        cache_dir=tmp_path / "cache",
+        core_module=_StrictBatchCore,
+    )
+    assert report.status == "ok"
+    assert {e["tier_draws"] for e in report.ranking if e["status"] == "ok"} == {0, 8, 32}
+    _assert_pruned_configs_not_compared(report, draws=32)
+
+
+def test_autotune_offline_tiered_real_core(tmp_path: Path) -> None:
+    """The reported crash: tiered mode with the real core's pair_verdict."""
+    report = autotune_offline(
+        _autotuned_gemm,
+        configs=_TIERED_MENU,
+        shape=(1024, 1024, 512),
+        profile="rtx4070",
+        draws=32,
+        seed=17,
+        top_k=2,
+        tiered=True,
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.status == "ok"
+    _assert_pruned_configs_not_compared(report, draws=32)
+    full_draws = {e["config_id"] for e in report.ranking if e.get("tier_draws") == 32}
+    assert set(report.shortlist) <= full_draws
+
+
 def test_virtualgpu_autotune_decorator_env_switch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
