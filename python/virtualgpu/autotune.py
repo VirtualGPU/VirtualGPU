@@ -185,22 +185,19 @@ class AutotuneReport:
 
 
 # ---------------------------------------------------------------------------
-# Analytic prefilter: closed-form capacity classification for GEMM menus.
+# Analytic prefilter: closed-form capacity warnings for GEMM menus.
 #
-# Runs before AOT compilation. A config whose *single-stage* pipeline buffers
-# exceed the per-block shared-memory maximum cannot compile at any stage count
-# (the pipeliner never emits less than one stage buffer), so compiling it is
-# wasted work: today it compiles fine and is rejected later by the core's
-# occupancy check (``TooMuchSharedMemory``). Those configs are reported as not
-# feasible and skip compilation entirely. A config whose *requested-stage*
-# buffers exceed the limit but whose single-stage floor fits is kept with a
-# ``smem_stage_clamp_risk`` warning: the compiler may silently clamp the stage
-# count (see ``docs/components/frontend.md``), so the outcome is uncertain and
-# the config must still be compiled and simulated. Accumulator register
-# pressure causes spills, never a compile failure, so it only warns.
-# The classifier is deliberately conservative: it only reports
-# ``feasible=False`` when failure is guaranteed regardless of compiler
-# behavior.
+# Runs before AOT compilation and only warns; it never skips a compile or
+# marks a config unsupported. ``(BM+BN)*BK*elem_bytes`` is the size of one
+# pipeline stage when both operands reach ``tl.dot`` unchanged, but it is not
+# a lower bound in general: a kernel that transforms an operand first (e.g.
+# ``a = a * 0.5``) can compile to half that shared memory. Configs whose
+# single-stage estimate exceeds the per-block limit are therefore compiled and
+# simulated like any other, and carry ``prefilter_smem_floor_over_limit`` in
+# their diagnostics; the core's occupancy check decides on the compiled size.
+# Requested-stage buffers over the limit (the pipeliner may clamp stages, see
+# ``docs/components/frontend.md``) and accumulator register pressure (spills,
+# never a compile failure) are warned about the same way.
 
 DTYPE_ELEM_BYTES: dict[str, int] = {
     "f16": 2,
@@ -270,12 +267,10 @@ def _first(cfg: Mapping[str, Any], *names: str) -> int | None:
 
 @dataclass(frozen=True)
 class ConfigVerdict:
-    """Classification of one menu config by the analytic prefilter."""
+    """Warnings the analytic prefilter attaches to one menu config."""
 
     config_id: str
     config: Mapping[str, Any]
-    feasible: bool
-    reason: str | None
     warnings: tuple[str, ...]
 
 
@@ -317,22 +312,13 @@ def classify_gemm_config(
         and elem_bytes is not None
         and max_smem is not None
     ):
-        floor = min_pipeline_smem_bytes(bm, bn, bk, elem_bytes)
-        if floor > max_smem:
-            return ConfigVerdict(
-                config_id=config_id,
-                config=config,
-                feasible=False,
-                reason=(
-                    f"smem_overflow: single-stage pipeline buffers need {floor} B, "
-                    f"limit is {max_smem} B"
-                ),
-                warnings=tuple(warnings),
-            )
-        if num_stages is not None:
-            requested = pipeline_smem_bytes(bm, bn, bk, elem_bytes, num_stages)
-            if requested > max_smem:
-                warnings.append("smem_stage_clamp_risk")
+        if min_pipeline_smem_bytes(bm, bn, bk, elem_bytes) > max_smem:
+            warnings.append("prefilter_smem_floor_over_limit")
+        elif (
+            num_stages is not None
+            and pipeline_smem_bytes(bm, bn, bk, elem_bytes, num_stages) > max_smem
+        ):
+            warnings.append("prefilter_smem_stage_clamp_risk")
 
     if (
         bm is not None
@@ -341,15 +327,9 @@ def classify_gemm_config(
         and max_regs is not None
         and accumulator_regs_per_thread(bm, bn, num_warps, warp_size) > max_regs
     ):
-        warnings.append("register_spill_risk")
+        warnings.append("prefilter_register_spill_risk")
 
-    return ConfigVerdict(
-        config_id=config_id,
-        config=config,
-        feasible=True,
-        reason=None,
-        warnings=tuple(warnings),
-    )
+    return ConfigVerdict(config_id=config_id, config=config, warnings=tuple(warnings))
 
 
 def classify_gemm_configs(
@@ -406,11 +386,12 @@ def _run_tiered_predictions(
     tail between tiers by nominal latency. Pruned configs keep their last
     tier's record (annotated with ``tier_draws``); survivors of the final tier
     are predicted at the caller's full ``draws`` so shortlist verdicts carry
-    the same uncertainty machinery as a full run. The 32 worlds themselves are
-    shared: they depend only on (profile, draws, seed), never on the configs,
-    so pruned-at-tier-2 and never-tier-2 configs still live in the same
-    universe. Menus too small to prune meaningfully collapse into a single
-    full-draws pass identical to the untiered path.
+    the same uncertainty machinery as a full run. The worlds depend on
+    (profile, draws, seed) and never on the configs, so configs within one
+    tier share them; draw i of an 8-draw tier is not draw i of the full run,
+    so records from different tiers are not comparable. Menus too small to
+    prune meaningfully collapse into a single full-draws pass identical to the
+    untiered path.
 
     Returns records aligned with ``ready_items`` plus a tier log for
     provenance.
@@ -547,51 +528,23 @@ def _rank_configs(
 
     config_objects: dict[str, Any] = {cid: orig_cfg for cid, orig_cfg in zip(cids, configs)}
 
-    ok_entries: list[dict[str, Any]] = []
-    bad_entries: list[dict[str, Any]] = []
-    toolchain_sample: dict[str, Any] = {}
-
-    # Analytic prefilter: skip configs whose capacity math guarantees failure.
-    # They would compile fine and only be rejected at predict time by the
-    # occupancy check, so the end state is identical while the compile cost
-    # is saved. Risky-but-feasible configs stay in the menu, annotated.
-    prefilter_rejected: dict[int, Any] = {}
+    # Analytic prefilter: warnings only. Every config is still compiled and
+    # simulated; the warnings land in the entry's diagnostics.
     prefilter_warn_map: dict[str, tuple[str, ...]] = {}
-    compile_cids: list[str] = cids
-    compile_flats: list[dict[str, int]] = flat_configs
     if prefilter:
         verdicts = classify_gemm_configs(
             list(zip(cids, flat_configs)),
             specs=profile_data.get("specs", {}),
             elem_bytes=dtype_elem_bytes(dtype),
         )
-        compile_cids = []
-        compile_flats = []
-        for idx, (cid, flat_cfg, verdict) in enumerate(zip(cids, flat_configs, verdicts)):
-            if verdict.feasible:
-                if verdict.warnings:
-                    prefilter_warn_map[cid] = verdict.warnings
-                compile_cids.append(cid)
-                compile_flats.append(flat_cfg)
-            else:
-                prefilter_rejected[idx] = verdict
-        for idx, verdict in prefilter_rejected.items():
-            bad_entries.append(
-                {
-                    "config_id": cids[idx],
-                    "config": flat_configs[idx],
-                    "status": "unsupported",
-                    "reason": f"prefilter: {verdict.reason}",
-                    "prefilter_warnings": list(verdict.warnings),
-                }
-            )
+        prefilter_warn_map = {v.config_id: v.warnings for v in verdicts if v.warnings}
 
     extracted_batch = extract_gemm_kernel_ir_batch(
         fn,
         M=M,
         N=N,
         K=K,
-        configs=compile_flats,
+        configs=flat_configs,
         target_arch=target_arch,
         dtype=dtype,
         call_args=call_args,
@@ -599,8 +552,12 @@ def _rank_configs(
         use_cache=use_cache,
     )
 
+    ok_entries: list[dict[str, Any]] = []
+    bad_entries: list[dict[str, Any]] = []
+    toolchain_sample: dict[str, Any] = {}
+
     ready_items: list[tuple[str, dict[str, int], dict[str, Any], str]] = []
-    for cid, flat_cfg, item in zip(compile_cids, compile_flats, extracted_batch):
+    for cid, flat_cfg, item in zip(cids, flat_configs, extracted_batch):
         if isinstance(item, Exception):
             bad_entries.append(
                 {
@@ -679,7 +636,7 @@ def _rank_configs(
                     "status": "unsupported",
                     "reason": pred.get("reason", "unsupported"),
                     "resources": ir["resources"],
-                    "diagnostics": ir["diagnostics"],
+                    "diagnostics": [*ir["diagnostics"], *prefilter_warn_map.get(cid, ())],
                     "unsupported_features": ir["unsupported_features"],
                 }
             )
@@ -701,15 +658,16 @@ def _rank_configs(
             },
             "resources": ir["resources"],
             "flags": diag.get("flags", []),
-            "diagnostics": diag.get("diagnostics", ir["diagnostics"]),
+            "diagnostics": [
+                *diag.get("diagnostics", ir["diagnostics"]),
+                *prefilter_warn_map.get(cid, ()),
+            ],
             "unsupported_features": ir["unsupported_features"],
         }
         if "draws" in pred:
             entry["draws"] = pred["draws"]
         if "tier_draws" in pred:
             entry["tier_draws"] = pred["tier_draws"]
-        if cid in prefilter_warn_map:
-            entry["prefilter_warnings"] = list(prefilter_warn_map[cid])
         ok_entries.append(entry)
 
     ok_entries.sort(key=lambda e: (e["nominal_latency_ns"], e["config_id"]))
@@ -721,8 +679,14 @@ def _rank_configs(
     best_id = shortlist[0] if shortlist else None
     best_cfg = config_objects[best_id] if best_id is not None else None
 
+    # Configs pruned before the final tier carry fewer draws (or none). Draw i
+    # of a run depends on the run's draw count, so records of different
+    # lengths come from different worlds and are never compared.
+    pruned_not_compared = sum(1 for e in ok_entries if e.get("tier_draws", draws) != draws)
+
     # Compute pairwise indistinguishable pairs via core.pair_verdict across
-    # shortlist pairs and between #1 and every remaining ok config.
+    # shortlist pairs and between #1 and every remaining ok config with the
+    # same draw count.
     indistinguishable: list[tuple[str, str]] = []
     if draws > 0 and len(ok_entries) >= 2 and hasattr(core_module, "pair_verdict"):
         checked: set[tuple[str, str]] = set()
@@ -735,6 +699,8 @@ def _rank_configs(
         for ea, eb in candidate_pairs:
             key = (ea["config_id"], eb["config_id"])
             if key in checked or "draws" not in ea or "draws" not in eb:
+                continue
+            if len(ea["draws"]) != len(eb["draws"]):
                 continue
             checked.add(key)
             verdict = core_module.pair_verdict(
@@ -760,6 +726,11 @@ def _rank_configs(
             f"Recommend verifying the top {len(shortlist)} shortlisted config(s) on real hardware "
             f"({tied_with_best} other config(s) are indistinguishable from #1 within 5%)."
         )
+    if pruned_not_compared:
+        advice += (
+            f" {pruned_not_compared} config(s) pruned before the full-draws tier "
+            f"were not compared with #1."
+        )
 
     from virtualgpu import __version__ as vgpu_version
 
@@ -783,10 +754,13 @@ def _rank_configs(
         "hardware_bench": hw_bench_params,
         "prefilter": {
             "enabled": bool(prefilter),
-            "skipped": len(prefilter_rejected),
             "warned": len(prefilter_warn_map),
         },
-        "tiered": {"enabled": tier_log is not None, "tiers": tier_log or []},
+        "tiered": {
+            "enabled": tier_log is not None,
+            "tiers": tier_log or [],
+            "pruned_not_compared": pruned_not_compared,
+        },
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -828,8 +802,9 @@ def autotune_offline(
     public `fn` and `configs` attributes) or a raw `@triton.jit` function plus
     an explicit `configs` sequence.
 
-    With ``prefilter`` (default on), configs whose capacity math guarantees a
-    compile failure are skipped before AOT compilation. With ``tiered``
+    With ``prefilter`` (default on), configs whose closed-form capacity
+    estimates exceed the profile's limits get ``prefilter_*`` diagnostics;
+    they are still compiled and ranked. With ``tiered``
     (default off), draws are rationed across successive-halving tiers: all
     configs are ranked on nominal values first, and only survivors are
     promoted to the full draw count.

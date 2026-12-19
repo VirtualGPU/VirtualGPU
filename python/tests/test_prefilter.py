@@ -46,33 +46,27 @@ def test_accumulator_regs() -> None:
     assert accumulator_regs_per_thread(256, 256, 4) == 512.0
 
 
-def test_feasible_config_has_no_warnings() -> None:
+def test_config_within_limits_has_no_warnings() -> None:
     verdicts = classify_gemm_configs([("a", _cfg())], specs=_SPECS, elem_bytes=2)
     assert len(verdicts) == 1
-    v = verdicts[0]
-    assert v.feasible
-    assert v.reason is None
-    assert v.warnings == ()
+    assert verdicts[0].warnings == ()
 
 
-def test_single_stage_overflow_is_rejected() -> None:
-    # (256+256)*128*2 = 131072 B > 101376 B: fails at ANY stage count.
+def test_single_stage_estimate_over_limit_only_warns() -> None:
+    # (256+256)*128*2 = 131072 B > 101376 B. The estimate is not a lower bound
+    # (a transformed operand can compile to less), so it is a warning only.
     verdicts = classify_gemm_configs(
         [("big", _cfg(bm=256, bn=256, bk=128, stages=1))], specs=_SPECS, elem_bytes=2
     )
-    v = verdicts[0]
-    assert not v.feasible
-    assert v.reason is not None and v.reason.startswith("smem_overflow")
+    assert "prefilter_smem_floor_over_limit" in verdicts[0].warnings
+    assert "prefilter_smem_stage_clamp_risk" not in verdicts[0].warnings
 
 
-def test_requested_stages_over_budget_flagged_not_rejected() -> None:
-    # 5 stages need 163840 B > 101376 B, but the single-stage floor (32768 B) fits:
-    # the compiler may clamp stages, so the config stays feasible with a warning.
+def test_requested_stages_over_budget_flagged() -> None:
+    # 5 stages need 163840 B > 101376 B, but the single-stage estimate (32768 B)
+    # fits: the compiler may clamp stages.
     verdicts = classify_gemm_configs([("clamp", _cfg(stages=5))], specs=_SPECS, elem_bytes=2)
-    v = verdicts[0]
-    assert v.feasible
-    assert v.reason is None
-    assert "smem_stage_clamp_risk" in v.warnings
+    assert verdicts[0].warnings == ("prefilter_smem_stage_clamp_risk",)
 
 
 def test_accumulator_over_register_limit_flagged() -> None:
@@ -80,22 +74,18 @@ def test_accumulator_over_register_limit_flagged() -> None:
     verdicts = classify_gemm_configs(
         [("acc", _cfg(bm=256, bn=256, bk=32, warps=4, stages=2))], specs=_SPECS, elem_bytes=2
     )
-    v = verdicts[0]
-    assert v.feasible
-    assert "register_spill_risk" in v.warnings
+    assert "prefilter_register_spill_risk" in verdicts[0].warnings
 
 
-def test_missing_block_keys_feasible_with_warning() -> None:
+def test_missing_block_keys_warn() -> None:
     verdicts = classify_gemm_configs([("odd", {"num_warps": 4})], specs=_SPECS, elem_bytes=2)
-    v = verdicts[0]
-    assert v.feasible
-    assert "prefilter_incomplete" in v.warnings
+    assert "prefilter_incomplete" in verdicts[0].warnings
 
 
-def test_boundary_floor_equal_to_limit_is_feasible() -> None:
+def test_boundary_floor_equal_to_limit_does_not_warn_floor() -> None:
     specs = dict(_SPECS, max_shared_mem_per_block_bytes=32768)
     verdicts = classify_gemm_configs([("edge", _cfg())], specs=specs, elem_bytes=2)
-    assert verdicts[0].feasible
+    assert "prefilter_smem_floor_over_limit" not in verdicts[0].warnings
 
 
 def test_specs_from_profile_fallbacks() -> None:
@@ -111,10 +101,10 @@ def test_specs_from_profile_fallbacks() -> None:
     assert empty["max_smem_per_block"] is None
 
 
-def test_unknown_dtype_disables_smem_rejection() -> None:
+def test_unknown_dtype_disables_smem_estimates() -> None:
     verdicts = classify_gemm_configs(
         [("big", _cfg(bm=256, bn=256, bk=128, stages=1))], specs=_SPECS, elem_bytes=None
     )
-    v = verdicts[0]
-    assert v.feasible
-    assert "prefilter_dtype_unknown" in v.warnings
+    warnings = verdicts[0].warnings
+    assert "prefilter_dtype_unknown" in warnings
+    assert not any(w.startswith("prefilter_smem") for w in warnings)

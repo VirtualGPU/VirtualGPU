@@ -282,8 +282,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument(
         "--no-prefilter",
         action="store_true",
-        help="Disable the analytic prefilter that skips configs whose capacity "
-        "math guarantees a compile failure",
+        help="Disable the analytic prefilter that adds prefilter_* diagnostics to "
+        "configs whose closed-form shared-memory or register estimates exceed the "
+        "profile's limits (it only warns; every config is still compiled and ranked)",
     )
     p_auto.add_argument(
         "--tiered",
