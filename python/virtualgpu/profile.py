@@ -385,6 +385,49 @@ def _semantic_checks(profile: dict[str, Any]) -> list[str]:
                 )
             prev_ws = ws
 
+    if "aic_fixpipe_bw_per_sm_by_mode" in mem:
+        seen_fixpipe: set[tuple[str, str, int, int, int]] = set()
+        for idx, pt in enumerate(mem["aic_fixpipe_bw_per_sm_by_mode"]):
+            if pt["active_sms"] > sm_count:
+                errors.append(
+                    f"measured.memory.aic_fixpipe_bw_per_sm_by_mode[{idx}].active_sms "
+                    f"({pt['active_sms']}) exceeds hardware limit ({sm_count})"
+                )
+            key = (pt["mode"], pt["dst_level"], pt["active_sms"], pt["tile_m"], pt["tile_n"])
+            if key in seen_fixpipe:
+                errors.append(
+                    f"measured.memory.aic_fixpipe_bw_per_sm_by_mode[{idx}]: duplicate point {key}"
+                )
+            seen_fixpipe.add(key)
+
+    if "aiv_mte3_write_bw_by_transfer_size" in mem:
+        prev_chunk_by_group: dict[tuple[str, int], int] = {}
+        for idx, pt in enumerate(mem["aiv_mte3_write_bw_by_transfer_size"]):
+            active = pt["active_sms"]
+            if active > sm_count:
+                errors.append(
+                    f"measured.memory.aiv_mte3_write_bw_by_transfer_size[{idx}].active_sms "
+                    f"({active}) exceeds hardware limit ({sm_count})"
+                )
+            group = (pt["mem_level"], active)
+            chunk = pt["chunk_bytes"]
+            prev_chunk = prev_chunk_by_group.get(group, 0)
+            if chunk <= prev_chunk:
+                errors.append(
+                    f"measured.memory.aiv_mte3_write_bw_by_transfer_size[{idx}].chunk_bytes "
+                    f"({chunk}) must be strictly increasing within {group} (prev={prev_chunk})"
+                )
+            prev_chunk_by_group[group] = chunk
+            peak_key = "dram_bw_write_gbps" if pt["mem_level"] == "dram" else "l2_bw_write_gbps"
+            peak_mv = mem[peak_key]
+            max_allowed = peak_mv["value"] * (1.0 + peak_mv["rel_uncertainty"])
+            bw = pt["bw_gbps"]["value"]
+            if bw > max_allowed:
+                errors.append(
+                    f"measured.memory.aiv_mte3_write_bw_by_transfer_size[{idx}].bw_gbps ({bw:.1f}) "
+                    f"exceeds {peak_key} * (1 + rel_uncertainty) ({max_allowed:.1f})"
+                )
+
     pipeline = measured.get("pipeline")
     if isinstance(pipeline, dict) and "stage_sync_overhead_ns" in pipeline:
         for idx, pt in enumerate(pipeline["stage_sync_overhead_ns"]):

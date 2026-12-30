@@ -399,6 +399,23 @@
               "type": "array",
               "minItems": 1,
               "items": { "$ref": "#/$defs/L1CarveoutThresholdPoint" }
+            },
+            "aic_mte1_bw_per_sm_gbps": { "$ref": "#/$defs/MeasuredValue" },
+            "aic_mte1_transpose_bw_per_sm_by_dtype": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": { "type": "string", "minLength": 1 },
+              "additionalProperties": { "$ref": "#/$defs/MeasuredValue" }
+            },
+            "aic_fixpipe_bw_per_sm_by_mode": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/FixpipeBwPoint" }
+            },
+            "aiv_mte3_write_bw_by_transfer_size": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/Mte3WritePoint" }
             }
           }
         },
@@ -467,7 +484,8 @@
               "type": "array",
               "minItems": 1,
               "items": { "$ref": "#/$defs/MmaSoftmaxChainPoint" }
-            }
+            },
+            "aic_scalar_issue_rate_per_sm_gips": { "$ref": "#/$defs/MeasuredValue" }
           }
         },
         "occupancy": {
@@ -555,7 +573,9 @@
               "type": "array",
               "minItems": 1,
               "items": { "$ref": "#/$defs/SyncStageLoopAblationPoint" }
-            }
+            },
+            "aic_scalar_op_ns": { "$ref": "#/$defs/MeasuredValue" },
+            "aic_scalar_gm_read_ns": { "$ref": "#/$defs/MeasuredValue" }
           }
         },
         "spill": {
@@ -1237,6 +1257,40 @@
           "minItems": 1,
           "items": { "$ref": "#/$defs/L1CarveoutMissRatePoint" }
         }
+      }
+    },
+    "FixpipeBwPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "dst_level", "active_sms", "tile_m", "tile_n", "bw_per_sm_gbps"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["f32_to_f32", "f32_to_f16", "f32_to_bf16", "i32_to_f16_deq", "f32_to_i8_quant"]
+        },
+        "dst_level": {
+          "type": "string",
+          "enum": ["gm_cold", "gm_warm_l2", "l1"]
+        },
+        "active_sms": { "type": "integer", "minimum": 1 },
+        "tile_m": { "type": "integer", "minimum": 1 },
+        "tile_n": { "type": "integer", "minimum": 1 },
+        "bw_per_sm_gbps": { "$ref": "#/$defs/MeasuredValue" }
+      }
+    },
+    "Mte3WritePoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mem_level", "active_sms", "chunk_bytes", "bw_gbps", "bw_per_sm_gbps"],
+      "properties": {
+        "mem_level": {
+          "type": "string",
+          "enum": ["dram", "l2"]
+        },
+        "active_sms": { "type": "integer", "minimum": 1 },
+        "chunk_bytes": { "type": "integer", "minimum": 32 },
+        "bw_gbps": { "$ref": "#/$defs/MeasuredValue" },
+        "bw_per_sm_gbps": { "$ref": "#/$defs/MeasuredValue" }
       }
     }
   }

@@ -11,9 +11,43 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SUITE_VERSION = "0.3.2-ascend"
-PROFILE_REVISION = "0.3.2-ascend"
+SUITE_VERSION = "0.4.0-ascend"
+PROFILE_REVISION = "0.4.0-ascend"
 DEFAULT_REL_UNCERTAINTY_FLOOR = 0.10
+
+_DTYPE_CANONICAL = {
+    "fp16": "f16",
+    "float16": "f16",
+    "f16": "f16",
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+    "s8": "i8",
+    "int8": "i8",
+    "i8": "i8",
+    "s4": "i4",
+    "int4": "i4",
+    "i4": "i4",
+}
+
+
+def _extract_samples_and_launch(
+    entry: list[float] | dict[str, Any],
+    samples_key: str = "samples",
+) -> tuple[list[float], dict[str, Any] | None]:
+    """Accept either a bare list of samples or an object with samples and optional launch telemetry."""
+    if isinstance(entry, list):
+        return [float(x) for x in entry], None
+    samples = [float(x) for x in entry[samples_key]]
+    launch_ns = entry.get("launch_ns")
+    length = entry.get("length")
+    if launch_ns and length is not None:
+        ns_vals = [float(x) for x in launch_ns]
+        return samples, {
+            "length": int(length),
+            "min_ns": round(min(ns_vals), 2),
+            "median_ns": round(float(statistics.median(ns_vals)), 2),
+        }
+    return samples, None
 
 
 def _mv(
@@ -24,6 +58,7 @@ def _mv(
     perturb_group: str | None = None,
     source: str = "measured",
     floor: float = DEFAULT_REL_UNCERTAINTY_FLOOR,
+    launch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     s = sorted(float(x) for x in samples)
     if not s:
@@ -40,7 +75,7 @@ def _mv(
         ci_hi = s[-1]
     half_ci_rel = (ci_hi - ci_lo) / (2.0 * med) if med > 0.0 else floor
     rel_u = min(1.0, max(floor, half_ci_rel))
-    return {
+    out: dict[str, Any] = {
         "value": round(med, 4),
         "ci95_low": round(ci_lo, 4),
         "ci95_high": round(ci_hi, 4),
@@ -50,6 +85,9 @@ def _mv(
         "source": source,
         "perturb_group": perturb_group,
     }
+    if launch is not None:
+        out["launch"] = launch
+    return out
 
 
 def _estimate_l2_rescan(
@@ -169,6 +207,11 @@ def build_ascend_profile(
     platform_ini: Path | None = None,
 ) -> dict[str, Any]:
     spec = _parse_platform_ini(platform_ini)
+    if platform_ini is None and raw.get("ai_core_cnt"):
+        raw_cores = int(raw["ai_core_cnt"])
+        spec["ai_core_cnt"] = raw_cores
+        spec["cube_core_cnt"] = raw_cores
+        spec["vector_core_cnt"] = raw_cores * 2
     ai_cores = spec["ai_core_cnt"]
     l2_size = spec["l2_size"]
     l1_size = spec["l1_size"]
@@ -387,18 +430,96 @@ def build_ascend_profile(
         else None
     )
 
+    f16_samples, f16_launch = _extract_samples_and_launch(raw["cube_mmad_f16_tflops_per_core"])
     f16_mma_mv = _mv(
-        raw["cube_mmad_f16_tflops_per_core"],
+        f16_samples,
         unit="TFLOPS",
         method="ascendc_cube_mmad_l0_resident_f16",
         perturb_group="mma_dense",
+        launch=f16_launch,
     )
+    bf16_samples, bf16_launch = _extract_samples_and_launch(raw["cube_mmad_bf16_tflops_per_core"])
     bf16_mma_mv = _mv(
-        raw["cube_mmad_bf16_tflops_per_core"],
+        bf16_samples,
         unit="TFLOPS",
         method="ascendc_cube_mmad_l0_resident_bf16",
         perturb_group="mma_dense",
+        launch=bf16_launch,
     )
+    mma_shapes: list[dict[str, Any]] = [
+        {
+            "op_class": "cube.mmad",
+            "a_dtype": "f16",
+            "b_dtype": "f16",
+            "acc_dtype": "f32",
+            "m": 16,
+            "n": 16,
+            "k": 16,
+        },
+        {
+            "op_class": "cube.mmad",
+            "a_dtype": "bf16",
+            "b_dtype": "bf16",
+            "acc_dtype": "f32",
+            "m": 16,
+            "n": 16,
+            "k": 16,
+        },
+    ]
+    mma_by_warps: dict[str, list[dict[str, Any]]] = {
+        "cube.mmad:f16:f16:f32:16x16x16": [{"mma_warps_per_sm": 1, "tflops_per_sm": f16_mma_mv}],
+        "cube.mmad:bf16:bf16:f32:16x16x16": [{"mma_warps_per_sm": 1, "tflops_per_sm": bf16_mma_mv}],
+    }
+    if raw.get("cube_mmad_i8_tflops_per_core"):
+        i8_samples, i8_launch = _extract_samples_and_launch(raw["cube_mmad_i8_tflops_per_core"])
+        mma_by_warps["cube.mmad:i8:i8:i32:16x16x32"] = [
+            {
+                "mma_warps_per_sm": 1,
+                "tflops_per_sm": _mv(
+                    i8_samples,
+                    unit="TFLOPS",
+                    method="ascendc_cube_mmad_l0_resident_i8",
+                    perturb_group="mma_lowbit",
+                    launch=i8_launch,
+                ),
+            }
+        ]
+        mma_shapes.append(
+            {
+                "op_class": "cube.mmad",
+                "a_dtype": "i8",
+                "b_dtype": "i8",
+                "acc_dtype": "i32",
+                "m": 16,
+                "n": 16,
+                "k": 32,
+            }
+        )
+    if raw.get("cube_mmad_i4_tflops_per_core"):
+        i4_samples, i4_launch = _extract_samples_and_launch(raw["cube_mmad_i4_tflops_per_core"])
+        mma_by_warps["cube.mmad:i4:i4:i32:16x16x64"] = [
+            {
+                "mma_warps_per_sm": 1,
+                "tflops_per_sm": _mv(
+                    i4_samples,
+                    unit="TFLOPS",
+                    method="ascendc_cube_mmad_l0_resident_i4",
+                    perturb_group="mma_lowbit",
+                    launch=i4_launch,
+                ),
+            }
+        ]
+        mma_shapes.append(
+            {
+                "op_class": "cube.mmad",
+                "a_dtype": "i4",
+                "b_dtype": "i4",
+                "acc_dtype": "i32",
+                "m": 16,
+                "n": 16,
+                "k": 64,
+            }
+        )
 
     # Launch overhead and per-core launch delta
     ov1 = [float(x) for x in raw["launch_overhead_1core_us"]]
@@ -487,20 +608,143 @@ def build_ascend_profile(
                 "num_warps": int(pt["num_warps"]),
                 "bytes_in_flight": int(pt["bytes_in_flight"]),
                 "issue_rate_gwarp_inst_per_sm": _mv(
-                    pt["issue_rate_gwarp_inst_per_sm"],
+                    *_extract_samples_and_launch(
+                        {
+                            "samples": pt["issue_rate_gwarp_inst_per_sm"],
+                            "length": pt.get("length"),
+                            "launch_ns": pt.get("launch_ns"),
+                        }
+                    )[:1],
                     unit="Gwarp-inst/s",
                     method=f"ascendc_aic_nd2nz_row_issue_w{int(pt['load_width_bytes']) * 32}b",
                     perturb_group="l2_bw",
+                    launch=_extract_samples_and_launch(
+                        {
+                            "samples": pt["issue_rate_gwarp_inst_per_sm"],
+                            "length": pt.get("length"),
+                            "launch_ns": pt.get("launch_ns"),
+                        }
+                    )[1],
                 ),
                 "delivered_bw_per_sm_gbps": _mv(
                     pt["delivered_bw_per_sm_gbps"],
                     unit="GB/s",
                     method=f"ascendc_aic_nd2nz_row_issue_w{int(pt['load_width_bytes']) * 32}b",
                     perturb_group="l2_bw",
+                    launch=_extract_samples_and_launch(
+                        {
+                            "samples": pt["delivered_bw_per_sm_gbps"],
+                            "length": pt.get("length"),
+                            "launch_ns": pt.get("launch_ns"),
+                        }
+                    )[1],
                 ),
             }
             for pt in raw["gmem_load_issue_controlled"]
         ]
+    if raw.get("aic_mte1_bw_per_core_gbps"):
+        mte1_samples, mte1_launch = _extract_samples_and_launch(raw["aic_mte1_bw_per_core_gbps"])
+        memory_section["aic_mte1_bw_per_sm_gbps"] = _mv(
+            mte1_samples,
+            unit="GB/s",
+            method="ascendc_aic_mte1_loaddata_linear",
+            perturb_group="aic_mte1",
+            launch=mte1_launch,
+        )
+    if raw.get("aic_mte1_transpose_bw_per_core_by_dtype"):
+        transpose_map: dict[str, Any] = {}
+        for raw_dtype, entry in sorted(raw["aic_mte1_transpose_bw_per_core_by_dtype"].items()):
+            canon = _DTYPE_CANONICAL.get(str(raw_dtype).lower(), str(raw_dtype).lower())
+            t_samples, t_launch = _extract_samples_and_launch(entry)
+            transpose_map[canon] = _mv(
+                t_samples,
+                unit="GB/s",
+                method=f"ascendc_aic_mte1_transpose_{canon}",
+                perturb_group="aic_mte1",
+                launch=t_launch,
+            )
+        if transpose_map:
+            memory_section["aic_mte1_transpose_bw_per_sm_by_dtype"] = transpose_map
+    if raw.get("aic_fixpipe_bw_per_core_by_mode"):
+        fixpipe_pts: list[dict[str, Any]] = []
+        for pt in sorted(
+            raw["aic_fixpipe_bw_per_core_by_mode"],
+            key=lambda x: (
+                str(x["mode"]),
+                str(x["dst_level"]),
+                int(x["active_cores"]),
+                int(x["tile_m"]),
+                int(x["tile_n"]),
+            ),
+        ):
+            fp_samples, fp_launch = _extract_samples_and_launch(
+                {
+                    "samples": pt["bw_per_core_gbps"],
+                    "length": pt.get("length"),
+                    "launch_ns": pt.get("launch_ns"),
+                }
+            )
+            fixpipe_pts.append(
+                {
+                    "mode": str(pt["mode"]),
+                    "dst_level": str(pt["dst_level"]),
+                    "active_sms": int(pt["active_cores"]),
+                    "tile_m": int(pt["tile_m"]),
+                    "tile_n": int(pt["tile_n"]),
+                    "bw_per_sm_gbps": _mv(
+                        fp_samples,
+                        unit="GB/s",
+                        method=f"ascendc_aic_fixpipe_{pt['mode']}_{pt['dst_level']}",
+                        perturb_group="aic_fixpipe",
+                        launch=fp_launch,
+                    ),
+                }
+            )
+        memory_section["aic_fixpipe_bw_per_sm_by_mode"] = fixpipe_pts
+    if raw.get("aiv_mte3_write_bw_by_transfer_size"):
+        mte3_pts: list[dict[str, Any]] = []
+        for pt in sorted(
+            raw["aiv_mte3_write_bw_by_transfer_size"],
+            key=lambda x: (str(x["mem_level"]), int(x["active_cores"]), int(x["chunk_bytes"])),
+        ):
+            active = int(pt["active_cores"])
+            level = str(pt["mem_level"])
+            chunk = int(pt["chunk_bytes"])
+            pg = "dram_bw" if level == "dram" else "l2_bw"
+            agg_samples, mte3_launch = _extract_samples_and_launch(
+                {
+                    "samples": pt["gbps"],
+                    "length": pt.get("length"),
+                    "launch_ns": pt.get("launch_ns"),
+                }
+            )
+            per_core_samples = (
+                [float(x) for x in pt["bw_per_core_gbps"]]
+                if pt.get("bw_per_core_gbps")
+                else [x / float(active) for x in agg_samples]
+            )
+            mte3_pts.append(
+                {
+                    "mem_level": level,
+                    "active_sms": active,
+                    "chunk_bytes": chunk,
+                    "bw_gbps": _mv(
+                        agg_samples,
+                        unit="GB/s",
+                        method=f"ascendc_aiv_mte3_write_{level}_{chunk}b",
+                        perturb_group=pg,
+                        launch=mte3_launch,
+                    ),
+                    "bw_per_sm_gbps": _mv(
+                        per_core_samples,
+                        unit="GB/s",
+                        method=f"ascendc_aiv_mte3_write_{level}_{chunk}b_per_core",
+                        perturb_group=pg,
+                        launch=mte3_launch,
+                    ),
+                }
+            )
+        memory_section["aiv_mte3_write_bw_by_transfer_size"] = mte3_pts
 
     pipeline_section: dict[str, Any] = {}
     if fixed_sync_ns:
@@ -524,44 +768,68 @@ def build_ascend_profile(
         pipeline_section["stage_sync_overhead_ns"] = stage_sync_overhead_ns
     if min_async_rt is not None:
         pipeline_section["min_async_roundtrip_ns"] = min_async_rt
+    if raw.get("aic_scalar_op_ns"):
+        sc_op_samples, sc_op_launch = _extract_samples_and_launch(raw["aic_scalar_op_ns"])
+        pipeline_section["aic_scalar_op_ns"] = _mv(
+            sc_op_samples,
+            unit="ns",
+            method="ascendc_aic_scalar_dep_chain_latency",
+            perturb_group="aic_scalar",
+            launch=sc_op_launch,
+        )
+    if raw.get("aic_scalar_gm_read_ns"):
+        sc_gm_samples, sc_gm_launch = _extract_samples_and_launch(raw["aic_scalar_gm_read_ns"])
+        pipeline_section["aic_scalar_gm_read_ns"] = _mv(
+            sc_gm_samples,
+            unit="ns",
+            method="ascendc_aic_scalar_gm_ptr_chase_warm_l2",
+            perturb_group=None,
+            launch=sc_gm_launch,
+        )
+
+    compute_section: dict[str, Any] = {
+        "mma_tflops_per_sm_by_warps": mma_by_warps,
+        "non_mma_issue_rate_per_sm_gips": _mv(
+            raw["non_mma_issue_rate_per_core_gips"],
+            unit="GIPS",
+            method="ascendc_vec_fma_issue_rate",
+        ),
+        "fp32_fma_tflops": _mv(
+            raw["fp32_fma_tflops"],
+            unit="TFLOPS",
+            method="ascendc_vec_fp32_fma",
+        ),
+        "sfu_tflops": _mv(
+            raw["sfu_tflops"],
+            unit="TFLOPS",
+            method="ascendc_vec_fp32_exp",
+        ),
+        "sfu_issue_rate_per_sm_gips": [
+            {
+                "warps_per_sm": 1,
+                "rate": _mv(
+                    raw["sfu_issue_rate_per_core_gips"],
+                    unit="GIPS",
+                    method="ascendc_vec_fp32_exp_issue_rate",
+                ),
+            }
+        ],
+    }
+    if raw.get("aic_scalar_issue_rate_per_core_gips"):
+        sc_rate_samples, sc_rate_launch = _extract_samples_and_launch(
+            raw["aic_scalar_issue_rate_per_core_gips"]
+        )
+        compute_section["aic_scalar_issue_rate_per_sm_gips"] = _mv(
+            sc_rate_samples,
+            unit="GIPS",
+            method="ascendc_aic_scalar_ilp8_issue_rate",
+            perturb_group="aic_scalar",
+            launch=sc_rate_launch,
+        )
 
     measured_section: dict[str, Any] = {
         "memory": memory_section,
-        "compute": {
-            "mma_tflops_per_sm_by_warps": {
-                "cube.mmad:f16:f16:f32:16x16x16": [
-                    {"mma_warps_per_sm": 1, "tflops_per_sm": f16_mma_mv}
-                ],
-                "cube.mmad:bf16:bf16:f32:16x16x16": [
-                    {"mma_warps_per_sm": 1, "tflops_per_sm": bf16_mma_mv}
-                ],
-            },
-            "non_mma_issue_rate_per_sm_gips": _mv(
-                raw["non_mma_issue_rate_per_core_gips"],
-                unit="GIPS",
-                method="ascendc_vec_fma_issue_rate",
-            ),
-            "fp32_fma_tflops": _mv(
-                raw["fp32_fma_tflops"],
-                unit="TFLOPS",
-                method="ascendc_vec_fp32_fma",
-            ),
-            "sfu_tflops": _mv(
-                raw["sfu_tflops"],
-                unit="TFLOPS",
-                method="ascendc_vec_fp32_exp",
-            ),
-            "sfu_issue_rate_per_sm_gips": [
-                {
-                    "warps_per_sm": 1,
-                    "rate": _mv(
-                        raw["sfu_issue_rate_per_core_gips"],
-                        unit="GIPS",
-                        method="ascendc_vec_fp32_exp_issue_rate",
-                    ),
-                }
-            ],
-        },
+        "compute": compute_section,
         "occupancy": {
             "smem_carveout_observed": [
                 {
@@ -699,26 +967,7 @@ def build_ascend_profile(
                 "l0c_bytes": spec["l0_c_size"],
                 "ub_bytes": ub_size,
             },
-            "mma_shapes": [
-                {
-                    "op_class": "cube.mmad",
-                    "a_dtype": "f16",
-                    "b_dtype": "f16",
-                    "acc_dtype": "f32",
-                    "m": 16,
-                    "n": 16,
-                    "k": 16,
-                },
-                {
-                    "op_class": "cube.mmad",
-                    "a_dtype": "bf16",
-                    "b_dtype": "bf16",
-                    "acc_dtype": "f32",
-                    "m": 16,
-                    "n": 16,
-                    "k": 16,
-                },
-            ],
+            "mma_shapes": mma_shapes,
         },
         "measured": measured_section,
     }
@@ -733,6 +982,11 @@ def main() -> int:
     parser.add_argument("--driver", default="26.1.1")
     parser.add_argument("--toolkit", default="CANN 9.2.1")
     parser.add_argument("--platform-ini", type=Path, default=None)
+    parser.add_argument(
+        "--no-validate",
+        action="store_true",
+        help="Skip jsonschema and semantic profile validation before writing.",
+    )
     args = parser.parse_args()
 
     raw = json.loads(args.raw_json.read_text(encoding="utf-8"))
@@ -744,6 +998,19 @@ def main() -> int:
         toolkit_version=args.toolkit,
         platform_ini=args.platform_ini,
     )
+    if not args.no_validate:
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[2]
+        py_src = repo_root / "python"
+        if py_src.is_dir() and str(py_src) not in sys.path:
+            sys.path.insert(0, str(py_src))
+        try:
+            from virtualgpu.profile import validate_profile
+
+            validate_profile(profile, schema_path=repo_root / "schemas" / "gpu_profile.schema.json")
+        except ImportError:
+            print("Warning: virtualgpu/jsonschema not installed; skipping schema validation.")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {args.out}")

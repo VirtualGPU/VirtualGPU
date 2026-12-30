@@ -1,6 +1,6 @@
 # AscendC microbenchmark suite
 
-AscendC C++ benchmarks (`bisheng -xcce --npu-arch=dav-2201`) that measure Ascend 910B M1 and M2 hardware characteristics: HBM/L2 bandwidth scaling across active AI Cores, L2 working-set capacity cliff, pointer-chasing L2/HBM idle and loaded latency curves (`*_latency_by_bw`, `*_latency_loaded_ns`), MLP bytes-in-flight bandwidth curves (`dram_bw_by_bytes_in_flight`, `l2_bw_by_bytes_in_flight`), 2D strided `GM ND -> L1 Fractal NZ` row-issue rate (`aic_nd2nz_issue_kernel` -> `gmem_load_issue_controlled`), L2 miss-merging (`l2_merge_by_sharing`), on-chip UB bandwidth and latency, Cube FP16/BF16 `Mmad` throughput, Vector FP32 FMA and `Exp` throughput, AIC/AIV per-stage pipeline sync overhead (`fixed_sync_ns`, `cv_sync_hop_ns_by_active_sms`, `stage_sync_overhead_ns`, `min_async_roundtrip_ns`), queued device launch overhead, and first-wave dispatch timing.
+AscendC C++ benchmarks (`bisheng -xcce --npu-arch=dav-2201`) that measure Ascend 910B M1, M2, and v0.4.0 hardware characteristics: HBM/L2 bandwidth scaling across active AI Cores, L2 working-set capacity cliff, pointer-chasing L2/HBM idle and loaded latency curves (`*_latency_by_bw`, `*_latency_loaded_ns`), MLP bytes-in-flight bandwidth curves (`dram_bw_by_bytes_in_flight`, `l2_bw_by_bytes_in_flight`), 2D strided `GM ND -> L1 Fractal NZ` row-issue rate (`aic_nd2nz_issue_kernel` -> `gmem_load_issue_controlled`), L2 miss-merging (`l2_merge_by_sharing`), on-chip UB bandwidth and latency, Cube FP16/BF16/INT8/INT4 `Mmad` throughput, AIC `PIPE_MTE1` linear and per-dtype transposed `L1 -> L0A/L0B` bandwidth (`aic_mte1_bw_per_sm_gbps`, `aic_mte1_transpose_bw_per_sm_by_dtype`), AIC `FIXPIPE` `L0C -> GM` writeback bandwidth across cast/dequant/quant modes (`aic_fixpipe_bw_per_sm_by_mode`), AIV `PIPE_MTE3` `UB -> GM` writeback bandwidth by transfer chunk size (`aiv_mte3_write_bw_by_transfer_size`), AIC `PIPE_S` scalar issue rate, dependent op latency, and scalar GM read latency (`aic_scalar_issue_rate_per_sm_gips`, `aic_scalar_op_ns`, `aic_scalar_gm_read_ns`), Vector FP32 FMA and `Exp` throughput, AIC/AIV per-stage pipeline sync overhead (`fixed_sync_ns`, `cv_sync_hop_ns_by_active_sms`, `stage_sync_overhead_ns`, `min_async_roundtrip_ns`), queued device launch overhead, and first-wave dispatch timing.
 
 ## Build and Run (on an Ascend 910B host with CANN 8+/9+)
 
@@ -16,12 +16,16 @@ bisheng -xcce microbench/ascend/vgpu_ascend_bench.cpp \
   -L"${ARCH_DIR}/lib64" -lascendcl -lruntime -lstdc++ -lm \
   -o vgpu_ascend_bench
 
-./vgpu_ascend_bench --device 0 --samples 15 --ai-cores 20 > raw_bench.json
+./vgpu_ascend_bench --device 0 --samples 15 --ai-cores 24 --min-launch-ms 1.5 > raw_bench.json
 
 python3 microbench/ascend/collect_ascend_profile.py \
   --raw-json raw_bench.json \
-  --platform-ini "${ARCH_DIR}/data/platform_config/Ascend910B3.ini" \
-  --out profiles/ascend910b3.json
+  --soc Ascend910B2 \
+  --sku "Huawei Ascend 910B2" \
+  --platform-ini "${ARCH_DIR}/data/platform_config/Ascend910B2.ini" \
+  --out profiles/ascend910b2.json
 ```
 
-Pass `--ai-cores 24`, `--soc Ascend910B2`, `--sku "Huawei Ascend 910B2"`, and `Ascend910B2.ini` for Ascend 910B2.
+Pass `--ai-cores 20`, `--soc Ascend910B3`, `--sku "Huawei Ascend 910B3"`, and `Ascend910B3.ini` for Ascend 910B3.
+
+If a CANN toolkit or target SoC revision does not expose native `int4b_t` Cube `Mmad`, compile with `-DVGPU_DISABLE_CUBE_S4`; the assembler omits `cube.mmad:i4:i4:i32:16x16x64` when absent. All v0.4.0 microbenchmarks and `gmem_load_issue_controlled` auto-scale iterations to reach `--min-launch-ms` (default `1.5` ms, above the `1.0` ms capture floor) and emit per-point `length` and `launch_ns` records. See [v0.4-ascend910b2-calibration-registration.md](../../docs/results/analysis/v0.4-ascend910b2-calibration-registration.md) for the preregistered capture and holdout protocol.
