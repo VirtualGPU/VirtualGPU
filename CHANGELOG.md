@@ -4,6 +4,7 @@
 
 ### Added
 
+- Optional Ascend v0.4.0 hardware profile fields, schema definitions, Rust deserializers, microbenchmarks (`microbench/ascend/vgpu_ascend_bench.cpp` and `collect_ascend_profile.py`), and preregistration (`docs/results/analysis/v0.4-ascend910b2-calibration-registration.md`) for low-bit Cube MMA (`i8` `16x16x32` and optional `i4` `16x16x64`), AIC `PIPE_MTE1` linear and per-dtype transpose bandwidth, AIC `FIXPIPE` writeback modes, AIV `PIPE_MTE3` writeback bandwidth by transfer chunk size, and AIC `PIPE_S` scalar issue rate, dependent op latency, and scalar GM read latency, with `>= 1.5` ms pilot launch sizing
 - Detect Hopper TMA loads and stores, WGMMA and waits, warp specialization, register reallocation, persistent tile loops and deferred epilogues in Triton AOT output. KernelIR records these mechanisms and marks affected kernels unsupported.
 - NVIDIA Tesla T4 (`sm_75`) profile and Turing microbenchmark support (`16x8x8` FP16 MMA, synchronous loop barriers and small-L2 working-set sizing, suite `0.24.0`)
 - PyPI Trusted Publishing with PEP 740 build attestations, `aarch64` wheel verification, and `sdist` and `twine check --strict` validation in the release workflow

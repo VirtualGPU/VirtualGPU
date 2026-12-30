@@ -15,7 +15,7 @@ This document defines two components:
 - **RTX 4070 (`sm_89`, Ada):** Discrete GDDR6X, warp-level `mma.sync.aligned`, `cp.async`, no TMA.
 - **DGX Spark GB10 (`sm_121`, consumer/workstation Blackwell):** Unified LPDDR5x memory shared with Grace CPU. Per NVIDIA PTX ISA and CUDA documentation, `sm_121` supports TMA and warp-level `mma.sync.aligned` (including block-scaled `m16n8k32`/`m16n8k64` for low-precision formats) and **does not** support `tcgen05` or Tensor Memory (TMEM).
 
-Additional measured profiles (A100, L4, L40S, RTX 3070, RTX PRO 5000, RTX PRO 6000, and Huawei Ascend 910B3) are included for offline use but have not been through a sealed holdout. The Ascend 910B3 profile (`profiles/ascend910b3.json`) is collected by the separate AscendC microbenchmark suite in `microbench/ascend/` (`bisheng -xcce --npu-arch=dav-2201`), populates optional `specs.ascend` on-chip SRAM limits (`l1_bytes`, `l0a_bytes`, `l0b_bytes`, `l0c_bytes`, `ub_bytes`) and `specs.capabilities.cube_vector_split`, reuses the `cp_async` and `ld_global_v4` MLP issue-mode names for 2-buffer and 1-buffer MTE2 DMA transfers, and tags harmonic-interpolated `estimated_hit_rate` values as `source: "estimated"` with the formula recorded in `method`.
+Additional measured profiles (A100, L4, L40S, RTX 3070, RTX PRO 5000, RTX PRO 6000, and Huawei Ascend 910B2/910B3) are included for offline use but have not been through a sealed holdout (Ascend 910B3 v3 holdout evidence is under review in issue #25). The Ascend profiles (`profiles/ascend910b2.json`, `profiles/ascend910b3.json`) are collected by the separate AscendC microbenchmark suite in `microbench/ascend/` (`bisheng -xcce --npu-arch=dav-2201`), populate optional `specs.ascend` on-chip SRAM limits (`l1_bytes`, `l0a_bytes`, `l0b_bytes`, `l0c_bytes`, `ub_bytes`) and `specs.capabilities.cube_vector_split`, reuse the `cp_async` and `ld_global_v4` MLP issue-mode names for 2-buffer and 1-buffer MTE2 DMA transfers, and tag harmonic-interpolated `estimated_hit_rate` values as `source: "estimated"` with the formula recorded in `method`. In `0.4.0-ascend`, the schema and Ascend suite also support optional hardware fields for low-bit Cube MMA (`cube.mmad:i8:i8:i32:16x16x32`, `cube.mmad:i4:i4:i32:16x16x64`), AIC `PIPE_MTE1` linear and per-dtype transpose bandwidth (`aic_mte1_bw_per_sm_gbps`, `aic_mte1_transpose_bw_per_sm_by_dtype`), AIC `FIXPIPE` writeback modes (`aic_fixpipe_bw_per_sm_by_mode`), AIV `PIPE_MTE3` chunked writeback bandwidth (`aiv_mte3_write_bw_by_transfer_size`), and AIC `PIPE_S` scalar overhead (`aic_scalar_issue_rate_per_sm_gips`, `aic_scalar_op_ns`, `aic_scalar_gm_read_ns`).
 
 No Hopper (`sm_90`) GPU has been measured yet. Hopper `wgmma` and data center Blackwell `tcgen05`/TMEM are represented by capability flags in the schema, but are not calibrated on hardware.
 
@@ -200,8 +200,12 @@ Fields sharing a `perturb_group` receive the same multiplicative draw per pertur
 |---|---|---|---|
 | `"dram_bw"` | `dram_bw_read_gbps`, `dram_bw_write_gbps`, `dram_bw_by_active_sms` | Shared GDDR6X memory controllers | Shared unified LPDDR5x bus |
 | `"l2_bw"` | `l2_bw_read_gbps`, `l2_bw_write_gbps`, `l2_bw_by_active_sms`, `l2_bw_by_active_sms_cp_async` | Shared L2 fabric | Shared L2 fabric |
-| `"mma_dense"` | `mma_tflops_per_sm_by_warps` for dense `f16`/`bf16`/`tf32`/`f8` `mma.sync` | Same SM tensor pipe | Same SM tensor pipe |
+| `"mma_dense"` | `mma_tflops_per_sm_by_warps` for dense `f16`/`bf16`/`tf32`/`f8` `mma.sync` / `cube.mmad` | Same SM tensor pipe | Same SM tensor pipe |
+| `"mma_lowbit"` | `mma_tflops_per_sm_by_warps` for Ascend low-bit `i8`/`i4` `cube.mmad` | N/A | N/A (Ascend Cube integer path) |
 | `"mma_block_scaled"` | `mma_tflops_per_sm_by_warps` for block-scaled `fp4`/`fp8` `mma.sync` | N/A | Separate group from dense MMA |
+| `"aic_mte1"` | `aic_mte1_bw_per_sm_gbps`, `aic_mte1_transpose_bw_per_sm_by_dtype` | N/A | N/A (Ascend AIC `PIPE_MTE1`) |
+| `"aic_fixpipe"` | `aic_fixpipe_bw_per_sm_by_mode` | N/A | N/A (Ascend AIC `PIPE_FIX`) |
+| `"aic_scalar"` | `aic_scalar_issue_rate_per_sm_gips`, `aic_scalar_op_ns` | N/A | N/A (Ascend AIC `PIPE_S`) |
 | `"async_cp"` | `cp_async_bw_per_sm_gbps` | Independent async copy pipe | Independent async copy pipe |
 | `"async_tma"` | `tma_bw_per_sm_gbps` | N/A (`tma: false`) | Separate from `cp.async` |
 | `"spill_l1"` | `local_mem_l1_hit_bw_per_sm_gbps`, `local_mem_l1_hit_latency_ns` | SM-local L1 spill path | SM-local L1 spill path |

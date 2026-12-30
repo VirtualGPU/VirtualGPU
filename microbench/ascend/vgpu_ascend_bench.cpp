@@ -254,7 +254,7 @@ __aicore__ inline void run_cube_mmad_bench(GM_ADDR sink, uint32_t iters) {
     LocalTensor<InT> l0b = l0bBuf.Get<InT>();
     LocalTensor<float> l0c = l0cBuf.Get<float>();
 
-    MmadParams params;
+    MmadParams params{};
     params.m = M_TILE;
     params.n = N_TILE;
     params.k = K_TILE;
@@ -281,6 +281,59 @@ __global__ __aicore__ void cube_mmad_bf16_kernel(GM_ADDR sink, uint32_t iters) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     run_cube_mmad_bench<bfloat16_t>(sink, iters);
 }
+
+// ---------------------------------------------------------------------------
+// 6b. Low-Bit Cube MMA Throughput (INT8 16x16x32 & optional INT4 16x16x64 -> INT32)
+// ---------------------------------------------------------------------------
+template <typename InT, uint16_t K_TILE, uint32_t BITS_PER_ELEM>
+__aicore__ inline void run_cube_mmad_int_bench(GM_ADDR sink, uint32_t iters) {
+#ifdef __DAV_C220_CUBE__
+    constexpr uint16_t M_TILE = 128;
+    constexpr uint16_t N_TILE = 128;
+    constexpr uint32_t L0A_BYTES = (static_cast<uint32_t>(M_TILE) * K_TILE * BITS_PER_ELEM) / 8u;
+    constexpr uint32_t L0B_BYTES = (static_cast<uint32_t>(K_TILE) * N_TILE * BITS_PER_ELEM) / 8u;
+    constexpr uint32_t L0C_BYTES = static_cast<uint32_t>(M_TILE) * N_TILE * sizeof(int32_t);
+    TPipe pipe;
+    TBuf<TPosition::A2> l0aBuf;
+    TBuf<TPosition::B2> l0bBuf;
+    TBuf<TPosition::CO1> l0cBuf;
+    pipe.InitBuffer(l0aBuf, L0A_BYTES);
+    pipe.InitBuffer(l0bBuf, L0B_BYTES);
+    pipe.InitBuffer(l0cBuf, L0C_BYTES);
+
+    LocalTensor<InT> l0a = l0aBuf.Get<InT>();
+    LocalTensor<InT> l0b = l0bBuf.Get<InT>();
+    LocalTensor<int32_t> l0c = l0cBuf.Get<int32_t>();
+
+    MmadParams params{};
+    params.m = M_TILE;
+    params.n = N_TILE;
+    params.k = K_TILE;
+    params.cmatrixInitVal = true;
+    Mmad(l0c, l0a, l0b, params);
+    params.cmatrixInitVal = false;
+    for (uint32_t i = 1; i < iters; ++i) {
+        Mmad(l0c, l0a, l0b, params);
+    }
+    PipeBarrier<PIPE_M>();
+    (void)sink;
+#else
+    (void)sink;
+    (void)iters;
+#endif
+}
+
+__global__ __aicore__ void cube_mmad_i8_kernel(GM_ADDR sink, uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_cube_mmad_int_bench<int8_t, 128, 8>(sink, iters);
+}
+
+#ifndef VGPU_DISABLE_CUBE_S4
+__global__ __aicore__ void cube_mmad_i4_kernel(GM_ADDR sink, uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_cube_mmad_int_bench<int4b_t, 256, 4>(sink, iters);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // 7. Vector FP32 FMA & SFU (Exp) Throughput in UB
@@ -881,6 +934,409 @@ __global__ __aicore__ void aic_nd2nz_issue_kernel(GM_ADDR src, uint32_t stride_e
 }
 
 // ---------------------------------------------------------------------------
+// 15. v0.4: AIC PIPE_MTE1 Linear & Per-Dtype Transpose Bandwidth (L1 -> L0A/L0B)
+// ---------------------------------------------------------------------------
+__global__ __aicore__ void aic_mte1_linear_kernel(GM_ADDR sink, uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+#ifdef __DAV_C220_CUBE__
+    // Two 16 KiB ping-pong slots in L1/L0A (32 KiB total <= 64 KiB L0A); each LoadData
+    // moves 32 fractals x 512 B = 16 KiB, so one loop iteration transfers 32 KiB.
+    constexpr uint32_t SLOT_BYTES = 16384;
+    constexpr uint32_t SLOT_ELEMS = SLOT_BYTES / sizeof(half);
+    TPipe pipe;
+    TBuf<TPosition::A1> l1Buf;
+    TBuf<TPosition::A2> l0aBuf;
+    pipe.InitBuffer(l1Buf, SLOT_BYTES * 2u);
+    pipe.InitBuffer(l0aBuf, SLOT_BYTES * 2u);
+    LocalTensor<half> l1 = l1Buf.Get<half>();
+    LocalTensor<half> l0a = l0aBuf.Get<half>();
+
+    LoadData2DParams p{};
+    p.startIndex = 0;
+    p.repeatTimes = 32;
+    p.srcStride = 1;
+    p.dstGap = 0;
+    p.ifTranspose = false;
+
+    PipeBarrier<PIPE_ALL>();
+    for (uint32_t i = 0; i < iters; ++i) {
+        LoadData(l0a[0], l1[0], p);
+        LoadData(l0a[SLOT_ELEMS], l1[SLOT_ELEMS], p);
+    }
+    PipeBarrier<PIPE_ALL>();
+    (void)sink;
+#else
+    (void)sink;
+    (void)iters;
+#endif
+}
+
+template <typename InT>
+__aicore__ inline void run_aic_mte1_transpose_16b(GM_ADDR sink, uint32_t iters) {
+#ifdef __DAV_C220_CUBE__
+    constexpr uint32_t SLOT_BYTES = 16384;
+    constexpr uint32_t SLOT_ELEMS = SLOT_BYTES / sizeof(InT);
+    TPipe pipe;
+    TBuf<TPosition::B1> l1Buf;
+    TBuf<TPosition::B2> l0bBuf;
+    pipe.InitBuffer(l1Buf, SLOT_BYTES * 2u);
+    pipe.InitBuffer(l0bBuf, SLOT_BYTES * 2u);
+    LocalTensor<InT> l1 = l1Buf.Get<InT>();
+    LocalTensor<InT> l0b = l0bBuf.Get<InT>();
+
+    LoadData2DParams p{};
+    p.startIndex = 0;
+    p.repeatTimes = 32;
+    p.srcStride = 1;
+    p.dstGap = 0;
+    p.ifTranspose = true;
+
+    PipeBarrier<PIPE_ALL>();
+    for (uint32_t i = 0; i < iters; ++i) {
+        LoadData(l0b[0], l1[0], p);
+        LoadData(l0b[SLOT_ELEMS], l1[SLOT_ELEMS], p);
+    }
+    PipeBarrier<PIPE_ALL>();
+    (void)sink;
+#else
+    (void)sink;
+    (void)iters;
+#endif
+}
+
+__global__ __aicore__ void aic_mte1_transpose_f16_kernel(GM_ADDR sink, uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_aic_mte1_transpose_16b<half>(sink, iters);
+}
+
+__global__ __aicore__ void aic_mte1_transpose_bf16_kernel(GM_ADDR sink, uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_aic_mte1_transpose_16b<bfloat16_t>(sink, iters);
+}
+
+__global__ __aicore__ void aic_mte1_transpose_i8_kernel(GM_ADDR sink, uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+#ifdef __DAV_C220_CUBE__
+    // On dav-c220, int8 B1 -> L0B transpose uses LoadDataWithTranspose with 32x32x1B (1 KiB)
+    // per repeat. 16 repeats move 16 KiB per slot, 32 KiB per loop iteration.
+    constexpr uint32_t SLOT_BYTES = 16384;
+    TPipe pipe;
+    TBuf<TPosition::B1> l1Buf;
+    TBuf<TPosition::B2> l0bBuf;
+    pipe.InitBuffer(l1Buf, SLOT_BYTES * 4u);
+    pipe.InitBuffer(l0bBuf, SLOT_BYTES * 2u);
+    LocalTensor<int8_t> l1 = l1Buf.Get<int8_t>();
+    LocalTensor<int8_t> l0b = l0bBuf.Get<int8_t>();
+
+    LoadData2dTransposeParams p{};
+    p.startIndex = 0;
+    p.repeatTimes = 16;
+    p.srcStride = 1;
+    p.dstGap = 0;
+    p.dstFracGap = 0;
+
+    PipeBarrier<PIPE_ALL>();
+    for (uint32_t i = 0; i < iters; ++i) {
+        LoadDataWithTranspose(l0b[0], l1[0], p);
+        LoadDataWithTranspose(l0b[SLOT_BYTES], l1[SLOT_BYTES], p);
+    }
+    PipeBarrier<PIPE_ALL>();
+    (void)sink;
+#else
+    (void)sink;
+    (void)iters;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 16. v0.4: AIC FIXPIPE Writeback Bandwidth (L0C -> GM, with cast/deq/quant modes)
+// ---------------------------------------------------------------------------
+template <typename DstT, typename SrcT, QuantMode_t QMode>
+__aicore__ inline void run_aic_fixpipe_bench(GM_ADDR dst, uint32_t iters, uint32_t ring_tiles) {
+#ifdef __DAV_C220_CUBE__
+    constexpr uint16_t M_TILE = 128;
+    constexpr uint16_t N_TILE = 128;
+    constexpr uint64_t TILE_ELEMS = static_cast<uint64_t>(M_TILE) * N_TILE;
+    uint32_t cid = GetBlockIdx();
+    uint32_t ncores = GetBlockNum();
+
+    TPipe pipe;
+    TBuf<TPosition::CO1> l0cBuf;
+    pipe.InitBuffer(l0cBuf, TILE_ELEMS * sizeof(SrcT));
+    LocalTensor<SrcT> l0c = l0cBuf.Get<SrcT>();
+
+    GlobalTensor<DstT> dstGm;
+    dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ DstT*>(dst),
+                          static_cast<uint64_t>(ncores) * ring_tiles * TILE_ELEMS);
+
+    FixpipeParamsV220 p{};
+    p.nSize = N_TILE;
+    p.mSize = M_TILE;
+    p.srcStride = M_TILE;
+    p.dstStride = N_TILE;
+    p.ndNum = 1;
+    p.srcNdStride = 0;
+    p.dstNdStride = 0;
+    p.quantPre = QMode;
+
+    if constexpr (QMode == QuantMode_t::DEQF16 || QMode == QuantMode_t::QF322B8_PRE) {
+        union {
+            float f;
+            uint32_t u;
+        } scale_bits;
+        scale_bits.f = 0.5f;
+        SetFixpipePreQuantFlag(static_cast<uint64_t>(scale_bits.u));
+        PipeBarrier<PIPE_FIX>();
+    }
+
+    uint32_t ring_mask = ring_tiles - 1u;
+    uint64_t core_base = static_cast<uint64_t>(cid) * ring_tiles * TILE_ELEMS;
+    PipeBarrier<PIPE_ALL>();
+    for (uint32_t i = 0; i < iters; ++i) {
+        uint64_t off = core_base + static_cast<uint64_t>(i & ring_mask) * TILE_ELEMS;
+        Fixpipe(dstGm[off], l0c, p);
+    }
+    PipeBarrier<PIPE_ALL>();
+#else
+    (void)dst;
+    (void)iters;
+    (void)ring_tiles;
+#endif
+}
+
+__global__ __aicore__ void aic_fixpipe_f32_to_f32_kernel(GM_ADDR dst, uint32_t iters,
+                                                         uint32_t ring_tiles) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_aic_fixpipe_bench<float, float, QuantMode_t::NoQuant>(dst, iters, ring_tiles);
+}
+
+__global__ __aicore__ void aic_fixpipe_f32_to_f16_kernel(GM_ADDR dst, uint32_t iters,
+                                                         uint32_t ring_tiles) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_aic_fixpipe_bench<half, float, QuantMode_t::F322F16>(dst, iters, ring_tiles);
+}
+
+__global__ __aicore__ void aic_fixpipe_f32_to_bf16_kernel(GM_ADDR dst, uint32_t iters,
+                                                          uint32_t ring_tiles) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_aic_fixpipe_bench<bfloat16_t, float, QuantMode_t::F322BF16>(dst, iters, ring_tiles);
+}
+
+__global__ __aicore__ void aic_fixpipe_i32_to_f16_deq_kernel(GM_ADDR dst, uint32_t iters,
+                                                             uint32_t ring_tiles) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_aic_fixpipe_bench<half, int32_t, QuantMode_t::DEQF16>(dst, iters, ring_tiles);
+}
+
+__global__ __aicore__ void aic_fixpipe_f32_to_i8_quant_kernel(GM_ADDR dst, uint32_t iters,
+                                                              uint32_t ring_tiles) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    run_aic_fixpipe_bench<int8_t, float, QuantMode_t::QF322B8_PRE>(dst, iters, ring_tiles);
+}
+
+// ---------------------------------------------------------------------------
+// 17. v0.4: AIV PIPE_MTE3 Writeback Bandwidth by Transfer Chunk Size (UB -> GM)
+// ---------------------------------------------------------------------------
+__global__ __aicore__ void aiv_mte3_write_kernel(GM_ADDR dst, uint64_t buf_floats,
+                                                 uint32_t chunk_floats, uint32_t steps,
+                                                 float val) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C220_VEC__
+    uint32_t wid = GetBlockIdx();
+    uint32_t workers = GetBlockNum() * GetSubBlockNum();
+    uint64_t mask = buf_floats - 1ULL;
+
+    GlobalTensor<float> dstGm;
+    dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dst), buf_floats);
+
+    TPipe pipe;
+    TQue<QuePosition::VECOUT, 2> outQueue;
+    pipe.InitBuffer(outQueue, 2, chunk_floats * sizeof(float));
+
+    LocalTensor<float> b0 = outQueue.AllocTensor<float>();
+    LocalTensor<float> b1 = outQueue.AllocTensor<float>();
+    Duplicate(b0, val, chunk_floats);
+    Duplicate(b1, val + 1.0f, chunk_floats);
+    outQueue.FreeTensor(b0);
+    outQueue.FreeTensor(b1);
+
+    uint64_t off = (static_cast<uint64_t>(wid) * chunk_floats) & mask;
+    uint64_t stride = static_cast<uint64_t>(workers) * chunk_floats;
+    for (uint32_t s = 0; s < steps; ++s) {
+        LocalTensor<float> buf = outQueue.AllocTensor<float>();
+        outQueue.EnQue(buf);
+        LocalTensor<float> ready = outQueue.DeQue<float>();
+        DataCopy(dstGm[off], ready, chunk_floats);
+        outQueue.FreeTensor(ready);
+        off = (off + stride) & mask;
+    }
+#else
+    (void)dst;
+    (void)buf_floats;
+    (void)chunk_floats;
+    (void)steps;
+    (void)val;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 18. v0.4: AIC Scalar Pipeline Overhead (PIPE_S Throughput, Latency, GM Read)
+// ---------------------------------------------------------------------------
+__global__ __aicore__ void aic_scalar_throughput_kernel(GM_ADDR seed_gm, GM_ADDR sink,
+                                                        uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+#ifdef __DAV_C220_CUBE__
+    GlobalTensor<uint64_t> seedTensor;
+    seedTensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(seed_gm), 16);
+    uint64_t s0 = seedTensor.GetValue(0) ^ static_cast<uint64_t>(GetBlockIdx());
+    uint64_t k = seedTensor.GetValue(1) | 1ULL;
+
+    uint64_t a0 = s0 + 0x1111111111111111ULL;
+    uint64_t a1 = s0 + 0x2222222222222222ULL;
+    uint64_t a2 = s0 + 0x3333333333333333ULL;
+    uint64_t a3 = s0 + 0x4444444444444444ULL;
+    uint64_t a4 = s0 + 0x5555555555555555ULL;
+    uint64_t a5 = s0 + 0x6666666666666666ULL;
+    uint64_t a6 = s0 + 0x7777777777777777ULL;
+    uint64_t a7 = s0 + 0x8888888888888888ULL;
+
+    // 8 independent chains x 4 unrolled steps x 3 basic integer ops (shift, xor, add) = 96 ops/iter
+    for (uint32_t i = 0; i < iters; ++i) {
+        a0 = (a0 ^ (a0 >> 7)) + k;
+        a1 = (a1 ^ (a1 >> 7)) + k;
+        a2 = (a2 ^ (a2 >> 7)) + k;
+        a3 = (a3 ^ (a3 >> 7)) + k;
+        a4 = (a4 ^ (a4 >> 7)) + k;
+        a5 = (a5 ^ (a5 >> 7)) + k;
+        a6 = (a6 ^ (a6 >> 7)) + k;
+        a7 = (a7 ^ (a7 >> 7)) + k;
+
+        a0 = (a0 ^ (a0 >> 9)) + k;
+        a1 = (a1 ^ (a1 >> 9)) + k;
+        a2 = (a2 ^ (a2 >> 9)) + k;
+        a3 = (a3 ^ (a3 >> 9)) + k;
+        a4 = (a4 ^ (a4 >> 9)) + k;
+        a5 = (a5 ^ (a5 >> 9)) + k;
+        a6 = (a6 ^ (a6 >> 9)) + k;
+        a7 = (a7 ^ (a7 >> 9)) + k;
+
+        a0 = (a0 ^ (a0 >> 11)) + k;
+        a1 = (a1 ^ (a1 >> 11)) + k;
+        a2 = (a2 ^ (a2 >> 11)) + k;
+        a3 = (a3 ^ (a3 >> 11)) + k;
+        a4 = (a4 ^ (a4 >> 11)) + k;
+        a5 = (a5 ^ (a5 >> 11)) + k;
+        a6 = (a6 ^ (a6 >> 11)) + k;
+        a7 = (a7 ^ (a7 >> 11)) + k;
+
+        a0 = (a0 ^ (a0 >> 13)) + k;
+        a1 = (a1 ^ (a1 >> 13)) + k;
+        a2 = (a2 ^ (a2 >> 13)) + k;
+        a3 = (a3 ^ (a3 >> 13)) + k;
+        a4 = (a4 ^ (a4 >> 13)) + k;
+        a5 = (a5 ^ (a5 >> 13)) + k;
+        a6 = (a6 ^ (a6 >> 13)) + k;
+        a7 = (a7 ^ (a7 >> 13)) + k;
+    }
+
+    uint64_t fold = a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7;
+    if (fold == 0xdeadbeefcafebabeULL) {
+        GlobalTensor<uint64_t> sinkGm;
+        sinkGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(sink), 64);
+        sinkGm.SetValue(GetBlockIdx() & 63u, fold);
+    }
+#else
+    (void)seed_gm;
+    (void)sink;
+    (void)iters;
+#endif
+}
+
+__global__ __aicore__ void aic_scalar_latency_kernel(GM_ADDR seed_gm, GM_ADDR sink,
+                                                     uint32_t iters) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+#ifdef __DAV_C220_CUBE__
+    if (GetBlockIdx() != 0) return;
+    GlobalTensor<uint64_t> seedTensor;
+    seedTensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(seed_gm), 16);
+    uint64_t x = seedTensor.GetValue(0);
+    uint64_t k0 = seedTensor.GetValue(1);
+    uint64_t k1 = seedTensor.GetValue(2);
+
+    // 32 serial dependent XOR->ADD pairs = 64 dependent integer scalar ops per iteration.
+    // Runtime k0 and k1 prevent constant folding; non-associativity of XOR and ADD prevents reassociation.
+    for (uint32_t i = 0; i < iters; ++i) {
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+        x = (x ^ k0) + k1;
+    }
+
+    if (x == 0xdeadbeefcafebabeULL) {
+        GlobalTensor<uint64_t> sinkGm;
+        sinkGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(sink), 16);
+        sinkGm.SetValue(0, x);
+    }
+#else
+    (void)seed_gm;
+    (void)sink;
+    (void)iters;
+#endif
+}
+
+__global__ __aicore__ void aic_scalar_gm_chase_kernel(GM_ADDR table, GM_ADDR sink,
+                                                      uint64_t table_elems, uint32_t hops) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+#ifdef __DAV_C220_CUBE__
+    if (GetBlockIdx() != 0) return;
+    GlobalTensor<uint32_t> tblGm;
+    tblGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(table), table_elems);
+    uint32_t idx = 0;
+    for (uint32_t h = 0; h < hops; ++h) {
+        idx = tblGm.GetValue(static_cast<uint64_t>(idx) * 32ULL);
+    }
+    if (idx == 0xdeadbeefu) {
+        GlobalTensor<uint32_t> sinkGm;
+        sinkGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(sink), 16);
+        sinkGm.SetValue(0, idx);
+    }
+#else
+    (void)table;
+    (void)sink;
+    (void)table_elems;
+    (void)hops;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Host Harness
 // ---------------------------------------------------------------------------
 #ifndef __CCE_KT_TEST__
@@ -927,6 +1383,7 @@ int main(int argc, char** argv) {
     int device_id = 0;
     int samples = 15;
     uint32_t ai_cores = 20;
+    double min_launch_ms = 1.5;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             device_id = std::atoi(argv[++i]);
@@ -934,6 +1391,8 @@ int main(int argc, char** argv) {
             samples = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--ai-cores") == 0 && i + 1 < argc) {
             ai_cores = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--min-launch-ms") == 0 && i + 1 < argc) {
+            min_launch_ms = std::atof(argv[++i]);
         }
     }
 
@@ -966,6 +1425,32 @@ int main(int argc, char** argv) {
         float ms = 0.0f;
         ACL_CHECK(aclrtEventElapsedTime(&ms, ev_start, ev_stop));
         return static_cast<double>(ms);
+    };
+
+    auto size_iters = [&](uint32_t init_iters, uint32_t max_iters, auto launch_with_iters) -> uint32_t {
+        uint32_t n = std::max<uint32_t>(1u, init_iters);
+        if (min_launch_ms <= 0.0) return n;
+        for (int trial = 0; trial < 8; ++trial) {
+            double ms = time_ms([&]() { launch_with_iters(n); });
+            if (ms >= min_launch_ms || n >= max_iters) break;
+            double scale = (ms > 1e-4)
+                ? std::min(16.0, std::max(2.0, (min_launch_ms * 1.15) / ms))
+                : 8.0;
+            uint64_t next = static_cast<uint64_t>(std::ceil(static_cast<double>(n) * scale));
+            n = static_cast<uint32_t>(
+                std::min<uint64_t>(max_iters, std::max<uint64_t>(n + 1u, next)));
+        }
+        return n;
+    };
+
+    auto print_measured_block = [&](const char* key, uint32_t length,
+                                    const std::vector<double>& launch_ns,
+                                    const std::vector<double>& vals, bool trailing_comma) {
+        std::printf("  \"%s\": {\"length\": %u, \"launch_ns\": ", key, length);
+        print_samples(launch_ns);
+        std::printf(", \"samples\": ");
+        print_samples(vals);
+        std::printf("}%s\n", trailing_comma ? "," : "");
     };
 
     const int warmup = 3;
@@ -1737,19 +2222,21 @@ int main(int argc, char** argv) {
 
     // 17. M2: AIC 2D Strided Nd2Nz Row-Issue Rate (load_width_bytes = row_bytes / 32)
     {
-        const uint32_t nd2nz_iters = 2048;
         const uint32_t nd2nz_stride = 4608;
-        auto run_nd2nz = [&](int rows, int cols, auto launch_fn, bool trailing_comma) {
-            for (int w = 0; w < 2; ++w) launch_fn();
+        auto run_nd2nz = [&](int rows, int cols, auto launch_with_iters, bool trailing_comma) {
+            uint32_t iters = size_iters(2048u, 65536u, launch_with_iters);
+            for (int w = 0; w < 2; ++w) launch_with_iters(iters);
             ACL_CHECK(aclrtSynchronizeStream(stream));
-            std::vector<double> rate_s, bw_s;
+            std::vector<double> rate_s, bw_s, launch_ns;
             rate_s.reserve(samples);
             bw_s.reserve(samples);
+            launch_ns.reserve(samples);
             const double row_bytes = static_cast<double>(cols) * 2.0;
             const double tile_bytes = static_cast<double>(rows) * row_bytes;
             for (int s = 0; s < samples; ++s) {
-                double ms = time_ms(launch_fn);
-                double ns_per_iter = ms * 1e6 / static_cast<double>(nd2nz_iters);
+                double ms = time_ms([&]() { launch_with_iters(iters); });
+                double ns_per_iter = ms * 1e6 / static_cast<double>(iters);
+                launch_ns.push_back(ms * 1e6);
                 rate_s.push_back(static_cast<double>(rows) / ns_per_iter);
                 bw_s.push_back(tile_bytes / ns_per_iter);
             }
@@ -1758,9 +2245,10 @@ int main(int argc, char** argv) {
                            static_cast<uint64_t>(cols) * 2ULL;
             std::printf(
                 "    {\"load_width_bytes\": %d, \"batch_loads_per_thread\": %d, "
-                "\"num_warps\": 1, \"bytes_in_flight\": %llu, "
-                "\"issue_rate_gwarp_inst_per_sm\": ",
-                width_b, rows, (unsigned long long)bif);
+                "\"num_warps\": 1, \"bytes_in_flight\": %llu, \"length\": %u, \"launch_ns\": ",
+                width_b, rows, (unsigned long long)bif, iters);
+            print_samples(launch_ns);
+            std::printf(", \"issue_rate_gwarp_inst_per_sm\": ");
             print_samples(rate_s);
             std::printf(", \"delivered_bw_per_sm_gbps\": ");
             print_samples(bw_s);
@@ -1769,33 +2257,359 @@ int main(int argc, char** argv) {
         std::printf("  \"gmem_load_issue_controlled\": [\n");
         run_nd2nz(
             128, 32,
-            [&]() {
+            [&](uint32_t iters) {
                 aic_nd2nz_issue_kernel<128, 32><<<ai_cores, nullptr, stream>>>(
-                    (uint8_t*)d_buf, nd2nz_stride, nd2nz_iters);
+                    (uint8_t*)d_buf, nd2nz_stride, iters);
             },
             true);
         run_nd2nz(
             128, 64,
-            [&]() {
+            [&](uint32_t iters) {
                 aic_nd2nz_issue_kernel<128, 64><<<ai_cores, nullptr, stream>>>(
-                    (uint8_t*)d_buf, nd2nz_stride, nd2nz_iters);
+                    (uint8_t*)d_buf, nd2nz_stride, iters);
             },
             true);
         run_nd2nz(
             128, 128,
-            [&]() {
+            [&](uint32_t iters) {
                 aic_nd2nz_issue_kernel<128, 128><<<ai_cores, nullptr, stream>>>(
-                    (uint8_t*)d_buf, nd2nz_stride, nd2nz_iters);
+                    (uint8_t*)d_buf, nd2nz_stride, iters);
             },
             true);
         run_nd2nz(
             64, 256,
-            [&]() {
+            [&](uint32_t iters) {
                 aic_nd2nz_issue_kernel<64, 256><<<ai_cores, nullptr, stream>>>(
-                    (uint8_t*)d_buf, nd2nz_stride, nd2nz_iters);
+                    (uint8_t*)d_buf, nd2nz_stride, iters);
             },
             false);
-        std::printf("  ]\n");
+        std::printf("  ],\n");
+    }
+
+    // 18. v0.4: Low-Bit Cube MMA Throughput (INT8 16x16x32 & optional INT4 16x16x64)
+    {
+        auto launch_i8 = [&](uint32_t iters) {
+            cube_mmad_i8_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_sink, iters);
+        };
+        uint32_t i8_iters = size_iters(16384u, 262144u, launch_i8);
+        for (int w = 0; w < warmup; ++w) launch_i8(i8_iters);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        std::vector<double> i8_tf, i8_lns;
+        i8_tf.reserve(samples);
+        i8_lns.reserve(samples);
+        const double i8_ops_per_core = 2.0 * 128.0 * 128.0 * 128.0 * static_cast<double>(i8_iters);
+        for (int s = 0; s < samples; ++s) {
+            double ms = time_ms([&]() { launch_i8(i8_iters); });
+            i8_lns.push_back(ms * 1e6);
+            i8_tf.push_back(i8_ops_per_core / 1e12 / (ms / 1e3));
+        }
+        print_measured_block("cube_mmad_i8_tflops_per_core", i8_iters, i8_lns, i8_tf, true);
+
+#ifndef VGPU_DISABLE_CUBE_S4
+        auto launch_i4 = [&](uint32_t iters) {
+            cube_mmad_i4_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_sink, iters);
+        };
+        uint32_t i4_iters = size_iters(16384u, 262144u, launch_i4);
+        for (int w = 0; w < warmup; ++w) launch_i4(i4_iters);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        std::vector<double> i4_tf, i4_lns;
+        i4_tf.reserve(samples);
+        i4_lns.reserve(samples);
+        const double i4_ops_per_core = 2.0 * 128.0 * 128.0 * 256.0 * static_cast<double>(i4_iters);
+        for (int s = 0; s < samples; ++s) {
+            double ms = time_ms([&]() { launch_i4(i4_iters); });
+            i4_lns.push_back(ms * 1e6);
+            i4_tf.push_back(i4_ops_per_core / 1e12 / (ms / 1e3));
+        }
+        print_measured_block("cube_mmad_i4_tflops_per_core", i4_iters, i4_lns, i4_tf, true);
+#endif
+    }
+
+    // 19. v0.4: AIC PIPE_MTE1 Linear & Per-Dtype Transpose Bandwidth (L1 -> L0A/L0B)
+    {
+        auto run_mte1 = [&](auto launch_with_iters, uint32_t& out_iters,
+                            std::vector<double>& out_lns, std::vector<double>& out_gbps) {
+            out_iters = size_iters(16384u, 524288u, launch_with_iters);
+            for (int w = 0; w < warmup; ++w) launch_with_iters(out_iters);
+            ACL_CHECK(aclrtSynchronizeStream(stream));
+            out_lns.clear();
+            out_gbps.clear();
+            out_lns.reserve(samples);
+            out_gbps.reserve(samples);
+            const double bytes_per_core = 32768.0 * static_cast<double>(out_iters);
+            for (int s = 0; s < samples; ++s) {
+                double ms = time_ms([&]() { launch_with_iters(out_iters); });
+                out_lns.push_back(ms * 1e6);
+                out_gbps.push_back(bytes_per_core / 1e9 / (ms / 1e3));
+            }
+        };
+
+        uint32_t lin_iters = 0;
+        std::vector<double> lin_lns, lin_gbps;
+        run_mte1(
+            [&](uint32_t iters) {
+                aic_mte1_linear_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_sink, iters);
+            },
+            lin_iters, lin_lns, lin_gbps);
+        print_measured_block("aic_mte1_bw_per_core_gbps", lin_iters, lin_lns, lin_gbps, true);
+
+        std::printf("  \"aic_mte1_transpose_bw_per_core_by_dtype\": {\n");
+        auto emit_transpose = [&](const char* dtype, auto launch_with_iters, bool trailing_comma) {
+            uint32_t t_iters = 0;
+            std::vector<double> t_lns, t_gbps;
+            run_mte1(launch_with_iters, t_iters, t_lns, t_gbps);
+            std::printf("    \"%s\": {\"length\": %u, \"launch_ns\": ", dtype, t_iters);
+            print_samples(t_lns);
+            std::printf(", \"samples\": ");
+            print_samples(t_gbps);
+            std::printf("}%s\n", trailing_comma ? "," : "");
+        };
+        emit_transpose(
+            "f16",
+            [&](uint32_t iters) {
+                aic_mte1_transpose_f16_kernel<<<ai_cores, nullptr, stream>>>(
+                    (uint8_t*)d_sink, iters);
+            },
+            true);
+        emit_transpose(
+            "bf16",
+            [&](uint32_t iters) {
+                aic_mte1_transpose_bf16_kernel<<<ai_cores, nullptr, stream>>>(
+                    (uint8_t*)d_sink, iters);
+            },
+            true);
+        emit_transpose(
+            "i8",
+            [&](uint32_t iters) {
+                aic_mte1_transpose_i8_kernel<<<ai_cores, nullptr, stream>>>(
+                    (uint8_t*)d_sink, iters);
+            },
+            false);
+        std::printf("  },\n");
+    }
+
+    // 20. v0.4: AIC FIXPIPE Writeback Bandwidth (L0C -> GM, warm L2 & cold GM)
+    {
+        std::printf("  \"aic_fixpipe_bw_per_core_by_mode\": [\n");
+        auto pow2_floor = [](uint64_t v) -> uint32_t {
+            uint32_t p = 1u;
+            while ((static_cast<uint64_t>(p) << 1) <= v && p < (1u << 20)) p <<= 1;
+            return p;
+        };
+        auto run_fixpipe = [&](const char* mode, const char* dst_level, uint32_t dst_elem_bytes,
+                               bool cold_gm, auto launch_fn, bool trailing_comma) {
+            const uint64_t tile_bytes = 128ULL * 128ULL * dst_elem_bytes;
+            const uint32_t ring_tiles = cold_gm
+                ? pow2_floor(bytes_1g / (static_cast<uint64_t>(ai_cores) * tile_bytes))
+                : 8u;
+            auto launch_with_iters = [&](uint32_t iters) { launch_fn(iters, ring_tiles); };
+            uint32_t iters = size_iters(cold_gm ? ring_tiles : 1024u, 262144u, launch_with_iters);
+            for (int w = 0; w < 2; ++w) {
+                if (cold_gm) {
+                    stream_read_kernel<<<ai_cores, nullptr, stream>>>(
+                        (uint8_t*)d_flush, (uint8_t*)d_sink, flush_bytes / 4, 1);
+                }
+                launch_with_iters(iters);
+            }
+            ACL_CHECK(aclrtSynchronizeStream(stream));
+            std::vector<double> gbps, lns;
+            gbps.reserve(samples);
+            lns.reserve(samples);
+            const double bytes_per_core = static_cast<double>(tile_bytes) * iters;
+            for (int s = 0; s < samples; ++s) {
+                if (cold_gm) {
+                    stream_read_kernel<<<ai_cores, nullptr, stream>>>(
+                        (uint8_t*)d_flush, (uint8_t*)d_sink, flush_bytes / 4, 1);
+                }
+                double ms = time_ms([&]() { launch_with_iters(iters); });
+                lns.push_back(ms * 1e6);
+                gbps.push_back(bytes_per_core / 1e9 / (ms / 1e3));
+            }
+            std::printf(
+                "    {\"mode\": \"%s\", \"dst_level\": \"%s\", \"active_cores\": %u, "
+                "\"tile_m\": 128, \"tile_n\": 128, \"length\": %u, \"launch_ns\": ",
+                mode, dst_level, ai_cores, iters);
+            print_samples(lns);
+            std::printf(", \"bw_per_core_gbps\": ");
+            print_samples(gbps);
+            std::printf("}%s\n", trailing_comma ? "," : "");
+        };
+
+        auto launch_f32_f32 = [&](uint32_t iters, uint32_t ring) {
+            aic_fixpipe_f32_to_f32_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_buf, iters, ring);
+        };
+        auto launch_f32_f16 = [&](uint32_t iters, uint32_t ring) {
+            aic_fixpipe_f32_to_f16_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_buf, iters, ring);
+        };
+        auto launch_f32_bf16 = [&](uint32_t iters, uint32_t ring) {
+            aic_fixpipe_f32_to_bf16_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_buf, iters, ring);
+        };
+        auto launch_i32_f16 = [&](uint32_t iters, uint32_t ring) {
+            aic_fixpipe_i32_to_f16_deq_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_buf, iters, ring);
+        };
+        auto launch_f32_i8 = [&](uint32_t iters, uint32_t ring) {
+            aic_fixpipe_f32_to_i8_quant_kernel<<<ai_cores, nullptr, stream>>>((uint8_t*)d_buf, iters, ring);
+        };
+
+        run_fixpipe("f32_to_f32", "gm_warm_l2", 4u, false, launch_f32_f32, true);
+        run_fixpipe("f32_to_f16", "gm_warm_l2", 2u, false, launch_f32_f16, true);
+        run_fixpipe("f32_to_bf16", "gm_warm_l2", 2u, false, launch_f32_bf16, true);
+        run_fixpipe("i32_to_f16_deq", "gm_warm_l2", 2u, false, launch_i32_f16, true);
+        run_fixpipe("f32_to_i8_quant", "gm_warm_l2", 1u, false, launch_f32_i8, true);
+        run_fixpipe("f32_to_f32", "gm_cold", 4u, true, launch_f32_f32, true);
+        run_fixpipe("f32_to_f16", "gm_cold", 2u, true, launch_f32_f16, true);
+        run_fixpipe("f32_to_bf16", "gm_cold", 2u, true, launch_f32_bf16, true);
+        run_fixpipe("i32_to_f16_deq", "gm_cold", 2u, true, launch_i32_f16, true);
+        run_fixpipe("f32_to_i8_quant", "gm_cold", 1u, true, launch_f32_i8, false);
+        std::printf("  ],\n");
+    }
+
+    // 21. v0.4: AIV PIPE_MTE3 Writeback Bandwidth by Transfer Chunk Size (UB -> GM)
+    {
+        const std::vector<uint32_t> chunk_list = {256u, 1024u, 4096u, 16384u, 65536u};
+        const std::vector<uint32_t> core_list = (ai_cores > 1u)
+            ? std::vector<uint32_t>{1u, ai_cores}
+            : std::vector<uint32_t>{1u};
+        std::printf("  \"aiv_mte3_write_bw_by_transfer_size\": [\n");
+        bool first_mte3 = true;
+        for (const char* level : {"l2", "dram"}) {
+            const bool is_dram = (std::strcmp(level, "dram") == 0);
+            const uint64_t buf_bytes = is_dram ? bytes_1g : (64ULL * 1024ULL * 1024ULL);
+            const uint64_t buf_floats = buf_bytes / sizeof(float);
+            for (uint32_t ac : core_list) {
+                const uint32_t workers = ac * 2u;  // 2 AIV sub-cores per AI Core
+                for (uint32_t chunk_b : chunk_list) {
+                    const uint32_t chunk_floats = chunk_b / sizeof(float);
+                    auto launch_with_steps = [&](uint32_t steps) {
+                        aiv_mte3_write_kernel<<<ac, nullptr, stream>>>(
+                            (uint8_t*)d_buf, buf_floats, chunk_floats, steps, 1.5f);
+                    };
+                    uint32_t init_steps = std::max<uint32_t>(
+                        64u, static_cast<uint32_t>((32ULL * 1024ULL * 1024ULL) /
+                                                   (static_cast<uint64_t>(workers) * chunk_b)));
+                    uint32_t steps = size_iters(init_steps, 262144u, launch_with_steps);
+                    for (int w = 0; w < 2; ++w) {
+                        if (is_dram) {
+                            stream_read_kernel<<<ai_cores, nullptr, stream>>>(
+                                (uint8_t*)d_flush, (uint8_t*)d_sink, flush_bytes / 4, 1);
+                        }
+                        launch_with_steps(steps);
+                    }
+                    ACL_CHECK(aclrtSynchronizeStream(stream));
+
+                    std::vector<double> agg_gbps, core_gbps, lns;
+                    agg_gbps.reserve(samples);
+                    core_gbps.reserve(samples);
+                    lns.reserve(samples);
+                    const double total_bytes =
+                        static_cast<double>(workers) * static_cast<double>(chunk_b) * steps;
+                    for (int s = 0; s < samples; ++s) {
+                        if (is_dram) {
+                            stream_read_kernel<<<ai_cores, nullptr, stream>>>(
+                                (uint8_t*)d_flush, (uint8_t*)d_sink, flush_bytes / 4, 1);
+                        }
+                        double ms = time_ms([&]() { launch_with_steps(steps); });
+                        double bw = total_bytes / 1e9 / (ms / 1e3);
+                        lns.push_back(ms * 1e6);
+                        agg_gbps.push_back(bw);
+                        core_gbps.push_back(bw / static_cast<double>(ac));
+                    }
+                    if (!first_mte3) std::printf(",\n");
+                    first_mte3 = false;
+                    std::printf(
+                        "    {\"mem_level\": \"%s\", \"active_cores\": %u, \"chunk_bytes\": %u, "
+                        "\"length\": %u, \"launch_ns\": ",
+                        level, ac, chunk_b, steps);
+                    print_samples(lns);
+                    std::printf(", \"gbps\": ");
+                    print_samples(agg_gbps);
+                    std::printf(", \"bw_per_core_gbps\": ");
+                    print_samples(core_gbps);
+                    std::printf("}");
+                }
+            }
+        }
+        std::printf("\n  ],\n");
+    }
+
+    // 22. v0.4: AIC Scalar Pipeline Overhead (PIPE_S Throughput, Dep Latency, GM Read)
+    {
+        void* d_seed = nullptr;
+        ACL_CHECK(aclrtMalloc(&d_seed, 128, ACL_MEM_MALLOC_HUGE_FIRST));
+        uint64_t h_seed[16] = {
+            0x243f6a8885a308d3ULL, 0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL, 0ULL};
+        ACL_CHECK(aclrtMemcpy(d_seed, sizeof(h_seed), h_seed, sizeof(h_seed),
+                              ACL_MEMCPY_HOST_TO_DEVICE));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+
+        // 22a. Independent scalar throughput (8 chains x 4 unroll x 3 ops = 96 ops/iter, 2N - N diff)
+        auto launch_sc_tput = [&](uint32_t iters) {
+            aic_scalar_throughput_kernel<<<ai_cores, nullptr, stream>>>(
+                (uint8_t*)d_seed, (uint8_t*)d_sink, iters);
+        };
+        uint32_t sc_tput_iters = size_iters(16384u, 2097152u, launch_sc_tput);
+        for (int w = 0; w < 2; ++w) launch_sc_tput(sc_tput_iters);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        std::vector<double> sc_gips, sc_tput_lns;
+        sc_gips.reserve(samples);
+        sc_tput_lns.reserve(samples);
+        for (int s = 0; s < samples; ++s) {
+            double ms1 = time_ms([&]() { launch_sc_tput(sc_tput_iters); });
+            double ms2 = time_ms([&]() { launch_sc_tput(sc_tput_iters * 2u); });
+            double delta_ms = std::max(1e-4, ms2 - ms1);
+            sc_tput_lns.push_back(ms1 * 1e6);
+            sc_gips.push_back((96.0 * static_cast<double>(sc_tput_iters) / 1e9) / (delta_ms / 1e3));
+        }
+        print_measured_block("aic_scalar_issue_rate_per_core_gips", sc_tput_iters, sc_tput_lns,
+                             sc_gips, true);
+
+        // 22b. Dependent scalar latency (32 XOR->ADD pairs = 64 dependent ops/iter, 2N - N diff)
+        auto launch_sc_lat = [&](uint32_t iters) {
+            aic_scalar_latency_kernel<<<1, nullptr, stream>>>(
+                (uint8_t*)d_seed, (uint8_t*)d_sink, iters);
+        };
+        uint32_t sc_lat_iters = size_iters(16384u, 2097152u, launch_sc_lat);
+        for (int w = 0; w < 2; ++w) launch_sc_lat(sc_lat_iters);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        std::vector<double> sc_op_ns, sc_lat_lns;
+        sc_op_ns.reserve(samples);
+        sc_lat_lns.reserve(samples);
+        for (int s = 0; s < samples; ++s) {
+            double ms1 = time_ms([&]() { launch_sc_lat(sc_lat_iters); });
+            double ms2 = time_ms([&]() { launch_sc_lat(sc_lat_iters * 2u); });
+            double delta_ns = std::max(1.0, (ms2 - ms1) * 1e6);
+            sc_lat_lns.push_back(ms1 * 1e6);
+            sc_op_ns.push_back(delta_ns / (64.0 * static_cast<double>(sc_lat_iters)));
+        }
+        print_measured_block("aic_scalar_op_ns", sc_lat_iters, sc_lat_lns, sc_op_ns, true);
+
+        // 22c. AIC scalar GM read latency (4 MiB warm-L2 pointer chase, 2N - N diff)
+        const uint64_t sc_tbl_bytes = 4ULL * 1024ULL * 1024ULL;
+        const uint64_t sc_slots = sc_tbl_bytes / 128ULL;
+        auto h_sc_tbl = make_chase_table(sc_slots);
+        ACL_CHECK(aclrtMemcpy(d_buf, sc_tbl_bytes, h_sc_tbl.data(), sc_tbl_bytes,
+                              ACL_MEMCPY_HOST_TO_DEVICE));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        auto launch_sc_gm = [&](uint32_t hops) {
+            aic_scalar_gm_chase_kernel<<<1, nullptr, stream>>>(
+                (uint8_t*)d_buf, (uint8_t*)d_sink, sc_slots * 32ULL, hops);
+        };
+        uint32_t sc_hops = size_iters(8192u, 262144u, launch_sc_gm);
+        for (int w = 0; w < 2; ++w) launch_sc_gm(sc_hops);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        std::vector<double> sc_gm_ns, sc_gm_lns;
+        sc_gm_ns.reserve(samples);
+        sc_gm_lns.reserve(samples);
+        for (int s = 0; s < samples; ++s) {
+            double ms1 = time_ms([&]() { launch_sc_gm(sc_hops); });
+            double ms2 = time_ms([&]() { launch_sc_gm(sc_hops * 2u); });
+            double delta_ns = std::max(1.0, (ms2 - ms1) * 1e6);
+            sc_gm_lns.push_back(ms1 * 1e6);
+            sc_gm_ns.push_back(delta_ns / static_cast<double>(sc_hops));
+        }
+        print_measured_block("aic_scalar_gm_read_ns", sc_hops, sc_gm_lns, sc_gm_ns, false);
+
+        aclrtFree(d_seed);
     }
 
     aclrtFree(d_bg);

@@ -106,6 +106,12 @@ pub struct Pipeline {
     /// Cost of one more barrier per step on an empty step, by warp count.
     #[serde(default)]
     pub barrier_step_ns: Vec<BarrierStepPoint>,
+    /// Per-operation dependent scalar latency on an Ascend AI Cube core (PIPE_S).
+    #[serde(default)]
+    pub aic_scalar_op_ns: Option<MeasuredValue>,
+    /// Scalar-unit GM metadata read round-trip latency on an Ascend AI Cube core.
+    #[serde(default)]
+    pub aic_scalar_gm_read_ns: Option<MeasuredValue>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,6 +187,39 @@ pub struct Memory {
     pub spill_reload_latency_by_count: Vec<SpillReloadPoint>,
     #[serde(default)]
     pub l1_to_l2_spill_threshold_by_carveout: Vec<L1CarveoutPoint>,
+    /// Ascend AIC PIPE_MTE1 linear L1 -> L0A/L0B transfer bandwidth per AI Core.
+    #[serde(default)]
+    pub aic_mte1_bw_per_sm_gbps: Option<MeasuredValue>,
+    /// Ascend AIC PIPE_MTE1 transposed L1 -> L0B transfer bandwidth per AI Core, keyed by dtype.
+    #[serde(default)]
+    pub aic_mte1_transpose_bw_per_sm_by_dtype: BTreeMap<String, MeasuredValue>,
+    /// Ascend AIC FIXPIPE L0C writeback bandwidth per AI Core by conversion/quant mode.
+    #[serde(default)]
+    pub aic_fixpipe_bw_per_sm_by_mode: Vec<FixpipeBwPoint>,
+    /// Ascend AIV PIPE_MTE3 UB -> GM writeback bandwidth by transfer size and memory level.
+    #[serde(default)]
+    pub aiv_mte3_write_bw_by_transfer_size: Vec<Mte3WritePoint>,
+}
+
+/// Ascend AIC FIXPIPE L0C writeback bandwidth point.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FixpipeBwPoint {
+    pub mode: String,
+    pub dst_level: String,
+    pub active_sms: u32,
+    pub tile_m: u32,
+    pub tile_n: u32,
+    pub bw_per_sm_gbps: MeasuredValue,
+}
+
+/// Ascend AIV PIPE_MTE3 writeback bandwidth point by chunk transfer size.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Mte3WritePoint {
+    pub mem_level: String,
+    pub active_sms: u32,
+    pub chunk_bytes: u64,
+    pub bw_gbps: MeasuredValue,
+    pub bw_per_sm_gbps: MeasuredValue,
 }
 
 /// Extra time per loop iteration from `reload_count` local memory reloads.
@@ -234,6 +273,9 @@ pub struct Compute {
     pub sfu_issue_rate_per_sm_gips: Vec<WarpRate>,
     #[serde(default)]
     pub shfl_issue_rate_per_sm_gips: Vec<WarpRate>,
+    /// Ascend AIC PIPE_S independent scalar instruction issue rate per AI Core.
+    #[serde(default)]
+    pub aic_scalar_issue_rate_per_sm_gips: Option<MeasuredValue>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -293,5 +335,104 @@ mod tests {
         assert_eq!(interpolate(&p, 0.0), 10.0);
         assert_eq!(interpolate(&p, 2.0), 20.0);
         assert_eq!(interpolate(&p, 9.0), 30.0);
+    }
+
+    #[test]
+    fn deserializes_ascend_mte1_fixpipe_mte3_and_scalar_fields() {
+        let raw = include_str!("../../../../profiles/ascend910b2.json");
+        let mut val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mv = serde_json::json!({
+            "value": 420.0,
+            "ci95_low": 415.0,
+            "ci95_high": 425.0,
+            "rel_uncertainty": 0.1,
+            "unit": "GB/s",
+            "method": "test_method",
+            "source": "measured",
+            "perturb_group": "aic_mte1"
+        });
+        let mem = val["measured"]["memory"].as_object_mut().unwrap();
+        mem.insert("aic_mte1_bw_per_sm_gbps".into(), mv.clone());
+        mem.insert(
+            "aic_mte1_transpose_bw_per_sm_by_dtype".into(),
+            serde_json::json!({"f16": mv, "i8": mv}),
+        );
+        mem.insert(
+            "aic_fixpipe_bw_per_sm_by_mode".into(),
+            serde_json::json!([{
+                "mode": "i32_to_f16_deq",
+                "dst_level": "gm_warm_l2",
+                "active_sms": 24,
+                "tile_m": 128,
+                "tile_n": 128,
+                "bw_per_sm_gbps": mv
+            }]),
+        );
+        mem.insert(
+            "aiv_mte3_write_bw_by_transfer_size".into(),
+            serde_json::json!([{
+                "mem_level": "l2",
+                "active_sms": 24,
+                "chunk_bytes": 4096,
+                "bw_gbps": mv,
+                "bw_per_sm_gbps": mv
+            }]),
+        );
+        val["measured"]["compute"]
+            .as_object_mut()
+            .unwrap()
+            .insert("aic_scalar_issue_rate_per_sm_gips".into(), mv.clone());
+        let pipe = val["measured"]["pipeline"].as_object_mut().unwrap();
+        pipe.insert("aic_scalar_op_ns".into(), mv.clone());
+        pipe.insert("aic_scalar_gm_read_ns".into(), mv);
+
+        let profile: Profile = serde_json::from_value(val).unwrap();
+        assert_eq!(
+            profile
+                .measured
+                .memory
+                .aic_mte1_bw_per_sm_gbps
+                .unwrap()
+                .value,
+            420.0
+        );
+        assert_eq!(
+            profile
+                .measured
+                .memory
+                .aic_mte1_transpose_bw_per_sm_by_dtype["i8"]
+                .value,
+            420.0
+        );
+        assert_eq!(
+            profile.measured.memory.aic_fixpipe_bw_per_sm_by_mode[0].mode,
+            "i32_to_f16_deq"
+        );
+        assert_eq!(
+            profile.measured.memory.aiv_mte3_write_bw_by_transfer_size[0].chunk_bytes,
+            4096
+        );
+        assert_eq!(
+            profile
+                .measured
+                .compute
+                .aic_scalar_issue_rate_per_sm_gips
+                .unwrap()
+                .value,
+            420.0
+        );
+        assert_eq!(
+            profile.measured.pipeline.aic_scalar_op_ns.unwrap().value,
+            420.0
+        );
+        assert_eq!(
+            profile
+                .measured
+                .pipeline
+                .aic_scalar_gm_read_ns
+                .unwrap()
+                .value,
+            420.0
+        );
     }
 }
